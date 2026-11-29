@@ -148,6 +148,19 @@ std::shared_ptr<const TimeGridSnapshot> planTimeGridMoves(
     return changed ? TimeGridSnapshot::makeFromHandles(std::move(next)) : nullptr;
 }
 
+std::shared_ptr<const TimeGridSnapshot> planTimeGridReset(
+    const std::shared_ptr<const TimeGridSnapshot>& original)
+{
+    if (original == nullptr || original->isIdentity())
+        return nullptr;
+
+    auto handles = original->handles();
+    for (auto& handle : handles)
+        handle.output_seconds = handle.source_seconds;
+
+    return TimeGridSnapshot::makeFromHandles(std::move(handles));
+}
+
 TimeGridInsertResult planTimeGridInsert(
     const std::shared_ptr<const TimeGridSnapshot>& original,
     double clickedOutputSeconds)

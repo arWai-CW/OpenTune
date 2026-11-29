@@ -199,6 +199,7 @@ constexpr const char* kExternalEditCurveCorrupt = "The returned curve file is co
 constexpr const char* kUndo = "Undo";
 constexpr const char* kRedo = "Redo";
 constexpr const char* kRestoreSelectedNotes = "Restore Selected Notes";
+constexpr const char* kResetClipTiming = "Reset Clip Timing";
 constexpr const char* kRegenerateNotes = "Regenerate Notes";
 
 constexpr const char* kShowWaveform = "Show Waveform";
@@ -584,6 +585,7 @@ inline juce::String get(Language lang, const char* key)
         { Keys::kUndo, "Undo", "撤销", "元に戻す", "Отменить", "Deshacer" },
         { Keys::kRedo, "Redo", "重做", "やり直す", "Повтор", "Rehacer" },
         { Keys::kRestoreSelectedNotes, "Restore Selected Notes", "还原所选音符", "選択したノートを元に戻す", "Восстановить выбранные ноты", "Restaurar notas seleccionadas" },
+        { Keys::kResetClipTiming, "Reset Clip Timing", "还原片段时间调整", "クリップのタイミングを元に戻す", "Восстановить исходный тайминг клипа", "Restaurar la temporización del clip" },
         { Keys::kRegenerateNotes, "Regenerate Notes", "重新生成音符", "ノートを再生成", "Создать ноты заново", "Regenerar notas" },
         
         { Keys::kShowWaveform, "Show Waveform", "显示波形", "波形を表示", "Волновая форма", "Ver forma de onda" },

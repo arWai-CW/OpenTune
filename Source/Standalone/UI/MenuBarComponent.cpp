@@ -150,6 +150,8 @@ juce::PopupMenu MenuBarComponent::getMenuForIndex(int topLevelMenuIndex, const j
             menu.addSeparator();
             menu.addItem(RestoreSelectedNotes, LOC(kRestoreSelectedNotes),
                          canRestoreSelectedNotesQuery && canRestoreSelectedNotesQuery());
+            menu.addItem(ResetClipTiming, LOC(kResetClipTiming),
+                         canResetClipTimingQuery && canResetClipTimingQuery());
             menu.addSeparator();
             menu.addItem(OutOfScaleDrag, LOC(kOutOfScaleDrag), true,
                          processor_.getAppPreferences().getOutOfScaleDragEnabled());
@@ -432,6 +434,11 @@ void MenuBarComponent::menuItemSelected(int menuItemID, int topLevelMenuIndex)
         case RestoreSelectedNotes:
             if (onRestoreSelectedNotes)
                 onRestoreSelectedNotes();
+            break;
+
+        case ResetClipTiming:
+            if (onResetClipTiming)
+                onResetClipTiming();
             break;
 
         case EditRegenerateNotes: {

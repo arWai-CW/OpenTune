@@ -715,6 +715,8 @@ OpenTuneAudioProcessorEditor::OpenTuneAudioProcessorEditor(OpenTuneAudioProcesso
     menuBar_.canRedoQuery = [this]() { return processorRef_.getUndoManager().canRedo(); };
     menuBar_.canRestoreSelectedNotesQuery = [this]() { return pianoRoll_.canRestoreSelectedNotes(); };
     menuBar_.onRestoreSelectedNotes = [this]() { pianoRoll_.restoreSelectedNotes(); };
+    menuBar_.canResetClipTimingQuery = [this]() { return pianoRoll_.canResetClipTiming(); };
+    menuBar_.onResetClipTiming = [this]() { pianoRoll_.resetClipTiming(); };
     menuBar_.noteGenerationContext = [this] {
         return std::make_pair(pianoRoll_.editedContentKey(), pianoRoll_.getCurrentAutoTuneParams());
     };

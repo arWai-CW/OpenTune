@@ -141,6 +141,32 @@ bool checkDeleteSelectedHandleAndEndpoints()
         && missing.snapshot == nullptr;
 }
 
+bool checkResetRestoresSourceTimingAndPreservesHandles()
+{
+    auto handles = insertGrid()->handles();
+    handles[1].confidence = Confidence::High;
+    handles[2].kind = HandleKind::OnsetVoiced;
+    handles[2].output_seconds = 0.9;
+    const auto original = grid(std::move(handles));
+    const auto reset = planTimeGridReset(original);
+    if (reset == nullptr || !reset->isIdentity() || original->isIdentity()
+        || reset->handles().size() != original->handles().size())
+        return false;
+
+    for (size_t i = 0; i < original->handles().size(); ++i) {
+        const auto& before = original->handles()[i];
+        const auto& after = reset->handles()[i];
+        if (after.id != before.id || after.source_seconds != before.source_seconds
+            || after.kind != before.kind || after.confidence != before.confidence)
+            return false;
+    }
+    return reset->totalDurationSeconds() == original->totalDurationSeconds()
+        && original->tauForward(0.4) == 0.3
+        && reset->tauForward(0.4) == 0.4
+        && planTimeGridReset(reset) == nullptr
+        && planTimeGridReset(nullptr) == nullptr;
+}
+
 } // namespace
 
 int main()
@@ -171,6 +197,10 @@ int main()
     }
     if (!checkDeleteSelectedHandleAndEndpoints()) {
         std::cerr << "TimeGrid selected-handle delete failed\n";
+        return 1;
+    }
+    if (!checkResetRestoresSourceTimingAndPreservesHandles()) {
+        std::cerr << "TimeGrid reset failed\n";
         return 1;
     }
     return 0;

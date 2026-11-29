@@ -86,6 +86,8 @@ public:
     std::function<bool()> canRedoQuery;
     std::function<bool()> canRestoreSelectedNotesQuery;
     std::function<void()> onRestoreSelectedNotes;
+    std::function<bool()> canResetClipTimingQuery;
+    std::function<void()> onResetClipTiming;
     std::function<std::pair<ContentKey, NoteGeneratorParams>()> noteGenerationContext;
 
     void refreshLocalizedText();  // 刷新本地化文本
@@ -134,6 +136,7 @@ private:
         OutOfScaleDrag,
         RestoreSelectedNotes,
         EditRegenerateNotes,
+        ResetClipTiming,
 
         ShowWaveform = 100,
         PianoKeyboard,

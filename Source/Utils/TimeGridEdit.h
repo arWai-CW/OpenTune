@@ -26,6 +26,9 @@ std::shared_ptr<const TimeGridSnapshot> planTimeGridMoves(
     const std::shared_ptr<const TimeGridSnapshot>& original,
     const std::vector<TimeGridHandleMove>& moves);
 
+std::shared_ptr<const TimeGridSnapshot> planTimeGridReset(
+    const std::shared_ptr<const TimeGridSnapshot>& original);
+
 enum class TimeGridInsertStatus {
     Inserted,
     InvalidTime,
