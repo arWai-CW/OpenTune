@@ -158,8 +158,8 @@ std::shared_ptr<const TimeGridSnapshot> planTimeGridReset(
     auto handles = original->handles();
     bool changed = false;
     for (auto& handle : handles) {
-        if (clipRange && (handle.isEndpoint() || !clipRange->contains(handle.output_seconds)
-                          || !clipRange->contains(handle.source_seconds)))
+        if (clipRange && (handle.isEndpoint() || (!clipRange->contains(handle.source_seconds)
+                                                 && !clipRange->contains(handle.output_seconds))))
             continue;
         if (handle.output_seconds != handle.source_seconds) {
             handle.output_seconds = handle.source_seconds;

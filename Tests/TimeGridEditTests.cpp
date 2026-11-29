@@ -180,12 +180,28 @@ bool checkResetOnlyChangesAnchorsWithinClipRange()
     const auto right = planTimeGridReset(original, juce::Range<double>{1.0, 2.0});
     return left != nullptr && right != nullptr
         && left->handles()[1].output_seconds == 0.4
-        && left->handles()[2].output_seconds == 1.05
+        && left->handles()[2].output_seconds == 0.8
         && left->handles()[3].output_seconds == 1.45
         && right->handles()[1].output_seconds == 0.46
-        && right->handles()[2].output_seconds == 1.05
+        && right->handles()[2].output_seconds == 0.8
         && right->handles()[3].output_seconds == 1.3
         && planTimeGridReset(left, juce::Range<double>{0.0, 1.0}) == nullptr;
+}
+
+bool checkResetClearsStretchFromLoneCrossBoundaryAnchor()
+{
+    const auto original = grid({
+        handle(1, 0.0, 0.0, HandleKind::ClipStart),
+        handle(2, 0.8, 1.05),
+        handle(3, 2.0, 2.0, HandleKind::ClipEnd)
+    });
+    const auto left = planTimeGridReset(original, juce::Range<double>{0.0, 1.0});
+    const auto right = planTimeGridReset(original, juce::Range<double>{1.0, 2.0});
+    return original != nullptr
+        && !original->isIdentityInOutputRange(0.0, 1.0)
+        && !original->isIdentityInOutputRange(1.0, 2.0)
+        && left != nullptr && left->isIdentity()
+        && right != nullptr && right->isIdentity();
 }
 
 bool checkResetRejectsUnsupportedBoundaryStretch()
@@ -239,6 +255,10 @@ int main()
     }
     if (!checkResetOnlyChangesAnchorsWithinClipRange()) {
         std::cerr << "TimeGrid clip-scoped reset failed\n";
+        return 1;
+    }
+    if (!checkResetClearsStretchFromLoneCrossBoundaryAnchor()) {
+        std::cerr << "TimeGrid cross-boundary anchor reset failed\n";
         return 1;
     }
     if (!checkResetRejectsUnsupportedBoundaryStretch()) {
