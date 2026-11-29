@@ -123,9 +123,9 @@ juce::AudioBuffer<float> SoundTouchStretcher::stretch(const juce::AudioBuffer<fl
                 && std::abs(position[static_cast<size_t>(n + fade)]
                             - position[static_cast<size_t>(n)] - fade) < 0.5;
         };
-        // WSOLA's average rate drifts from the requested tempo on short spans;
-        // rerun with a corrected tempo until the span ends near its anchor.
-        for (int pass = 0; pass < 3; ++pass) {
+        // The tail splice absorbs small drift from the requested tempo; rerun
+        // once with a corrected tempo only when WSOLA ends far from the anchor.
+        for (int pass = 0; pass < 2; ++pass) {
             impl_->clear();
             impl_->setTempo(tempo);
             stretched.clear();
@@ -183,7 +183,7 @@ juce::AudioBuffer<float> SoundTouchStretcher::stretch(const juce::AudioBuffer<fl
             if (offset + outputFrames >= available)
                 break;
             const double reached = position[static_cast<size_t>(offset + outputFrames)] - sourceStart;
-            if (reached <= 0.0 || std::abs(reached - sourceFrames) < 0.002 * sampleRate_)
+            if (reached <= 0.0 || std::abs(reached - sourceFrames) < 0.02 * sampleRate_)
                 break;
             tempo *= sourceFrames / reached;
         }
