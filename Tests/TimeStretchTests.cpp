@@ -84,6 +84,41 @@ bool testAnchorPlacementAndStereoPitch()
         && unwarped.getSample(1, sampleRate) == input.getSample(1, sampleRate);
 }
 
+// Spans shorter than a crossfade, or compressed too hard to find an unspliced
+// WSOLA run, must still start and end on their exact anchor samples.
+bool testShortSpansKeepExactAnchors()
+{
+    const auto grid = TimeGridSnapshot::makeFromHandles({
+        {1, 0.0, 0.0, HandleKind::ClipStart},
+        {2, 0.2, 0.004, HandleKind::UserAdded},
+        {3, 0.4, 0.044, HandleKind::UserAdded},
+        {4, 0.6, 0.6, HandleKind::UserAdded},
+        {5, 1.0, 1.0, HandleKind::ClipEnd}
+    });
+    if (!grid)
+        return false;
+    juce::AudioBuffer<float> input(2, sampleRate);
+    for (int ch = 0; ch < 2; ++ch)
+        for (int s = 0; s < input.getNumSamples(); ++s)
+            input.setSample(ch, s, 0.25f * static_cast<float>(std::sin(2.0 * pi * (220 + ch * 110) * s / sampleRate)));
+    const auto& handles = grid->handles();
+    for (size_t i = 1; i + 1 < handles.size(); ++i) {
+        const int source = static_cast<int>(std::lround(handles[i].source_seconds * sampleRate));
+        input.setSample(0, source, 0.95f);
+        input.setSample(1, source, -0.85f);
+    }
+    SoundTouchStretcher stretcher(sampleRate, 2);
+    const auto output = stretcher.stretch(input, *grid);
+    if (output.getNumSamples() != input.getNumSamples())
+        return false;
+    for (size_t i = 1; i + 1 < handles.size(); ++i) {
+        const int target = static_cast<int>(std::lround(handles[i].output_seconds * sampleRate));
+        if (output.getSample(0, target) != 0.95f || output.getSample(1, target) != -0.85f)
+            return false;
+    }
+    return true;
+}
+
 // Stretched vocals must not gain clicks or dropouts at span edges: a
 // band-limited tone keeps its curvature bound and its short-term level.
 bool testStretchedSpansStayContinuous()
@@ -755,6 +790,10 @@ int main()
     }
     if (!testAnchorPlacementAndStereoPitch()) {
         std::fputs("Time stretch failed anchor, stereo or pitch preservation\n", stderr);
+        return 1;
+    }
+    if (!testShortSpansKeepExactAnchors()) {
+        std::fputs("Short time-stretch spans lost their exact anchors\n", stderr);
         return 1;
     }
     if (!testStretchedSpansStayContinuous()) {

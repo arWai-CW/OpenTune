@@ -109,6 +109,21 @@ juce::AudioBuffer<float> SoundTouchStretcher::stretch(const juce::AudioBuffer<fl
             return [&, origin](int ch, int n) { return inputSample(ch, origin + n); };
         };
 
+        // Too short to splice into WSOLA: blend the run leaving the start
+        // anchor into the run arriving at the end anchor.
+        if (outputFrames < 4 * fade) {
+            for (int ch = 0; ch < channels_; ++ch) {
+                auto* out = output.getWritePointer(ch, outputStart);
+                for (int n = 0; n < outputFrames; ++n) {
+                    const float mix = outputFrames > 1
+                        ? static_cast<float>(n) / static_cast<float>(outputFrames - 1) : 0.0f;
+                    const float from = inputSample(ch, sourceStart + n);
+                    out[n] = from + mix * (inputSample(ch, sourceEnd - outputFrames + n) - from);
+                }
+            }
+            continue;
+        }
+
         // Stretch the span with real audio on both sides of it, so WSOLA never
         // mixes in flushed silence.
         const int feedStart = sourceStart - preroll;
@@ -176,8 +191,13 @@ juce::AudioBuffer<float> SoundTouchStretcher::stretch(const juce::AudioBuffer<fl
                     offset = n - candidate;
                 }
                 if (bestHead == 1.0e18) {
-                    while (offset < available && position[static_cast<size_t>(offset)] < sourceStart)
-                        ++offset;
+                    // No unspliced match: still start on the exact anchor and
+                    // fade into WSOLA where it reaches the same source time.
+                    head = fade + 1;
+                    int reach = 0;
+                    while (reach < available && position[static_cast<size_t>(reach)] < sourceStart + head)
+                        ++reach;
+                    offset = std::max(0, reach - head);
                 }
             }
             if (offset + outputFrames >= available)
