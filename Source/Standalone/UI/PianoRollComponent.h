@@ -358,6 +358,8 @@ public:
     AutoTuneApplyResult tuneToPitchReference();
     bool canRestoreSelectedNotes() const;
     void restoreSelectedNotes();
+    bool canResetClipTiming() const;
+    void resetClipTiming();
 
     // Note Copy / Paste / Duplicate
     void copySelectedNotes();
@@ -558,6 +560,11 @@ private:
     }
     void stopNotePitchAudition();
     PianoRollToolHandler::Context buildToolHandlerContext();
+    std::shared_ptr<const TimeGridSnapshot> planClipTimingReset(
+        const std::shared_ptr<const TimeGridSnapshot>& grid) const;
+    bool commitTimeGrid(std::shared_ptr<const TimeGridSnapshot> newSnapshot,
+                        std::shared_ptr<const TimeGridSnapshot> oldSnapshot,
+                        juce::String description);
     void initializeToolHandler();
     void applyEditedContentCurve(std::shared_ptr<const PitchCurveSnapshot> curve);
     void applyEditedContentAudioBuffer(std::shared_ptr<const juce::AudioBuffer<float>> buffer, double sampleRate);

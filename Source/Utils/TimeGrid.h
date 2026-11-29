@@ -77,14 +77,16 @@ public:
 
     static constexpr double kMinOutputSpacingSeconds = 0.030;
     static constexpr double kMinSourceSpacingSeconds = 0.150;
+    static constexpr double kMinStretchRatio = 0.5;
+    static constexpr double kMaxStretchRatio = 2.0;
 
     static bool hasMinimumSourceSpacing(double previousSourceSeconds,
                                         double currentSourceSeconds) noexcept;
 
     static bool supportsStretchRatio(double sourceDuration, double outputDuration) noexcept
     {
-        return outputDuration >= 0.5 * sourceDuration - 1e-9
-            && outputDuration <= 2.0 * sourceDuration + 1e-9;
+        return outputDuration >= kMinStretchRatio * sourceDuration - 1e-9
+            && outputDuration <= kMaxStretchRatio * sourceDuration + 1e-9;
     }
 
     /**

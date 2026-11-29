@@ -148,6 +148,65 @@ std::shared_ptr<const TimeGridSnapshot> planTimeGridMoves(
     return changed ? TimeGridSnapshot::makeFromHandles(std::move(next)) : nullptr;
 }
 
+std::shared_ptr<const TimeGridSnapshot> planTimeGridReset(
+    const std::shared_ptr<const TimeGridSnapshot>& original,
+    std::optional<juce::Range<double>> clipRange)
+{
+    if (original == nullptr || original->isIdentity())
+        return nullptr;
+
+    auto handles = original->handles();
+    if (!clipRange) {
+        for (auto& handle : handles)
+            handle.output_seconds = handle.source_seconds;
+        return TimeGridSnapshot::makeFromHandles(std::move(handles));
+    }
+
+    const auto isInClip = [&](const TimeHandle& handle) {
+        return !handle.isEndpoint() && (clipRange->contains(handle.source_seconds)
+                                       || clipRange->contains(handle.output_seconds));
+    };
+    bool changed = false;
+    for (size_t i = 1; i + 1 < handles.size();) {
+        if (!isInClip(handles[i])) {
+            ++i;
+            continue;
+        }
+        const auto first = i;
+        do {
+            ++i;
+        } while (isInClip(handles[i]));
+
+        const auto& left = handles[first - 1];
+        const auto& right = handles[i];
+        for (auto j = first; j < i; ++j) {
+            auto& handle = handles[j];
+            const auto fromLeft = handle.source_seconds - left.source_seconds;
+            const auto toRight = right.source_seconds - handle.source_seconds;
+            const auto lower = std::max(left.output_seconds + TimeGridSnapshot::kMinStretchRatio * fromLeft,
+                                        right.output_seconds - TimeGridSnapshot::kMaxStretchRatio * toRight);
+            const auto upper = std::min(left.output_seconds + TimeGridSnapshot::kMaxStretchRatio * fromLeft,
+                                        right.output_seconds - TimeGridSnapshot::kMinStretchRatio * toRight);
+            const auto output = std::min(upper, std::max(lower, handle.source_seconds));
+            changed |= output != handle.output_seconds;
+            handle.output_seconds = output;
+        }
+    }
+
+    if (!changed)
+        return nullptr;
+
+    if (std::adjacent_find(handles.begin(), handles.end(),
+            [](const auto& left, const auto& right) {
+                return !TimeGridSnapshot::supportsStretchRatio(
+                    right.source_seconds - left.source_seconds,
+                    right.output_seconds - left.output_seconds);
+            }) != handles.end())
+        return nullptr;
+
+    return TimeGridSnapshot::makeFromHandles(std::move(handles));
+}
+
 TimeGridInsertResult planTimeGridInsert(
     const std::shared_ptr<const TimeGridSnapshot>& original,
     double clickedOutputSeconds)

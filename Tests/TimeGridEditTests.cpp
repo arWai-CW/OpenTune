@@ -141,6 +141,87 @@ bool checkDeleteSelectedHandleAndEndpoints()
         && missing.snapshot == nullptr;
 }
 
+bool checkResetRestoresSourceTimingAndPreservesHandles()
+{
+    auto handles = insertGrid()->handles();
+    handles[1].confidence = Confidence::High;
+    handles[2].kind = HandleKind::OnsetVoiced;
+    handles[2].output_seconds = 0.9;
+    const auto original = grid(std::move(handles));
+    const auto reset = planTimeGridReset(original);
+    if (reset == nullptr || !reset->isIdentity() || original->isIdentity()
+        || reset->handles().size() != original->handles().size())
+        return false;
+
+    for (size_t i = 0; i < original->handles().size(); ++i) {
+        const auto& before = original->handles()[i];
+        const auto& after = reset->handles()[i];
+        if (after.id != before.id || after.source_seconds != before.source_seconds
+            || after.kind != before.kind || after.confidence != before.confidence)
+            return false;
+    }
+    return reset->totalDurationSeconds() == original->totalDurationSeconds()
+        && original->tauForward(0.4) == 0.3
+        && reset->tauForward(0.4) == 0.4
+        && planTimeGridReset(reset) == nullptr
+        && planTimeGridReset(nullptr) == nullptr;
+}
+
+bool checkResetOnlyChangesAnchorsWithinClipRange()
+{
+    const auto original = grid({
+        handle(1, 0.0, 0.0, HandleKind::ClipStart),
+        handle(2, 0.4, 0.46),
+        handle(3, 0.8, 1.05),
+        handle(4, 1.3, 1.45),
+        handle(5, 2.0, 2.0, HandleKind::ClipEnd)
+    });
+    const auto left = planTimeGridReset(original, juce::Range<double>{0.0, 1.0});
+    const auto right = planTimeGridReset(original, juce::Range<double>{1.0, 2.0});
+    return left != nullptr && right != nullptr
+        && left->handles()[1].output_seconds == 0.4
+        && left->handles()[2].output_seconds == 0.8
+        && left->handles()[3].output_seconds == 1.45
+        && right->handles()[1].output_seconds == 0.46
+        && right->handles()[2].output_seconds == 0.8
+        && right->handles()[3].output_seconds == 1.3
+        && planTimeGridReset(left, juce::Range<double>{0.0, 1.0}) == nullptr;
+}
+
+bool checkResetClearsStretchFromLoneCrossBoundaryAnchor()
+{
+    const auto original = grid({
+        handle(1, 0.0, 0.0, HandleKind::ClipStart),
+        handle(2, 0.8, 1.05),
+        handle(3, 2.0, 2.0, HandleKind::ClipEnd)
+    });
+    const auto left = planTimeGridReset(original, juce::Range<double>{0.0, 1.0});
+    const auto right = planTimeGridReset(original, juce::Range<double>{1.0, 2.0});
+    return original != nullptr
+        && !original->isIdentityInOutputRange(0.0, 1.0)
+        && !original->isIdentityInOutputRange(1.0, 2.0)
+        && left != nullptr && left->isIdentity()
+        && right != nullptr && right->isIdentity();
+}
+
+bool checkResetClampsBoundaryStretchAndResetsInterior()
+{
+    const auto original = grid({
+        handle(1, 0.0, 0.0, HandleKind::ClipStart),
+        handle(2, 0.4, 0.44),
+        handle(3, 0.8, 1.03),
+        handle(4, 1.0, 1.37),
+        handle(5, 2.0, 2.0, HandleKind::ClipEnd)
+    });
+    const juce::Range<double> clip{0.0, 1.0};
+    const auto reset = planTimeGridReset(original, clip);
+    return reset != nullptr
+        && reset->handles()[1].output_seconds == 0.4
+        && std::abs(reset->handles()[2].output_seconds - 0.97) < 1e-12
+        && reset->handles()[3].output_seconds == 1.37
+        && planTimeGridReset(reset, clip) == nullptr;
+}
+
 } // namespace
 
 int main()
@@ -171,6 +252,22 @@ int main()
     }
     if (!checkDeleteSelectedHandleAndEndpoints()) {
         std::cerr << "TimeGrid selected-handle delete failed\n";
+        return 1;
+    }
+    if (!checkResetRestoresSourceTimingAndPreservesHandles()) {
+        std::cerr << "TimeGrid reset failed\n";
+        return 1;
+    }
+    if (!checkResetOnlyChangesAnchorsWithinClipRange()) {
+        std::cerr << "TimeGrid clip-scoped reset failed\n";
+        return 1;
+    }
+    if (!checkResetClearsStretchFromLoneCrossBoundaryAnchor()) {
+        std::cerr << "TimeGrid cross-boundary anchor reset failed\n";
+        return 1;
+    }
+    if (!checkResetClampsBoundaryStretchAndResetsInterior()) {
+        std::cerr << "TimeGrid clip-scoped reset boundary clamp failed\n";
         return 1;
     }
     return 0;

@@ -9,6 +9,7 @@
 #include "../../Utils/LocalizationManager.h"
 #include "../Utils/AppLogger.h"
 #include "../../Utils/PianoRollEditAction.h"
+#include "../../Utils/TimeGridEdit.h"
 #include "../../Utils/VolumeEnvelopeRegionEdit.h"
 #include "../../Utils/CursorTheme.h"
 #include "../../Utils/TouchInput.h"
@@ -782,26 +783,31 @@ PianoRollToolHandler::Context PianoRollComponent::buildToolHandlerContext() {
     toolCtx.commitTimeGrid = [this](std::shared_ptr<const TimeGridSnapshot> newSnap,
                                      std::shared_ptr<const TimeGridSnapshot> oldSnap,
                                      juce::String description) -> bool {
-        if (processor_ == nullptr || contentCommands_ == nullptr || !editedContentKey_.isValid())
-            return false;
-        if (newSnap == nullptr || oldSnap == nullptr) return false;
-
-        if (!processor_->applyTimeGridEdit(
-                editedContentKey_, oldSnap, newSnap, std::move(description)))
-            return false;
-
-        {
-            auto snap = readEditedSnapshot();
-            if (snap) lastKnownTimeGridRevision_ = snap->timeGridRevision;
-        }
-        requestContentRedraw();
-        return true;
+        return commitTimeGrid(std::move(newSnap), std::move(oldSnap), std::move(description));
     };
     toolCtx.repaintTimeGridHandles = [this]() {
         overlay_->repaint();
     };
 
     return toolCtx;
+}
+
+bool PianoRollComponent::commitTimeGrid(std::shared_ptr<const TimeGridSnapshot> newSnapshot,
+                                       std::shared_ptr<const TimeGridSnapshot> oldSnapshot,
+                                       juce::String description)
+{
+    if (processor_ == nullptr || contentCommands_ == nullptr || !editedContentKey_.isValid()
+        || newSnapshot == nullptr || oldSnapshot == nullptr)
+        return false;
+
+    if (!processor_->applyTimeGridEdit(editedContentKey_, std::move(oldSnapshot),
+                                      std::move(newSnapshot), std::move(description)))
+        return false;
+
+    if (const auto snapshot = readEditedSnapshot())
+        lastKnownTimeGridRevision_ = snapshot->timeGridRevision;
+    requestContentRedraw();
+    return true;
 }
 
 // ============================================================================
@@ -6250,6 +6256,36 @@ void PianoRollComponent::restoreSelectedNotes()
         requestContentRedraw();
     }
     parameterTargetDidChange();
+}
+
+std::shared_ptr<const TimeGridSnapshot> PianoRollComponent::planClipTimingReset(
+    const std::shared_ptr<const TimeGridSnapshot>& grid) const
+{
+    if (editedContentKey_.domainKind != DomainKind::ARAAudioModification)
+        return planTimeGridReset(grid);
+
+    const auto projection = activeContentProjection();
+    if (!projection.isValid())
+        return nullptr;
+
+    const auto start = projection.contentStartSeconds;
+    return planTimeGridReset(grid, juce::Range<double>{start, start + projection.contentDurationSeconds});
+}
+
+bool PianoRollComponent::canResetClipTiming() const
+{
+    if (processor_ == nullptr || contentCommands_ == nullptr || !editedContentKey_.isValid())
+        return false;
+
+    const auto snapshot = readEditedSnapshot();
+    return snapshot != nullptr && planClipTimingReset(snapshot->timeGrid) != nullptr;
+}
+
+void PianoRollComponent::resetClipTiming()
+{
+    const auto snapshot = readEditedSnapshot();
+    if (snapshot != nullptr)
+        commitTimeGrid(planClipTimingReset(snapshot->timeGrid), snapshot->timeGrid, LOC(kResetClipTiming));
 }
 
 PianoRollComponent::AutoTuneApplyResult PianoRollComponent::applyAutoTuneToSelection()

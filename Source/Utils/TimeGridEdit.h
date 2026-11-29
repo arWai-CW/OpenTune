@@ -3,6 +3,7 @@
 #include "TimeGrid.h"
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace OpenTune {
@@ -25,6 +26,10 @@ std::shared_ptr<const TimeGridSnapshot> planTimeGridDrag(
 std::shared_ptr<const TimeGridSnapshot> planTimeGridMoves(
     const std::shared_ptr<const TimeGridSnapshot>& original,
     const std::vector<TimeGridHandleMove>& moves);
+
+std::shared_ptr<const TimeGridSnapshot> planTimeGridReset(
+    const std::shared_ptr<const TimeGridSnapshot>& original,
+    std::optional<juce::Range<double>> clipRange = std::nullopt);
 
 enum class TimeGridInsertStatus {
     Inserted,
