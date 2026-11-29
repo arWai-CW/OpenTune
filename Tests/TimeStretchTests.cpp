@@ -116,7 +116,18 @@ bool testShortSpansKeepExactAnchors()
         if (output.getSample(0, target) != 0.95f || output.getSample(1, target) != -0.85f)
             return false;
     }
-    return true;
+
+    // A burst between the anchors of the hard-compressed span stays audible.
+    juce::AudioBuffer<float> burst(2, sampleRate);
+    burst.clear();
+    for (int ch = 0; ch < 2; ++ch)
+        for (int s = sampleRate * 28 / 100; s < sampleRate * 32 / 100; ++s)
+            burst.setSample(ch, s, 0.25f * static_cast<float>(std::sin(2.0 * pi * 220 * s / sampleRate)));
+    const auto squashed = stretcher.stretch(burst, *grid);
+    double energy = 0.0;
+    for (int s = static_cast<int>(0.004 * sampleRate); s < static_cast<int>(0.044 * sampleRate); ++s)
+        energy += squashed.getSample(0, s) * squashed.getSample(0, s);
+    return energy > 1.0;
 }
 
 // Stretched vocals must not gain clicks or dropouts at span edges: a

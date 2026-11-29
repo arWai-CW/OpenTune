@@ -109,16 +109,20 @@ juce::AudioBuffer<float> SoundTouchStretcher::stretch(const juce::AudioBuffer<fl
             return [&, origin](int ch, int n) { return inputSample(ch, origin + n); };
         };
 
-        // Too short to splice into WSOLA: blend the run leaving the start
-        // anchor into the run arriving at the end anchor.
+        // Too short for WSOLA splices: resample the whole span so none of its
+        // audio is lost, landing exactly on both anchors.
         if (outputFrames < 4 * fade) {
+            const double step = outputFrames > 1
+                ? static_cast<double>(sourceFrames - 1) / (outputFrames - 1) : 0.0;
             for (int ch = 0; ch < channels_; ++ch) {
                 auto* out = output.getWritePointer(ch, outputStart);
                 for (int n = 0; n < outputFrames; ++n) {
-                    const float mix = outputFrames > 1
-                        ? static_cast<float>(n) / static_cast<float>(outputFrames - 1) : 0.0f;
-                    const float from = inputSample(ch, sourceStart + n);
-                    out[n] = from + mix * (inputSample(ch, sourceEnd - outputFrames + n) - from);
+                    const double at = sourceStart + n * step;
+                    const int index = static_cast<int>(at);
+                    const float fraction = static_cast<float>(at - index);
+                    const float a = input.getSample(ch, index);
+                    out[n] = fraction > 0.0f && index + 1 < sourceEnd
+                        ? a + fraction * (input.getSample(ch, index + 1) - a) : a;
                 }
             }
             continue;
