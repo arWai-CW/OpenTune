@@ -167,6 +167,40 @@ bool checkResetRestoresSourceTimingAndPreservesHandles()
         && planTimeGridReset(nullptr) == nullptr;
 }
 
+bool checkResetOnlyChangesAnchorsWithinClipRange()
+{
+    const auto original = grid({
+        handle(1, 0.0, 0.0, HandleKind::ClipStart),
+        handle(2, 0.4, 0.46),
+        handle(3, 0.8, 1.05),
+        handle(4, 1.3, 1.45),
+        handle(5, 2.0, 2.0, HandleKind::ClipEnd)
+    });
+    const auto left = planTimeGridReset(original, juce::Range<double>{0.0, 1.0});
+    const auto right = planTimeGridReset(original, juce::Range<double>{1.0, 2.0});
+    return left != nullptr && right != nullptr
+        && left->handles()[1].output_seconds == 0.4
+        && left->handles()[2].output_seconds == 1.05
+        && left->handles()[3].output_seconds == 1.45
+        && right->handles()[1].output_seconds == 0.46
+        && right->handles()[2].output_seconds == 1.05
+        && right->handles()[3].output_seconds == 1.3
+        && planTimeGridReset(left, juce::Range<double>{0.0, 1.0}) == nullptr;
+}
+
+bool checkResetRejectsUnsupportedBoundaryStretch()
+{
+    const auto original = grid({
+        handle(1, 0.0, 0.0, HandleKind::ClipStart),
+        handle(2, 0.4, 0.57),
+        handle(3, 0.8, 1.32),
+        handle(4, 2.0, 2.0, HandleKind::ClipEnd)
+    });
+    return original != nullptr
+        && planTimeGridReset(original, juce::Range<double>{0.0, 0.7}) == nullptr
+        && planTimeGridReset(original) != nullptr;
+}
+
 } // namespace
 
 int main()
@@ -201,6 +235,14 @@ int main()
     }
     if (!checkResetRestoresSourceTimingAndPreservesHandles()) {
         std::cerr << "TimeGrid reset failed\n";
+        return 1;
+    }
+    if (!checkResetOnlyChangesAnchorsWithinClipRange()) {
+        std::cerr << "TimeGrid clip-scoped reset failed\n";
+        return 1;
+    }
+    if (!checkResetRejectsUnsupportedBoundaryStretch()) {
+        std::cerr << "TimeGrid clip-scoped reset stretch ratio rejection failed\n";
         return 1;
     }
     return 0;

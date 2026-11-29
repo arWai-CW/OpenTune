@@ -560,6 +560,8 @@ private:
     }
     void stopNotePitchAudition();
     PianoRollToolHandler::Context buildToolHandlerContext();
+    std::shared_ptr<const TimeGridSnapshot> planClipTimingReset(
+        const std::shared_ptr<const TimeGridSnapshot>& grid) const;
     bool commitTimeGrid(std::shared_ptr<const TimeGridSnapshot> newSnapshot,
                         std::shared_ptr<const TimeGridSnapshot> oldSnapshot,
                         juce::String description);

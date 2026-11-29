@@ -149,14 +149,34 @@ std::shared_ptr<const TimeGridSnapshot> planTimeGridMoves(
 }
 
 std::shared_ptr<const TimeGridSnapshot> planTimeGridReset(
-    const std::shared_ptr<const TimeGridSnapshot>& original)
+    const std::shared_ptr<const TimeGridSnapshot>& original,
+    std::optional<juce::Range<double>> clipRange)
 {
     if (original == nullptr || original->isIdentity())
         return nullptr;
 
     auto handles = original->handles();
-    for (auto& handle : handles)
-        handle.output_seconds = handle.source_seconds;
+    bool changed = false;
+    for (auto& handle : handles) {
+        if (clipRange && (handle.isEndpoint() || !clipRange->contains(handle.output_seconds)
+                          || !clipRange->contains(handle.source_seconds)))
+            continue;
+        if (handle.output_seconds != handle.source_seconds) {
+            handle.output_seconds = handle.source_seconds;
+            changed = true;
+        }
+    }
+
+    if (!changed)
+        return nullptr;
+
+    if (clipRange && std::adjacent_find(handles.begin(), handles.end(),
+            [](const auto& left, const auto& right) {
+                return !TimeGridSnapshot::supportsStretchRatio(
+                    right.source_seconds - left.source_seconds,
+                    right.output_seconds - left.output_seconds);
+            }) != handles.end())
+        return nullptr;
 
     return TimeGridSnapshot::makeFromHandles(std::move(handles));
 }
