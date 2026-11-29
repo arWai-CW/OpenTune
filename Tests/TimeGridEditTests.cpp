@@ -204,17 +204,22 @@ bool checkResetClearsStretchFromLoneCrossBoundaryAnchor()
         && right != nullptr && right->isIdentity();
 }
 
-bool checkResetRejectsUnsupportedBoundaryStretch()
+bool checkResetClampsBoundaryStretchAndResetsInterior()
 {
     const auto original = grid({
         handle(1, 0.0, 0.0, HandleKind::ClipStart),
-        handle(2, 0.4, 0.57),
-        handle(3, 0.8, 1.32),
-        handle(4, 2.0, 2.0, HandleKind::ClipEnd)
+        handle(2, 0.4, 0.44),
+        handle(3, 0.8, 1.03),
+        handle(4, 1.0, 1.37),
+        handle(5, 2.0, 2.0, HandleKind::ClipEnd)
     });
-    return original != nullptr
-        && planTimeGridReset(original, juce::Range<double>{0.0, 0.7}) == nullptr
-        && planTimeGridReset(original) != nullptr;
+    const juce::Range<double> clip{0.0, 1.0};
+    const auto reset = planTimeGridReset(original, clip);
+    return reset != nullptr
+        && reset->handles()[1].output_seconds == 0.4
+        && std::abs(reset->handles()[2].output_seconds - 0.97) < 1e-12
+        && reset->handles()[3].output_seconds == 1.37
+        && planTimeGridReset(reset, clip) == nullptr;
 }
 
 } // namespace
@@ -261,8 +266,8 @@ int main()
         std::cerr << "TimeGrid cross-boundary anchor reset failed\n";
         return 1;
     }
-    if (!checkResetRejectsUnsupportedBoundaryStretch()) {
-        std::cerr << "TimeGrid clip-scoped reset stretch ratio rejection failed\n";
+    if (!checkResetClampsBoundaryStretchAndResetsInterior()) {
+        std::cerr << "TimeGrid clip-scoped reset boundary clamp failed\n";
         return 1;
     }
     return 0;
