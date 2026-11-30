@@ -84,6 +84,112 @@ bool testAnchorPlacementAndStereoPitch()
         && unwarped.getSample(1, sampleRate) == input.getSample(1, sampleRate);
 }
 
+// Spans shorter than a crossfade, or compressed too hard to find an unspliced
+// WSOLA run, must still start and end on their exact anchor samples.
+bool testShortSpansKeepExactAnchors()
+{
+    const auto grid = TimeGridSnapshot::makeFromHandles({
+        {1, 0.0, 0.0, HandleKind::ClipStart},
+        {2, 0.2, 0.004, HandleKind::UserAdded},
+        {3, 0.4, 0.044, HandleKind::UserAdded},
+        {4, 0.6, 0.6, HandleKind::UserAdded},
+        {5, 1.0, 1.0, HandleKind::ClipEnd}
+    });
+    if (!grid)
+        return false;
+    juce::AudioBuffer<float> input(2, sampleRate);
+    for (int ch = 0; ch < 2; ++ch)
+        for (int s = 0; s < input.getNumSamples(); ++s)
+            input.setSample(ch, s, 0.25f * static_cast<float>(std::sin(2.0 * pi * (220 + ch * 110) * s / sampleRate)));
+    const auto& handles = grid->handles();
+    for (size_t i = 1; i + 1 < handles.size(); ++i) {
+        const int source = static_cast<int>(std::lround(handles[i].source_seconds * sampleRate));
+        input.setSample(0, source, 0.95f);
+        input.setSample(1, source, -0.85f);
+    }
+    SoundTouchStretcher stretcher(sampleRate, 2);
+    const auto output = stretcher.stretch(input, *grid);
+    if (output.getNumSamples() != input.getNumSamples())
+        return false;
+    for (size_t i = 1; i + 1 < handles.size(); ++i) {
+        const int target = static_cast<int>(std::lround(handles[i].output_seconds * sampleRate));
+        if (output.getSample(0, target) != 0.95f || output.getSample(1, target) != -0.85f)
+            return false;
+    }
+
+    // A burst between the anchors of the hard-compressed span stays audible.
+    juce::AudioBuffer<float> burst(2, sampleRate);
+    burst.clear();
+    for (int ch = 0; ch < 2; ++ch)
+        for (int s = sampleRate * 28 / 100; s < sampleRate * 32 / 100; ++s)
+            burst.setSample(ch, s, 0.25f * static_cast<float>(std::sin(2.0 * pi * 220 * s / sampleRate)));
+    const auto squashed = stretcher.stretch(burst, *grid);
+    double energy = 0.0;
+    for (int s = static_cast<int>(0.004 * sampleRate); s < static_cast<int>(0.044 * sampleRate); ++s)
+        energy += squashed.getSample(0, s) * squashed.getSample(0, s);
+    return energy > 1.0;
+}
+
+// Stretched vocals must not gain clicks or dropouts at span edges: a
+// band-limited tone keeps its curvature bound and its short-term level.
+bool testStretchedSpansStayContinuous()
+{
+    constexpr int frames = sampleRate * 4;
+    juce::AudioBuffer<float> input(1, frames);
+    double phase = 0.0;
+    for (int s = 0; s < frames; ++s) {
+        const double t = static_cast<double>(s) / sampleRate;
+        const double f0 = 220.0 * (1.0 + 0.02 * std::sin(2.0 * pi * 5.5 * t));
+        phase += 2.0 * pi * f0 / sampleRate;
+        double value = 0.0;
+        for (int harmonic = 1; harmonic * f0 < 4000.0; ++harmonic)
+            value += std::sin(harmonic * phase) / harmonic;
+        const double fadeIn = std::min(1.0, std::min(t, 4.0 - t) / 0.05);
+        input.setSample(0, s, static_cast<float>(0.15 * fadeIn * value));
+    }
+    const auto curvature = [](const juce::AudioBuffer<float>& audio, int begin, int end) {
+        float peak = 0.0f;
+        for (int s = begin + 2; s < end; ++s)
+            peak = std::max(peak, std::abs(audio.getSample(0, s) - 2.0f * audio.getSample(0, s - 1)
+                                            + audio.getSample(0, s - 2)));
+        return peak;
+    };
+    const int margin = sampleRate / 10;
+    const float inputCurvature = curvature(input, margin, frames - margin);
+
+    for (const double stretch : {0.6, 0.8, 1.5, 2.0}) {
+        const auto grid = TimeGridSnapshot::makeFromHandles({
+            {1, 0.0, 0.0, HandleKind::ClipStart},
+            {2, 1.0, 1.0, HandleKind::UserAdded},
+            {3, 2.0, 1.0 + stretch, HandleKind::UserAdded},
+            {4, 4.0, 4.0, HandleKind::ClipEnd}
+        });
+        SoundTouchStretcher stretcher(sampleRate, 1);
+        const auto output = stretcher.stretch(input, *grid);
+        if (output.getNumSamples() != frames)
+            return false;
+        if (curvature(output, margin, frames - margin) > 1.2f * inputCurvature) {
+            std::fprintf(stderr, "stretch %.1f: click at a span edge\n", stretch);
+            return false;
+        }
+        constexpr int window = sampleRate / 200;
+        double steadyLevel = 0.0;
+        for (int s = sampleRate / 2; s < sampleRate / 2 + window; ++s)
+            steadyLevel += output.getSample(0, s) * output.getSample(0, s);
+        for (int start = margin; start + window < frames - margin; start += window / 2) {
+            double level = 0.0;
+            for (int s = start; s < start + window; ++s)
+                level += output.getSample(0, s) * output.getSample(0, s);
+            if (level < 0.5 * steadyLevel) {
+                std::fprintf(stderr, "stretch %.1f: dropout at %.3f s\n", stretch,
+                             static_cast<double>(start) / sampleRate);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool testReferenceAlignment()
 {
     const auto target = TimeGridSnapshot::makeFromHandles({
@@ -695,6 +801,14 @@ int main()
     }
     if (!testAnchorPlacementAndStereoPitch()) {
         std::fputs("Time stretch failed anchor, stereo or pitch preservation\n", stderr);
+        return 1;
+    }
+    if (!testShortSpansKeepExactAnchors()) {
+        std::fputs("Short time-stretch spans lost their exact anchors\n", stderr);
+        return 1;
+    }
+    if (!testStretchedSpansStayContinuous()) {
+        std::fputs("Time stretch added a click or dropout at a span edge\n", stderr);
         return 1;
     }
     if (!testReferenceAlignment()) {
