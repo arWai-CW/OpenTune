@@ -660,6 +660,7 @@ bool runQueuedRevisionReplacementAtCapacityContract()
     {
         RenderJob queued;
         queued.kind = RenderJob::Kind::Stage2Rebuild;
+        queued.contentKey = {DomainKind::ARAAudioModification, i + 1, 0};
         if (!worker.enqueue(std::move(queued)))
             return checkRenderContract(false, "revision_replacement_queue_fill_failed");
     }

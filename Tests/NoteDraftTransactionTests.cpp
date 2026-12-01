@@ -255,24 +255,37 @@ bool runMixParameterUndoRestoresLineBase()
     const auto edit = processor.editSelectedNoteParameter(
         key, {0}, before->notesRevision, AudioEditingScheme::ParameterId::RetuneSpeed,
         0.8f, 0.15f, 0.0f, 7.5f, "Mix Retune", true);
-    if (!expect(edit.changed && edit.contentSnapshot && !edit.affectedRanges.empty()
-                    && edit.affectedRanges.front().startFrame > 1,
-                "The parameter edit must start inside the drawing"))
+    if (!expect(edit.changed && edit.contentSnapshot && !edit.affectedRanges.empty(),
+                "The parameter edit must commit a curve change"))
         return false;
 
-    processor.getUndoManager().undo();
-    const auto restored = processor.getContentSnapshot(key);
-    const int frame = 247;
-    for (const auto& segment : restored->pitchCurve->getCorrectionSegments()) {
-        if (segment.startFrame <= frame && frame < segment.endFrame) {
-            const auto offset = static_cast<std::size_t>(frame - segment.startFrame);
-            return expect(segment.source == Source::LineAnchor
-                              && offset < segment.baseF0Data.size()
-                              && segment.baseF0Data[offset] == line[frame - 1],
-                          "Undo must restore the drawing's base frequency at its original frame");
+    const auto segmentAt = [](const PitchCurveSnapshot& snapshot, int frame) -> const PitchCorrectionSegment* {
+        for (const auto& segment : snapshot.getCorrectionSegments()) {
+            if (segment.startFrame <= frame && frame < segment.endFrame)
+                return &segment;
         }
-    }
-    return expect(false, "Undo must restore the drawing at the edited frame");
+        return nullptr;
+    };
+    const auto drawingMatches = [&](const PitchCurveSnapshot& snapshot, int frame) {
+        const auto* segment = segmentAt(snapshot, frame);
+        if (segment == nullptr || segment->source != Source::LineAnchor)
+            return false;
+        const auto offset = static_cast<std::size_t>(frame - segment->startFrame);
+        return offset < segment->baseF0Data.size()
+            && segment->baseF0Data[offset] == line[static_cast<std::size_t>(frame - 1)];
+    };
+    constexpr int editedFrame = 247;
+    const auto& edited = *edit.contentSnapshot->pitchCurve;
+    const auto* replacement = segmentAt(edited, editedFrame);
+    if (!expect(replacement != nullptr && replacement->source == Source::NoteBased
+                    && drawingMatches(edited, 239) && drawingMatches(edited, 265),
+                "The parameter edit must replace only the drawing inside the selected note"))
+        return false;
+
+    const auto* action = processor.getUndoManager().undo();
+    const auto restored = processor.getContentSnapshot(key);
+    return expect(action != nullptr && drawingMatches(*restored->pitchCurve, editedFrame),
+                  "Undo must restore the drawing's base frequency at its original frame");
 }
 
 } // namespace
