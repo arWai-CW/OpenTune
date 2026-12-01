@@ -2009,7 +2009,7 @@ if(OPENTUNE_BUILD_TESTS)
         Source/Utils/VolumeEnvelopeRegionEdit.cpp
     )
     target_include_directories(OpenTuneSelectedNoteResetTests PRIVATE Source)
-    target_link_libraries(OpenTuneSelectedNoteResetTests PRIVATE juce::juce_audio_basics)
+    target_link_libraries(OpenTuneSelectedNoteResetTests PRIVATE juce::juce_audio_basics juce::juce_events)
     if(APPLE)
         target_link_libraries(OpenTuneSelectedNoteResetTests PRIVATE "-framework Accelerate")
     endif()
@@ -2108,6 +2108,7 @@ if(OPENTUNE_BUILD_TESTS)
         Tests/PitchReferenceTests.cpp
         Source/Reference/PitchReferenceSnapshot.cpp
         Source/Utils/AppLogger.cpp
+        Source/Utils/PitchCurve.cpp
         Source/Utils/TimeGrid.cpp
     )
     target_include_directories(OpenTunePitchReferenceTests PRIVATE Source Source/Standalone)

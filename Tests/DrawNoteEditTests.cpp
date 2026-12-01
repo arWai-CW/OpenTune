@@ -344,7 +344,10 @@ bool checkMixDisjointNoteChanges()
         return false;
 
     const auto mix = curve.applyCorrectionToRange(after, 24, 74, 1.0f, 0.42f, 0.0f, 7.5f, 1.0f, &exactRanges);
-    const auto legacy = PitchCurve::fromSnapshot(manual)->applyCorrectionToRange(after, 24, 74, 1.0f, 0.42f, 0.0f, 7.5f);
+    const auto normal = PitchCurve::fromSnapshot(manual)->applyCorrectionToRange(after, 24, 74, 1.0f, 0.42f, 0.0f, 7.5f);
+    auto noteOnlyCurve = PitchCurve::fromSnapshot(manual);
+    noteOnlyCurve->replaceCorrectionSegments({});
+    const auto noteOnly = noteOnlyCurve->applyCorrectionToRange(after, 24, 74, 1.0f, 0.42f, 0.0f, 7.5f);
     const auto effectiveAt = [](const PitchCurveSnapshot& snapshot, int frame) {
         float value = -1.0f;
         snapshot.forEachEffectiveF0Span(frame, frame + 1, 1.0f, [&](int, const float* values, int, float gain) {
@@ -359,9 +362,10 @@ bool checkMixDisjointNoteChanges()
     for (const auto& segment : segments)
         if (segment.source == Source::LineAnchor && segment.baseF0Data != segment.f0Data)
             return false;
-    return near(effectiveAt(*mix, 27), effectiveAt(*legacy, 27))
-        && near(effectiveAt(*mix, 68), effectiveAt(*legacy, 68))
-        && !near(effectiveAt(*legacy, 45), 333.0f);
+    return near(effectiveAt(*mix, 27), effectiveAt(*noteOnly, 27))
+        && near(effectiveAt(*mix, 68), effectiveAt(*noteOnly, 68))
+        && near(effectiveAt(*normal, 27), 333.0f)
+        && near(effectiveAt(*normal, 68), 333.0f);
 }
 
 } // namespace

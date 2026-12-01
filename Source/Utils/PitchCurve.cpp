@@ -124,9 +124,7 @@ void preserveManualSegmentsOutsideEdits(
     std::vector<F0FrameRange> editRanges)
 {
     using Source = PitchCorrectionSegment::Source;
-    std::sort(editRanges.begin(), editRanges.end(), [](const auto& a, const auto& b) {
-        return a.startFrame < b.startFrame;
-    });
+    editRanges = mergeFrameRanges(std::move(editRanges));
 
     const auto preservePiece = [&](const PitchCorrectionSegment& segment, int start, int end) {
         if (auto piece = clipPitchCorrectionSegment(segment, start, end)) {
@@ -318,9 +316,10 @@ std::shared_ptr<const PitchCurveSnapshot> PitchCurve::applyCorrectionToRange(
     const int calculationEndFrame = calculationRange.endFrameExclusive;
 
     auto correctionSegments = oldSnapshot->getCorrectionSegments();
-    // 自动重算无权清除手工段：None 与 NoteBased 一并清除，手绘/线锚段原样保留。
+    // Keep manual curves during normal recalculation. Mixed editing restores
+    // their untouched portions after rendering the changed note frames.
     clearSegmentsInRangePreserveOutside(correctionSegments, calculationStartFrame, calculationEndFrame,
-                                        true);
+                                        manualReplacementRanges == nullptr);
 
     // 手工段覆盖表：calculationRange 内被手工段占用的帧不让 NoteBased 重算写入，
     // 主循环对这些帧写 0 让位；insertVoicedSegmentPieces 按有声分片后，

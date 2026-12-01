@@ -33,10 +33,9 @@ void forEachChangedNoteRange(const std::vector<Note>& baselineNotes,
         const bool hasWorking = workingIndex < workingNotes.size();
         if (hasBefore && hasWorking
             && baselineNotes[beforeIndex].startTime == workingNotes[workingIndex].startTime) {
-            if (!notesContentEqual(baselineNotes[beforeIndex], workingNotes[workingIndex])) {
-                noteChangedRange(baselineNotes[beforeIndex]);
-                noteChangedRange(workingNotes[workingIndex]);
-            }
+            if (!notesContentEqual(baselineNotes[beforeIndex], workingNotes[workingIndex]))
+                addRange(baselineNotes[beforeIndex].startTime,
+                         std::max(baselineNotes[beforeIndex].endTime, workingNotes[workingIndex].endTime));
             ++beforeIndex;
             ++workingIndex;
         } else if (!hasWorking

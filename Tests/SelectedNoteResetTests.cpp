@@ -2,6 +2,7 @@
 #include "Content/ContentPatchGeometry.h"
 #include "Content/EditableContentSnapshot.h"
 #include "Utils/VolumeEnvelopeRegionEdit.h"
+#include <juce_events/juce_events.h>
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
@@ -182,6 +183,7 @@ void checkGainEditAfterReset()
 
 int main()
 {
+    juce::ScopedJuceInitialiser_GUI juce;
     checkReset();
     checkSelectionGuards();
     checkGainEditAfterReset();

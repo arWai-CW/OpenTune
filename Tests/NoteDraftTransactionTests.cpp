@@ -116,7 +116,7 @@ bool runCorrectionDraftTransaction()
     const NoteGeneratorParams params;
     const F0FrameRange range{0, 128};
     const auto stale = processor.commitNoteBasedCorrectionDraft(
-        key, baseline->notesRevision, working, range, params, "Old pitch draft");
+        key, baseline->notesRevision, working, {range}, params, "Old pitch draft");
     if (!expect(stale.status == Status::StaleRevision
                     && stale.contentSnapshot->notes[0].pitch == 330.0f
                     && stale.contentSnapshot->pitchRevision == newer.contentSnapshot->pitchRevision
@@ -128,14 +128,14 @@ bool runCorrectionDraftTransaction()
     const auto undone = processor.getContentSnapshot(key);
     const auto* expectedRedo = history.peekRedo();
     const auto unchanged = processor.commitNoteBasedCorrectionDraft(
-        key, undone->notesRevision, undone->notes, range, params, "Unchanged pitch draft");
+        key, undone->notesRevision, undone->notes, {range}, params, "Unchanged pitch draft");
     if (!expect(unchanged.status == Status::NoChange
                     && history.cursor() == 0 && history.peekRedo() == expectedRedo,
                 "An unchanged correction draft must preserve redo"))
         return false;
 
     const auto applied = processor.commitNoteBasedCorrectionDraft(
-        key, undone->notesRevision, working, range, params, "Pitch draft");
+        key, undone->notesRevision, working, {range}, params, "Pitch draft");
     if (!expect(applied.status == Status::Applied && history.size() == 1
                     && applied.contentSnapshot->notes[0].pitchOffset == 3.0f
                     && !applied.contentSnapshot->pitchCurve->getCorrectionSegments().empty(),
@@ -255,7 +255,8 @@ bool runMixParameterUndoRestoresLineBase()
     const auto edit = processor.editSelectedNoteParameter(
         key, {0}, before->notesRevision, AudioEditingScheme::ParameterId::RetuneSpeed,
         0.8f, 0.15f, 0.0f, 7.5f, "Mix Retune", true);
-    if (!expect(edit.changed && edit.contentSnapshot && edit.affectedRange.startFrame > 1,
+    if (!expect(edit.changed && edit.contentSnapshot && !edit.affectedRanges.empty()
+                    && edit.affectedRanges.front().startFrame > 1,
                 "The parameter edit must start inside the drawing"))
         return false;
 
