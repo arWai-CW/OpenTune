@@ -177,8 +177,8 @@ struct PluginPianoRollSessionState
 
 struct PluginProcessorTransportTestAccessor;  // forward decl for test access to transport fields
 
-#if JucePlugin_Build_Standalone && defined(OPENTUNE_ENABLE_CONTROL_API)
-class ControlService;
+#if JucePlugin_Build_Standalone
+class StandaloneProcessorControl;
 #endif
 
 #if !JucePlugin_Build_Standalone
@@ -204,6 +204,7 @@ class OpenTuneAudioProcessor : public juce::AudioProcessor
 #if JucePlugin_Enable_ARA
                            , public juce::AudioProcessorARAExtension
 #endif
+                           , public juce::ChangeBroadcaster
 {
 public:
 #if !JucePlugin_Build_Standalone
@@ -320,6 +321,11 @@ public:
         }
     };
 
+    /** Channels an import accepts: prepareImport() rejects more (multichannel is not supported), and the product
+        import operation classifies that rejection as too_many_channels. session.info reports the same value, so
+        this is the one source of the rule. */
+    static constexpr int kMaxImportChannels = 2;
+
     static bool prepareImport(juce::AudioBuffer<float>&& inBuffer,
                               double inSampleRate,
                               const juce::String& displayName,
@@ -406,7 +412,8 @@ public:
         Pause,
         Stop,
         Seek,
-        PauseAtPosition
+        PauseAtPosition,
+        PlayFromLastStart    // 复合产品命令：从当前 playStart 重新起播；运行中/淡入中先淡出落到起点再淡入
     };
 
     // Audio-thread runtime phase. Only Stopped/Paused/Playing exist.
@@ -442,6 +449,14 @@ private:
     // Runtime-owned preferences. It is constructed with the other runtime
     // services so scanner-only processor construction remains side-effect free.
     std::unique_ptr<AppPreferences> appPreferences_;
+    // 编辑器离散状态置脏位（唯一形态）。owner 在其既有状态变更点 release fetch_or 置位，
+    // 编辑器心跳 acquire exchange(0) 一次消费；任意线程（含工作线程/音频线程）可写，
+    // 无锁、无分配、不注册回调。mask 由 shared_ptr 持有：render worker 的回调可能在
+    // processor 析构后收尾，捕获 shared_ptr 副本即可继续安全写。
+    std::shared_ptr<std::atomic<std::uint32_t>> editorDiscreteDirty_ =
+        std::make_shared<std::atomic<std::uint32_t>>(0);
+    // 宿主循环态观察基线（音频线程）：processBlock 观察权威 PlayHeadState 变化后置 LoopState 位。
+    std::atomic<bool> hostLoopStateObserved_{false};
     // Processor-local render path: owned only by instances not bound to ARA
     // (host plugin / Standalone). ARA-bound instances keep this null and render
     // through the DC's CRS.
@@ -522,6 +537,34 @@ private:
     std::atomic<double> pendingCompletionTime_{0.0};
     std::atomic<RuntimePhase> pendingTerminalPhase_{RuntimePhase::Stopped};
     uint64_t appliedControlSequence_{0};  // audio-thread only
+
+    // 走带命令统一提交：每条命令一次 seqlock 提交。
+    // presentationSeconds = F（受理时的呈现秒或冻结秒；Seek 等于目标秒）
+    // completionSeconds   = L（完成秒；Play/Pause 取 F，Stop 取 0，定点暂停取显式秒，Seek 取目标秒）
+    // terminalPhase       = Q（命令终态；Seek 取受理时公开的播放态）
+    void postTransportCommand(TransportCommand cmd, double presentationSeconds,
+                              double completionSeconds, RuntimePhase terminalPhase);
+
+    // 块首命令转移：六命令 × 四状态的唯一实现。
+    void applyTransportTransition(TransportCommand cmd, int64_t presentationSample,
+                                  int64_t completionSample, RuntimePhase terminalPhase, int rampTotal);
+
+    // 淡出中：读前沿继续推进、冻结游标不动、增益目标为 0。
+    bool isFadingOut() const noexcept { return transitionActive_ && targetOutputGain_ == 0.0f; }
+
+    // 对外呈现的播放态：淡出中由完成态决定，否则由音频相位决定。
+    bool shouldPresentAsPlaying() const noexcept
+    {
+        return isFadingOut() ? transitionCompletionPhase_ == RuntimePhase::Playing
+                             : phase_ == RuntimePhase::Playing;
+    }
+
+    // 本块控制快照未被控制写者打断：命令消费与镜像发布共用同一判据。
+    bool controlSnapshotHeld(uint64_t blockSequence, uint64_t blockEpoch) const noexcept
+    {
+        return controlSequence_.load(std::memory_order_acquire) == blockSequence
+            && playHeadState_.presentationEpoch.load(std::memory_order_acquire) == blockEpoch;
+    }
 
     // Audio-thread runtime phase (Standalone only).
     RuntimePhase phase_{RuntimePhase::Stopped};
@@ -632,6 +675,47 @@ public:
     ContentRenderService* getContentRenderService() noexcept { return contentRenderService_.get(); }
     const ContentRenderService* getContentRenderService() const noexcept { return contentRenderService_.get(); }
     RenderCache::ChunkStats getReadableContentChunkStats(ContentKey key) const noexcept;
+
+    // ── 编辑器离散状态置脏（唯一形态，A2/F1） ────────────────────────────────
+    // owner 在其既有状态变更点 markEditorDiscreteDirty(位)；编辑器心跳一次
+    // exchange(0) 消费并按位读取一次对应查询。位与 owner 一一对应：
+    //   RenderWork   : 渲染 job 完成 / 每 chunk 结算 / 失败终态 / 内容 revision / 活动内容切换
+    //   Analysis     : 原始 F0 与参考特征提取状态（遮罩显隐；编辑器本地 latch 复用同一位）
+    //   Capture      : CaptureSession 存在性 / 全局状态 / 片段集合发布 / Failed 迁移
+    //   ExternalEdit : 外部编辑应用完成（无障碍播报）
+    //   LoopState    : 宿主 transport 循环态（音频线程可写）
+    //   DemoTourStep / ActiveContent : 编辑器自有离散状态（编辑器本地位）
+    enum class EditorDiscrete : std::uint32_t
+    {
+        None          = 0,
+        RenderWork    = 1u << 0,
+        Analysis      = 1u << 1,
+        Capture       = 1u << 2,
+        ExternalEdit  = 1u << 3,
+        LoopState     = 1u << 4,
+        DemoTourStep  = 1u << 6,
+        ActiveContent = 1u << 7,
+    };
+
+    // 置脏必须是 release 发布：编辑器 acquire 消费后可观察到置位前的所有写入
+    // （循环态、内容快照指针等），否则存在读到旧值而位已被消费的永久丢更新路径。
+    void markEditorDiscreteDirty(EditorDiscrete state) noexcept
+    {
+        markEditorDiscreteDirtyOnMask(editorDiscreteDirty_, state);
+    }
+
+    /** 跨 processor 生命周期的置脏（捕获 mask 的 shared_ptr 副本调用）。 */
+    static void markEditorDiscreteDirtyOnMask(const std::shared_ptr<std::atomic<std::uint32_t>>& mask,
+                                              EditorDiscrete state) noexcept
+    {
+        mask->fetch_or(static_cast<std::uint32_t>(state), std::memory_order_release);
+    }
+
+    /** 心跳唯一消费点：一次取走全部置位（含编辑器本地位由编辑器自行合并）。 */
+    std::uint32_t consumeEditorDiscreteDirty() noexcept
+    {
+        return editorDiscreteDirty_->exchange(0, std::memory_order_acquire);
+    }
 #if !JucePlugin_Build_Standalone
     /** Returns the unbound host-plugin Capture session, or nullptr in Standalone/ARA mode. */
     Capture::CaptureSession* getCaptureSession() noexcept;
@@ -747,22 +831,30 @@ public:
     // Applies notes and the pitch curve from an external editor. The content
     // audio buffer is left in place and the existing renderer is asked to run.
     bool applyReturnedExternalEdit(ContentKey key, const ExternalEditDocument& document);
+    // 写区 W（帧域）与音符秒区 N（秒域，可空）显式提交：N 非空按 N 替换音符，
+    // N 为空是纯曲线提交（不动音符域）；joinAt 是写回后需要手工重接的段边界。
     ContentCommitSnapshot commitContentNotesAndSegments(ContentKey key,
                                         std::vector<Note> notes,
                                         std::vector<PitchCorrectionSegment> segments,
-                                        ContentEditRangeFrames affectedRange);
+                                        ContentEditRangeFrames write,
+                                        std::vector<NoteRangeSeconds> noteRanges,
+                                        std::vector<int> joinAt = {});
     ContentCommitSnapshot commitContentNotesAndSegmentsInRanges(
         ContentKey key,
         std::vector<Note> notes,
         std::vector<PitchCorrectionSegment> segments,
-        const std::vector<ContentEditRangeFrames>& affectedRanges);
+        const std::vector<ContentEditRangeFrames>& writes,
+        std::vector<NoteRangeSeconds> noteRanges,
+        std::vector<int> joinAt = {});
     ContentCommitSnapshot commitContentNotesAndSegmentsWithOriginalF0(
         ContentKey key,
         std::vector<Note> notes,
         std::vector<PitchCorrectionSegment> segments,
-        ContentEditRangeFrames affectedRange,
+        ContentEditRangeFrames write,
+        std::vector<NoteRangeSeconds> noteRanges,
         std::vector<float> originalF0InRange,
-        std::optional<std::vector<F0FrameRange>> erasedRanges = std::nullopt);
+        std::optional<std::vector<F0FrameRange>> erasedRanges = std::nullopt,
+        std::vector<int> joinAt = {});
     // Message-thread transaction for selected-note Retune/Vibrato parameter edits.
     SelectedNoteParameterEditResult editSelectedNoteParameter(
         ContentKey key,
@@ -831,7 +923,7 @@ public:
         ContentKey key,
         uint64_t expectedNotesRevision,
         const std::vector<Note>& workingNotes,
-        F0FrameRange editRange,
+        const std::vector<F0FrameRange>& ranges,
         NoteGeneratorParams params,
         juce::String undoDescription,
         bool preserveManualOutsideEdits = false);
@@ -940,39 +1032,21 @@ private:
         ContentKey key,
         std::vector<Note> notes,
         std::vector<PitchCorrectionSegment> segments,
-        std::vector<ContentEditRangeFrames> affectedRanges,
+        std::vector<ContentEditRangeFrames> writes,
+        std::vector<NoteRangeSeconds> noteRanges,
+        std::vector<int> joinAt,
         std::vector<float> originalF0InRange,
         std::optional<std::vector<F0FrameRange>> erasedRanges);
     // 调式检测唯一入口（F0 提交成功链调用）：origin==Manual 的内容永不自动覆盖
     void updateContentKeyFromOriginalF0(ContentKey key);
-    // AUTO 提交底层：计划后的完整音符 + 派生曲线一次性写回。
-    // 唯一核心调用方是 autoTuneContentRangeByContentKey；不创建 undo、不 mark dirty。
-    bool commitAutoTunePlanByContentKey(ContentKey key,
-                                        std::vector<Note> mergedNotes,
-                                        int startFrame,
-                                        int endFrameExclusive,
-                                        float retuneSpeed,
-                                        float vibratoDepth,
-                                        float vibratoRate,
-                                        bool preserveManualOutsideEdits);
 
 public:
-    // 普通 AUTO 唯一核心：ContentEditCommands 统一计划生成、吸附与范围合并，再提交完整结果。
-    // 不创建 undo、不 mark dirty——事务与 dirty 归属调用方。scaleSnap 为空表示不做音阶吸附。
-    bool autoTuneContentRangeByContentKey(
-        ContentKey key,
-        int startFrame,
-        int endFrameExclusive,
-        const NoteGeneratorParams& params,
-        const std::optional<ScaleSnapConfig>& scaleSnap,
-        bool preserveManualOutsideEdits = false);
-
     void initializeLocalNoteTopology(ContentKey key, const NoteGeneratorParams& params);
-public:
 
     ReferenceAnalysisPreheatStatus preheatReferenceFeatures(ContentKey key);
 
 #if JucePlugin_Build_Standalone
+    // 三个数据函数不发结构通知：调用方的产品命令在条目入栈后统一发一次。
     std::optional<SplitOutcome> splitPlacementAtSeconds(int trackId, int placementIndex, double splitSeconds);
     std::optional<MergeOutcome> mergePlacements(int trackId, uint64_t leadingPlacementId, uint64_t trailingPlacementId, int targetPlacementIndex);
     std::optional<DeleteOutcome> deletePlacement(int trackId, int placementIndex);
@@ -1014,6 +1088,26 @@ public:
 
 #if JucePlugin_Build_Standalone
     double getPlayStartPosition() const { return playStartPosition_.load(); }
+
+    // 「从上次起点播放」：一次受理、一个位置、一次状态发布、一次诊断。
+    // 起点取受理时刻的 playStartPosition_，公开播放位置与冻结秒同为该位置。
+    void playFromLastStart();
+
+    // 走带状态机的块级内部状态快照。仅用于测试与故障定位：调用方与 processBlock 同在
+    // 一个线程时读到的是一次完整块后的确定状态；本访问器不做跨线程同步。
+    struct TransportStateDiagnostics
+    {
+        RuntimePhase phase{RuntimePhase::Stopped};
+        int64_t audioReadCursor{0};
+        int64_t transportCursor{0};
+        int64_t transitionCompletionCursor{0};
+        RuntimePhase transitionCompletionPhase{RuntimePhase::Stopped};
+        float currentOutputGain{0.0f};
+        float targetOutputGain{0.0f};
+        int rampSamplesRemaining{0};
+        bool transitionActive{false};
+    };
+    TransportStateDiagnostics getTransportStateDiagnostics() const;
 
     // Standalone canonical BPM setter. Validates 1..999 range and writes only
     // the processor-owned canonical bpm_.
@@ -1094,7 +1188,6 @@ private:
 #if JucePlugin_Build_Standalone
     UndoReplayState captureStandaloneReplayState() const;
     void settleStandaloneHistory();
-    void synchronizeStandaloneHistory();
 #endif
     UndoManager undoManager_;
     PianoKeyAudition pianoKeyAudition_;
@@ -1127,9 +1220,9 @@ private:
 #endif
     OutputSpectrumAnalyzer outputSpectrumAnalyzer_;
 
-    // Hard-cut render mutation request primitive. This is the only path
-    // that builds RenderJob and enqueues into ContentRenderService; every other
-    // mutation entry point funnels through the two sinks above.
+    // Hard-cut render mutation request primitive (local owner). Range mapping stays
+    // here; RenderJob assembly and enqueue are owned by the single
+    // ContentRenderService::submitRenderRequest used by both owners.
     void requestRenderForLocalMutationRanges(
         ContentKey key,
         const std::vector<NoteRangeSeconds>& affectedRanges,
@@ -1138,7 +1231,10 @@ private:
     // Owner-truth-only write helpers. These update the underlying content stores without triggering
     // immediate render. They are designed for write-back mutation paths (Correction/Final F0) and are
     // paired with onContentFullMutationCompleted() to trigger batch rendering.
+    // 两个助手对称：曲线落在 applyPitchCurve，音符落在 applyNotes；提交核心按
+    // 「写曲线 / 写音符」两个布尔组合出纯曲线、纯音符、混合三种提交，通知由核心统一发一次。
     bool writePitchCurveToOwner(ContentKey key, std::shared_ptr<PitchCurve> curve);
+    bool writeNotesToOwner(ContentKey key, std::vector<Note> notes);
     // For OriginalF0 analysis data only — does NOT trigger audio rendering, only updates analysis state.
     bool writeOriginalF0ToOwner(ContentKey key, std::shared_ptr<PitchCurve> curve);
 
@@ -1152,7 +1248,7 @@ private:
     // run on the message thread, so no locking is required.
     juce::MemoryBlock pendingState_;
 
-#if JucePlugin_Build_Standalone && defined(OPENTUNE_ENABLE_CONTROL_API)
+#if JucePlugin_Build_Standalone
 public:
     // External Control API lifecycle.
     // Message thread. The sequence of the host entry points: initialise, then replay the deferred state.
@@ -1163,12 +1259,14 @@ public:
             replayDeferredState();
         return ready;
     }
-    ControlService& getControlService() noexcept { return *controlService_; }
+    /** The control API of this build and run; null when the build has none or its run-time switch is off, and then
+        every lifecycle call and every event hook that goes through it does nothing. */
+    StandaloneProcessorControl* controlHost() const noexcept { return controlHost_.get(); }
     void setControlJobWakeCallback(std::function<void()> callback);
 
 private:
     std::function<void()> controlJobWakeCallback_;
-    std::unique_ptr<ControlService> controlService_;
+    std::unique_ptr<StandaloneProcessorControl> controlHost_;
 #endif
 
 #if JucePlugin_Build_Standalone
@@ -1178,8 +1276,8 @@ public:
     // from the last admission before a worker starts to the moment its file is written or the
     // attempt fails. Message thread only — every tryBeginExport / finishExport / query runs on the
     // message thread; a plain bool, not a lock, so a repeated finishExport or a finish without a
-    // begin is an assertable contract breach. Deliberately not gated by OPENTUNE_ENABLE_CONTROL_API,
-    // so UI-only builds share the same state.
+    // begin is an assertable contract breach. Not gated by the control API, so UI-only builds share
+    // the same state.
     bool tryBeginExport() noexcept
     {
         jassert(juce::MessageManager::existsAndIsCurrentThread());

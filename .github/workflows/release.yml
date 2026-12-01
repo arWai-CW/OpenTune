@@ -3,7 +3,8 @@ name: Release
 # Dependencies are downloaded into the runner workspace. They are not committed.
 # macOS also imports the Developer ID secrets into a temporary keychain, then deletes it.
 
-# Only standalone is built. Other branches and pull requests do not start a run.
+# standalone builds macOS, Windows and iOS together. iPhone and iPad are one iOS
+# app. Other branches and pull requests do not start a run.
 # The package name gains a short commit id when project(OpenTune VERSION) is
 # unchanged. A GitHub Release is published only when that version changes.
 on:
@@ -140,7 +141,7 @@ jobs:
           path: ThirdParty/onnxruntime-osx-universal2-1.20.0
           key: onnxruntime-osx-universal2-1.20.0-${{ hashFiles('scripts/build-onnxruntime-macos.sh') }}
 
-      - name: Build ONNX Runtime universal2 from source
+      - name: Assemble ONNX Runtime universal2
         if: steps.ort-cache.outputs.cache-hit != 'true'
         run: bash scripts/build-onnxruntime-macos.sh
 
@@ -148,10 +149,7 @@ jobs:
         if: always()
         run: |
           rm -rf \
-            ThirdParty/.onnxruntime-1.20.0-src \
-            ThirdParty/.onnxruntime-1.20.0-build \
-            ThirdParty/.eigen-e7248b26a1ed53fa030c5c459f7ea095dfd276ac \
-            ThirdParty/.eigen-e7248b26a1ed53fa030c5c459f7ea095dfd276ac.zip
+            ThirdParty/.onnxruntime-1.20.0-package
 
       - name: Import Developer ID certificates
         env:
@@ -242,10 +240,13 @@ jobs:
       - name: Download and verify VC++ Redistributable
         shell: powershell
         run: |
+          # Microsoft Visual C++ Redistributable 14.52.37029.0, content-addressed by the Microsoft CDN.
+          # The aka.ms/vc14 short link is a floating alias that moves with every Visual Studio update.
+          $url = 'https://download.visualstudio.microsoft.com/download/pr/78d061c5-9ef3-42ab-98ed-3309d1095dc4/9C02C9ED120F671B900E6B9471D890E3B2414117A7E53F4AE2E855466FA2B7C9/VC_redist.x64.exe'
           New-Item -ItemType Directory -Force -Path Installer\redist | Out-Null
-          curl.exe -fsSL --retry 5 --retry-delay 2 -o Installer\redist\VC_redist.x64.exe https://aka.ms/vc14/vc_redist.x64.exe
+          curl.exe -fsSL --retry 5 --retry-delay 2 -o Installer\redist\VC_redist.x64.exe $url
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $expected = '843068991daaa1f73ad9f6239bce4d0f6a07a51f18c37ea2a867e9beca71295c'
+          $expected = '9c02c9ed120f671b900e6b9471d890e3b2414117a7e53f4ae2e855466fa2b7c9'
           $actual = (Get-FileHash Installer\redist\VC_redist.x64.exe -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($actual -ne $expected) {
             throw "VC_redist SHA-256 mismatch: expected $expected, got $actual"
@@ -294,10 +295,113 @@ jobs:
           path: dist/OpenTune-*-Windows-x64-Setup.exe
           if-no-files-found: error
 
+  ios:
+    name: iOS arm64 (unsigned)
+    needs: prepare
+    # Device build of the single iOS app (iPhone and iPad shells). The simulator
+    # preset is local only: it omits the vocoder and is not a release artifact.
+    # Override with IOS_RUNNER, or the older IPADOS_RUNNER variable.
+    runs-on: ${{ vars.IOS_RUNNER || vars.IPADOS_RUNNER || 'macos-15-intel' }}
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          cmake --version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Download source dependencies and models
+        run: bash scripts/github_actions/fetch-macos-deps.sh
+
+      - name: Restore cached ONNX Runtime iOS
+        uses: actions/cache@v4
+        with:
+          path: ThirdParty/onnxruntime-ios-1.20.0
+          key: onnxruntime-ios-1.20.0-${{ hashFiles('scripts/github_actions/fetch-ios-onnxruntime.sh') }}
+
+      - name: Download ONNX Runtime iOS
+        run: bash scripts/github_actions/fetch-ios-onnxruntime.sh
+
+      - name: Configure (Xcode, iOS)
+        run: cmake --preset ipados-xcode
+
+      - name: Build Release
+        run: |
+          set -o pipefail
+          cmake --build --preset ipados-release -- \
+            -quiet \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            2>&1 | tee build-ios.log
+
+      - name: Inspect app bundle
+        id: bundle
+        run: |
+          set -euo pipefail
+          app="$(find build-ipados-xcode -type d -name 'OpenTune.app' -path '*Release*' | head -n 1)"
+          if [ -z "${app}" ]; then
+            echo "OpenTune.app was not produced" >&2
+            exit 1
+          fi
+          echo "app=${app}" >> "${GITHUB_OUTPUT}"
+          echo "App bundle: ${app}"
+          ls -la "${app}"
+          lipo -info "${app}/OpenTune"
+          test -f "${app}/models/hifigan.onnx"
+          test -f "${app}/models/fcpe.onnx"
+          test -f "${app}/docs/UserGuide.html"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :UILaunchStoryboardName' "${app}/Info.plist")" = "LaunchScreen"
+          test -e "${app}/LaunchScreen.storyboardc" || test -e "${app}/Base.lproj/LaunchScreen.storyboardc"
+          test -f "${app}/Assets.car"
+          for lang in en zh-Hans zh-Hant ja ru es; do
+            test -f "${app}/${lang}.lproj/LaunchScreen.strings"
+          done
+          xcrun --sdk iphoneos assetutil --info "${app}/Assets.car" | grep -q '"Name" : "LaunchLogo"'
+          plutil -p "${app}/zh-Hans.lproj/LaunchScreen.strings"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleLocalizations' "${app}/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :UIDeviceFamily' "${app}/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :UIFileSharingEnabled' "${app}/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :LSSupportsOpeningDocumentsInPlace' "${app}/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :UIApplicationSupportsIndirectInputEvents' "${app}/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "${app}/Info.plist"
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          short="$(git rev-parse --short=7 HEAD)"
+          mkdir -p dist/ipa/Payload
+          cp -R "${{ steps.bundle.outputs.app }}" dist/ipa/Payload/
+          (cd dist/ipa && zip -qry "../OpenTune-iOS-${short}-unsigned.ipa" Payload)
+          ls -la dist
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenTune-iOS-unsigned
+          path: dist/*.ipa
+          if-no-files-found: error
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenTune-iOS-build-log
+          path: build-ios.log
+          if-no-files-found: ignore
+
   publish:
     name: Publish the GitHub Release
-    needs: [prepare, macos, windows]
-    if: needs.prepare.outputs.publish == 'true' && needs.macos.result == 'success' && needs.windows.result == 'success'
+    needs: [prepare, macos, windows, ios]
+    if: needs.prepare.outputs.publish == 'true' && needs.macos.result == 'success' && needs.windows.result == 'success' && needs.ios.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write

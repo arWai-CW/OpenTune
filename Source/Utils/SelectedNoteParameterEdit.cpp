@@ -5,19 +5,6 @@
 #include <utility>
 
 namespace OpenTune {
-namespace {
-
-std::vector<Note> notesInRange(const std::vector<Note>& notes, double startSeconds, double endSeconds)
-{
-    std::vector<Note> result;
-    for (const auto& note : notes) {
-        if (note.startTime < endSeconds && note.endTime > startSeconds)
-            result.push_back(note);
-    }
-    return result;
-}
-
-} // namespace
 
 std::optional<SelectedNoteParameterPatch> planSelectedNoteParameterEdit(
     const ContentEditCommands& commands,
@@ -38,9 +25,7 @@ std::optional<SelectedNoteParameterPatch> planSelectedNoteParameterEdit(
         return std::nullopt;
 
     const auto curveSnapshot = snapshot.pitchCurve;
-    const F0Timeline timeline(curveSnapshot->getHopSize(), curveSnapshot->getSampleRate(),
-                              static_cast<int>(curveSnapshot->size()));
-    if (timeline.isEmpty())
+    if (curveSnapshot->size() <= 0)
         return std::nullopt;
 
     ContentNoteValueEditRequest request;
@@ -72,46 +57,33 @@ std::optional<SelectedNoteParameterPatch> planSelectedNoteParameterEdit(
     if (!patch.changed)
         return patch;
 
-    double dirtyStartTime = 1e30;
-    double dirtyEndTime = -1e30;
-    std::vector<F0FrameRange> manualReplacementRanges;
+    patch.afterNotes = std::move(valuePlan.notes);
+    // N = 被改音符旧秒区 ∪ 新秒区：参数编辑不改拓扑，两侧秒区相同。
     for (const auto position : valuePlan.changedPositions) {
-        const auto& note = valuePlan.notes[position];
-        dirtyStartTime = std::min(dirtyStartTime, note.startTime);
-        dirtyEndTime = std::max(dirtyEndTime, note.endTime);
-        if (preserveManualOutsideEdits)
-            manualReplacementRanges.push_back({
-                timeline.exclusiveFrameAt(note.startTime), timeline.exclusiveFrameAt(note.endTime)});
+        const auto& before = snapshot.notes[position];
+        const auto& after = patch.afterNotes[position];
+        patch.noteRanges.push_back({std::min(before.startTime, after.startTime),
+                                    std::max(before.endTime, after.endTime)});
     }
-    const auto editRange = timeline.rangeForTimes(dirtyStartTime, dirtyEndTime);
-    if (editRange.isEmpty())
+
+    // 每个被改音符各自的精确帧界：逐音符重算曲线，不做首尾包络。
+    const auto ranges = ContentEditCommands::noteFrameRanges(
+        *curveSnapshot, patch.afterNotes, valuePlan.changedPositions);
+    if (ranges.empty())
+        return patch; // 帧空短音没有曲线写区：按 N 纯音符提交
+
+    NoteGeneratorParams params;
+    params.retuneSpeed = retuneSpeedDefault;
+    params.vibratoDepth = vibratoDepthDefault;
+    params.vibratoRate = vibratoRateDefault;
+    const auto correction = ContentEditCommands::planNoteCorrectionInRanges(
+        snapshot, patch.afterNotes, ranges, patch.noteRanges, params, preserveManualOutsideEdits);
+    if (!correction)
         return patch;
 
-    auto derivedCurve = PitchCurve::fromSnapshot(curveSnapshot);
-    const auto derivedSnapshot = derivedCurve->applyCorrectionToRange(
-        valuePlan.notes,
-        editRange.startFrame,
-        editRange.endFrameExclusive,
-        static_cast<float>(snapshot.pitchShiftSettings.getPitchRatio()),
-        retuneSpeedDefault,
-        vibratoDepthDefault,
-        vibratoRateDefault, 1.0f,
-        preserveManualOutsideEdits ? &manualReplacementRanges : nullptr);
-
-    patch.affectedRange = PitchCurve::expandNoteBasedCorrectionRange(
-        editRange.startFrame, editRange.endFrameExclusive, timeline.endFrameExclusive());
-    const double affectedStartSeconds = timeline.timeAtFrame(patch.affectedRange.startFrame);
-    const double affectedEndSeconds = timeline.timeAtFrame(patch.affectedRange.endFrameExclusive);
-    patch.beforeNotes = notesInRange(snapshot.notes, affectedStartSeconds, affectedEndSeconds);
-    patch.afterNotes = notesInRange(valuePlan.notes, affectedStartSeconds, affectedEndSeconds);
-    patch.beforeSegments = clipSegmentsToFrameRange(
-        curveSnapshot->getCorrectionSegments(),
-        patch.affectedRange.startFrame,
-        patch.affectedRange.endFrameExclusive);
-    patch.afterSegments = clipSegmentsToFrameRange(
-        derivedSnapshot->getCorrectionSegments(),
-        patch.affectedRange.startFrame,
-        patch.affectedRange.endFrameExclusive);
+    patch.afterSegments = correction->segments;
+    patch.affectedRanges = correction->writes;
+    patch.joinAt = correction->joinAt;
     return patch;
 }
 

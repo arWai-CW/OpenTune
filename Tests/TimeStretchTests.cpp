@@ -645,10 +645,16 @@ bool testStereoRenderCache()
         return false;
     std::vector<float> stereo(2 * frames, 0.25f);
     std::fill_n(stereo.begin() + frames, frames, -0.75f);
-    if (cache.completeChunkRenderWithAudio(0, frames, std::move(stereo), jobs[0].targetRevision, 2)
+    const auto complete = [&cache](int start, int end, uint64_t revision,
+                                   std::vector<float> audio, int channels) {
+        auto transaction = cache.prepareChunkCompletion(start, end, revision, std::move(audio), channels);
+        transaction.commit();
+        return transaction.finish();
+    };
+    if (complete(0, frames, jobs[0].targetRevision, std::move(stereo), 2)
             != RenderCache::ChunkRenderResult::Published
-        || cache.completeChunkRenderWithAudio(frames, 2 * frames,
-               std::vector<float>(frames, 0.5f), jobs[1].targetRevision)
+        || complete(frames, 2 * frames, jobs[1].targetRevision,
+                    std::vector<float>(frames, 0.5f), 1)
             != RenderCache::ChunkRenderResult::Published)
         return false;
 

@@ -10,12 +10,11 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <functional>
-#include <future>
 #include <memory>
 #include <optional>
 #include <vector>
-#include <unordered_map>
 #include <mutex>
+#include <atomic>
 #include "PluginProcessor.h"
 #include "UI/ToolIds.h"
 #include "UI/ParameterPanel.h"
@@ -32,6 +31,10 @@
 #include "UI/UIColors.h"
 #include "UI/RippleOverlayComponent.h"
 #include "UI/DemoTourCallout.h"
+#include "UI/TouchSubmenuOpener.h"
+#if JUCE_IOS
+#include "UI/WebDrawer.h"
+#endif
 #include "Editor/AutoRenderOverlayComponent.h"
 #include "../Editor/RenderBadgeComponent.h"
 #include "Utils/PitchShiftSettings.h"
@@ -42,9 +45,8 @@
 #include "Utils/ProjectSession.h"
 #include "Utils/LocalizationManager.h"
 #include "Utils/ScaleUiMapping.h"
-#include "Audio/AsyncAudioLoader.h"
 #include "Editor/OnboardingOverlayComponent.h"
-#include "Control/ControlUiBridge.h"
+#include "StandaloneUiControl.h"
 #include "StandaloneMediaOperations.h"
 
 namespace OpenTune {
@@ -59,14 +61,11 @@ class ProjectSession;
 // ============================================================================
 
 struct ImportDropTarget {
-    enum class Kind { ExistingTrack, NewTrack, FallbackActiveTrack, Reject };
+    enum class Kind { ExistingTrack, NewTrack, FallbackActiveTrack };
 
     Kind kind = Kind::FallbackActiveTrack;
     int trackId = 0;
     std::optional<double> timelineStartSeconds;
-    juce::String rejectReason;  // Only for Kind::Reject
-
-    bool isActionable() const { return kind != Kind::Reject; }
 };
 
 class OpenTuneAudioProcessorEditor : public juce::AudioProcessorEditor,
@@ -80,7 +79,8 @@ class OpenTuneAudioProcessorEditor : public juce::AudioProcessorEditor,
                                       public juce::FileDragAndDropTarget,
                                       public LanguageChangeListener,  // 语言变化监听
                                       private juce::Timer,
-                                      private juce::AsyncUpdater
+                                      private juce::AsyncUpdater,
+                                      private juce::ChangeListener
 {
 public:
     explicit OpenTuneAudioProcessorEditor(OpenTuneAudioProcessor&);
@@ -186,7 +186,6 @@ public:
     bool requestExit(bool discardUnsaved = false);
 
 private:
-    struct PendingImport;
     struct PendingExport;
 
     bool shouldAcceptUndoRedoShortcut();
@@ -202,9 +201,9 @@ private:
     void syncActiveContentFromProcessor(int trackId, int placementIndex, bool initializeSelection);
     void syncActiveSelectionFromProcessor();
     void applyPlacementSelectionContext(int trackId, uint64_t placementId);
-    std::optional<ControlUiBridge::SelectionPlan> planPlacementSelectionContext(
+    std::optional<StandaloneUiControl::SelectionPlan> planPlacementSelectionContext(
         int trackId, uint64_t placementId, bool openEditor) const;
-    bool applyPlacementSelectionPlan(ControlUiBridge::SelectionPlan plan,
+    bool applyPlacementSelectionPlan(StandaloneUiControl::SelectionPlan plan,
                                      bool commitArrangementSelection,
                                      bool synchronizeSelectionContext);
     void openSelectedPlacementInPianoRoll();
@@ -228,6 +227,18 @@ private:
 
     void timerCallback() override;
     void handleAsyncUpdate() override;
+    // 编辑器自有离散状态置脏（与 processor 侧 EditorDiscrete 同一形状，心跳合并消费）：
+    // 引导讲解步骤 / 活动内容切换 / F0 遮罩 latch。
+    void markEditorLocalDiscreteDirty(OpenTuneAudioProcessor::EditorDiscrete state) noexcept
+    {
+        editorLocalDiscreteDirty_.fetch_or(static_cast<std::uint32_t>(state),
+                                           std::memory_order_relaxed);
+    }
+    // 离散消费点：渲染徽标（RenderWork/DemoTourStep/ActiveContent）与 F0 遮罩（Analysis/ActiveContent）。
+    void updateRenderBadgeFromDiscreteState();
+    void updateAutoRenderOverlayFromDiscreteState();
+    // 处理器静态参数的唯一消费点（BPM/拍号变更通知）。
+    void changeListenerCallback(juce::ChangeBroadcaster* source) override;
     // §7.3：心跳对比 Processor uiZoom（唯一真相），不同则重设 transform 与 resize limits。
     void applyUiZoomIfNeeded();
     // §5.1：挂入默认 StandaloneFilterWindow 且 peer 可用后，按 OpenTune.settings 恢复外层窗口几何（仅一次）。
@@ -247,29 +258,19 @@ private:
     void finishProjectSave();
     void finishProjectOpen();
     void launchOpenProjectChooser(bool discardUnsaved = false);
+    void launchOpenProjectFilePicker(bool discardUnsaved = false);
     void saveProjectAsThenOpenProject();
     void playFromStartToggleRequested();  // 播放/暂停并回到起始位置
-    void importAudioFileToTrack(int trackId, const juce::File& file,
-                                std::optional<double> timelineStartSeconds = std::nullopt);
-    StandaloneMediaOperations::ImportCommitResult commitImportedAudio(
-        OpenTuneAudioProcessor::PreparedImport&& prepared,
-        const StandaloneMediaOperations::ImportPlacementRequest& request,
-        bool focus,
-        bool generateNotes,
-        std::function<void()> onNotesGenerated = {});
+    void startImport(StandaloneMediaOperations::ImportRequest request);
+    void advanceImport();
     void advancePendingExport();
     void finishPendingExport(bool succeeded, const juce::String& error);
     ImportDropTarget resolveImportDropTarget(int globalX, int globalY) const;
     void applyImportDropTarget(ImportDropTarget target, const juce::File& file);
     void updateImportDropPreview(ImportDropTarget target);
     void clearImportDropPreview();
-    void queuePendingImport(PendingImport pendingImport);
-    void startPendingImport(PendingImport pendingImport);
-    void processNextImportInQueue();  // 处理导入队列中的下一个文件
     void notifyControlBusyStateChanged();
-    void launchBackgroundUiTask(std::function<void()> task);
-    void waitForBackgroundUiTasks();
-    void releaseImportBatchSlot(int batchId);
+    void finishImport();
 
     bool rejectProjectOperationIfBusy();
     ProjectSession::SaveTask prepareProjectSave(const juce::File& file, ProjectSession::SaveTask::Mode mode);
@@ -321,21 +322,6 @@ private:
     // Project Session
     ProjectSession projectSession_;
 
-    // Async loaders
-    AsyncAudioLoader asyncAudioLoader_;
-    bool isImportInProgress_ = false;
-    
-    // 多文件导入队列（解决并发导入问题）
-    struct PendingImport {
-        StandaloneMediaOperations::ImportPlacementRequest placementRequest;
-        juce::File file;
-        int batchId{0};
-    };
-    std::vector<PendingImport> importQueue_;
-    std::unordered_map<int, double> importBatchNextStartSeconds_;
-    std::unordered_map<int, int> importBatchRemainingItems_;
-    int nextImportBatchId_{1};
-
     bool isWorkspaceView_ = true;
     bool externalEditActive_ = false;
     juce::File externalEditSessionDir_;
@@ -359,6 +345,10 @@ private:
     // 自动打开已经发出。LoadingProject 在这条打开结束前不能当成失败。
     bool demoTourOpenStarted_ = false;
     DemoTourCallout demoTourCallout_;
+    TouchSubmenuOpener touchSubmenuOpener_;
+#if JUCE_IOS
+    WebDrawer webDrawer_;
+#endif
     void startDemoTourIfFirstRun();
     void showDemoTourStep(DemoTourStep step);
     void updateDemoTour();
@@ -373,9 +363,6 @@ private:
     Language appliedLanguage_ = Language::Chinese;
     PitchShiftSettings lastPitchShiftIndicatorSettings_;
     ContentKey pendingContentChangedKey_;
-    double lastSyncedBpm_ = 0.0;
-    int lastSyncedTimeSigNum_ = 0;
-    int lastSyncedTimeSigDenom_ = 0;
     TimelineDisplayMode timelineDisplayMode_ = TimelineDisplayMode::Time;
     bool appliedExperimentalFeaturesEnabled_ = false;
     AudioEditingScheme::Scheme appliedAudioEditingScheme_ = AudioEditingScheme::Scheme::CorrectedF0Primary;
@@ -396,15 +383,18 @@ private:
     // Original F0 阻塞事务锁：提取开始后 latch，直到"提取成功且当前钢琴卷帘可见"才释放
     bool originalF0OverlayLatched_ = false;
     ContentKey originalF0OverlayTargetContentKey_;
+    // 编辑器自有离散位（与 processor 的 editorDiscreteDirty_ 同一消费形状）。
+    std::atomic<std::uint32_t> editorLocalDiscreteDirty_{0};
     juce::ThreadPool projectWorkerPool_{1};
     // Message-thread only; includes the posted completion and direct continuation.
     bool projectOperationBusy_{false};
     // 加载工程回写轨道头时，避免把恢复动作记成新的未保存修改。
     bool applyingLoadedProjectUi_{false};
     std::unique_ptr<PendingExport> pendingExport_;
-
-    // Detached-safe background tasks (import/deferred post-process)
-    std::vector<std::future<void>> backgroundTasks_;
+    // 导入进行态由产品唯一编排提供：非空且未 finished() 即「导入进行中」。
+    std::unique_ptr<StandaloneMediaOperations::ImportOperation> importOperation_;
+    // 已做过表现层（选择/钢琴卷帘/F0/显轨）的已提交项数。
+    int presentedImportCount_ = 0;
 
     // Layout constants
     static constexpr int MENU_BAR_HEIGHT = 25;
@@ -415,13 +405,14 @@ private:
     static constexpr int OVERVIEW_STRIP_HEIGHT = 60;
 
     void afterUndoRedo();
-    void closeTrackColourPicker(juce::CallOutBox* picker, int trackId, juce::Colour selected, bool modalFinished);
+    void closeTrackColourPicker(juce::CallOutBox* picker, int trackId, juce::Colour selected,
+                                bool modalFinished, bool applySelection = true);
     std::vector<juce::CallOutBox*> committedTrackColourPickers_;
 
-#if JucePlugin_Build_Standalone && defined(OPENTUNE_ENABLE_CONTROL_API)
     friend class ControlEditorBridge;
-    std::unique_ptr<class ControlEditorBridge> controlEditorBridge_;
-#endif
+    /** The editor's side of the control API; null when this build has none. Created last in the constructor,
+        reset first in the destructor. */
+    std::unique_ptr<StandaloneUiControl> uiControlBridge_;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(OpenTuneAudioProcessorEditor)
 };

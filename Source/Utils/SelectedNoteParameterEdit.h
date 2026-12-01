@@ -18,10 +18,12 @@ struct EditableContentSnapshot;
 struct SelectedNoteParameterPatch
 {
     ContentKey contentKey;
-    F0FrameRange affectedRange;
-    std::vector<Note> beforeNotes;
+    // 曲线写区 W 与音符秒区 N：参数编辑不改音符拓扑，N = 被编辑音符的旧秒区 ∪ 新秒区。
+    // W 为空而 N 非空是纯音符提交（帧空短音没有曲线写区，字段照常提交）。
+    std::vector<F0FrameRange> affectedRanges;
+    std::vector<NoteRangeSeconds> noteRanges;
+    std::vector<int> joinAt;
     std::vector<Note> afterNotes;
-    std::vector<PitchCorrectionSegment> beforeSegments;
     std::vector<PitchCorrectionSegment> afterSegments;
     bool changed = false;
 };
@@ -30,7 +32,7 @@ struct SelectedNoteParameterEditResult
 {
     AudioEditingScheme::ParameterEditStatus status = AudioEditingScheme::ParameterEditStatus::NoTarget;
     bool changed = false;
-    F0FrameRange affectedRange;
+    std::vector<F0FrameRange> affectedRanges;
     std::shared_ptr<const EditableContentSnapshot> contentSnapshot;
 };
 

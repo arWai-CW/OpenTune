@@ -1,5 +1,6 @@
 #include "OpenTuneDocumentController.h"
 
+#include "AraContentArchive.h"
 #include "OpenTunePlaybackRenderer.h"
 
 #include "../Audio/NotePitchAudition.h"
@@ -95,7 +96,7 @@ void transportFlushTimerFired(CFRunLoopTimerRef, void* info)
     flush();
 }
 
-void deferTransportFlush(CFRunLoopTimerRef& pendingFlush, std::function<void()> fn)
+bool deferTransportFlush(CFRunLoopTimerRef& pendingFlush, std::function<void()> fn)
 {
     // Mouse tracking runs in kCFRunLoopCommonModes. Logic drops playback-controller
     // calls made from that mode, so the flush waits for the default mode.
@@ -113,14 +114,46 @@ void deferTransportFlush(CFRunLoopTimerRef& pendingFlush, std::function<void()> 
         &context);
     if (pendingFlush == nullptr)
     {
-        std::unique_ptr<std::function<void()>> owned(holder);
-        (*owned)();
-        return;
+        // No timer, no flush: emitting from the mouse-tracking run-loop mode is
+        // exactly what Logic drops, so the caller reports the rejection instead.
+        delete holder;
+        return false;
     }
 
     CFRunLoopAddTimer(CFRunLoopGetMain(), pendingFlush, kCFRunLoopDefaultMode);
+    return true;
 }
 #endif
+
+// Log form of a plan: "stop,seek,start"; an empty plan is "none".
+std::string describeHostTransportPlan(const std::vector<HostTransportCall>& calls)
+{
+    std::string description;
+    for (const auto& call : calls)
+    {
+        if (!description.empty())
+            description += ',';
+        switch (call.kind)
+        {
+            case HostTransportCall::Kind::Stop: description += "stop"; break;
+            case HostTransportCall::Kind::Seek: description += "seek"; break;
+            case HostTransportCall::Kind::Start: description += "start"; break;
+        }
+    }
+    return description.empty() ? "none" : description;
+}
+
+const char* hostTransportRejectionName(HostTransportRejection rejection) noexcept
+{
+    switch (rejection)
+    {
+        case HostTransportRejection::None: return "none";
+        case HostTransportRejection::MissingStop: return "missing_stop";
+        case HostTransportRejection::MissingSeek: return "missing_seek";
+        case HostTransportRejection::MissingStart: return "missing_start";
+    }
+    return "unknown";
+}
 
 template <typename Member>
 bool playbackMemberCallable(const ARA::ARAPlaybackControllerInterface* iface,
@@ -182,12 +215,7 @@ OpenTuneDocumentController::OpenTuneDocumentController(const ARA::PlugIn::PlugIn
 OpenTuneDocumentController::~OpenTuneDocumentController()
 {
     // DC/ARA model ownership、F0 completion 和 DC destruction 均在消息线程串行执行。
-    auto* messageManager = juce::MessageManager::getInstance();
-    if (messageManager == nullptr || !messageManager->isThisTheMessageThread())
-    {
-        AppLogger::error("ARA-DIAG: DocumentController destroyed off message thread; ownership contract violated");
-        std::terminate();
-    }
+    jassert(juce::MessageManager::existsAndIsCurrentThread());
     AppLogger::logNoThrow(araDiagnostic(this) + "DocumentController destructor begin");
     revokeDocumentF0();
 
@@ -202,34 +230,18 @@ OpenTuneDocumentController::~OpenTuneDocumentController()
 
     if (renderTerminalRelay_ != nullptr)
         renderTerminalRelay_->clear();
+    auditionRoute_.notePitchAudition.store(nullptr, std::memory_order_release);
     auditionRoute_.keyboardAudition.store(nullptr, std::memory_order_release);
     auditionRoute_.keyboardMixer.store(nullptr, std::memory_order_release);
     auditionRoute_.notePitchMixer.store(nullptr, std::memory_order_release);
-
-    renderCompletionGate_->closeAndWait();
 
     // 停止渲染服务：detach execution lease（清 lease、失败收敛排队 job，
     // 等待同步回调和异步 completion 全部归还）。
     if (contentRenderService_)
         contentRenderService_->detachExecutionLease(contentRenderService_.get());
-    ProcessRenderRuntime::getInstance().detachDeferredJobs(
-        contentRenderService_.get(), renderCompletionGate_);
-
-    // Owner-driven detach: before clearing playbackRenderers_, walk the list
-    // and call detachDocumentController(*this) on each renderer.
-    for (auto* renderer : playbackRenderers_)
-    {
-        if (renderer != nullptr)
-            renderer->detachDocumentController(*this);
-    }
-    collectPlaybackSnapshots();
-    playbackRenderers_.clear();
 
     if (contentRenderService_)
-    {
         contentRenderService_->clearAll();
-        collectPlaybackSnapshots();
-    }
 
     ProcessRenderRuntime::getInstance().releaseOwner();
     AppLogger::logNoThrow(araDiagnostic(this) + "DocumentController destructor end");
@@ -238,790 +250,23 @@ OpenTuneDocumentController::~OpenTuneDocumentController()
 void OpenTuneDocumentController::willDestroyDocument(juce::ARADocument*)
 {
     jassert(juce::MessageManager::getInstance()->isThisTheMessageThread());
+    // Revoke the document reception once: render callbacks the runtime still
+    // holds resolve it on the message thread and drop late deliveries.
+    documentReception_->alive.store(false, std::memory_order_release);
+    // Same instant, same fence for the fan-out: subscribers stop receiving
+    // signals even when the roles outlive the document.
+    if (renderTerminalRelay_ != nullptr)
+        renderTerminalRelay_->clear();
     revokeDocumentF0();
+    transportRelay_->alive.store(false, std::memory_order_release);
+#if JUCE_MAC
+    if (auto timer = std::exchange(transportRelay_->pendingFlush, nullptr))
+    {
+        CFRunLoopTimerInvalidate(timer);
+        CFRelease(timer);
+    }
+#endif
     AppLogger::logNoThrow(araDiagnostic(this) + "willDestroyDocument");
-}
-
-namespace {
-juce::String archiveSeconds(double seconds)
-{
-    return juce::String(seconds, std::numeric_limits<double>::max_digits10 - 1, true);
-}
-
-juce::String encodeArchiveFloats(const std::vector<float>& values)
-{
-    return juce::MemoryBlock(values.data(), values.size() * sizeof(float)).toBase64Encoding();
-}
-
-bool decodeArchiveFloats(const juce::String& encoded, std::vector<float>& values)
-{
-    const int dot = encoded.indexOfChar('.');
-    if (dot <= 0)
-        return false;
-
-    const auto length = encoded.substring(0, dot);
-    const auto bytes = length.getLargeIntValue();
-    const auto data = encoded.substring(dot + 1);
-    // JUCE's decoder trusts the byte count and zero-fills a short payload.
-    if (bytes < 0 || bytes > std::numeric_limits<int>::max() / 8
-        || bytes % sizeof(float) != 0 || length != juce::String(bytes)
-        || data.length() != (bytes * 8 + 5) / 6
-        || !data.containsOnly(".ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+"))
-        return false;
-
-    juce::MemoryBlock decoded;
-    if (!decoded.fromBase64Encoding(encoded))
-        return false;
-    if (bytes != 0)
-    {
-        values.resize(static_cast<size_t>(bytes) / sizeof(float));
-        std::memcpy(values.data(), decoded.getData(), decoded.getSize());
-    }
-    return std::all_of(values.begin(), values.end(), [](float value) { return std::isfinite(value); });
-}
-
-void serializeAudioModificationContent(const AudioModification& mod, juce::XmlElement& el)
-{
-    OpenTuneDocumentController::writeSourceWindowToArchive(mod.content->sourceWindow, el);
-
-    auto* editable = new juce::XmlElement("EditableContent");
-    editable->setAttribute("notesRevision", juce::String(static_cast<juce::int64>(mod.content->notesRevision)));
-    editable->setAttribute("pitchRevision", juce::String(static_cast<juce::int64>(mod.content->pitchRevision)));
-    editable->setAttribute("timeGridRevision", juce::String(static_cast<juce::int64>(mod.content->timeGridRevision)));
-    editable->setAttribute("noteTopologyInitialized", mod.content->noteTopologyInitialized ? 1 : 0);
-
-    for (const auto& note : mod.content->notes)
-    {
-        auto* n = new juce::XmlElement("Note");
-        n->setAttribute("start", archiveSeconds(note.startTime));
-        n->setAttribute("end", archiveSeconds(note.endTime));
-        n->setAttribute("pitch", note.pitch);
-        n->setAttribute("originalPitch", note.originalPitch);
-        n->setAttribute("pitchOffset", note.pitchOffset);
-        n->setAttribute("retuneSpeed", note.retuneSpeed);
-        n->setAttribute("pitchDriftScale", note.pitchDriftScale);
-        n->setAttribute("vibratoDepth", note.vibratoDepth);
-        n->setAttribute("vibratoRate", note.vibratoRate);
-        n->setAttribute("outputGainDb", note.outputGainDb);
-        n->setAttribute("isVoiced", note.isVoiced ? 1 : 0);
-        
-        // v6: Per-note EQ settings — active + Filter 子节点列表
-        if (note.eq.has_value()) {
-            auto* eqEl = new juce::XmlElement("EqSettings");
-            eqEl->setAttribute("active", note.eq->active ? 1 : 0);
-            for (const auto& f : note.eq->filters) {
-                auto* fEl = new juce::XmlElement("Filter");
-                fEl->setAttribute("type", static_cast<int>(f.type));
-                fEl->setAttribute("frequencyHz", f.frequencyHz);
-                fEl->setAttribute("gainDb", f.gainDb);
-                fEl->setAttribute("q", f.q);
-                fEl->setAttribute("slot", f.paletteSlot);
-                if (f.bypassed)
-                    fEl->setAttribute("bypassed", 1);
-                eqEl->addChildElement(fEl);
-            }
-            n->addChildElement(eqEl);
-        }
-        
-        editable->addChildElement(n);
-    }
-
-    // Volume Envelope（AutomationLane，revision 不落盘）
-    auto* env = new juce::XmlElement("VolumeEnvelope");
-    env->setAttribute("pointCount", static_cast<int>(mod.content->volumeEnvelope.points().size()));
-    for (const auto& point : mod.content->volumeEnvelope.points())
-    {
-        auto* p = new juce::XmlElement("Point");
-        p->setAttribute("time", archiveSeconds(point.timeSeconds));
-        p->setAttribute("gainDb", point.gainDb);
-        env->addChildElement(p);
-    }
-    editable->addChildElement(env);
-
-    if (mod.content->analysis.pitchCurve != nullptr)
-    {
-        const auto pitchSnapshot = mod.content->analysis.pitchCurve->getSnapshot();
-        for (const auto& seg : pitchSnapshot->getCorrectionSegments())
-        {
-            auto* s = new juce::XmlElement("PitchCorrectionSegment");
-            s->setAttribute("startFrame", seg.startFrame);
-            s->setAttribute("endFrame", seg.endFrame);
-            s->setAttribute("source", static_cast<int>(seg.source));
-            s->setAttribute("retuneSpeed", seg.parameterSnapshot.retuneSpeed);
-            s->setAttribute("pitchDriftScale", seg.parameterSnapshot.pitchDriftScale);
-            s->setAttribute("vibratoDepth", seg.parameterSnapshot.vibratoDepth);
-            s->setAttribute("vibratoRate", seg.parameterSnapshot.vibratoRate);
-            s->setAttribute("f0Base64", encodeArchiveFloats(seg.f0Data));
-            s->setAttribute("baseF0Base64", encodeArchiveFloats(seg.baseF0Data));
-            editable->addChildElement(s);
-        }
-    }
-
-    auto* ps = new juce::XmlElement("PitchShiftSettings");
-    ps->setAttribute("semitone", mod.content->pitchShiftSettings.semitone);
-    ps->setAttribute("cents", mod.content->pitchShiftSettings.cents);
-    editable->addChildElement(ps);
-
-    // TimeGrid: owner invariant 保证完整 content 的 timeGrid 非空，无条件写出
-    {
-        auto* tg = new juce::XmlElement("TimeGrid");
-        for (const auto& h : mod.content->timeGrid->handles())
-        {
-            auto* he = new juce::XmlElement("Handle");
-            he->setAttribute("id", juce::String(static_cast<juce::int64>(h.id)));
-            he->setAttribute("sourceSeconds", archiveSeconds(h.source_seconds));
-            he->setAttribute("outputSeconds", archiveSeconds(h.output_seconds));
-            he->setAttribute("kind", static_cast<int>(h.kind));
-            // confidence：同步 Confidence 枚举（0=default, 1=high）
-            he->setAttribute("confidence", static_cast<int>(h.confidence));
-            tg->addChildElement(he);
-        }
-        editable->addChildElement(tg);
-    }
-    el.addChildElement(editable);
-
-    auto* analysis = new juce::XmlElement("AnalysisState");
-    analysis->setAttribute("analysisRevision", juce::String(static_cast<juce::int64>(mod.content->analysis.analysisRevision)));
-    const auto originalF0State = mod.content->analysis.originalF0State;
-    const bool pending = mod.analysisContinuationPending || originalF0State == OriginalF0State::Extracting;
-    analysis->setAttribute("originalF0State", static_cast<int>(pending
-        ? OriginalF0State::NotRequested : originalF0State));
-    analysis->setAttribute("analysisContinuationPending", pending ? 1 : 0);
-    if (const auto& stamp = mod.originalF0InputStamp;
-        originalF0State == OriginalF0State::Ready && !pending && stamp)
-    {
-        analysis->setAttribute("sourcePersistentId", stamp->sourcePersistentId);
-        analysis->setAttribute("sourceSampleGeneration", juce::String(static_cast<juce::int64>(stamp->sourceSampleGeneration)));
-        analysis->setAttribute("sourceSampleRate", archiveSeconds(stamp->sourceSampleRate));
-        analysis->setAttribute("numSamples", juce::String(static_cast<juce::int64>(stamp->numSamples)));
-        analysis->setAttribute("numChannels", stamp->numChannels);
-    }
-    
-    // DetectedKey
-    auto* dk = new juce::XmlElement("DetectedKey");
-    dk->setAttribute("root", static_cast<int>(mod.content->analysis.detectedKey.root));
-    dk->setAttribute("scale", static_cast<int>(mod.content->analysis.detectedKey.scale));
-    dk->setAttribute("confidence", mod.content->analysis.detectedKey.confidence);
-    dk->setAttribute("origin", static_cast<int>(mod.content->analysis.detectedKey.origin));
-    analysis->addChildElement(dk);
-    
-    // SilentGaps
-    for (const auto& gap : mod.content->analysis.silentGaps)
-    {
-        auto* sg = new juce::XmlElement("SilentGap");
-        sg->setAttribute("startSample", juce::String(static_cast<juce::int64>(gap.startSample)));
-        sg->setAttribute("endSampleExclusive", juce::String(static_cast<juce::int64>(gap.endSampleExclusive)));
-        sg->setAttribute("minLevel_dB", gap.minLevel_dB);
-        analysis->addChildElement(sg);
-    }
-    
-    // ReferenceFeatures
-    if (mod.content->analysis.referenceFeatures.status != ReferenceFeatureStatus::NotRequested)
-    {
-        auto* rf = new juce::XmlElement("ReferenceFeatures");
-        rf->setAttribute("analysisRevision", mod.content->analysis.referenceFeatures.analysisRevision);
-        rf->setAttribute("status", static_cast<int>(mod.content->analysis.referenceFeatures.status));
-        rf->setAttribute("producer", static_cast<int>(mod.content->analysis.referenceFeatures.producer));
-        rf->setAttribute("inputFingerprint", juce::String(static_cast<juce::int64>(mod.content->analysis.referenceFeatures.inputFingerprint)));
-        rf->setAttribute("sourceDurationSeconds", archiveSeconds(mod.content->analysis.referenceFeatures.sourceDurationSeconds));
-        if (mod.content->analysis.referenceFeatures.errorMessage.isNotEmpty())
-            rf->setAttribute("errorMessage", mod.content->analysis.referenceFeatures.errorMessage);
-        
-        // Pitch notes
-        for (const auto& note : mod.content->analysis.referenceFeatures.pitch.notes)
-        {
-            auto* n = new juce::XmlElement("PitchNote");
-            n->setAttribute("start", archiveSeconds(note.startTime));
-            n->setAttribute("end", archiveSeconds(note.endTime));
-            n->setAttribute("pitch", note.pitch);
-            n->setAttribute("originalPitch", note.originalPitch);
-            n->setAttribute("pitchOffset", note.pitchOffset);
-            n->setAttribute("retuneSpeed", note.retuneSpeed);
-            n->setAttribute("pitchDriftScale", note.pitchDriftScale);
-            n->setAttribute("vibratoDepth", note.vibratoDepth);
-            n->setAttribute("vibratoRate", note.vibratoRate);
-            n->setAttribute("outputGainDb", note.outputGainDb);
-            rf->addChildElement(n);
-        }
-        
-        // Timing anchors
-        for (const auto& anchor : mod.content->analysis.referenceFeatures.timing.anchors)
-        {
-            auto* a = new juce::XmlElement("TimingAnchor");
-            a->setAttribute("anchorId", juce::String(static_cast<juce::int64>(anchor.anchorId)));
-            a->setAttribute("sourceSeconds", archiveSeconds(anchor.sourceSeconds));
-            a->setAttribute("strength", anchor.strength);
-            a->setAttribute("kind", static_cast<int>(anchor.kind));
-            a->setAttribute("confidence", anchor.confidence);
-            rf->addChildElement(a);
-        }
-        
-        analysis->addChildElement(rf);
-    }
-    
-    if (mod.content->analysis.pitchCurve)
-    {
-        auto snap = mod.content->analysis.pitchCurve->getSnapshot();
-        if (snap)
-        {
-            auto* pc = new juce::XmlElement("PitchCurve");
-            pc->setAttribute("hopSize", snap->getHopSize());
-            pc->setAttribute("sampleRate", snap->getSampleRate());
-            pc->setAttribute("f0Base64", encodeArchiveFloats(snap->getOriginalF0()));
-            const auto& energy = snap->getOriginalEnergy();
-            if (!energy.empty())
-                pc->setAttribute("energyBase64", encodeArchiveFloats(energy));
-            for (const auto& range : snap->getErasedRanges())
-            {
-                auto* erased = new juce::XmlElement("ErasedRange");
-                erased->setAttribute("startFrame", range.startFrame);
-                erased->setAttribute("endFrameExclusive", range.endFrameExclusive);
-                pc->addChildElement(erased);
-            }
-            analysis->addChildElement(pc);
-        }
-    }
-    el.addChildElement(analysis);
-}
-
-struct RestoredModificationContent
-{
-    ContentState content;
-    bool analysisContinuationPending{false};
-    std::optional<OriginalF0InputStamp> originalF0InputStamp;
-};
-
-std::optional<RestoredModificationContent> restoreAudioModificationContent(
-    const juce::XmlElement& el, SourceWindow sourceWindow, int archiveVersion)
-{
-    RestoredModificationContent restored;
-    auto& analysisContinuationPending = restored.analysisContinuationPending;
-    auto& content = restored.content;
-    content.sourceWindow = std::move(sourceWindow);
-    std::vector<PitchCorrectionSegment> restoredCorrectionSegments;
-
-    // EditableContent: 必须存在，缺失立即 nullopt
-    auto* editable = el.getChildByName("EditableContent");
-    if (editable == nullptr)
-        return std::nullopt;
-
-    {
-        content.notesRevision = static_cast<uint64_t>(editable->getStringAttribute("notesRevision").getLargeIntValue());
-        content.pitchRevision = static_cast<uint64_t>(editable->getStringAttribute("pitchRevision").getLargeIntValue());
-        content.timeGridRevision = static_cast<uint64_t>(editable->getStringAttribute("timeGridRevision").getLargeIntValue());
-
-        // notes parsing with finite checks
-        for (auto* n : editable->getChildWithTagNameIterator("Note"))
-        {
-            Note note;
-            note.startTime = n->getDoubleAttribute("start");
-            note.endTime = n->getDoubleAttribute("end");
-
-            // 有效性检查：时间必须为有限值，且 endTime > startTime
-            if (!std::isfinite(note.startTime) || !std::isfinite(note.endTime) || note.endTime <= note.startTime)
-                return std::nullopt;
-
-            // pitch 及后续浮点字段的有限性检查
-            note.pitch = static_cast<float>(n->getDoubleAttribute("pitch"));
-            note.originalPitch = static_cast<float>(n->getDoubleAttribute("originalPitch"));
-            note.pitchOffset = static_cast<float>(n->getDoubleAttribute("pitchOffset"));
-            note.retuneSpeed = static_cast<float>(n->getDoubleAttribute("retuneSpeed"));
-            note.pitchDriftScale = static_cast<float>(n->getDoubleAttribute("pitchDriftScale", 1.0));
-            note.vibratoDepth = static_cast<float>(n->getDoubleAttribute(
-                "vibratoDepth", PitchControlConfig::kDefaultVibratoDepth));
-            note.vibratoRate = static_cast<float>(n->getDoubleAttribute(
-                "vibratoRate", PitchControlConfig::kDefaultVibratoRateHz));
-
-            // 验证浮点值的有效性，时间长度与速度、振幅率都必须为有限值
-            if (!std::isfinite(note.pitch) || !std::isfinite(note.originalPitch) ||
-                !std::isfinite(note.pitchOffset) || !std::isfinite(note.retuneSpeed) ||
-                !std::isfinite(note.vibratoDepth) || !std::isfinite(note.vibratoRate) ||
-                !std::isfinite(note.pitchDriftScale))
-                return std::nullopt;
-
-            note.outputGainDb = static_cast<float>(n->getDoubleAttribute("outputGainDb"));
-            if (!std::isfinite(note.outputGainDb))
-                return std::nullopt;
-            note.isVoiced = n->getIntAttribute("isVoiced") != 0;
-            
-            // v5 起 Note.eq 契约：EqSettings 子元素
-            // v5: scalar 9 字段 → 迁移为 5 个固定过滤器
-            // v6: Filter 子节点列表
-            if (archiveVersion >= 5)
-            {
-                if (auto* eqEl = n->getChildByName("EqSettings"))
-                {
-                    if (archiveVersion >= 6 && !eqEl->hasAttribute("active"))
-                        return std::nullopt;
-                    if (eqEl->hasAttribute("active"))
-                    {
-                        EqSettings eq;
-                        eq.active = eqEl->getIntAttribute("active") != 0;
-                        bool parsedEq = false;
-
-                        if (archiveVersion >= 6) {
-                            // v6: 当前格式必须完整合法，不能静默截断或跳过损坏的 Filter。
-                            eq.filters.clear();
-                            int filterCount = 0;
-                            for (auto* ignored : eqEl->getChildWithTagNameIterator("Filter")) {
-                                juce::ignoreUnused(ignored);
-                                ++filterCount;
-                            }
-                            parsedEq = filterCount > 0
-                                    && filterCount <= EqSettings::kMaxFilters
-                                    && filterCount == eqEl->getNumChildElements();
-                            for (auto* fEl : eqEl->getChildWithTagNameIterator("Filter"))
-                            {
-                                if (!parsedEq)
-                                    break;
-                                if (!fEl->hasAttribute("type")
-                                    || !fEl->hasAttribute("frequencyHz")
-                                    || !fEl->hasAttribute("gainDb")
-                                    || !fEl->hasAttribute("q")) {
-                                    parsedEq = false;
-                                    break;
-                                }
-                                const int typeInt = fEl->getIntAttribute("type", 0);
-                                if (typeInt < 0 || typeInt > static_cast<int>(EqFilterType::HighCut)) {
-                                    parsedEq = false;
-                                    break;
-                                }
-                                const int filterIndex = static_cast<int>(eq.filters.size());
-                                EqFilter f;
-                                f.type = static_cast<EqFilterType>(typeInt);
-                                f.frequencyHz = static_cast<float>(
-                                    fEl->getDoubleAttribute("frequencyHz", 1000.0));
-                                f.gainDb = static_cast<float>(
-                                    fEl->getDoubleAttribute("gainDb", 0.0));
-                                f.q = static_cast<float>(
-                                    fEl->getDoubleAttribute("q", 2.0));
-                                // v7: paletteSlot 属性；v6 旧数据按索引确定性补 slot
-                                f.paletteSlot = fEl->hasAttribute("slot")
-                                    ? fEl->getIntAttribute("slot", filterIndex)
-                                    : filterIndex;
-                                f.bypassed = fEl->getIntAttribute("bypassed", 0) != 0;
-                                eq.filters.push_back(f);
-                            }
-                        } else if (eqEl->hasAttribute("lowCutFrequencyHz")
-                                && eqEl->hasAttribute("lowShelfFrequencyHz")
-                                && eqEl->hasAttribute("lowShelfGainDb")
-                                && eqEl->hasAttribute("peakFrequencyHz")
-                                && eqEl->hasAttribute("peakGainDb")
-                                && eqEl->hasAttribute("highShelfFrequencyHz")
-                                && eqEl->hasAttribute("highShelfGainDb")
-                                && eqEl->hasAttribute("highCutFrequencyHz")) {
-                            // v5 legacy: scalar 9 字段 → 5 个固定过滤器
-                            const float lowCutFreq = static_cast<float>(
-                                eqEl->getDoubleAttribute("lowCutFrequencyHz", 80.0));
-                            const float lowShelfFreq = static_cast<float>(
-                                eqEl->getDoubleAttribute("lowShelfFrequencyHz", 500.0));
-                            const float lowShelfGain = static_cast<float>(
-                                eqEl->getDoubleAttribute("lowShelfGainDb", 0.0));
-                            const float peakFreq = static_cast<float>(
-                                eqEl->getDoubleAttribute("peakFrequencyHz", 3000.0));
-                            const float peakGain = static_cast<float>(
-                                eqEl->getDoubleAttribute("peakGainDb", 0.0));
-                            const float highShelfFreq = static_cast<float>(
-                                eqEl->getDoubleAttribute("highShelfFrequencyHz", 8000.0));
-                            const float highShelfGain = static_cast<float>(
-                                eqEl->getDoubleAttribute("highShelfGainDb", 0.0));
-                            const float highCutFreq = static_cast<float>(
-                                eqEl->getDoubleAttribute("highCutFrequencyHz", 12000.0));
-
-                            eq.filters = {
-                                { EqFilterType::LowCut,   lowCutFreq,   0.0f,    0.707f, 0 },
-                                { EqFilterType::LowShelf, lowShelfFreq, lowShelfGain, 2.0f, 1 },
-                                { EqFilterType::Peak,     peakFreq,     peakGain, 2.0f, 2 },
-                                { EqFilterType::HighShelf,highShelfFreq,highShelfGain, 2.0f, 3 },
-                                { EqFilterType::HighCut,  highCutFreq,  0.0f,    0.707f, 4 }
-                            };
-                            parsedEq = true;
-                        }
-
-                        if (archiveVersion >= 6 && (!parsedEq || !eq.isValid()))
-                            return std::nullopt;
-                        if (parsedEq && eq.isValid())
-                            note.eq = eq;
-                    }
-                }
-            }
-            
-            content.notes.push_back(note);
-        }
-
-        // 旧归档无该字段时，以是否有音符为准，避免覆盖已有音符
-        content.noteTopologyInitialized =
-            editable->getIntAttribute("noteTopologyInitialized", content.notes.empty() ? 0 : 1) != 0;
-
-        if (auto* env = editable->getChildByName("VolumeEnvelope")) {
-            std::vector<AutomationPoint> points;
-            for (auto* p : env->getChildWithTagNameIterator("Point"))
-            {
-                AutomationPoint point;
-                point.timeSeconds = p->getDoubleAttribute("time");
-                point.gainDb = static_cast<float>(p->getDoubleAttribute("gainDb"));
-                if (!std::isfinite(point.timeSeconds) || !std::isfinite(point.gainDb))
-                    return std::nullopt;
-                points.push_back(point);
-            }
-            content.volumeEnvelope = AutomationLane::fromSnapshot(points);
-        } else {
-            const auto noteGainLane = AutomationLane::fromLegacyNoteGains(content.notes);
-            if (auto* legacyEnvelope = editable->getChildByName("SibilantGainEnvelope")) {
-                std::vector<AutomationPoint> points;
-                for (auto* p : legacyEnvelope->getChildWithTagNameIterator("Point")) {
-                    const AutomationPoint point {
-                        p->getDoubleAttribute("time"),
-                        static_cast<float>(p->getDoubleAttribute("gainDb"))
-                    };
-                    if (!std::isfinite(point.timeSeconds) || !std::isfinite(point.gainDb))
-                        return std::nullopt;
-                    points.push_back(point);
-                }
-                content.volumeEnvelope = AutomationLane::sum(
-                    noteGainLane, AutomationLane::fromLegacyStepPoints(points));
-            } else {
-                content.volumeEnvelope = noteGainLane;
-            }
-        }
-        for (auto& note : content.notes)
-            note.outputGainDb = content.volumeEnvelope.evalAt(note.startTime);
-
-        for (auto* s : editable->getChildWithTagNameIterator("PitchCorrectionSegment"))
-        {
-            PitchCorrectionSegment seg;
-            seg.startFrame = s->getIntAttribute("startFrame");
-            seg.endFrame = s->getIntAttribute("endFrame");
-
-            // frame 索引有效性：start <= end，非负
-            if (seg.startFrame < 0 || seg.endFrame <= seg.startFrame)
-                return std::nullopt;
-
-            seg.source = static_cast<PitchCorrectionSegment::Source>(s->getIntAttribute("source"));
-            if (seg.source < PitchCorrectionSegment::Source::None || seg.source > PitchCorrectionSegment::Source::LineAnchor)
-                return std::nullopt;
-
-            seg.parameterSnapshot.retuneSpeed = static_cast<float>(s->getDoubleAttribute("retuneSpeed"));
-            seg.parameterSnapshot.pitchDriftScale = static_cast<float>(s->getDoubleAttribute("pitchDriftScale", 1.0));
-            seg.parameterSnapshot.vibratoDepth = static_cast<float>(s->getDoubleAttribute("vibratoDepth"));
-            seg.parameterSnapshot.vibratoRate = static_cast<float>(s->getDoubleAttribute("vibratoRate"));
-
-            // 再次验证浮点值的有效性
-            if (!std::isfinite(seg.parameterSnapshot.retuneSpeed) || !std::isfinite(seg.parameterSnapshot.vibratoDepth) || !std::isfinite(seg.parameterSnapshot.vibratoRate) || !std::isfinite(seg.parameterSnapshot.pitchDriftScale))
-                return std::nullopt;
-
-            const auto frameCount = static_cast<size_t>(seg.endFrame - seg.startFrame);
-            if (!decodeArchiveFloats(s->getStringAttribute("f0Base64"), seg.f0Data)
-                || seg.f0Data.size() != frameCount)
-                return std::nullopt;
-            if (archiveVersion >= OpenTuneDocumentController::kContentArchiveVersionF0Continuation
-                && !decodeArchiveFloats(s->getStringAttribute("baseF0Base64"), seg.baseF0Data))
-                return std::nullopt;
-
-            restoredCorrectionSegments.push_back(std::move(seg));
-        }
-
-        if (auto* ps = editable->getChildByName("PitchShiftSettings"))
-        {
-            const int semitone = ps->getIntAttribute("semitone");
-            const int cents = ps->getIntAttribute("cents");
-
-            // 有效性检查：半音及音分必须为有限值，且在合理范围
-            if (semitone < -24 || semitone > 24 || cents < -99 || cents > 99)
-                return std::nullopt;
-
-            content.pitchShiftSettings.semitone = semitone;
-            content.pitchShiftSettings.cents = cents;
-        }
-    }
-
-    // TimeGrid: 必须存在且通过 TimeGridSnapshot 工厂验证
-    if (auto* tg = editable->getChildByName("TimeGrid"))
-    {
-        std::vector<TimeHandle> handles;
-        for (auto* h : tg->getChildWithTagNameIterator("Handle"))
-        {
-            TimeHandle handle;
-            handle.id = static_cast<uint64_t>(h->getStringAttribute("id").getLargeIntValue());
-            if (handle.id == 0)
-                return std::nullopt;
-
-            handle.source_seconds = h->getDoubleAttribute("sourceSeconds");
-            handle.output_seconds = h->getDoubleAttribute("outputSeconds");
-            if (!std::isfinite(handle.source_seconds) || !std::isfinite(handle.output_seconds))
-                return std::nullopt;
-
-            const int kind = h->getIntAttribute("kind");
-            if (kind < static_cast<int>(HandleKind::ClipStart)
-                || kind > static_cast<int>(HandleKind::UserAdded))
-                return std::nullopt;
-            handle.kind = static_cast<HandleKind>(kind);
-
-            const int confidence = h->getIntAttribute("confidence");
-            if (confidence < static_cast<int>(Confidence::Default)
-                || confidence > static_cast<int>(Confidence::High))
-                return std::nullopt;
-            handle.confidence = static_cast<Confidence>(confidence);
-
-            handles.push_back(std::move(handle));
-        }
-
-        auto timeGrid = TimeGridSnapshot::makeFromHandles(std::move(handles));
-        if (timeGrid == nullptr || !AudioModification::supportsTimeGrid(*timeGrid, content.sourceWindow))
-            return std::nullopt;
-
-        content.timeGrid = std::move(timeGrid);
-    }
-    else
-    {
-        return std::nullopt;
-    }
-
-    // AnalysisState: 可选，absence 保持默认
-    if (auto* analysis = el.getChildByName("AnalysisState"))
-    {
-        const int originalF0State = analysis->getIntAttribute("originalF0State");
-
-        // 有效性范围检查
-        if (originalF0State < static_cast<int>(OriginalF0State::NotRequested) || originalF0State > static_cast<int>(OriginalF0State::Failed))
-            return std::nullopt;
-
-        content.analysis.analysisRevision = static_cast<uint64_t>(analysis->getStringAttribute("analysisRevision").getLargeIntValue());
-        content.analysis.originalF0State = static_cast<OriginalF0State>(originalF0State);
-        if (archiveVersion < OpenTuneDocumentController::kContentArchiveVersionF0Continuation)
-        {
-            analysisContinuationPending = content.analysis.originalF0State == OriginalF0State::Extracting;
-            if (analysisContinuationPending)
-                content.analysis.originalF0State = OriginalF0State::NotRequested;
-        }
-        else
-        {
-            const auto continuation = analysis->getStringAttribute("analysisContinuationPending");
-            if ((continuation != "0" && continuation != "1")
-                || content.analysis.originalF0State == OriginalF0State::Extracting)
-                return std::nullopt;
-            analysisContinuationPending = continuation == "1";
-            if (analysisContinuationPending && content.analysis.originalF0State != OriginalF0State::NotRequested)
-                return std::nullopt;
-        }
-
-        // The stamp identifies the source state the archived analysis belongs to.
-        // Archives without the stamp attributes (older format) restore without
-        // one and count as mismatch in the restore apply loop.
-        if (archiveVersion >= OpenTuneDocumentController::kContentArchiveVersionF0Continuation
-            && content.analysis.originalF0State == OriginalF0State::Ready
-            && !analysisContinuationPending
-            && analysis->hasAttribute("sourcePersistentId"))
-        {
-            OriginalF0InputStamp stamp;
-            stamp.sourcePersistentId = analysis->getStringAttribute("sourcePersistentId");
-            stamp.sourceSampleGeneration = static_cast<uint64_t>(
-                analysis->getStringAttribute("sourceSampleGeneration").getLargeIntValue());
-            stamp.sourceSampleRate = analysis->getDoubleAttribute("sourceSampleRate");
-            stamp.numSamples = analysis->getStringAttribute("numSamples").getLargeIntValue();
-            stamp.numChannels = analysis->getIntAttribute("numChannels");
-            // The archived window endpoints are stored separately and belong to
-            // the same content; the live stamp projects them identically.
-            stamp.sourceStartSeconds = content.sourceWindow.sourceStartSeconds;
-            stamp.sourceEndSeconds = content.sourceWindow.sourceEndSeconds;
-            restored.originalF0InputStamp = std::move(stamp);
-        }
-
-        // DetectedKey: 可选，absence 保持默认（未检测）
-        if (auto* dk = analysis->getChildByName("DetectedKey"))
-        {
-            const int root = dk->getIntAttribute("root");
-            const int scale = dk->getIntAttribute("scale");
-            const double confidence = dk->getDoubleAttribute("confidence");
-
-            // 有效性范围检查
-            if (root < 0 || root > 11) return std::nullopt;
-            if (scale < 0 || scale > 7) return std::nullopt;
-            if (!std::isfinite(confidence)) return std::nullopt;
-
-            content.analysis.detectedKey.root = static_cast<Key>(root);
-            content.analysis.detectedKey.scale = static_cast<Scale>(scale);
-            content.analysis.detectedKey.confidence = static_cast<float>(confidence);
-            const int origin = dk->getIntAttribute("origin", -1);
-            // 旧数据无 origin 字段：按 confidence 迁移
-            content.analysis.detectedKey.origin = origin < 0
-                ? DetectedKey::originFromLegacyConfidence(static_cast<float>(confidence))
-                : static_cast<Origin>(origin);
-        }
-
-        // SilentGaps: 可选元素，absence 保持空
-        for (auto* sg : analysis->getChildWithTagNameIterator("SilentGap"))
-        {
-            int64_t startSample = sg->getStringAttribute("startSample").getLargeIntValue();
-            int64_t endSampleExclusive = sg->getStringAttribute("endSampleExclusive").getLargeIntValue();
-            float minLevel_dB = static_cast<float>(sg->getDoubleAttribute("minLevel_dB"));
-
-            // 有效性范围（假设 startSample >= 0，endSampleExclusive > startSample，minLevel_dB <= 0）
-            if (startSample < 0 || endSampleExclusive <= startSample) return std::nullopt;
-            if (!std::isfinite(minLevel_dB)) return std::nullopt;
-
-            SilentGap gap;
-            gap.startSample = startSample;
-            gap.endSampleExclusive = endSampleExclusive;
-            gap.minLevel_dB = minLevel_dB;
-            content.analysis.silentGaps.push_back(gap);
-        }
-
-        // ReferenceFeatures: 可选，absence 保持默认
-        if (auto* rf = analysis->getChildByName("ReferenceFeatures"))
-        {
-            // 字段读写
-            content.analysis.referenceFeatures.analysisRevision = rf->getIntAttribute("analysisRevision");
-
-            const int rfStatus = rf->getIntAttribute("status");
-            const int rfProducer = rf->getIntAttribute("producer");
-            if (rfStatus < static_cast<int>(ReferenceFeatureStatus::NotRequested) ||
-                rfStatus > static_cast<int>(ReferenceFeatureStatus::Failed))
-                return std::nullopt;
-            if (rfProducer != static_cast<int>(ReferenceFeatureProducer::Unknown) &&
-                rfProducer != static_cast<int>(ReferenceFeatureProducer::StandardAuto) &&
-                rfProducer != 2 /* legacy GAME producer: tolerated on read */)
-                return std::nullopt;
-            content.analysis.referenceFeatures.status = static_cast<ReferenceFeatureStatus>(rfStatus);
-            content.analysis.referenceFeatures.producer = static_cast<ReferenceFeatureProducer>(rfProducer);
-            content.analysis.referenceFeatures.inputFingerprint = rf->getStringAttribute("inputFingerprint").getLargeIntValue();
-
-            const double sourceDurationSeconds = rf->getDoubleAttribute("sourceDurationSeconds");
-
-            // 有效性检查
-            if (!std::isfinite(sourceDurationSeconds) || sourceDurationSeconds <= 0)
-                return std::nullopt;
-
-            content.analysis.referenceFeatures.sourceDurationSeconds = sourceDurationSeconds;
-            content.analysis.referenceFeatures.errorMessage = rf->getStringAttribute("errorMessage");
-
-            // Pitch notes
-            for (auto* n : rf->getChildWithTagNameIterator("PitchNote"))
-            {
-                Note note;
-                note.startTime = n->getDoubleAttribute("start");
-                note.endTime = n->getDoubleAttribute("end");
-                note.pitch = static_cast<float>(n->getDoubleAttribute("pitch"));
-                note.originalPitch = static_cast<float>(n->getDoubleAttribute("originalPitch"));
-                note.pitchOffset = static_cast<float>(n->getDoubleAttribute("pitchOffset"));
-                note.retuneSpeed = static_cast<float>(n->getDoubleAttribute("retuneSpeed"));
-                note.pitchDriftScale = static_cast<float>(n->getDoubleAttribute("pitchDriftScale", 1.0));
-                note.vibratoDepth = static_cast<float>(n->getDoubleAttribute(
-                    "vibratoDepth", PitchControlConfig::kDefaultVibratoDepth));
-                note.vibratoRate = static_cast<float>(n->getDoubleAttribute(
-                    "vibratoRate", PitchControlConfig::kDefaultVibratoRateHz));
-                note.outputGainDb = static_cast<float>(n->getDoubleAttribute("outputGainDb"));
-
-                if (!std::isfinite(note.startTime) || !std::isfinite(note.endTime) ||
-                    !std::isfinite(note.pitch) || !std::isfinite(note.originalPitch) ||
-                    !std::isfinite(note.pitchOffset) || !std::isfinite(note.retuneSpeed) ||
-                    !std::isfinite(note.vibratoDepth) || !std::isfinite(note.vibratoRate) ||
-                    !std::isfinite(note.pitchDriftScale) || !std::isfinite(note.outputGainDb) ||
-                    note.endTime <= note.startTime)
-                    return std::nullopt;
-
-                content.analysis.referenceFeatures.pitch.notes.push_back(note);
-            }
-
-            // Timing anchors
-            for (auto* a : rf->getChildWithTagNameIterator("TimingAnchor"))
-            {
-                const int anchorKind = a->getIntAttribute("kind");
-                ReferenceTimingAnchor anchor;
-                anchor.anchorId = static_cast<uint64_t>(a->getStringAttribute("anchorId").getLargeIntValue());
-                anchor.sourceSeconds = a->getDoubleAttribute("sourceSeconds");
-                anchor.strength = static_cast<float>(a->getDoubleAttribute("strength"));
-                anchor.kind = static_cast<ReferenceTimingAnchorKind>(anchorKind);
-                anchor.confidence = static_cast<float>(a->getDoubleAttribute("confidence"));
-
-                // 有效性检查
-                if (anchor.anchorId == 0)
-                    return std::nullopt;
-                if (anchorKind < static_cast<int>(ReferenceTimingAnchorKind::Onset) ||
-                    anchorKind > static_cast<int>(ReferenceTimingAnchorKind::PitchTransition))
-                    return std::nullopt;
-                if (!std::isfinite(anchor.sourceSeconds) || !std::isfinite(anchor.strength) ||
-                    !std::isfinite(anchor.confidence) || anchor.sourceSeconds < 0.0
-                    || anchor.sourceSeconds > sourceDurationSeconds)
-                    return std::nullopt;
-                content.analysis.referenceFeatures.timing.anchors.push_back(anchor);
-            }
-        }
-
-        // PitchCurve: 可选，absence 保持 nullptr
-        if (auto* pc = analysis->getChildByName("PitchCurve"))
-        {
-            const int hopSize = pc->getIntAttribute("hopSize");
-            const double sampleRate = pc->getDoubleAttribute("sampleRate");
-
-            // 有效性检查
-            if (hopSize <= 0 || !std::isfinite(sampleRate) || sampleRate <= 0.0)
-                return std::nullopt;
-
-            std::vector<float> f0;
-            std::vector<float> energy;
-            const auto encodedF0 = pc->getStringAttribute("f0Base64");
-            const auto encodedEnergy = pc->getStringAttribute("energyBase64");
-            if ((encodedF0.isNotEmpty() && !decodeArchiveFloats(encodedF0, f0))
-                || (encodedEnergy.isNotEmpty() && !decodeArchiveFloats(encodedEnergy, energy)))
-                return std::nullopt;
-
-            // In v10 a correction layer can outlive its raw analysis. Frame
-            // addresses remain in the stored curve coordinates while it waits.
-            const int frameCount = static_cast<int>(f0.size());
-            const bool legacy = archiveVersion < OpenTuneDocumentController::kContentArchiveVersionF0Continuation;
-            int erasedEnd = 0;
-            std::vector<F0FrameRange> erasedRanges;
-            for (auto* erased : pc->getChildWithTagNameIterator("ErasedRange"))
-            {
-                const int startFrame = erased->getIntAttribute("startFrame");
-                const int endFrameExclusive = erased->getIntAttribute("endFrameExclusive");
-                if (startFrame < 0 || endFrameExclusive <= startFrame
-                    || (legacy && endFrameExclusive > frameCount))
-                    return std::nullopt;
-                erasedRanges.push_back({startFrame, endFrameExclusive});
-                erasedEnd = std::max(erasedEnd, endFrameExclusive);
-            }
-
-            content.analysis.pitchCurve = std::make_shared<PitchCurve>();
-            content.analysis.pitchCurve->replaceOriginalAnalysis(
-                std::move(f0), std::move(energy), hopSize, sampleRate);
-            if (!erasedRanges.empty())
-                content.analysis.pitchCurve->replaceErasedRangesInRange(0, erasedEnd, erasedRanges);
-        }
-    }
-
-    if (!restoredCorrectionSegments.empty())
-    {
-        if (content.analysis.pitchCurve == nullptr)
-            return std::nullopt;
-
-        if (archiveVersion < OpenTuneDocumentController::kContentArchiveVersionF0Continuation)
-        {
-            const int frameCount = static_cast<int>(content.analysis.pitchCurve->size());
-            for (const auto& segment : restoredCorrectionSegments)
-                if (segment.endFrame > frameCount)
-                    return std::nullopt;
-        }
-
-        content.analysis.pitchCurve->replaceCorrectionSegments(restoredCorrectionSegments);
-    }
-
-    return restored;
-}
-} // namespace
-
-void OpenTuneDocumentController::writeSourceWindowToArchive(const SourceWindow& window,
-                                                            juce::XmlElement& element)
-{
-    auto* sourceWindow = new juce::XmlElement("SourceWindow");
-    sourceWindow->setAttribute("sourcePersistentId", window.sourcePersistentId);
-    // Note: numeric sourceId is NOT serialized in ARA domain (it's for Capture/Standalone only)
-    // ARA domain uses AudioSource persistentID only
-    // Both authoritative endpoints retain all binary64 significant digits.
-    sourceWindow->setAttribute("startSeconds", archiveSeconds(window.sourceStartSeconds));
-    sourceWindow->setAttribute("endSeconds", archiveSeconds(window.sourceEndSeconds));
-    element.addChildElement(sourceWindow);
 }
 
 std::optional<SourceWindow> OpenTuneDocumentController::readSourceWindowFromArchive(
@@ -1030,35 +275,8 @@ std::optional<SourceWindow> OpenTuneDocumentController::readSourceWindowFromArch
     const ARA::ARARestoreObjectsFilter* hostFilter,
     int archiveVersion)
 {
-    const auto* sourceWindow = element.getChildByName("SourceWindow");
-    if (sourceWindow == nullptr)
-        return std::nullopt;
-
-    const double startSeconds = sourceWindow->getDoubleAttribute("startSeconds");
-    double endSeconds = 0.0;
-    if (archiveVersion >= kContentArchiveVersionExplicitSourceEnd)
-    {
-        if (!sourceWindow->hasAttribute("endSeconds"))
-            return std::nullopt;
-        endSeconds = sourceWindow->getDoubleAttribute("endSeconds");
-    }
-    else
-    {
-        // Earlier archives stored duration; end reconstruction stays exclusive
-        // to those versions.
-        const double durationSeconds = sourceWindow->getDoubleAttribute("durationSeconds");
-        if (!std::isfinite(durationSeconds) || durationSeconds <= 0.0)
-            return std::nullopt;
-        endSeconds = startSeconds + durationSeconds;
-    }
-
-    if (!std::isfinite(startSeconds)
-        || !std::isfinite(endSeconds)
-        || endSeconds <= startSeconds)
-        return std::nullopt;
-
-    const auto archivedSourceId = sourceWindow->getStringAttribute("sourcePersistentId");
-    if (archivedSourceId.isEmpty())
+    auto archived = AraContentArchive::readArchivedSourceWindow(element, archiveVersion);
+    if (!archived.has_value())
         return std::nullopt;
 
     auto parentId = juce::String(parentSource.getPersistentID());
@@ -1066,7 +284,7 @@ std::optional<SourceWindow> OpenTuneDocumentController::readSourceWindowFromArch
     {
         for (ARA::ARASize i = 0; i < hostFilter->audioSourceIDsCount; ++i)
         {
-            if (archivedSourceId != hostFilter->audioSourceArchiveIDs[i])
+            if (archived->sourcePersistentId != hostFilter->audioSourceArchiveIDs[i])
                 continue;
 
             const auto currentId = juce::String::fromUTF8(hostFilter->audioSourceCurrentIDs != nullptr
@@ -1078,7 +296,7 @@ std::optional<SourceWindow> OpenTuneDocumentController::readSourceWindowFromArch
         }
     }
 
-    return SourceWindow{0, std::move(parentId), startSeconds, endSeconds};
+    return SourceWindow{0, std::move(parentId), archived->startSeconds, archived->endSeconds};
 }
 
 const ContentRenderService* OpenTuneDocumentController::getContentRenderService() const noexcept
@@ -1158,7 +376,7 @@ void OpenTuneDocumentController::unsubscribeRenderTerminalCallback(RenderTermina
 OpenTuneDocumentController::RenderTerminalRelay::Subscription
 OpenTuneDocumentController::RenderTerminalRelay::subscribe(RenderTerminalCallback next)
 {
-    const std::lock_guard<std::mutex> lock(mutex);
+    JUCE_ASSERT_MESSAGE_THREAD
     const auto subscription = nextSubscription++;
     callbacks.emplace(subscription, std::move(next));
     return subscription;
@@ -1166,54 +384,50 @@ OpenTuneDocumentController::RenderTerminalRelay::subscribe(RenderTerminalCallbac
 
 void OpenTuneDocumentController::RenderTerminalRelay::unsubscribe(Subscription subscription)
 {
-    const std::lock_guard<std::mutex> lock(mutex);
+    JUCE_ASSERT_MESSAGE_THREAD
     callbacks.erase(subscription);
 }
 
 void OpenTuneDocumentController::RenderTerminalRelay::clear()
 {
-    const std::lock_guard<std::mutex> lock(mutex);
+    JUCE_ASSERT_MESSAGE_THREAD
     callbacks.clear();
 }
 
-void OpenTuneDocumentController::RenderTerminalRelay::invoke(ContentKey key, bool completed)
+void OpenTuneDocumentController::RenderTerminalRelay::invoke(
+    ContentKey key, RenderSignal signal, uint64_t renderGeneration)
 {
-    std::vector<RenderTerminalCallback> current;
+    JUCE_ASSERT_MESSAGE_THREAD
+    if (callbacks.empty())
+        return;
+    // A multi-chunk render queues one settled signal per chunk; every queued
+    // signal observes a fully settled cache by the time it runs. Claim the
+    // success once per key+render generation so only one Completed reaches the
+    // editor for the same render generation.
+    if (signal == RenderSignal::Completed)
     {
-        const std::lock_guard<std::mutex> lock(mutex);
-        current.reserve(callbacks.size());
-        for (const auto& subscription : callbacks)
-            current.push_back(subscription.second);
-    }
-    for (const auto& callback : current)
-        if (callback)
-            callback(key, completed);
-}
-
-void OpenTuneDocumentController::RenderTerminalRelay::invokeCompleted(
-    ContentKey key, uint64_t renderGeneration)
-{
-    std::vector<RenderTerminalCallback> current;
-    {
-        const std::lock_guard<std::mutex> lock(mutex);
-        if (callbacks.empty())
-            return;
-        // A multi-chunk render queues one settled callback per chunk; every
-        // queued callback observes a fully settled cache by the time it runs.
-        // Claim the success once per key+render generation so only one terminal
-        // notification reaches the editor for the same render generation.
         const auto it = lastCompletedRenderGeneration.find(key);
-        if (it != lastCompletedRenderGeneration.end()
-            && it->second == renderGeneration)
+        if (it != lastCompletedRenderGeneration.end() && it->second == renderGeneration)
             return;
         lastCompletedRenderGeneration[key] = renderGeneration;
-        current.reserve(callbacks.size());
-        for (const auto& subscription : callbacks)
-            current.push_back(subscription.second);
     }
-    for (const auto& callback : current)
-        if (callback)
-            callback(key, true);
+
+    std::vector<Subscription> pending;
+    pending.reserve(callbacks.size());
+    for (const auto& subscription : callbacks)
+        pending.push_back(subscription.first);
+
+    // Snapshot the ids, then copy each callback right before its call: a
+    // callback that unsubscribes itself (or another id) is honored for the rest
+    // of this round, and a callback that clears the relay leaves nothing to call.
+    for (const auto subscription : pending)
+    {
+        const auto it = callbacks.find(subscription);
+        if (it == callbacks.end())
+            continue;
+        if (auto callback = it->second)
+            callback(key, signal);
+    }
 }
 
 bool OpenTuneDocumentController::PlaybackRegionProjection::isPlaybackRenderable() const noexcept
@@ -1288,29 +502,13 @@ int OpenTuneDocumentController::requestReadAudioForPlaybackRegion(
     }
 
     const bool materialized = birthContentForModification(*modification, *source, currentStamp);
-    refreshRegisteredRenderers(publishModelChange());
+    publishDocumentChanges();
     return materialized ? 1 : -1;
-}
-
-void OpenTuneDocumentController::registerPlaybackRenderer(OpenTunePlaybackRenderer& renderer)
-{
-    if (std::find(playbackRenderers_.begin(), playbackRenderers_.end(), &renderer) == playbackRenderers_.end())
-        playbackRenderers_.push_back(&renderer);
-}
-
-void OpenTuneDocumentController::unregisterPlaybackRenderer(OpenTunePlaybackRenderer& renderer)
-{
-    playbackRenderers_.erase(std::remove(playbackRenderers_.begin(), playbackRenderers_.end(), &renderer),
-                             playbackRenderers_.end());
-    collectPlaybackSnapshots();
 }
 
 void OpenTuneDocumentController::collectPlaybackSnapshots()
 {
     jassert(juce::MessageManager::getInstance()->isThisTheMessageThread());
-    for (auto* renderer : playbackRenderers_)
-        if (renderer != nullptr)
-            renderer->collectPlaybackSnapshots();
     if (contentRenderService_ != nullptr)
         contentRenderService_->collectPlaybackSnapshots();
 }
@@ -1325,12 +523,15 @@ void OpenTuneDocumentController::didUpdateRegionSequenceProperties(juce::ARARegi
     // RegionSequence 属性（颜色）变化：projection 每次从 SDK 对象实时读取
     // getEffectiveColor，无需 wrapper 缓存同步；这里只刷新 renderer plan。
     juce::ignoreUnused(regionSequence);
-    refreshRegisteredRenderers(publishModelChange());
+    publishDocumentChanges();
 }
 
 void OpenTuneDocumentController::willBeginEditing(juce::ARADocument* document)
 {
     juce::ignoreUnused(document);
+    // Editing transactions never nest (ARAPlug.cpp:1031 rejects a second
+    // begin), so one flag marks the whole transaction.
+    editingTransaction_ = true;
 }
 
 void OpenTuneDocumentController::didEndEditing(juce::ARADocument* document)
@@ -1338,7 +539,8 @@ void OpenTuneDocumentController::didEndEditing(juce::ARADocument* document)
     juce::ignoreUnused(document);
     initializePendingNoteTopologies();
     readRestoredAudio(nullptr);
-    refreshRegisteredRenderers(publishModelChange());
+    editingTransaction_ = false;
+    publishDocumentChanges();
 }
 
 void OpenTuneDocumentController::didUpdateAudioModificationProperties(juce::ARAAudioModification* audioModification)
@@ -1360,7 +562,7 @@ void OpenTuneDocumentController::didUpdateAudioModificationProperties(juce::ARAA
             AudioEditingScheme::usesNotesPrimaryScheme(appPreferences_.getAudioEditingScheme()));
     // Note: birthContentForModification() called lazily on read request, not here
 
-    refreshRegisteredRenderers(publishModelChange());
+    publishDocumentChanges();
 }
 
 void OpenTuneDocumentController::willDeactivateAudioModificationForUndoHistory(
@@ -1390,19 +592,19 @@ void OpenTuneDocumentController::willDestroyAudioModification(juce::ARAAudioModi
                                       return m.audioModification == audioModification;
                                   });
 
-    refreshRegisteredRenderers(publishModelChange());
+    publishDocumentChanges();
 }
 
 void OpenTuneDocumentController::didUpdatePlaybackRegionProperties(juce::ARAPlaybackRegion* playbackRegion)
 {
     ensurePlaybackRegion(playbackRegion);
-    refreshRegisteredRenderers(publishModelChange());
+    publishDocumentChanges();
 }
 
 void OpenTuneDocumentController::willDestroyPlaybackRegion(juce::ARAPlaybackRegion* playbackRegion)
 {
     removePlaybackRegion(playbackRegion);
-    refreshRegisteredRenderers(publishModelChange());
+    publishDocumentChanges();
 }
 
 void OpenTuneDocumentController::didAddPlaybackRegionToAudioModification(
@@ -1412,7 +614,7 @@ void OpenTuneDocumentController::didAddPlaybackRegionToAudioModification(
     // 归属 relationship 由 SDK object 持有，不再写 wrapper 缓存字段；
     // 只保留 host pointer 生命周期索引。
     ensurePlaybackRegion(playbackRegion);
-    refreshRegisteredRenderers(publishModelChange());
+    publishDocumentChanges();
 }
 
 void OpenTuneDocumentController::didAddAudioSourceToDocument(juce::ARADocument* /*document*/, juce::ARAAudioSource* audioSource)
@@ -1431,7 +633,7 @@ void OpenTuneDocumentController::didUpdateAudioSourceProperties(juce::ARAAudioSo
         if (modification.audioModification != nullptr && modification.audioModification->getAudioSource() == audioSource)
             modification.attachSource(source);
 
-    refreshRegisteredRenderers(publishModelChange());
+    publishDocumentChanges();
 }
 
 void OpenTuneDocumentController::doUpdateAudioSourceContent(juce::ARAAudioSource* audioSource,
@@ -1456,7 +658,7 @@ void OpenTuneDocumentController::doUpdateAudioSourceContent(juce::ARAAudioSource
         }
     }
 
-    refreshRegisteredRenderers(publishModelChange());
+    publishDocumentChanges();
 }
 
 void OpenTuneDocumentController::willEnableAudioSourceSamplesAccess(juce::ARAAudioSource* audioSource,
@@ -1489,7 +691,7 @@ void OpenTuneDocumentController::didEnableAudioSourceSamplesAccess(juce::ARAAudi
             readRestoredAudio(&source);
     }
 
-    refreshRegisteredRenderers(publishModelChange());
+    publishDocumentChanges();
 }
 
 void OpenTuneDocumentController::willDeactivateAudioSourceForUndoHistory(juce::ARAAudioSource* audioSource,
@@ -1523,7 +725,7 @@ void OpenTuneDocumentController::willRemovePlaybackRegionFromAudioModification(
 {
     juce::ignoreUnused(audioModification);
     removePlaybackRegion(playbackRegion);
-    refreshRegisteredRenderers(publishModelChange());
+    publishDocumentChanges();
 }
 
 void OpenTuneDocumentController::willDestroyAudioSource(juce::ARAAudioSource* audioSource)
@@ -1541,7 +743,7 @@ void OpenTuneDocumentController::willDestroyAudioSource(juce::ARAAudioSource* au
                                        }),
                         audioSources_.end());
 
-    refreshRegisteredRenderers(publishModelChange());
+    publishDocumentChanges();
 }
 
 bool OpenTuneDocumentController::doRestoreObjectsFromStream(juce::ARAInputStream& input,
@@ -1602,7 +804,7 @@ bool OpenTuneDocumentController::doRestoreObjectsFromStream(juce::ARAInputStream
         return finish(false, 0, " reason=archive_header_read");
     if (magic != kContentPayloadArchiveMagic)
         return finish(false, 0, " reason=archive_magic");
-    if (version < kContentPayloadArchiveVersionMin || version > kContentArchiveVersion)
+    if (version < kContentPayloadArchiveVersionMin || version > AraContentArchive::kVersion)
         return finish(false, 0, " reason=archive_version version=" + juce::String(version));
     if (bindingCount < 0 || bindingCount > kMaxContentPayloadRecords)
         return finish(false, 0, " reason=archive_record_count records=" + juce::String(bindingCount));
@@ -1612,7 +814,7 @@ bool OpenTuneDocumentController::doRestoreObjectsFromStream(juce::ARAInputStream
     {
         AudioModification& target;
         const AudioSource& source;
-        RestoredModificationContent restored;
+        AraContentArchive::RestoredModificationContent restored;
     };
     std::vector<PendingRestore> pending;
     pending.reserve(bindingCount);
@@ -1664,7 +866,8 @@ bool OpenTuneDocumentController::doRestoreObjectsFromStream(juce::ARAInputStream
         if (windowStartSample < 0 || windowStartSample >= windowEndSample || windowEndSample > shape.numSamples)
             return reject("source_window_unreadable");
 
-        auto restored = restoreAudioModificationContent(*xml, std::move(*sourceWindow), version);
+        auto restored = AraContentArchive::restoreAudioModificationContent(
+            *xml, std::move(*sourceWindow), version);
         if (!restored.has_value())
             return reject("modification_content");
         AppLogger::log(logPrefix + record + " decode=ok analysis_state="
@@ -1713,7 +916,7 @@ bool OpenTuneDocumentController::doRestoreObjectsFromStream(juce::ARAInputStream
 
     // The host initiated the restore. Publish the completed batch to internal views only.
     if (!pending.empty())
-        refreshRegisteredRenderers(publishModelChange());
+        publishDocumentChanges();
     return finish(true, pending.size(), {});
 }
 
@@ -1748,7 +951,7 @@ bool OpenTuneDocumentController::doStoreObjectsToStream(juce::ARAOutputStream& o
         return false;
 
     bool ok = output.writeInt(kContentPayloadArchiveMagic);
-    ok = output.writeInt(kContentArchiveVersion) && ok;
+    ok = output.writeInt(AraContentArchive::kVersion) && ok;
     ok = output.writeInt(static_cast<int>(bindings.size())) && ok;
 
     for (const auto* modification : bindings)
@@ -1756,7 +959,10 @@ bool OpenTuneDocumentController::doStoreObjectsToStream(juce::ARAOutputStream& o
         ok = output.writeString(modification->persistentId) && ok;
 
         juce::XmlElement el("AudioModificationContent");
-        serializeAudioModificationContent(*modification, el);
+        AraContentArchive::serializeAudioModificationContent(*modification->content,
+                                                              modification->analysisContinuationPending,
+                                                              modification->originalF0InputStamp,
+                                                              el);
         ok = output.writeString(el.toString()) && ok;
     }
 
@@ -1797,7 +1003,6 @@ juce::ARAAudioModification* OpenTuneDocumentController::doCreateAudioModificatio
 juce::ARAPlaybackRenderer* OpenTuneDocumentController::doCreatePlaybackRenderer()
 {
     auto* renderer = new OpenTunePlaybackRenderer(getDocumentController(), this);
-    registerPlaybackRenderer(*renderer);
     renderer->refreshRenderPlanFromDocument();
     return renderer;
 }
@@ -2008,17 +1213,18 @@ OpenTuneDocumentController::makeProjection(const PlaybackRegion& placement) cons
     return projection;
 }
 
-std::vector<OpenTunePlaybackRenderer*> OpenTuneDocumentController::publishModelChange()
+void OpenTuneDocumentController::publishDocumentChanges()
 {
-    presentationChanges_.sendChangeMessage();
-    return playbackRenderers_;
-}
+    jassert(juce::MessageManager::getInstance()->isThisTheMessageThread());
+    // Inside an editing transaction the changes stay unpublished: the
+    // transaction end publishes the final state once.
+    if (editingTransaction_)
+        return;
 
-void OpenTuneDocumentController::refreshRegisteredRenderers(const std::vector<OpenTunePlaybackRenderer*>& renderers)
-{
-    for (auto* renderer : renderers)
-        if (renderer != nullptr)
-            renderer->refreshRenderPlanFromDocument();
+    presentationChanges_.sendChangeMessage();
+    if (auto* araDocumentController = getDocumentController())
+        for (auto* renderer : araDocumentController->getPlaybackRenderers<juce::ARAPlaybackRenderer>())
+            static_cast<OpenTunePlaybackRenderer*>(renderer)->refreshRenderPlanFromDocument();
     collectPlaybackSnapshots();
 }
 
@@ -2055,7 +1261,7 @@ bool OpenTuneDocumentController::publishPlaybackReadSourceForModification(
 
     // The plan freezes the published source view; a new publication is the
     // event that refreshes it.
-    refreshRegisteredRenderers(publishModelChange());
+    publishDocumentChanges();
     return true;
 }
 
@@ -2444,8 +1650,8 @@ void OpenTuneDocumentController::abortSourceF0(const AudioSource& source, AraF0A
 
     // Look up tasks by source object identity; the host may have rebound the
     // source's persistentId while its flights were in flight.
-    const auto sourceTasks = f0Flights_.bySource.find(source.getAraAudioSource());
-    if (sourceTasks == f0Flights_.bySource.end())
+    const auto sourceTasks = f0Flights_.revokeBySource.find(source.getAraAudioSource());
+    if (sourceTasks == f0Flights_.revokeBySource.end())
         return;
 
     const std::set<F0TaskId> tasks = sourceTasks->second;
@@ -2458,15 +1664,14 @@ void OpenTuneDocumentController::revokeDocumentF0()
 {
     jassert(juce::MessageManager::getInstance()->isThisTheMessageThread());
     f0Flights_.sink.reset();
-    if (f0Flights_.byTaskId.empty())
+    if (f0Flights_.flights.empty())
         return;
 
     std::set<F0TaskId> tasks;
-    for (const auto& entry : f0Flights_.byTaskId)
+    for (const auto& entry : f0Flights_.flights)
         tasks.insert(entry.first);
-    f0Flights_.byTaskId.clear();
-    f0Flights_.byLocalKey.clear();
-    f0Flights_.bySource.clear();
+    f0Flights_.flights.clear();
+    f0Flights_.revokeBySource.clear();
     ProcessF0Runtime::getInstance().araAnalysisQueue()->abortTasks(tasks, AraF0Abort::Orphaned);
 }
 
@@ -2474,7 +1679,7 @@ void OpenTuneDocumentController::revokeF0Reception(AudioModification& modificati
 {
     jassert(juce::MessageManager::getInstance()->isThisTheMessageThread());
     modification.revokeAnalysisReception();
-    if (!f0Flights_.byTaskId.empty())
+    if (!f0Flights_.flights.empty())
         ProcessF0Runtime::getInstance().araAnalysisQueue()->revokeReceiver(f0Flights_, modification.wrapperGeneration);
 }
 
@@ -2515,7 +1720,7 @@ void OpenTuneDocumentController::scheduleAsyncF0Extraction(
         {
             case AraF0Admission::Accepted:
             case AraF0Admission::Attached:
-                f0Flights_.bySource[modification.audioModification->getAudioSource()]
+                f0Flights_.revokeBySource[modification.audioModification->getAudioSource()]
                     .insert(submission.taskId);
                 break;
             case AraF0Admission::QueueFull:
@@ -2596,8 +1801,10 @@ void OpenTuneDocumentController::commitF0Completion(const AraF0Target& target, c
             mod->applyDetectedKey(detectedKey);
     }
 
-    auto pitchCurve = mod->content->analysis.pitchCurve;
-    if (pitchCurve == nullptr)
+    std::shared_ptr<PitchCurve> pitchCurve;
+    if (mod->content->analysis.pitchCurve != nullptr)
+        pitchCurve = mod->content->analysis.pitchCurve->deriveCopy();
+    else
         pitchCurve = std::make_shared<PitchCurve>();
     pitchCurve->replaceOriginalAnalysis(result.f0, result.energy, result.hopSize, result.f0SampleRate);
     applyOriginalF0ToModification(target.key, std::move(pitchCurve));
@@ -2612,85 +1819,118 @@ void OpenTuneDocumentController::installDocumentRenderExecution()
     ContentRenderService::ExecutionLease lease;
     lease.owner = contentRenderService_.get();
     const std::weak_ptr<ContentRenderService> weakContentRenderService = contentRenderService_;
-    const auto renderGate = renderCompletionGate_;
-    const auto renderTerminalRelay = renderTerminalRelay_;
-    lease.renderJobCallback = [this, weakContentRenderService, renderGate, renderTerminalRelay](RenderJob& job)
+    const std::weak_ptr<DocumentReception> reception = documentReception_;
+    const std::weak_ptr<RenderTerminalRelay> renderTerminalRelay = renderTerminalRelay_;
+    lease.renderJobCallback = [this, weakContentRenderService, reception, renderTerminalRelay](RenderJob& job)
     {
-        auto service = weakContentRenderService.lock();
-        if (service == nullptr)
-            return;
-
-        if (job.kind == RenderJob::Kind::Stage2Rebuild)
+        if (auto contentRenderService = weakContentRenderService.lock())
         {
-            if (Stage2TimeStretchRebuilder::rebuild(*service,
-                {job.contentKey, job.contentSnapshot, job.audioBuffer, job.audioSampleRate}))
+            if (job.kind == RenderJob::Kind::Stage2Rebuild)
             {
-                juce::MessageManager::callAsync(
-                    [this, renderGate, key = job.contentKey, rendered = job.contentSnapshot] {
-                        const ProcessRenderRuntime::CompletionCallbackLease callbackLease(*renderGate);
-                        if (!callbackLease)
-                            return;
-                        auto* mod = findAudioModificationByContentKey(key);
-                        if (mod != nullptr && mod->content && mod->audioModification != nullptr
-                            && mod->content->contentRevision == rendered->contentRevision
-                            && mod->content->timeGridRevision == rendered->timeGridRevision
-                            && mod->content->audioRevision == rendered->audioRevision)
-                            mod->audioModification->notifyContentChanged(
-                                juce::ARAContentUpdateScopes::samplesAreAffected(), true);
-                    });
-            }
-            return;
-        }
-        OpenTuneDocumentController::processDocumentRenderJob(
-            std::move(service), job, renderGate, renderTerminalRelay);
-    };
-    lease.renderFailureCallback = [this, renderGate, renderTerminalRelay](const RenderJob& job, const juce::String& reason) {
-        ProcessRenderRuntime::notifyApplicationRenderFailure(
-            job.contentKey, job.contentRevision, job.targetRevision,
-            reason, job.renderCache, renderGate);
-        if (renderTerminalRelay != nullptr)
-        {
-            const auto key = job.contentKey;
-            ProcessRenderRuntime::postAsyncCallback([this, renderGate, renderTerminalRelay, key] {
-                const ProcessRenderRuntime::CompletionCallbackLease callbackLease(*renderGate);
-                if (callbackLease)
+                if (Stage2TimeStretchRebuilder::rebuild(*contentRenderService,
+                    {job.contentKey, job.contentSnapshot, job.audioBuffer, job.audioSampleRate}))
                 {
-                    contentRenderService_->enqueueStage2Rebuild(key);
-                    renderTerminalRelay->invoke(key, false);
+                    ProcessRenderRuntime::postAsyncCallback(
+                        [this, reception, key = job.contentKey, rendered = job.contentSnapshot] {
+                            const auto alive = reception.lock();
+                            if (!alive || !alive->alive.load(std::memory_order_acquire))
+                                return;
+                            auto* mod = findAudioModificationByContentKey(key);
+                            if (mod != nullptr && mod->content && mod->audioModification != nullptr
+                                && mod->content->contentRevision == rendered->contentRevision
+                                && mod->content->timeGridRevision == rendered->timeGridRevision
+                                && mod->content->audioRevision == rendered->audioRevision)
+                                mod->audioModification->notifyContentChanged(
+                                    juce::ARAContentUpdateScopes::samplesAreAffected(), true);
+                        });
                 }
-            });
+                return;
+            }
+            OpenTuneDocumentController::processDocumentRenderJob(
+                std::move(contentRenderService), job, reception, renderTerminalRelay);
         }
     };
-    lease.backendChangedCallback = [this, renderGate]() {
-        ProcessRenderRuntime::CompletionCallbackLease callbackLease(*renderGate);
-        if (callbackLease)
-            invalidateAllModificationCaches();
+    lease.renderFailureCallback = [weakContentRenderService, reception, renderTerminalRelay](
+        const RenderJob& job, const juce::String& reason) {
+        if (auto service = weakContentRenderService.lock())
+            service->enqueueStage2Rebuild(job.contentKey);
+        OpenTuneDocumentController::postApplicationRenderFailure(
+            reception, job.contentKey, job.contentRevision, job.targetRevision,
+            reason, job.renderCache);
+        // Queue rejection and worker-side failure both enter here; the signal
+        // takes the one cross-thread delivery.
+        dispatchRenderSignal(reception, renderTerminalRelay, job.contentKey, RenderSignal::Failed);
+    };
+    lease.backendChangedCallback = [this, reception]() {
+        if (auto alive = reception.lock(); alive == nullptr
+            || !alive->alive.load(std::memory_order_acquire))
+            return;
+        invalidateAllModificationCaches();
     };
 
     contentRenderService_->attachExecutionLease(std::move(lease));
 }
 
+void OpenTuneDocumentController::dispatchRenderSignal(
+    const std::weak_ptr<DocumentReception>& reception,
+    const std::weak_ptr<RenderTerminalRelay>& renderTerminalRelay,
+    ContentKey key,
+    RenderSignal signal,
+    uint64_t renderGeneration)
+{
+    // ARA only guarantees that a host stays on one model thread; that thread is
+    // not necessarily JUCE's message thread (didEndEditing reaches the entry
+    // publish synchronously). Every off-thread entry takes exactly one
+    // cross-thread delivery; anything already on the message thread fans out
+    // inline with no extra hop.
+    if (!juce::MessageManager::getInstance()->isThisTheMessageThread())
+    {
+        ProcessRenderRuntime::postAsyncCallback(
+            [reception, renderTerminalRelay, key, signal, renderGeneration] {
+                dispatchRenderSignal(reception, renderTerminalRelay, key, signal, renderGeneration);
+            });
+        return;
+    }
+
+    if (auto alive = reception.lock(); alive == nullptr
+        || !alive->alive.load(std::memory_order_acquire))
+        return;
+    if (auto terminalRelay = renderTerminalRelay.lock())
+        terminalRelay->invoke(key, signal, renderGeneration);
+}
+
+void OpenTuneDocumentController::postApplicationRenderFailure(
+    const std::weak_ptr<DocumentReception>& reception,
+    ContentKey key,
+    uint64_t contentRevision,
+    uint64_t targetRevision,
+    const juce::String& reason,
+    std::shared_ptr<RenderCache> renderCache)
+{
+    ProcessRenderRuntime::postAsyncCallback(
+        [reception, key, contentRevision, targetRevision, reason,
+         renderCache = std::move(renderCache)]() mutable
+    {
+        if (auto alive = reception.lock(); alive == nullptr
+            || !alive->alive.load(std::memory_order_acquire))
+            return;
+        ProcessRenderRuntime::displayApplicationRenderFailure(
+            key, contentRevision, targetRevision, reason, std::move(renderCache));
+    });
+}
+
 void OpenTuneDocumentController::processDocumentRenderJob(
     std::shared_ptr<ContentRenderService> contentRenderService,
     RenderJob& job,
-    std::shared_ptr<ProcessRenderRuntime::CompletionGate> completionGate,
-    std::shared_ptr<RenderTerminalRelay> renderTerminalRelay)
+    std::weak_ptr<DocumentReception> reception,
+    std::weak_ptr<RenderTerminalRelay> renderTerminalRelay)
 {
     if (job.renderCache == nullptr)
     {
         AppLogger::error("ARA-DIAG: render job dropped without cache");
-        ProcessRenderRuntime::notifyApplicationRenderFailure(
-            job.contentKey, job.contentRevision, job.targetRevision,
-            "ARA render job has no RenderCache", {}, completionGate);
-        if (renderTerminalRelay != nullptr)
-        {
-            const auto key = job.contentKey;
-            ProcessRenderRuntime::postAsyncCallback([completionGate, renderTerminalRelay, key] {
-                const ProcessRenderRuntime::CompletionCallbackLease callbackLease(*completionGate);
-                if (callbackLease)
-                    renderTerminalRelay->invoke(key, false);
-            });
-        }
+        postApplicationRenderFailure(reception, job.contentKey, job.contentRevision,
+                                     job.targetRevision, "ARA render job has no RenderCache", {});
+        dispatchRenderSignal(reception, renderTerminalRelay, job.contentKey, RenderSignal::Failed);
         return;
     }
 
@@ -2698,54 +1938,45 @@ void OpenTuneDocumentController::processDocumentRenderJob(
     {
         AppLogger::error("ARA-DIAG: render job failed without content snapshot");
         if (job.renderCache->completeChunkRenderFailure(job.startSample, job.targetRevision))
-            ProcessRenderRuntime::notifyApplicationRenderFailure(
-                job.contentKey, job.contentRevision, job.targetRevision,
-                "Render job has no content snapshot",
-                job.renderCache, completionGate);
-        if (renderTerminalRelay != nullptr)
-        {
-            const auto key = job.contentKey;
-            ProcessRenderRuntime::postAsyncCallback([completionGate, renderTerminalRelay, key] {
-                const ProcessRenderRuntime::CompletionCallbackLease callbackLease(*completionGate);
-                if (callbackLease)
-                    renderTerminalRelay->invoke(key, false);
-            });
-        }
+            postApplicationRenderFailure(reception, job.contentKey, job.contentRevision,
+                                         job.targetRevision,
+                                         "Render job has no content snapshot", job.renderCache);
+        dispatchRenderSignal(reception, renderTerminalRelay, job.contentKey, RenderSignal::Failed);
         return;
     }
 
     ProcessRenderRuntime::CompletionContext completion;
-    completion.gate = std::move(completionGate);
-    completion.applicationFailure = [gate = completion.gate](
+    completion.applicationFailure = [reception](
         ContentKey key, uint64_t contentRevision, uint64_t targetRevision,
         const juce::String& reason, std::shared_ptr<RenderCache> renderCache) {
-        ProcessRenderRuntime::notifyApplicationRenderFailure(
-            key, contentRevision, targetRevision, reason, std::move(renderCache), gate);
+        postApplicationRenderFailure(reception, key, contentRevision, targetRevision,
+                                     reason, std::move(renderCache));
     };
     const auto renderCache = job.renderCache;
     const auto contentKey = job.contentKey;
-    if (renderTerminalRelay != nullptr)
-    {
-        completion.chunkSettled = [weakService = std::weak_ptr<ContentRenderService>(contentRenderService),
-                                  renderTerminalRelay, renderCache, contentKey](
-            ContentKey, std::shared_ptr<const EditableContentSnapshot>,
-            std::shared_ptr<const juce::AudioBuffer<float>>, double) {
-            if (renderCache == nullptr)
-                return;
-            const auto state = renderCache->getStateSnapshot();
-            if (!state.chunkStats.hasActiveWork())
-                if (auto service = weakService.lock())
-                    service->enqueueStage2Rebuild(contentKey);
-            if (state.canonicalSettled)
-                renderTerminalRelay->invokeCompleted(contentKey, state.renderGeneration);
-        };
-        completion.chunkFailed = [weakService = std::weak_ptr<ContentRenderService>(contentRenderService),
-                                  renderTerminalRelay](ContentKey key, const juce::String&) {
+    const std::weak_ptr<ContentRenderService> weakService = contentRenderService;
+    completion.chunkSettled = [weakService, reception, renderTerminalRelay, renderCache, contentKey](
+        ContentKey, std::shared_ptr<const EditableContentSnapshot>,
+        std::shared_ptr<const juce::AudioBuffer<float>>, double) {
+        if (renderCache == nullptr)
+            return;
+        // Take the settled state before fanning out: a subscriber may advance the
+        // cache generation synchronously from its callback (the next edit), and
+        // the Completed claim must name the generation this settlement finished.
+        const auto state = renderCache->getStateSnapshot();
+        if (!state.chunkStats.hasActiveWork())
             if (auto service = weakService.lock())
-                service->enqueueStage2Rebuild(key);
-            renderTerminalRelay->invoke(key, false);
-        };
-    }
+                service->enqueueStage2Rebuild(contentKey);
+        dispatchRenderSignal(reception, renderTerminalRelay, contentKey, RenderSignal::WorkChanged);
+        if (state.canonicalSettled)
+            dispatchRenderSignal(reception, renderTerminalRelay, contentKey,
+                                 RenderSignal::Completed, state.renderGeneration);
+    };
+    completion.chunkFailed = [weakService, reception, renderTerminalRelay](ContentKey key, const juce::String&) {
+        if (auto service = weakService.lock())
+            service->enqueueStage2Rebuild(key);
+        dispatchRenderSignal(reception, renderTerminalRelay, key, RenderSignal::Failed);
+    };
     ProcessRenderRuntime::getInstance().processChunkRenderJob(
         std::move(contentRenderService), job,
         false, std::move(completion));
@@ -2767,11 +1998,11 @@ void OpenTuneDocumentController::requestModificationRenderRanges(
     const std::vector<NoteRangeSeconds>& affectedRanges,
     std::shared_ptr<const EditableContentSnapshot> snapshot)
 {
+    if (contentRenderService_ == nullptr)
+        return;
+
     PlaybackReadSource readSource;
-    if (contentRenderService_ == nullptr
-        || !contentRenderService_->getPlaybackReadSource(key, readSource)
-        || readSource.canonicalBuffer == nullptr
-        || readSource.canonicalSampleRate <= 0.0)
+    if (!contentRenderService_->resolveRenderSource(key, readSource))
         return;
 
     const int64_t totalSamples = readSource.canonicalBuffer->getNumSamples();
@@ -2800,9 +2031,7 @@ void OpenTuneDocumentController::requestModificationRenderSampleRanges(
         return;
 
     PlaybackReadSource readSource;
-    if (!contentRenderService_->getPlaybackReadSource(key, readSource)
-        || readSource.canonicalBuffer == nullptr
-        || readSource.canonicalSampleRate <= 0.0)
+    if (!contentRenderService_->resolveRenderSource(key, readSource))
         return;
 
     const int64_t totalSamples = readSource.canonicalBuffer->getNumSamples();
@@ -2822,7 +2051,7 @@ void OpenTuneDocumentController::requestModificationRenderSampleRanges(
         return;
 
     // The frozen plan carries the published snapshot; refresh it on publication.
-    refreshRegisteredRenderers(publishModelChange());
+    publishDocumentChanges();
 
     if (!snapshot->hasUsableOriginalF0())
     {
@@ -2830,15 +2059,10 @@ void OpenTuneDocumentController::requestModificationRenderSampleRanges(
         return;
     }
 
-    RenderJob job;
-    job.contentKey = key;
-    job.audioBuffer = readSource.canonicalBuffer;
-    job.audioSampleRate = readSource.canonicalSampleRate;
-    job.renderCache = contentRenderService_->getOrCreateRenderCache(key);
-    job.contentSnapshot = std::move(snapshot);
-    job.contentRevision = job.contentSnapshot->contentRevision;
-
-    contentRenderService_->enqueueRender(std::move(job), clampedRanges);
+    // Only a reconcile that really moved the work state is a badge event;
+    // queue rejections are already surfaced by the Failed signal.
+    if (contentRenderService_->submitRenderRequest(key, readSource, std::move(snapshot), clampedRanges))
+        dispatchRenderSignal(documentReception_, renderTerminalRelay_, key, RenderSignal::WorkChanged);
     contentRenderService_->enqueueStage2Rebuild(key);
 }
 
@@ -2855,10 +2079,7 @@ void OpenTuneDocumentController::requestFullModificationRender(
         return;
 
     PlaybackReadSource readSource;
-    if (!contentRenderService_->getPlaybackReadSource(key, readSource))
-        return;
-
-    if (readSource.canonicalBuffer == nullptr || readSource.canonicalSampleRate <= 0.0)
+    if (!contentRenderService_->resolveRenderSource(key, readSource))
         return;
 
     requestModificationRenderSampleRanges(
@@ -2932,11 +2153,12 @@ bool OpenTuneDocumentController::logicHostIsPlaying() const noexcept
         sharedPlayHeadState_.isPlaying.load(std::memory_order_acquire));
 }
 
-void OpenTuneDocumentController::enqueueHostTransport(const std::function<void(HostTransportCoalescer&)>& mutate)
+bool OpenTuneDocumentController::enqueueHostTransport(
+    const std::function<void(HostTransportCoalescer&)>& mutate)
 {
     auto relay = transportRelay_;
     if (relay == nullptr || !relay->alive.load(std::memory_order_acquire) || !mutate)
-        return;
+        return false;
 
     bool schedule = false;
     {
@@ -2949,93 +2171,146 @@ void OpenTuneDocumentController::enqueueHostTransport(const std::function<void(H
         }
     }
 
-    if (schedule)
-        scheduleHostTransportFlush();
+    // A flush is already pending: the coalesced request rides along with it.
+    return schedule ? scheduleHostTransportFlush() : true;
 }
 
-void OpenTuneDocumentController::scheduleHostTransportFlush()
+bool OpenTuneDocumentController::scheduleHostTransportFlush()
 {
     jassert(juce::MessageManager::getInstance()->isThisTheMessageThread());
-    auto flush = [weak = std::weak_ptr<HostTransportRelayState>(transportRelay_)]()
-    {
-        const auto relay = weak.lock();
-        if (!relay)
-            return;
-       #if JUCE_MAC
-        if (auto timer = std::exchange(relay->pendingFlush, nullptr))
-            CFRelease(timer);
-       #endif
-        if (!relay->alive.load(std::memory_order_acquire))
-            return;
-
-        HostTransportBatch batch;
-        {
-            std::lock_guard<std::mutex> lock(relay->mutex);
-            batch = relay->coalescer.take();
-            relay->flushScheduled = false;
-        }
-
-        if (!relay->alive.load(std::memory_order_acquire))
-            return;
-
-        relay->owner.performHostTransportBatch(batch);
-    };
    #if JUCE_MAC
-    deferTransportFlush(transportRelay_->pendingFlush, std::move(flush));
+    // Logic 在 mouse tracking 模式（kCFRunLoopCommonModes）里丢弃播放控制调用，
+    // flush 必须等到默认模式：CFRunLoopTimer 投递，仍走同一个 flushHostTransport()。
+    const bool deferred = deferTransportFlush(transportRelay_->pendingFlush,
+        [weak = std::weak_ptr<HostTransportRelayState>(transportRelay_)]
+        {
+            const auto relay = weak.lock();
+            if (!relay)
+                return;
+            if (auto timer = std::exchange(relay->pendingFlush, nullptr))
+                CFRelease(timer);
+            if (relay->alive.load(std::memory_order_acquire))
+                relay->owner.flushHostTransport();
+        });
+    if (!deferred)
+    {
+        // Timer creation failed: drop the pending slot instead of emitting from
+        // the run-loop mode Logic ignores.
+        if (auto timer = std::exchange(transportRelay_->pendingFlush, nullptr))
+        {
+            CFRunLoopTimerInvalidate(timer);
+            CFRelease(timer);
+        }
+        std::lock_guard<std::mutex> lock(transportRelay_->mutex);
+        transportRelay_->flushScheduled = false;
+    }
+    return deferred;
    #else
-    ProcessRenderRuntime::postAsyncCallback(std::move(flush));
+    // 非 mac 宿主同步发出：本次调用内合并，flushScheduled 随之退化为当次标志
+    // （字段保留给 mac 的延迟路径）。
+    return flushHostTransport();
    #endif
 }
 
-void OpenTuneDocumentController::performHostTransportBatch(const HostTransportBatch& batch)
+bool OpenTuneDocumentController::flushHostTransport()
 {
-    if (batch.empty())
-        return;
+    jassert(juce::MessageManager::getInstance()->isThisTheMessageThread());
+    const auto relay = transportRelay_;
+    if (relay == nullptr || !relay->alive.load(std::memory_order_acquire))
+        return false;
+
+    HostTransportBatch batch;
+    {
+        std::lock_guard<std::mutex> lock(relay->mutex);
+        batch = relay->coalescer.take();
+        relay->flushScheduled = false;
+    }
+
+    return performHostTransportBatch(batch);
+}
+
+bool OpenTuneDocumentController::performHostTransportBatch(const HostTransportBatch& batch)
+{
+    const auto calls = planHostTransportCalls(batch);
+
+    // Every non-empty batch reports exactly one result line, successful preview
+    // flushes included; every rejection names its reason.
+    const auto logResult = [&batch, &calls](bool emitted, const char* reason)
+    {
+        auto line = "ARA-TRANSPORT: host=" + juce::String(batch.seekSeconds, 6)
+            + " plan=" + juce::String(describeHostTransportPlan(calls))
+            + " restart=" + juce::String(batch.restartIfPlaying ? "true" : "false")
+            + " emitted=" + juce::String(emitted ? "true" : "false");
+        if (reason != nullptr)
+            line += juce::String(" reason=") + reason;
+        AppLogger::log(line);
+    };
+
+    if (calls.empty())
+    {
+        logResult(false, "empty_plan");
+        return false;
+    }
 
     auto* dc = getDocumentController();
     if (dc == nullptr)
-        return;
+    {
+        logResult(false, "no_controller");
+        return false;
+    }
 
     auto* playbackController = dc->getHostPlaybackController();
     if (playbackController == nullptr)
-        return;
+    {
+        logResult(false, "no_controller");
+        return false;
+    }
 
     const ARA::ARAPlaybackControllerInterface* iface = playbackController->getInterface();
     if (iface == nullptr)
-        return;
-
-    if (batch.seekIsCommit)
     {
-        AppLogger::log("ARA-TRANSPORT: flush seek="
-            + juce::String(batch.hasSeek ? "true" : "false")
-            + " commit=" + juce::String(batch.seekIsCommit ? "true" : "false")
-            + " restart=" + juce::String(batch.restartIfPlaying ? "true" : "false"));
+        logResult(false, "no_interface");
+        return false;
     }
 
-    for (const auto& call : planHostTransportCalls(batch))
+    const HostTransportCapabilities capabilities {
+        playbackMemberCallable(iface,
+            ARA_IMPLEMENTS_FIELD(iface, ARAPlaybackControllerInterface, requestStopPlayback),
+            &ARA::ARAPlaybackControllerInterface::requestStopPlayback),
+        playbackMemberCallable(iface,
+            ARA_IMPLEMENTS_FIELD(iface, ARAPlaybackControllerInterface, requestSetPlaybackPosition),
+            &ARA::ARAPlaybackControllerInterface::requestSetPlaybackPosition),
+        playbackMemberCallable(iface,
+            ARA_IMPLEMENTS_FIELD(iface, ARAPlaybackControllerInterface, requestStartPlayback),
+            &ARA::ARAPlaybackControllerInterface::requestStartPlayback)
+    };
+
+    // 整批一次性校验所需接口；缺任一项则零调用（不允许发出半序列）。
+    if (const auto rejection = hostTransportPlanRejection(calls, capabilities);
+        rejection != HostTransportRejection::None)
+    {
+        logResult(false, hostTransportRejectionName(rejection));
+        return false;
+    }
+
+    for (const auto& call : calls)
     {
         switch (call.kind)
         {
             case HostTransportCall::Kind::Stop:
-                if (playbackMemberCallable(iface,
-                        ARA_IMPLEMENTS_FIELD(iface, ARAPlaybackControllerInterface, requestStopPlayback),
-                        &ARA::ARAPlaybackControllerInterface::requestStopPlayback))
-                    playbackController->requestStopPlayback();
+                playbackController->requestStopPlayback();
                 break;
             case HostTransportCall::Kind::Seek:
-                if (playbackMemberCallable(iface,
-                        ARA_IMPLEMENTS_FIELD(iface, ARAPlaybackControllerInterface, requestSetPlaybackPosition),
-                        &ARA::ARAPlaybackControllerInterface::requestSetPlaybackPosition))
-                    playbackController->requestSetPlaybackPosition(call.seconds);
+                playbackController->requestSetPlaybackPosition(call.seconds);
                 break;
             case HostTransportCall::Kind::Start:
-                if (playbackMemberCallable(iface,
-                        ARA_IMPLEMENTS_FIELD(iface, ARAPlaybackControllerInterface, requestStartPlayback),
-                        &ARA::ARAPlaybackControllerInterface::requestStartPlayback))
-                    playbackController->requestStartPlayback();
+                playbackController->requestStartPlayback();
                 break;
         }
     }
+
+    logResult(true, nullptr);
+    return true;
 }
 
 bool OpenTuneDocumentController::requestSetPlaybackPosition(double timeInSeconds)
@@ -3043,11 +2318,10 @@ bool OpenTuneDocumentController::requestSetPlaybackPosition(double timeInSeconds
     if (!hostSeekAvailable())
         return false;
 
-    enqueueHostTransport([timeInSeconds](HostTransportCoalescer& coalescer)
+    return enqueueHostTransport([timeInSeconds](HostTransportCoalescer& coalescer)
     {
         coalescer.previewSeek(timeInSeconds);
     });
-    return true;
 }
 
 bool OpenTuneDocumentController::requestCommitPlaybackPosition(double timeInSeconds)
@@ -3057,11 +2331,10 @@ bool OpenTuneDocumentController::requestCommitPlaybackPosition(double timeInSeco
 
     const bool restart = logicHostIsPlaying();
 
-    enqueueHostTransport([timeInSeconds, restart](HostTransportCoalescer& coalescer)
+    return enqueueHostTransport([timeInSeconds, restart](HostTransportCoalescer& coalescer)
     {
         coalescer.commitSeek(timeInSeconds, restart);
     });
-    return true;
 }
 
 // -----------------------------------------------------------------------
@@ -3136,7 +2409,7 @@ bool OpenTuneDocumentController::applyNotesToModification(const ContentKey& key,
                 + juce::ARAContentUpdateScopes::notesAreAffected(),
             true);
     
-    refreshRegisteredRenderers(publishModelChange());
+    publishDocumentChanges();
     return true;
 }
 
@@ -3153,7 +2426,7 @@ bool OpenTuneDocumentController::applyVolumeEnvelopeToModification(const Content
         mod->audioModification->notifyContentChanged(
             juce::ARAContentUpdateScopes::samplesAreAffected(), true);
 
-    refreshRegisteredRenderers(publishModelChange());
+    publishDocumentChanges();
     return true;
 }
 
@@ -3167,7 +2440,7 @@ void OpenTuneDocumentController::republishPlaybackSourceForModification(ContentK
         return;
 
     contentRenderService_->republishPlaybackSource(key, mod->snapshotContent());
-    refreshRegisteredRenderers(publishModelChange());
+    publishDocumentChanges();
 }
 
 std::string OpenTuneDocumentController::readOriginalF0FailureReason(ContentKey key) const
@@ -3202,31 +2475,7 @@ bool OpenTuneDocumentController::applyPitchCurveToModification(const ContentKey&
                 + juce::ARAContentUpdateScopes::tuningIsAffected(),
             true);
     
-    refreshRegisteredRenderers(publishModelChange());
-    return true;
-}
-
-bool OpenTuneDocumentController::applyNotesAndPitchCurveToModification(
-    const ContentKey& key,
-    std::vector<Note> notes,
-    std::shared_ptr<PitchCurve> curve)
-{
-    jassert(juce::MessageManager::getInstance()->isThisTheMessageThread());
-    auto* mod = findAudioModificationByContentKey(key);
-    if (mod == nullptr || !mod->hasContentState() || curve == nullptr)
-        return false;
-
-    mod->applyNotes(std::move(notes));
-    mod->applyPitchCurve(std::move(curve));
-
-    if (mod->audioModification != nullptr)
-        mod->audioModification->notifyContentChanged(
-            juce::ARAContentUpdateScopes::samplesAreAffected()
-                + juce::ARAContentUpdateScopes::notesAreAffected()
-                + juce::ARAContentUpdateScopes::tuningIsAffected(),
-            true);
-
-    refreshRegisteredRenderers(publishModelChange());
+    publishDocumentChanges();
     return true;
 }
 
@@ -3237,8 +2486,8 @@ bool OpenTuneDocumentController::applyOriginalF0ToModification(const ContentKey&
     if (mod == nullptr || !mod->hasContentState()) return false;
     mod->applyOriginalF0(std::move(curve));
 
-    if (getDocumentController()->isHostEditingDocument() || !initializePendingNoteTopology(*mod))
-        requestFullModificationRender(key);
+    // 原始 F0 只是分析结果：音高内容变更按 tuningIsAffected 事件同步，不触发整段渲染。
+    initializePendingNoteTopology(*mod);
     mod->audioModification->notifyContentChanged(juce::ARAContentUpdateScopes::tuningIsAffected(), true);
     presentationChanges_.sendChangeMessage();
     return true;
@@ -3253,7 +2502,8 @@ bool OpenTuneDocumentController::applyTimeGridToModification(const ContentKey& k
         return false;
 
     republishPlaybackSourceForModification(key);
-    contentRenderService_->enqueueStage2Rebuild(key);
+    if (contentRenderService_ != nullptr)
+        contentRenderService_->enqueueStage2Rebuild(key);
 
     if (mod->audioModification != nullptr)
         mod->audioModification->notifyContentChanged(
@@ -3279,7 +2529,7 @@ bool OpenTuneDocumentController::applyPitchShiftStateToModification(const Conten
                 + juce::ARAContentUpdateScopes::tuningIsAffected(),
             true);
     
-    refreshRegisteredRenderers(publishModelChange());
+    publishDocumentChanges();
     return true;
 }
 
@@ -3295,7 +2545,7 @@ bool OpenTuneDocumentController::applyDetectedKeyToModification(const ContentKey
         mod->audioModification->notifyContentChanged(
             juce::ARAContentUpdateScopes::harmoniesAreAffected(), true);
     
-    refreshRegisteredRenderers(publishModelChange());
+    publishDocumentChanges();
     return true;
 }
 
@@ -3313,7 +2563,7 @@ bool OpenTuneDocumentController::applyReferenceFeaturesToModification(const Cont
                 + juce::ARAContentUpdateScopes::timelineIsAffected(),
             true);
     
-    refreshRegisteredRenderers(publishModelChange());
+    publishDocumentChanges();
     return true;
 }
 
@@ -3329,7 +2579,7 @@ bool OpenTuneDocumentController::applyOriginalF0StateToModification(const Conten
         mod->audioModification->notifyContentChanged(
             juce::ARAContentUpdateScopes::tuningIsAffected(), true);
     
-    refreshRegisteredRenderers(publishModelChange());
+    publishDocumentChanges();
     return true;
 }
 
@@ -3345,7 +2595,7 @@ bool OpenTuneDocumentController::applyOriginalF0FailureReasonToModification(
     if (mod->audioModification != nullptr)
         mod->audioModification->notifyContentChanged(
             juce::ARAContentUpdateScopes::tuningIsAffected(), true);
-    refreshRegisteredRenderers(publishModelChange());
+    publishDocumentChanges();
     return true;
 }
 

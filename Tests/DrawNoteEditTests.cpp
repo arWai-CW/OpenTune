@@ -1,6 +1,7 @@
 #include "Utils/DrawNoteEdit.h"
 #include "Utils/NoteDraftEdit.h"
 #include "Utils/PitchUtils.h"
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 #include <memory>
@@ -210,15 +211,27 @@ bool checkPitchRangePlanAndEmptyCurveNotePatch()
         originalF0, std::vector<float>(40, 0.0f),
         std::vector<PitchCorrectionSegment>{ existing }, 1, 1.0);
     const auto plan = planDrawNoteEdit(snapshot, makeInput(10.0, 12.0, 493.88f), 12);
+    const F0Timeline timeline(1, 1.0, 40);
+    NoteGeneratorParams params;
+    params.retuneSpeed = 0.42f;
+    params.vibratoDepth = 0.11f;
+    params.vibratoRate = 5.3f;
+    const auto correction = ContentEditCommands::planNoteCorrectionInRanges(
+        snapshot, plan.afterNotes, { timeline.rangeForTimes(10.0, 12.0) }, plan.noteRanges, params);
     if (!plan.pitchCurveEdited
         || plan.affectedRange.startFrame != 0
-        || plan.affectedRange.endFrameExclusive != 28
-        || plan.beforeNotesInPitchRange.size() != 1
-        || plan.beforeSegments.size() != 1
-        || plan.beforeSegments[0].startFrame != 0
-        || plan.beforeSegments[0].endFrame != 28
-        || plan.beforeSegments[0].f0Data.size() != 28
-        || plan.segmentsToCommit.empty())
+        // 范围扩展到完整覆盖相交的手工段：HandDraw [0,40) 整体穿过提交机器。
+        || plan.affectedRange.endFrameExclusive != 40
+        || !correction
+        || correction->segments.size() != 1
+        || correction->segments[0].startFrame != 0
+        || correction->segments[0].endFrame != 40
+        || correction->segments[0].f0Data.size() != 40
+        || plan.segmentsToCommit.size() != 1
+        || plan.segmentsToCommit[0].startFrame != 0
+        || plan.segmentsToCommit[0].endFrame != 40
+        || plan.segmentsToCommit[0].f0Data.size() != 40
+        || plan.segmentsToCommit[0].source != PitchCorrectionSegment::Source::HandDraw)
         return false;
 
     auto emptyCurveSnapshot = makeSnapshot();
@@ -237,91 +250,31 @@ bool checkStaleRevision()
     return plan.status == DrawNotePlanStatus::StaleRevision;
 }
 
-bool checkMixDrawNotePrecedence()
+// 新画 [10.6,15.1) 压掉旧音 [15.05,25) 的头：写区来自新音符帧体 [11,16)
+//（帧周期 1 秒），N 覆盖旧记录秒区，提交后旧音尾巴 [15.1,25) 逐字段保留。
+bool testDrawKeepsTruncatedNeighborTail()
 {
-    using Source = PitchCorrectionSegment::Source;
-    auto snapshot = makeSnapshot({makeNote(16.0, 38.0, 220.0f)});
-    auto curve = std::make_shared<PitchCurve>();
-    curve->setHopSize(1);
-    curve->setSampleRate(1.0);
-    std::vector<float> f0(64, 220.0f);
-    f0[26] = 0.0f;
-    curve->setOriginalF0(f0);
-    curve->setManualCorrectionRange(5, 28, std::vector<float>(23, 330.0f), Source::HandDraw);
-    snapshot.pitchCurve = curve->setManualCorrectionRange(
-        28, 49, std::vector<float>(21, 360.0f), Source::LineAnchor);
-
-    auto input = makeInput(23.25, 32.0, 440.0f);
-    input.preserveManualOutsideEdits = true;
-    const auto plan = planDrawNoteEdit(snapshot, input, 12);
-    auto segments = replaceSegmentsInFrameRange(
-        snapshot.pitchCurve->getCorrectionSegments(), plan.segmentsToCommit,
-        plan.affectedRange.startFrame, plan.affectedRange.endFrameExclusive);
-    const auto sourceAt = [](const auto& corrections, int frame) {
-        for (const auto& segment : corrections)
-            if (segment.startFrame <= frame && frame < segment.endFrame)
-                return segment.source;
-        return Source::None;
-    };
-    if (plan.status != DrawNotePlanStatus::Ready || plan.afterNotes.size() != 3
-        || sourceAt(segments, 6) != Source::HandDraw
-        || sourceAt(segments, 23) != Source::HandDraw
-        || sourceAt(segments, 24) != Source::NoteBased
-        || sourceAt(segments, 26) != Source::None
-        || sourceAt(segments, 31) != Source::NoteBased
-        || sourceAt(segments, 32) != Source::LineAnchor
-        || sourceAt(segments, 48) != Source::LineAnchor)
+    auto snapshot = makeSnapshot({ makeNote(15.05, 25.0, 220.0f) });
+    snapshot.pitchCurve = std::make_shared<const PitchCurveSnapshot>(
+        std::vector<float>(40, 440.0f), std::vector<float>(40, 0.0f),
+        std::vector<PitchCorrectionSegment>{}, 1, 1.0);
+    const auto plan = planDrawNoteEdit(snapshot, makeInput(10.6, 15.1), snapshot.notesRevision);
+    if (plan.status != DrawNotePlanStatus::Ready || !plan.pitchCurveEdited)
         return false;
-
-    curve->replaceCorrectionSegments(segments);
-    const auto lineAfter = curve->setManualCorrectionRange(24, 29, std::vector<float>(5, 390.0f), Source::LineAnchor);
-    const auto handAfter = curve->setManualCorrectionRange(24, 25, {410.0f}, Source::HandDraw);
-    return sourceAt(lineAfter->getCorrectionSegments(), 24) == Source::LineAnchor
-        && sourceAt(handAfter->getCorrectionSegments(), 24) == Source::HandDraw
-        && sourceAt(handAfter->getCorrectionSegments(), 26) == Source::None
-        && sourceAt(handAfter->getCorrectionSegments(), 28) == Source::LineAnchor
-        && sourceAt(handAfter->getCorrectionSegments(), 30) == Source::NoteBased;
-}
-
-bool checkMixDisjointNoteChanges()
-{
-    using Source = PitchCorrectionSegment::Source;
-    PitchCurve curve;
-    curve.setHopSize(1);
-    curve.setSampleRate(1.0);
-    curve.setOriginalF0(std::vector<float>(100, 220.0f));
-    const auto manual = curve.setManualCorrectionRange(8, 92, std::vector<float>(84, 333.0f), Source::LineAnchor);
-    const std::vector<Note> before{
-        makeNote(24.0, 32.0, 220.0f), makeNote(42.0, 49.0, 220.0f), makeNote(63.0, 74.0, 220.0f)
-    };
-    auto after = before;
-    after.front().pitchOffset = 2.0f;
-    after.back().pitchOffset = 4.0f;
-    const auto exactRanges = changedNoteFrameRanges(before, after, F0Timeline{1, 1.0, 100});
-    if (exactRanges.size() != 2 || exactRanges[0].startFrame != 24
-        || exactRanges[0].endFrameExclusive != 32 || exactRanges[1].startFrame != 63
-        || exactRanges[1].endFrameExclusive != 74)
+    if (plan.affectedRange.startFrame != 11 || plan.affectedRange.endFrameExclusive != 16)
         return false;
-
-    const auto mix = curve.applyCorrectionToRange(after, 24, 74, 1.0f, 0.42f, 0.0f, 7.5f, 1.0f, &exactRanges);
-    const auto legacy = PitchCurve::fromSnapshot(manual)->applyCorrectionToRange(after, 24, 74, 1.0f, 0.42f, 0.0f, 7.5f);
-    const auto effectiveAt = [](const PitchCurveSnapshot& snapshot, int frame) {
-        float value = -1.0f;
-        snapshot.forEachEffectiveF0Span(frame, frame + 1, 1.0f, [&](int, const float* values, int, float gain) {
-            value = values[0] * gain;
-        });
-        return value;
-    };
-    for (const int frame : {9, 23, 32, 45, 62, 74, 91})
-        if (!near(effectiveAt(*mix, frame), 333.0f))
-            return false;
-    const auto& segments = mix->getCorrectionSegments();
-    for (const auto& segment : segments)
-        if (segment.source == Source::LineAnchor && segment.baseF0Data != segment.f0Data)
-            return false;
-    return near(effectiveAt(*mix, 27), effectiveAt(*legacy, 27))
-        && near(effectiveAt(*mix, 68), effectiveAt(*legacy, 68))
-        && !near(effectiveAt(*legacy, 45), 333.0f);
+    if (plan.afterNotes.size() != 2)
+        return false;
+    if (!sameNote(plan.afterNotes[0], makeDrawnNote(10.6, 15.1, 440.0f)))
+        return false;
+    const Note expectedTail = makeNote(15.1, 25.0, 220.0f);
+    if (!sameNote(plan.afterNotes[1], expectedTail))
+        return false;
+    // N 必须覆盖旧记录 [15.05,25)：提交按 N 替换，尾巴因此按规划值落库而不是丢字段。
+    return std::any_of(plan.noteRanges.begin(), plan.noteRanges.end(),
+                       [](const NoteRangeSeconds& range) {
+                           return range.startSeconds <= 15.05 && range.endSeconds >= 25.0;
+                       });
 }
 
 } // namespace
@@ -358,6 +311,10 @@ int main()
     }
     if (!checkStaleRevision()) {
         std::cerr << "Draw note stale revision check failed\n";
+        return 1;
+    }
+    if (!testDrawKeepsTruncatedNeighborTail()) {
+        std::cerr << "Draw note truncated neighbour tail check failed\n";
         return 1;
     }
     return 0;

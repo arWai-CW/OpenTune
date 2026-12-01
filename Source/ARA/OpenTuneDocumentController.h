@@ -82,17 +82,6 @@ public:
     // Per ARA2 spec: ARA object persistence uses doStoreObjectsToStream/doRestoreObjectsFromStream,
     // NOT VST3 processor state. Legacy getContentSnapshot/restoreContentPayloadInto removed.
 
-    static constexpr int kContentArchiveVersion = 10;
-    static constexpr int kContentArchiveVersionExplicitSourceEnd = 9;
-    static constexpr int kContentArchiveVersionF0Continuation = 10;
-
-    static void writeSourceWindowToArchive(const SourceWindow& window, juce::XmlElement& element);
-    static std::optional<SourceWindow> readSourceWindowFromArchive(
-        const juce::XmlElement& element,
-        const juce::ARAAudioSource& parentSource,
-        const ARA::ARARestoreObjectsFilter* hostFilter,
-        int archiveVersion);
-
     AppPreferences& getAppPreferences() noexcept { return appPreferences_; }
     juce::ChangeBroadcaster& presentationChanges() noexcept { return presentationChanges_; }
     bool generateNotesOnly(ContentKey key, const NoteGeneratorParams& params);
@@ -138,8 +127,6 @@ public:
     // 用户 Read 入口：只读取当前内容范围内的首个 PlaybackRegion。
     // archive 恢复且已有有效 F0 的内容由 readRestoredAudio 自动读取，无需此入口。
     int requestReadAudioForPlaybackRegion(juce::ARAPlaybackRegion* playbackRegion);
-    void registerPlaybackRenderer(OpenTunePlaybackRenderer& renderer);
-    void unregisterPlaybackRenderer(OpenTunePlaybackRenderer& renderer);
     void collectPlaybackSnapshots();
 
     void didUpdateMusicalContextProperties(juce::ARAMusicalContext* musicalContext) override;
@@ -175,10 +162,17 @@ public:
 
     void willDestroyAudioSource(juce::ARAAudioSource* audioSource) override;
 
+    // Preview seek. Returns whether the plan was accepted for emission: on
+    // non-mac hosts the host calls have really been issued when this returns
+    // true, on macOS it was only accepted into the deferred default-mode flush.
+    // false means rejected (no playback controller, missing seek interface, or
+    // no default-mode timer).
     bool requestSetPlaybackPosition(double timeInSeconds);
     // Committed seek. On Logic, a seek issued while the host is playing is
     // flushed as stop, then position, then start. Other hosts get a position
-    // request only. Availability is returned immediately; the host call is deferred.
+    // request only. Returns whether the plan was accepted for emission:
+    // non-mac hosts have really issued it when this returns true, macOS has only
+    // accepted it into the deferred default-mode flush. false means rejected.
     bool requestCommitPlaybackPosition(double timeInSeconds);
 
 protected:
@@ -202,10 +196,10 @@ private:
 
     AppPreferences appPreferences_;
     juce::ChangeBroadcaster presentationChanges_;
+    bool editingTransaction_{false};
     std::vector<AudioSource> audioSources_;
     std::list<AudioModification> audioModifications_;
     std::vector<PlaybackRegion> playbackRegions_;
-    std::vector<OpenTunePlaybackRenderer*> playbackRenderers_;
     std::map<uint64_t, juce::String> araPersistentIdsByObjectId_;
     std::map<juce::String, uint64_t> araObjectIdsByPersistentId_;
 
@@ -217,15 +211,24 @@ private:
 
     struct HostTransportRelayState;
     std::shared_ptr<HostTransportRelayState> transportRelay_;
-    void enqueueHostTransport(const std::function<void(HostTransportCoalescer&)>& mutate);
-    void scheduleHostTransportFlush();
-    void performHostTransportBatch(const HostTransportBatch& batch);
+    bool enqueueHostTransport(const std::function<void(HostTransportCoalescer&)>& mutate);
+    // Message thread. macOS defers to the default run-loop mode and reports
+    // whether the timer was accepted; every other host flushes inside this call
+    // and returns its result.
+    bool scheduleHostTransportFlush();
+    bool flushHostTransport();
+    bool performHostTransportBatch(const HostTransportBatch& batch);
     bool hostSeekAvailable();
 
     AraF0DocumentFlights f0Flights_;
     std::deque<OriginalF0FailureEvent> pendingF0FailureEvents_;
-    std::shared_ptr<ProcessRenderRuntime::CompletionGate> renderCompletionGate_{
-        std::make_shared<ProcessRenderRuntime::CompletionGate>()};
+    // Render callbacks the runtime still holds resolve this token before they
+    // touch the controller; willDestroyDocument clears it once.
+    struct DocumentReception
+    {
+        std::atomic<bool> alive{true};
+    };
+    std::shared_ptr<DocumentReception> documentReception_ = std::make_shared<DocumentReception>();
     uint64_t nextWrapperGeneration_{1};
 
     // Document-level shared PlayHeadState: all ARA roles within this document
@@ -258,8 +261,16 @@ public:
     // realtime editor renderer of the document mixes it instead.
     void setKeyboardAuditionSource(std::shared_ptr<NoteAudition> source);
 
-    // Message-thread render terminal notification used by the editor for post-edit audition.
-    using RenderTerminalCallback = std::function<void(ContentKey, bool)>;
+    // Message-thread render work-state notification. The editor consumes every
+    // signal as one RenderWork heartbeat mark; Completed/Failed additionally
+    // drive the post-edit audition.
+    enum class RenderSignal : uint8_t
+    {
+        WorkChanged, // render work state moved (submit, queue rejection, chunk settled)
+        Completed,   // canonical render settled; deduped once per key+render generation
+        Failed       // render failed
+    };
+    using RenderTerminalCallback = std::function<void(ContentKey, RenderSignal)>;
     using RenderTerminalSubscription = uint64_t;
     RenderTerminalSubscription subscribeRenderTerminalCallback(RenderTerminalCallback callback);
     void unsubscribeRenderTerminalCallback(RenderTerminalSubscription subscription);
@@ -281,9 +292,6 @@ public:
     // 不 enqueue render、不失效 RenderCache。
     void republishPlaybackSourceForModification(ContentKey key);
     bool applyPitchCurveToModification(const ContentKey& key, std::shared_ptr<PitchCurve> curve);
-    bool applyNotesAndPitchCurveToModification(const ContentKey& key,
-                                               std::vector<Note> notes,
-                                               std::shared_ptr<PitchCurve> curve);
     bool applyOriginalF0ToModification(const ContentKey& key, std::shared_ptr<PitchCurve> curve);
     bool applyTimeGridToModification(const ContentKey& key, std::shared_ptr<const TimeGridSnapshot> grid);
     bool applyPitchShiftStateToModification(const ContentKey& key, const PitchShiftEditState& state);
@@ -297,8 +305,17 @@ private:
     const PlaybackRegion* findPlaybackRegion(juce::ARAPlaybackRegion* playbackRegion) const;
     PlaybackRegion& ensurePlaybackRegion(juce::ARAPlaybackRegion* playbackRegion);
     PlaybackRegionProjection makeProjection(const PlaybackRegion& region) const;
-    std::vector<OpenTunePlaybackRenderer*> publishModelChange();
-    void refreshRegisteredRenderers(const std::vector<OpenTunePlaybackRenderer*>& renderers);
+    // Host-binding half of the archive restore; the archive module owns format.
+    static std::optional<SourceWindow> readSourceWindowFromArchive(
+        const juce::XmlElement& element,
+        const juce::ARAAudioSource& parentSource,
+        const ARA::ARARestoreObjectsFilter* hostFilter,
+        int archiveVersion);
+    // Single message-thread fan-out after a model change: broadcast the
+    // presentation change, refresh every playback renderer's plan through the
+    // SDK's role list, then drop the consumed CRS snapshots. Inside an editing
+    // transaction the call returns early; didEndEditing publishes once.
+    void publishDocumentChanges();
     bool publishPlaybackReadSourceForModification(
         AudioModification& modification,
         NativePcmSource nativeSource,
@@ -331,22 +348,40 @@ private:
     std::shared_ptr<const EditableContentSnapshot> snapshotAudioModification(ContentKey key) const;
     void installDocumentRenderExecution();
     struct RenderTerminalRelay;
+    // Single render signal entry. On the message thread it fans out inline and
+    // resolves the document reception and the relay before touching either; any
+    // other thread (hosts only guarantee one ARA model thread) takes exactly one
+    // cross-thread delivery into itself. Generation only feeds the Completed
+    // dedupe and never reaches a subscription.
+    static void dispatchRenderSignal(const std::weak_ptr<DocumentReception>& reception,
+                                     const std::weak_ptr<RenderTerminalRelay>& renderTerminalRelay,
+                                     ContentKey key,
+                                     RenderSignal signal,
+                                     uint64_t renderGeneration = 0);
+    // Same fence for the application-level failure dialog: the liveness check and
+    // the dialog share one dispatch point.
+    static void postApplicationRenderFailure(const std::weak_ptr<DocumentReception>& reception,
+                                             ContentKey key,
+                                             uint64_t contentRevision,
+                                             uint64_t targetRevision,
+                                             const juce::String& reason,
+                                             std::shared_ptr<RenderCache> renderCache);
     static void processDocumentRenderJob(std::shared_ptr<ContentRenderService> contentRenderService,
                                          RenderJob& job,
-                                         std::shared_ptr<ProcessRenderRuntime::CompletionGate> completionGate,
-                                         std::shared_ptr<RenderTerminalRelay> renderTerminalRelay);
+                                         std::weak_ptr<DocumentReception> reception,
+                                         std::weak_ptr<RenderTerminalRelay> renderTerminalRelay);
     bool removePlaybackRegion(juce::ARAPlaybackRegion* playbackRegion);
     std::unique_ptr<NotePitchAudition> notePitchAudition_;
     AuditionRoute auditionRoute_;
     std::vector<std::shared_ptr<NoteAudition>> keyboardAuditionSources_;
 
-    // Render terminal notifications are invoked on the message thread; the relay
-    // snapshots editor subscriptions independently of worker completion copies.
+    // Render work-state signals are published and dispatched on the message
+    // thread only; the relay snapshots its subscriptions independently of the
+    // render completion copies the runtime holds.
     struct RenderTerminalRelay
     {
         using Subscription = RenderTerminalSubscription;
 
-        std::mutex mutex;
         std::map<Subscription, RenderTerminalCallback> callbacks;
         Subscription nextSubscription{1};
         // Success notifications are claimed once per key+render generation: a
@@ -356,12 +391,14 @@ private:
         Subscription subscribe(RenderTerminalCallback next);
         void unsubscribe(Subscription subscription);
         void clear();
-        void invoke(ContentKey key, bool completed);
-        void invokeCompleted(ContentKey key, uint64_t renderGeneration);
+        // renderGeneration only feeds the Completed claim; it is not part of the
+        // subscription payload.
+        void invoke(ContentKey key, RenderSignal signal, uint64_t renderGeneration = 0);
     };
     std::shared_ptr<RenderTerminalRelay> renderTerminalRelay_;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(OpenTuneDocumentController)
+    friend struct OpenTuneDocumentControllerTestAccess;
 };
 
 const ARA::ARAFactory* JUCE_CALLTYPE createARAFactory();

@@ -14,6 +14,7 @@
 #include "../../Utils/LocalizationManager.h"
 #include "../../Utils/SnapUtils.h"
 #include "../../Utils/TrackConstants.h"
+#include "../../Utils/TouchInput.h"
 #include "../../Utils/WaveformTime.h"
 #include "../StandaloneArrangementHelpers.h"
 
@@ -438,9 +439,6 @@ ArrangementViewComponent::ArrangementViewComponent(OpenTuneAudioProcessor& proce
     : processor_(processor)
     , playHeadState_(processor.getPlayHeadState())
 {
-    // Initial playhead presentation comes from presented position.
-    playheadTimeForPaint_ = playHeadState_.getPresentedPositionSeconds();
-
     setWantsKeyboardFocus(true);
 
     addAndMakeVisible(horizontalScrollBar_);
@@ -485,6 +483,8 @@ ArrangementViewComponent::ArrangementViewComponent(OpenTuneAudioProcessor& proce
         listeners_.call([nextMode](Listener& l) { l.timelineDisplayModeChanged(nextMode); });
     };
     addAndMakeVisible(timeUnitToggleButton_);
+
+    commitPresentedPlayhead();
 
     scrollVBlankAttachment_ = std::make_unique<juce::VBlankAttachment>(
         this, [this](double timestampSec) { onScrollVBlankCallback(timestampSec); });
@@ -1536,13 +1536,10 @@ void ArrangementViewComponent::finishMoveDrag(const juce::MouseEvent& e)
         }
     }
 
-    std::unique_ptr<UndoAction> moveAction;
-    if (!applyPlacementMoveBatch(processor_, undoEntries,
-                                 PlacementKey{primaryAfterMove.trackId, primaryAfterMove.placementId}, moveAction)
-        || moveAction == nullptr)
+    const auto move = performPlacementMove(processor_, undoEntries,
+                                           PlacementKey{primaryAfterMove.trackId, primaryAfterMove.placementId});
+    if (move.undoEntryId == 0)
         return;
-
-    processor_.getUndoManager().addAction(std::move(moveAction));
 
     jassert(primaryAfterMove.trackId >= 0 && primaryAfterMove.placementId != 0);
     auto selection = getArrangementSelectionState();
@@ -1721,6 +1718,26 @@ juce::Rectangle<int> ArrangementViewComponent::playheadDirtyRect() const
         .getIntersection(getLocalBounds());
 }
 
+void ArrangementViewComponent::commitPlayheadPresentation(double seconds)
+{
+    // 呈现位置与相机都可能单独变化（相机亚像素移动同样改变播放头像素），
+    // 因此总是重算矩形；重绘判据是矩形是否变化，而不是秒是否变化。
+    const auto oldRect = lastPlayheadRect_;
+    playheadTimeForPaint_ = seconds;
+    const auto newRect = playheadDirtyRect();
+    lastPlayheadRect_ = newRect;
+    if (newRect == oldRect)
+        return;
+    const auto dirty = newRect.getUnion(oldRect);
+    if (!dirty.isEmpty())
+        repaint(dirty);
+}
+
+void ArrangementViewComponent::commitPresentedPlayhead()
+{
+    commitPlayheadPresentation(readPlayheadSeconds());
+}
+
 void ArrangementViewComponent::paint(juce::Graphics& g)
 {
     // 有效倍率真值只在 paint 捕获；变化 → 旧缓存失效并按同一倍率重建
@@ -1823,38 +1840,13 @@ void ArrangementViewComponent::onHeartbeatTick()
             requestTransition_ = true;
         }
 
-        playheadTimeForPaint_ = readPlayheadSeconds();
         lastObservedPlayHeadPlaying_ = playingNow;
-        lastPlayheadRect_ = playheadDirtyRect();
+        commitPresentedPlayhead();
         repaint();
     }
 
-    // BPM / 拍号 / 显示模式变化 → 仅重建背景 tile 平面
-    // Content revision 由 requestContentRedraw() 明确推进，这里只消费双平面签名
-    // Cache 根据双签名自动选择平面；prepare 后同步 last 签名避免下一 heartbeat 重做
-    {
-        const auto currentBgSig = makeBackgroundSignature();
-        const auto currentFgSig = makeForegroundSignature();
-        const bool bgChanged = !(currentBgSig == lastBgSignature_);
-        const bool fgChanged = !(currentFgSig == lastFgSignature_);
-        if (!playbackCoveragePreparationActive_ && (bgChanged || fgChanged)) {
-            rebuildTimelineCoverage();
-            repaint();
-        }
-    }
-
-    if (!playingNow) {
-        const double currentPlayheadTime = readPlayheadSeconds();
-        if (currentPlayheadTime != playheadTimeForPaint_) {
-            const auto oldRect = lastPlayheadRect_;
-            playheadTimeForPaint_ = currentPlayheadTime;
-            const auto newRect = playheadDirtyRect();
-            lastPlayheadRect_ = newRect;
-            const auto dirty = newRect.getUnion(oldRect);
-            if (!dirty.isEmpty())
-                repaint(dirty);
-        }
-    }
+    if (!playingNow)
+        commitPresentedPlayhead();
 
     // 非播放期 waveform 构建限频：低频小预算
     bool progressed = false;
@@ -1921,6 +1913,7 @@ void ArrangementViewComponent::onHeartbeatTick()
                     playbackPrepareBgSignature_ = makeBackgroundSignature();
                     playbackPrepareFgSignature_ = makeForegroundSignature();
                     playbackCoveragePreparationActive_ = true;
+                    startTimer(kTilePreparationFrameMs);
                 } else {
                     const bool rowsChanged = firstRow != playbackPrepareFirstRow_
                         || lastRow != playbackPrepareLastRow_;
@@ -1934,7 +1927,6 @@ void ArrangementViewComponent::onHeartbeatTick()
                         playbackPrepareNextRow_ = firstRow;
                     }
                 }
-                startTimer(kTilePreparationFrameMs);
             }
         }
     }
@@ -1947,7 +1939,6 @@ void ArrangementViewComponent::onScrollVBlankCallback(double timestampSec)
         return;
 
     const double playheadTime = readPlayheadSeconds();
-    const auto oldPlayheadRect = lastPlayheadRect_;
     const int64_t oldOriginPx = surfaceOriginPx_;
     const double oldPps = surfacePps_;
 
@@ -1994,8 +1985,7 @@ void ArrangementViewComponent::onScrollVBlankCallback(double timestampSec)
     requestTransition_ = false;
 
     camera_ = resolvedCamera;
-    playheadTimeForPaint_ = playheadTime;
-    const auto newPlayheadRect = playheadDirtyRect();
+    commitPlayheadPresentation(playheadTime);
     const int64_t newOriginPx = static_cast<int64_t>(
         std::llround(resolvedCamera.visibleStartSeconds * resolvedCamera.pixelsPerSecond));
     const bool ppsChanged = static_cast<int64_t>(std::llround(oldPps * 1000.0))
@@ -2021,7 +2011,6 @@ void ArrangementViewComponent::onScrollVBlankCallback(double timestampSec)
             for (int row = firstRow; row <= lastRow; ++row) {
                 const auto* tile = compositeCache_.findTile({tt, row});
                 if (!tile || !tile->hasBackgroundFor(bgSig) || !tile->hasForegroundFor(fgSig)) {
-                    lastPlayheadRect_ = newPlayheadRect;
                     repaint(timeAxisRect());
                     return;
                 }
@@ -2035,15 +2024,9 @@ void ArrangementViewComponent::onScrollVBlankCallback(double timestampSec)
             surfaceScrollAndFillExposed(newOriginPx, firstTimeTile, lastTimeTile);
         }
 
-        lastPlayheadRect_ = newPlayheadRect;
         repaint(timeAxisRect());
         return;
     }
-
-    lastPlayheadRect_ = newPlayheadRect;
-    const auto dirty = newPlayheadRect.getUnion(oldPlayheadRect);
-    if (!dirty.isEmpty() && newPlayheadRect != oldPlayheadRect)
-        repaint(dirty);
 }
 
 double ArrangementViewComponent::readPlayheadSeconds() const
@@ -2091,6 +2074,231 @@ void ArrangementViewComponent::mouseMove(const juce::MouseEvent& e)
 }
 
 void ArrangementViewComponent::mouseDown(const juce::MouseEvent& e)
+{
+    if (TouchInput::isFingerPress(e) && beginFingerPress(e))
+        return;
+    dispatchMouseDown(e);
+}
+
+void ArrangementViewComponent::mouseDrag(const juce::MouseEvent& e)
+{
+    if (continueFingerDrag(e))
+        return;
+    dispatchMouseDrag(e);
+}
+
+void ArrangementViewComponent::mouseUp(const juce::MouseEvent& e)
+{
+    if (endFingerPress(e))
+        return;
+    dispatchMouseUp(e);
+}
+
+bool ArrangementViewComponent::beginFingerPress(const juce::MouseEvent& e)
+{
+    auto& g = fingerGesture_;
+    const int index = e.source.getIndex();
+    g.fingers[index] = e.position;
+    g.suppressDoubleClick = false;
+
+    if (g.fingers.size() == 1)
+    {
+        g.primaryIndex = index;
+        g.lastPrimaryEvent.emplace(e);
+
+        // 空白处的单击（定位播放头 + 取消选择）推迟到抬起时执行，拖动则改为平移。
+        if (e.y > rulerHeight_ && hitTestPlacement(e.getPosition()).trackId < 0)
+        {
+            grabKeyboardFocus();
+            g.mode = FingerGesture::Mode::EmptyTap;
+            return true;
+        }
+
+        dispatchMouseDown(e);
+        g.mode = FingerGesture::Mode::Forwarded;
+        return true;
+    }
+
+    if (g.mode == FingerGesture::Mode::Pinch || g.mode == FingerGesture::Mode::Ignore)
+        return true;
+
+    if (g.mode == FingerGesture::Mode::Forwarded && g.lastPrimaryEvent.has_value())
+        dispatchMouseUp(*g.lastPrimaryEvent);
+
+    g.pinchA = g.fingers.count(g.primaryIndex) != 0 ? g.primaryIndex : g.fingers.begin()->first;
+    g.pinchB = index;
+    beginFingerPinch();
+    return true;
+}
+
+bool ArrangementViewComponent::continueFingerDrag(const juce::MouseEvent& e)
+{
+    auto& g = fingerGesture_;
+    const int index = e.source.getIndex();
+    const auto it = g.fingers.find(index);
+    if (it == g.fingers.end())
+        return false;
+    it->second = e.position;
+
+    switch (g.mode)
+    {
+        case FingerGesture::Mode::Pinch:
+            if (index == g.pinchA || index == g.pinchB)
+                updateFingerPinch();
+            return true;
+        case FingerGesture::Mode::EmptyTap:
+        {
+            constexpr float kPanThresholdPx = 6.0f;
+            if (index != g.primaryIndex || e.position.getDistanceFrom(e.mouseDownPosition) <= kPanThresholdPx)
+                return true;
+            g.mode = FingerGesture::Mode::Panning;
+            g.panStartPos = e.position;
+            g.panStartVisibleSeconds = camera_.visibleStartSeconds;
+            g.panStartScrollY = verticalScrollOffset_;
+            return true;
+        }
+        case FingerGesture::Mode::Panning:
+        {
+            if (index != g.primaryIndex)
+                return true;
+            const auto delta = e.position - g.panStartPos;
+            commitViewportRequest(makeViewportRequest(
+                TimelineViewportRequest::Kind::Manual,
+                g.panStartVisibleSeconds - static_cast<double>(delta.x) / camera_.pixelsPerSecond,
+                0.0,
+                camera_.pixelsPerSecond));
+            setVerticalScrollOffset(g.panStartScrollY - juce::roundToInt(delta.y));
+            listeners_.call([this](Listener& l) { l.verticalScrollChanged(verticalScrollOffset_); });
+            return true;
+        }
+        case FingerGesture::Mode::Forwarded:
+            if (index == g.primaryIndex)
+            {
+                g.lastPrimaryEvent.emplace(e);
+                dispatchMouseDrag(e);
+            }
+            return true;
+        case FingerGesture::Mode::Idle:
+        case FingerGesture::Mode::Ignore:
+            return true;
+    }
+    return true;
+}
+
+bool ArrangementViewComponent::endFingerPress(const juce::MouseEvent& e)
+{
+    auto& g = fingerGesture_;
+    const int index = e.source.getIndex();
+    if (g.fingers.erase(index) == 0)
+        return false;
+
+    const bool wasPrimary = index == g.primaryIndex;
+    const auto mode = g.mode;
+
+    if (g.fingers.empty())
+    {
+        g.mode = FingerGesture::Mode::Idle;
+        g.primaryIndex = -1;
+        g.lastPrimaryEvent.reset();
+    }
+    else if (mode == FingerGesture::Mode::Pinch)
+    {
+        g.mode = FingerGesture::Mode::Ignore;
+    }
+
+    if (!wasPrimary)
+        return true;
+
+    switch (mode)
+    {
+        case FingerGesture::Mode::EmptyTap:
+            dispatchMouseDown(e);
+            dispatchMouseUp(e);
+            if (e.getNumberOfClicks() == 2)
+            {
+                g.suppressDoubleClick = true;
+                listeners_.call([](Listener& l) { l.playPauseToggleRequested(); });
+            }
+            break;
+        case FingerGesture::Mode::Forwarded:
+            dispatchMouseUp(e);
+            break;
+        case FingerGesture::Mode::Idle:
+        case FingerGesture::Mode::Panning:
+        case FingerGesture::Mode::Pinch:
+        case FingerGesture::Mode::Ignore:
+            break;
+    }
+    return true;
+}
+
+void ArrangementViewComponent::beginFingerPinch()
+{
+    auto& g = fingerGesture_;
+    const auto a = g.fingers[g.pinchA];
+    const auto b = g.fingers[g.pinchB];
+    const auto mid = (a + b) * 0.5f;
+
+    g.mode = FingerGesture::Mode::Pinch;
+    g.pinchStartSpan = { std::abs(a.x - b.x), std::abs(a.y - b.y) };
+
+    constexpr float kTan30 = 0.577f;
+    constexpr float kMinSpanPx = 24.0f;
+    const bool nearlyHorizontal = g.pinchStartSpan.y <= g.pinchStartSpan.x * kTan30;
+    const bool nearlyVertical = g.pinchStartSpan.x <= g.pinchStartSpan.y * kTan30;
+    g.pinchZoomsTime = g.pinchStartSpan.x >= kMinSpanPx && !nearlyVertical;
+    g.pinchZoomsTracks = g.pinchStartSpan.y >= kMinSpanPx && !nearlyHorizontal;
+
+    g.pinchStartPps = camera_.pixelsPerSecond;
+    g.pinchStartTrackHeight = processor_.getTrackHeight();
+    g.pinchAnchorTime = camera_.visibleStartSeconds
+        + static_cast<double>(mid.x - static_cast<float>(kArrangementContentStartX)) / camera_.pixelsPerSecond;
+    g.pinchAnchorTrack = (static_cast<double>(mid.y) - rulerHeight_ + verticalScrollOffset_)
+        / static_cast<double>(juce::jmax(1, g.pinchStartTrackHeight));
+}
+
+void ArrangementViewComponent::updateFingerPinch()
+{
+    const auto& g = fingerGesture_;
+    const auto a = g.fingers.at(g.pinchA);
+    const auto b = g.fingers.at(g.pinchB);
+    const auto mid = (a + b) * 0.5f;
+
+    double pps = g.pinchStartPps;
+    if (g.pinchZoomsTime)
+    {
+        const auto ratio = static_cast<double>(std::max(1.0f, std::abs(a.x - b.x)) / g.pinchStartSpan.x);
+        pps = TimelineViewportPolicy::normalisePixelsPerSecond(
+            g.pinchStartPps * ratio, TimelineViewportRequest::ViewKind::Arrangement);
+        userHasManuallyZoomed_ = true;
+    }
+    commitViewportRequest(makeViewportRequest(
+        TimelineViewportRequest::Kind::Manual,
+        g.pinchAnchorTime - static_cast<double>(mid.x - static_cast<float>(kArrangementContentStartX)) / pps,
+        0.0,
+        pps));
+
+    int trackHeight = processor_.getTrackHeight();
+    if (g.pinchZoomsTracks)
+    {
+        const auto ratio = std::max(1.0f, std::abs(a.y - b.y)) / g.pinchStartSpan.y;
+        const int newHeight = juce::jlimit(70, 300,
+            juce::roundToInt(static_cast<float>(g.pinchStartTrackHeight) * ratio));
+        if (newHeight != trackHeight)
+        {
+            trackHeight = newHeight;
+            processor_.setTrackHeight(newHeight);
+            listeners_.call([newHeight](Listener& l) { l.trackHeightChanged(newHeight); });
+            invalidateStableScene();
+        }
+    }
+
+    setVerticalScrollOffset(juce::roundToInt(g.pinchAnchorTrack * trackHeight
+                                             - (static_cast<double>(mid.y) - rulerHeight_)));
+    listeners_.call([this](Listener& l) { l.verticalScrollChanged(verticalScrollOffset_); });
+}
+
+void ArrangementViewComponent::dispatchMouseDown(const juce::MouseEvent& e)
 {
     auto selection = getArrangementSelectionState();
     syncPrimarySelection(selection);
@@ -2287,7 +2495,7 @@ void ArrangementViewComponent::mouseDown(const juce::MouseEvent& e)
     clearMoveDragOverlay();
     }
 
-void ArrangementViewComponent::mouseDrag(const juce::MouseEvent& e)
+void ArrangementViewComponent::dispatchMouseDrag(const juce::MouseEvent& e)
 {
     if (isPanning_)
     {
@@ -2400,7 +2608,7 @@ void ArrangementViewComponent::mouseDrag(const juce::MouseEvent& e)
     }
 }
 
-void ArrangementViewComponent::mouseUp(const juce::MouseEvent& e)
+void ArrangementViewComponent::dispatchMouseUp(const juce::MouseEvent& e)
 {
     const auto editedPlacementId = currentDragOp_ == DragOperation::Gain
                                        ? dragStartPlacementId_
@@ -2423,9 +2631,7 @@ void ArrangementViewComponent::mouseUp(const juce::MouseEvent& e)
             else
                 edit.kind = PlacementEditPlan::Kind::Gain;
 
-            const auto selection = processor_.getStandaloneArrangement()->getSelectionState();
-            for (auto& action : placementEditUndoActions(processor_, edit, selection, selection))
-                processor_.getUndoManager().addAction(std::move(action));
+            performPlacementEdit(processor_, {edit});
         }
     }
 
@@ -2461,6 +2667,9 @@ void ArrangementViewComponent::mouseUp(const juce::MouseEvent& e)
 
 void ArrangementViewComponent::mouseDoubleClick(const juce::MouseEvent& e)
 {
+    if (std::exchange(fingerGesture_.suppressDoubleClick, false))
+        return;
+
     auto hit = hitTestPlacement(e.getPosition());
     if (hit.trackId >= 0 && hit.placementIndex >= 0)
     {
@@ -2475,9 +2684,33 @@ void ArrangementViewComponent::mouseWheelMove(const juce::MouseEvent& e, const j
     const auto& settings = zoomSensitivity_;
 
     KeyShortcutConfig::BindingType wheelType;
-    if (KeyShortcutConfig::getWheelBindingType(wheel, e.mods, wheelType)
-        && handlePointerShortcut({ wheelType, e.mods }))
-        return;
+    if (KeyShortcutConfig::getWheelBindingType(wheel, e.mods, wheelType))
+    {
+        const KeyShortcutConfig::KeyBinding binding(wheelType, e.mods);
+
+        // Resolve the wheel binding to a ShortcutId BEFORE generic handlePointerShortcut
+        // so pointer-anchored horizontal zoom can use the matched shortcut for direction
+        // and magnitude (custom wheel bindings may map up/down/left/right arbitrarily).
+        const auto id = KeyShortcutConfig::findShortcutForBinding(
+            shortcutSettings_, binding, KeyShortcutConfig::kStandaloneArrangementScope);
+
+        if (id == KeyShortcutConfig::ShortcutId::ZoomHorizontalIn
+            || id == KeyShortcutConfig::ShortcutId::ZoomHorizontalOut)
+        {
+            const bool zoomIn = id == KeyShortcutConfig::ShortcutId::ZoomHorizontalIn;
+            const float magnitude = std::max(std::abs(wheel.deltaY), std::abs(wheel.deltaX));
+            const double anchorViewportX = static_cast<double>(e.x) - kArrangementContentStartX;
+            const double anchorTime = camera_.visibleStartSeconds
+                + anchorViewportX / camera_.pixelsPerSecond;
+            handleHorizontalZoomWheel((zoomIn ? 1.0f : -1.0f) * magnitude,
+                                      anchorTime,
+                                      anchorViewportX);
+            return;
+        }
+
+        if (handlePointerShortcut(binding))
+            return;
+    }
 
     if (e.mods.isCtrlDown() || e.mods.isCommandDown()
         || e.mods.isShiftDown() || e.mods.isAltDown())
@@ -2732,8 +2965,9 @@ bool ArrangementViewComponent::keyPressed(const juce::KeyPress& key)
                 pasteTime += entry.durationSeconds; // chain placements sequentially
             }
 
-            const auto copies = commitPlacementCopies(processor_, requests);
-            if (copies.failure == PlacementCopyCommit::Failure::None && !copies.copies.empty())
+            std::vector<PlacementCopyResult> copies;
+            performPlacementCopy(processor_, requests, copies);
+            if (!copies.empty())
                 invalidateStableScene();
             }
         return true;
@@ -2747,12 +2981,13 @@ bool ArrangementViewComponent::keyPressed(const juce::KeyPress& key)
             StandaloneArrangement::Placement placement;
             if (getStandalonePlacementById(processor_, selectedTrack_, selectedPlacementId_, placement))
             {
-                auto copies = commitPlacementCopies(processor_,
-                    {{placement, selectedTrack_, placement.timelineStartSeconds, true, true}});
-                if (copies.failure == PlacementCopyCommit::Failure::None && !copies.copies.empty())
+                std::vector<PlacementCopyResult> copies;
+                performPlacementCopy(processor_,
+                    {{placement, selectedTrack_, placement.timelineStartSeconds, true, true}}, copies);
+                if (!copies.empty())
                 {
                     const int dupTrack = selectedTrack_;
-                    const auto duplicateId = copies.copies.front().placement.placementId;
+                    const auto duplicateId = copies.front().placement.placementId;
                     clearPlacementSelection(selectedPlacements);
                     selectedPlacements.insert(PlacementSelectionKey{dupTrack, duplicateId});
                     hasShiftAnchor_ = true;
@@ -2792,13 +3027,9 @@ bool ArrangementViewComponent::keyPressed(const juce::KeyPress& key)
             if (snapshot == nullptr) continue;
             const auto plan = planPlacementSplit(placement, *snapshot, splitSeconds);
             if (plan.issue != PlacementSplitIssue::None) continue;
-            auto split = commitPlacementSplit(processor_, trackId, placementId, plan);
-            if (split)
-            {
-                processor_.getUndoManager().addAction(
-                    std::move(split->undoAction));
+            SplitOutcome outcome;
+            if (performPlacementSplit(processor_, trackId, placementId, plan, outcome).undoEntryId != 0)
                 anySplit = true;
-            }
         }
 
         if (anySplit)
@@ -2844,15 +3075,12 @@ bool ArrangementViewComponent::keyPressed(const juce::KeyPress& key)
                                              selectedTrack_, trailingPlacement, *trailingSnapshot);
         if (plan.issue != PlacementMergeIssue::None)
             return true;
-        auto merge = commitPlacementMerge(processor_, plan);
-        if (merge) {
-            processor_.getUndoManager().addAction(
-                std::move(merge->undoAction));
-
+        MergeOutcome outcome;
+        if (performPlacementMerge(processor_, plan, outcome).undoEntryId != 0) {
             auto updatedSelection = getArrangementSelectionState();
-            if (merge->outcome.mergedPlacementId != 0) {
+            if (outcome.mergedPlacementId != 0) {
                 commitPlacementSelection(std::move(updatedSelection),
-                    PlacementSelectionKey{selectedTrack_, merge->outcome.mergedPlacementId});
+                    PlacementSelectionKey{selectedTrack_, outcome.mergedPlacementId});
             } else {
                 commitEmptyPlacementSelection(std::move(updatedSelection));
             }
@@ -2870,11 +3098,11 @@ bool ArrangementViewComponent::keyPressed(const juce::KeyPress& key)
         toDelete.reserve(selectedPlacements.size());
         for (const auto& sel : selectedPlacements)
             toDelete.push_back({sel.trackId, sel.placementId});
-        auto deletion = commitPlacementDelete(processor_, toDelete);
+        std::vector<DeleteOutcome> outcomes;
+        performPlacementDelete(processor_, toDelete, outcomes);
 
-        if (!deletion.outcomes.empty())
+        if (!outcomes.empty())
         {
-            processor_.getUndoManager().addAction(std::move(deletion.undoAction));
             invalidateStableScene();
             commitEmptyPlacementSelection();
         }
@@ -2902,9 +3130,7 @@ bool ArrangementViewComponent::keyPressed(const juce::KeyPress& key)
         if (!movedEntries.empty())
         {
             const PlacementKey nudgeKey{selectedTrack_, selectedPlacementId_};
-            std::unique_ptr<UndoAction> action;
-            if (applyPlacementMoveBatch(processor_, movedEntries, nudgeKey, action) && action) {
-                processor_.getUndoManager().addAction(std::move(action));
+            if (performPlacementMove(processor_, movedEntries, nudgeKey).undoEntryId != 0) {
                 listeners_.call([this](Listener& l) {
                     l.placementTimingChanged(selectedTrack_, selectedPlacementIndex_);
                 });
@@ -2935,9 +3161,7 @@ bool ArrangementViewComponent::keyPressed(const juce::KeyPress& key)
         if (!movedEntries.empty())
         {
             const PlacementKey nudgeKey{selectedTrack_, selectedPlacementId_};
-            std::unique_ptr<UndoAction> action;
-            if (applyPlacementMoveBatch(processor_, movedEntries, nudgeKey, action) && action) {
-                processor_.getUndoManager().addAction(std::move(action));
+            if (performPlacementMove(processor_, movedEntries, nudgeKey).undoEntryId != 0) {
                 listeners_.call([this](Listener& l) {
                     l.placementTimingChanged(selectedTrack_, selectedPlacementIndex_);
                 });
@@ -3131,9 +3355,7 @@ void ArrangementViewComponent::commitEmptyPlacementSelection()
     commitEmptyPlacementSelection(getArrangementSelectionState());
 }
 
-#if JucePlugin_Build_Standalone && defined(OPENTUNE_ENABLE_CONTROL_API)
-// OpenTune Control API hook: public selection commit, see Source/Control/README.md#hooks
-void ArrangementViewComponent::commitControlSelection(int trackId, uint64_t placementId)
+void ArrangementViewComponent::commitSinglePlacementSelection(int trackId, uint64_t placementId)
 {
     // What a plain click does: on a clip that is not selected (mouseDown), or on an empty area (placementId 0).
     if (placementId == 0)
@@ -3148,7 +3370,6 @@ void ArrangementViewComponent::commitControlSelection(int trackId, uint64_t plac
     hasShiftAnchor_ = true;
     commitPlacementSelection(std::move(selection), PlacementSelectionKey{trackId, placementId});
 }
-#endif
 
 // ============================================================================
 // ViewMapper construction

@@ -60,57 +60,64 @@ SelectedNoteDeletePlan planSelectedNoteDelete(
             afterNotes.push_back(snapshot.notes[index]);
     }
 
+    // N = 被删音符秒区：删除永远由秒区标识，帧空短音也能被删除。
+    std::vector<NoteRangeSeconds> noteRanges;
+    noteRanges.reserve(selectedNoteIndices.size());
+    for (const int index : selectedNoteIndices) {
+        const auto& note = snapshot.notes[static_cast<size_t>(index)];
+        noteRanges.push_back({note.startTime, note.endTime});
+    }
+
     if (snapshot.pitchCurve != nullptr) {
         const auto& curveSnapshot = snapshot.pitchCurve;
         const F0Timeline timeline(curveSnapshot->getHopSize(), curveSnapshot->getSampleRate(),
                                   static_cast<int>(curveSnapshot->size()));
         std::vector<F0FrameRange> correctionClearRanges;
         if (!timeline.isEmpty()) {
+            // 清除区用音符帧体（两端 exclusiveFrameAt）：帧空短音没有帧体，
+            // 不产生清除区，也不扩到邻居帧。
             for (const int index : selectedNoteIndices) {
                 const auto& note = snapshot.notes[static_cast<size_t>(index)];
-                const auto range = timeline.rangeForTimes(note.startTime, note.endTime);
-                if (!range.isEmpty())
-                    correctionClearRanges.push_back(range);
+                const auto body = noteFrameBody(note, timeline);
+                if (!body.isEmpty())
+                    correctionClearRanges.push_back(body);
             }
         }
 
-        std::sort(correctionClearRanges.begin(), correctionClearRanges.end(),
-                  [](const F0FrameRange& left, const F0FrameRange& right) {
-                      return left.startFrame < right.startFrame;
-                  });
-        std::vector<F0FrameRange> mergedRanges;
-        for (const auto& range : correctionClearRanges) {
-            if (!mergedRanges.empty()
-                && range.startFrame <= mergedRanges.back().endFrameExclusive) {
-                mergedRanges.back().endFrameExclusive =
-                    std::max(mergedRanges.back().endFrameExclusive, range.endFrameExclusive);
-            } else {
-                mergedRanges.push_back(range);
-            }
-        }
+        const auto mergedRanges = mergeFrameRanges(std::move(correctionClearRanges));
 
         if (!mergedRanges.empty()) {
-            const F0FrameRange affectedRange{
-                mergedRanges.front().startFrame,
-                mergedRanges.back().endFrameExclusive
-            };
             auto scratchCurve = PitchCurve::fromSnapshot(curveSnapshot);
             auto clearedSnapshot = curveSnapshot;
             for (const auto& range : mergedRanges)
                 clearedSnapshot = scratchCurve->clearCorrectionRange(range.startFrame, range.endFrameExclusive);
 
-            const double affectedStartSeconds = timeline.timeAtFrame(affectedRange.startFrame);
-            const double affectedEndSeconds = timeline.timeAtFrame(affectedRange.endFrameExclusive);
+            // before/after 音符按 N 取：提交核心按 N 替换音符，撤销重放同一 N。
+            const auto inNoteRanges = [&noteRanges](const Note& note) {
+                return std::any_of(noteRanges.begin(), noteRanges.end(),
+                                   [&note](const NoteRangeSeconds& range) {
+                                       return note.endTime > range.startSeconds
+                                           && note.startTime < range.endSeconds;
+                                   });
+            };
             SelectedNotePitchCurveDelete edit;
-            edit.affectedRange = affectedRange;
-            edit.beforeNotes = filterNotesToRange(snapshot.notes, affectedStartSeconds, affectedEndSeconds);
-            edit.afterNotes = filterNotesToRange(afterNotes, affectedStartSeconds, affectedEndSeconds);
-            edit.beforeSegments = clipSegmentsToFrameRange(
-                curveSnapshot->getCorrectionSegments(),
-                affectedRange.startFrame, affectedRange.endFrameExclusive);
-            edit.afterSegments = clipSegmentsToFrameRange(
-                clearedSnapshot->getCorrectionSegments(),
-                affectedRange.startFrame, affectedRange.endFrameExclusive);
+            edit.writes = mergedRanges;
+            for (const auto& note : snapshot.notes)
+                if (inNoteRanges(note))
+                    edit.beforeNotes.push_back(note);
+            for (const auto& note : afterNotes)
+                if (inNoteRanges(note))
+                    edit.afterNotes.push_back(note);
+            // before/after 段按写区各切一次：多写区删除时同一点只被一个写区取到。
+            for (const auto& write : mergedRanges) {
+                for (auto piece : clipSegmentsToFrameRange(curveSnapshot->getCorrectionSegments(),
+                                                           write.startFrame, write.endFrameExclusive))
+                    edit.beforeSegments.push_back(std::move(piece));
+                for (auto piece : clipSegmentsToFrameRange(clearedSnapshot->getCorrectionSegments(),
+                                                           write.startFrame, write.endFrameExclusive))
+                    edit.afterSegments.push_back(std::move(piece));
+            }
+            edit.noteRanges = std::move(noteRanges);
             plan.status = SelectedNoteDeleteStatus::Ready;
             plan.edit = std::move(edit);
             return plan;

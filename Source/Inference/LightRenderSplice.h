@@ -11,39 +11,6 @@
 
 namespace OpenTune {
 
-/// 判断 chunk 是否需要声码器（任一有声帧偏差 > 阈值）。
-/// @param correctedF0    修正后 F0 数组（chunk 局部，100fps）
-/// @param numF0Frames    correctedF0 帧数
-/// @param originalF0     原始 F0 全局数组
-/// @param f0StartFrame   chunk 在全局 F0 中的起始帧索引
-/// @param thresholdCents 偏差阈值（默认 75 cents）
-/// @return true = 需要声码器；false = 可用 AutoTune 周期重采样
-inline bool chunkNeedsVocoder(
-    const float* correctedF0,
-    int numF0Frames,
-    const std::vector<float>& originalF0,
-    int f0StartFrame,
-    float thresholdCents = kPitchShiftThresholdCents)
-{
-    for (int i = 0; i < numF0Frames; ++i) {
-        const int globalFrame = f0StartFrame + i;
-        if (globalFrame < 0 || globalFrame >= static_cast<int>(originalF0.size()))
-            continue;
-
-        const float corrected = correctedF0[i];
-        const float original = originalF0[static_cast<size_t>(globalFrame)];
-
-        // 跳过无声帧
-        if (corrected <= 0.0f || original <= 0.0f) continue;
-
-        const double resampleRate =
-            static_cast<double>(corrected) / static_cast<double>(original);
-        if (!isPitchShiftRateWithinCents(resampleRate, thresholdCents))
-            return true;
-    }
-    return false;
-}
-
 /// Corrections closer than this to the source F0 are treated as no correction,
 /// so a note moved back to where it was renders as the untouched source.
 constexpr float kIdentityToleranceCents = 1.0f;
@@ -114,7 +81,7 @@ inline LightRenderPlan planLightRender(
     double sampleRate,
     double f0FrameRate,
     double firstSampleFramePhase,
-    bool snapMode = true)
+    const bool* snapModeFrames = nullptr)
 {
     LightRenderPlan plan;
     const int frames = std::min(numF0Frames, static_cast<int>(correctedF0.size()));
@@ -182,7 +149,6 @@ inline LightRenderPlan planLightRender(
                 * static_cast<double>(detectorPeriods[i].periodSamples) / sampleRate);
         };
         const double contractCents = static_cast<double>(kPitchShiftThresholdCents);
-        const double keep = snapMode ? 0.0 : AutoTunePitchShifter::kDecayPerTrackingUpdate;
         std::vector<int> mismatchSamples(static_cast<size_t>(frames), 0);
         double lightCents = 0.0;
         for (int i = 0; i < numSamples; ++i) {
@@ -196,6 +162,8 @@ inline LightRenderPlan planLightRender(
                 continue;
             }
             const double target = requestedCents(plan.dspTarget, f, i);
+            const double keep = snapModeFrames != nullptr && snapModeFrames[f]
+                ? 0.0 : AutoTunePitchShifter::kDecayPerTrackingUpdate;
             if (detectorPeriods[i].trackingUpdated && std::fabs(target) <= contractCents)
                 lightCents = target + (lightCents - target) * keep;
             if (std::fabs(lightCents - requestedCents(correctedF0, f, i)) >= kSeamPitchToleranceCents)

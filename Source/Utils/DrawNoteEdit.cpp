@@ -119,45 +119,30 @@ DrawNoteEditPlan planDrawNoteEdit(const EditableContentSnapshot& snapshot,
     }
     plan.beforePatch = std::move(noteDraftPlan.beforePatch);
     plan.afterPatch = std::move(noteDraftPlan.afterPatch);
+    // N = 被替换音符旧秒区 ∪ 新音符秒区：draft patch 的秒区（旧记录 ∪ 新记录）。
+    plan.noteRanges = {plan.beforePatch.affectedRange, plan.afterPatch.affectedRange};
 
     if (snapshot.pitchCurve != nullptr) {
         const auto& curveSnapshot = snapshot.pitchCurve;
         const F0Timeline timeline(curveSnapshot->getHopSize(), curveSnapshot->getSampleRate(),
                                   static_cast<int>(curveSnapshot->size()));
-        const F0FrameRange noteRange = timeline.rangeForTimes(input.startSeconds, input.endSeconds);
+        // 写区 = 新音符帧体（两端 exclusiveFrameAt）：帧空时没有曲线写区，
+        // 只走音符拓扑提交，不把画笔秒区扩成整帧。
+        const F0FrameRange noteRange = noteFrameBody(newNote, timeline);
         if (!noteRange.isEmpty()) {
-            plan.pitchCurveEdited = true;
-            plan.affectedRange = PitchCurve::expandNoteBasedCorrectionRange(
-                noteRange.startFrame, noteRange.endFrameExclusive, timeline.endFrameExclusive());
-
-            auto correctedCurve = PitchCurve::fromSnapshot(curveSnapshot);
-            const std::vector<F0FrameRange> manualReplacementRanges{{
-                timeline.exclusiveFrameAt(input.startSeconds),
-                timeline.exclusiveFrameAt(input.endSeconds)}};
-            const auto correctedSnapshot = correctedCurve->applyCorrectionToRange(
-                plan.afterNotes,
-                noteRange.startFrame,
-                noteRange.endFrameExclusive,
-                static_cast<float>(snapshot.pitchShiftSettings.getPitchRatio()),
-                input.retuneSpeed,
-                input.vibratoDepth,
-                input.vibratoRate, 1.0f,
-                input.preserveManualOutsideEdits ? &manualReplacementRanges : nullptr);
-
-            for (const auto& segment : correctedSnapshot->getCorrectionSegments()) {
-                if (segment.startFrame < plan.affectedRange.endFrameExclusive
-                    && segment.endFrame > plan.affectedRange.startFrame)
-                    plan.segmentsToCommit.push_back(segment);
+            NoteGeneratorParams params;
+            params.retuneSpeed = input.retuneSpeed;
+            params.vibratoDepth = input.vibratoDepth;
+            params.vibratoRate = input.vibratoRate;
+            // 唯一修正规划：noteRange 扩张、完整手工段覆盖与烘焙共用共享 planner。
+            const auto correction = ContentEditCommands::planNoteCorrectionInRanges(
+                snapshot, plan.afterNotes, {noteRange}, plan.noteRanges, params);
+            if (correction) {
+                plan.pitchCurveEdited = true;
+                plan.affectedRange = correction->writes.front();
+                plan.segmentsToCommit = correction->segments;
+                plan.joinAt = correction->joinAt;
             }
-
-            const double rangeStartSeconds = timeline.timeAtFrame(plan.affectedRange.startFrame);
-            const double rangeEndSeconds = timeline.timeAtFrame(plan.affectedRange.endFrameExclusive);
-            plan.beforeNotesInPitchRange = filterNotesToRange(
-                snapshot.notes, rangeStartSeconds, rangeEndSeconds);
-            plan.beforeSegments = clipSegmentsToFrameRange(
-                curveSnapshot->getCorrectionSegments(),
-                plan.affectedRange.startFrame,
-                plan.affectedRange.endFrameExclusive);
         }
     }
 

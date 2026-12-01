@@ -40,6 +40,17 @@ StandaloneClipContent* StandaloneContentRepository::findClip(ContentKey key) con
     return findClipImpl(static_cast<StandaloneClipId>(key.objectId));
 }
 
+std::shared_ptr<const EditableContentSnapshot>
+StandaloneContentRepository::snapshotFor(ContentKey key) const
+{
+    if (key.domainKind != DomainKind::StandaloneClip)
+        return nullptr;
+
+    juce::ScopedReadLock rl(lock_);
+    auto* clip = findClipImpl(static_cast<StandaloneClipId>(key.objectId));
+    return clip ? clip->snapshotContent() : nullptr;
+}
+
 bool StandaloneContentRepository::retireClip(ContentKey key)
 {
     if (key.domainKind != DomainKind::StandaloneClip)
@@ -163,10 +174,8 @@ void StandaloneContentRepository::clear()
     juce::ScopedWriteLock wl(lock_);
     clips_.clear();
     nextClipId_ = 1;
-#if JucePlugin_Build_Standalone && defined(OPENTUNE_ENABLE_CONTROL_API)
     // Invalidate handles from the previous project session.
     contentEpoch_.fetch_add(1, std::memory_order_relaxed);
-#endif
 }
 
 } // namespace OpenTune

@@ -12,7 +12,7 @@
 #include "F0Timeline.h"
 #include "Note.h"
 #include "PitchUtils.h"
-#include "../Inference/ChunkRenderStrategy.h"
+#include "../DSP/PitchShiftRateContract.h"
 
 namespace OpenTune {
 
@@ -43,25 +43,38 @@ struct PitchCorrectionSegment {
         : startFrame(start), endFrame(end), f0Data(data), source(src) {}
 };
 
-inline std::optional<PitchCorrectionSegment> clipPitchCorrectionSegment(
-    const PitchCorrectionSegment& segment, int startFrame, int endFrameExclusive)
+// 手工段来源谓词：手绘/线锚段整帧进声码器掩码，并在自动重算的清除中保留。
+inline bool isManualCorrectionSource(PitchCorrectionSegment::Source source) noexcept
 {
-    const int start = std::max(segment.startFrame, startFrame);
-    const int end = std::min(segment.endFrame, endFrameExclusive);
-    const int offset = start - segment.startFrame;
-    const int length = end - start;
-    if (length <= 0 || offset + length > static_cast<int>(segment.f0Data.size()))
-        return std::nullopt;
+    return source == PitchCorrectionSegment::Source::HandDraw
+        || source == PitchCorrectionSegment::Source::LineAnchor;
+}
 
-    PitchCorrectionSegment clipped;
-    clipped.startFrame = start;
-    clipped.endFrame = end;
-    clipped.source = segment.source;
-    clipped.parameterSnapshot = segment.parameterSnapshot;
-    clipped.f0Data.assign(segment.f0Data.begin() + offset, segment.f0Data.begin() + offset + length);
-    if (offset + length <= static_cast<int>(segment.baseF0Data.size()))
-        clipped.baseF0Data.assign(segment.baseF0Data.begin() + offset, segment.baseF0Data.begin() + offset + length);
-    return clipped;
+// 持久化加载边界的一次性归一：恢复 f0Data 与帧跨度的不变量。
+// 负 startFrame、f0Data 为空或区间倒置的段丢弃（丢弃后 span 计算两端非负，
+// 无溢出，掩码帧下标非负）；f0Data 不足时收缩 endFrame（saved 数据权威），
+// 超出时截断尾部；baseF0Data 长于跨度按前缀截断对齐，短于跨度（非空）置空
+// （错位的 base 丢弃优于错误对齐）。
+inline void normalizeLoadedCorrectionSegmentLengths(std::vector<PitchCorrectionSegment>& segments)
+{
+    std::vector<PitchCorrectionSegment> normalized;
+    normalized.reserve(segments.size());
+    for (auto& segment : segments) {
+        if (segment.startFrame < 0 || segment.f0Data.empty()
+            || segment.startFrame >= segment.endFrame)
+            continue;
+        const auto declaredSpan = static_cast<size_t>(segment.endFrame - segment.startFrame);
+        if (segment.f0Data.size() < declaredSpan)
+            segment.endFrame = segment.startFrame + static_cast<int>(segment.f0Data.size());
+        else if (segment.f0Data.size() > declaredSpan)
+            segment.f0Data.resize(declaredSpan);
+        if (segment.baseF0Data.size() > segment.f0Data.size())
+            segment.baseF0Data.resize(segment.f0Data.size());
+        else if (!segment.baseF0Data.empty() && segment.baseF0Data.size() < segment.f0Data.size())
+            segment.baseF0Data.clear();
+        normalized.push_back(std::move(segment));
+    }
+    segments.swap(normalized);
 }
 
 static std::vector<bool> computeVocoderMask(
@@ -72,12 +85,18 @@ static std::vector<bool> computeVocoderMask(
     std::vector<bool> mask(numFrames, false);
     for (const auto& seg : correctionSegments) {
         for (int f = seg.startFrame; f < seg.endFrame && f < numFrames; ++f) {
-            const float original = originalF0[static_cast<size_t>(f)];
-            if (original <= 0.0f) continue;
             const int offset = f - seg.startFrame;
             if (offset < 0 || offset >= static_cast<int>(seg.f0Data.size())) continue;
             const float corrected = seg.f0Data[static_cast<size_t>(offset)];
             if (corrected <= 0.0f) continue;
+            if (isManualCorrectionSource(seg.source)) {
+                // 手工段一律声码器（决策 1）：原轨无声的帧同样路由到声码器，
+                // 只要求修正值本身有效；不参与 ±75 音分轻量合同筛选。
+                mask[static_cast<size_t>(f)] = true;
+                continue;
+            }
+            const float original = originalF0[static_cast<size_t>(f)];
+            if (original <= 0.0f) continue;
             if (!isPitchShiftRateWithinCents(
                     static_cast<double>(corrected) / static_cast<double>(original),
                     kPitchShiftThresholdCents))
@@ -87,8 +106,18 @@ static std::vector<bool> computeVocoderMask(
     return mask;
 }
 
+// 能量向量与其峰值的不可变值对象：发布时计算一次峰值，correction-only 快照共享同一对象。
+struct OriginalEnergy
+{
+    explicit OriginalEnergy(std::vector<float> energySamples);
+    const std::vector<float> samples;
+    const float clipRefMag;
+};
+using EnergyRef = std::shared_ptr<const OriginalEnergy>;
+
 class PitchCurveSnapshot {
 public:
+    // 原始分析/外部测试直接构造：委托到共享能量构造，峰值随发布能量计算一次。
     PitchCurveSnapshot(
         std::vector<float> originalF0,
         std::vector<float> originalEnergy,
@@ -97,6 +126,20 @@ public:
         double sampleRate,
         uint64_t renderGeneration = 0,
         std::vector<F0FrameRange> erasedRanges = {})
+        : PitchCurveSnapshot(std::move(originalF0),
+                             std::make_shared<const OriginalEnergy>(std::move(originalEnergy)),
+                             std::move(correctionSegments), hopSize, sampleRate,
+                             renderGeneration, std::move(erasedRanges))
+    {}
+
+    PitchCurveSnapshot(
+        std::vector<float> originalF0,
+        EnergyRef originalEnergy,
+        std::vector<PitchCorrectionSegment> correctionSegments,
+        int hopSize,
+        double sampleRate,
+        uint64_t renderGeneration,
+        std::vector<F0FrameRange> erasedRanges)
         : originalF0_(std::move(originalF0))
         , originalEnergy_(std::move(originalEnergy))
         , correctionSegments_(std::move(correctionSegments))
@@ -108,7 +151,9 @@ public:
     {}
 
     const std::vector<float>& getOriginalF0() const { return originalF0_; }
-    const std::vector<float>& getOriginalEnergy() const { return originalEnergy_; }
+    const std::vector<float>& getOriginalEnergy() const { return originalEnergy_->samples; }
+    const EnergyRef& getOriginalEnergyRef() const noexcept { return originalEnergy_; }
+    float getClipRefMag() const noexcept { return originalEnergy_->clipRefMag; }
     const std::vector<PitchCorrectionSegment>& getCorrectionSegments() const { return correctionSegments_; }
     const std::vector<F0FrameRange>& getErasedRanges() const { return erasedRanges_; }
     int getHopSize() const { return hopSize_; }
@@ -118,12 +163,6 @@ public:
     size_t size() const { return originalF0_.size(); }
 
     uint64_t getRenderGeneration() const { return renderGeneration_; }
-    // vector<bool> packs logical bits; expose only its backing payload, rounded to bytes.
-    std::size_t getVocoderMaskPayloadBytes() const noexcept
-    {
-        constexpr auto bitsPerByte = std::numeric_limits<unsigned char>::digits;
-        return (vocoderMask_.capacity() + bitsPerByte - 1) / bitsPerByte;
-    }
 
     bool hasCorrectionLayer() const { return !correctionSegments_.empty(); }
 
@@ -197,9 +236,17 @@ public:
         return false;
     }
 
+    // 帧区间掩码查询（帧坐标语义，与 noteNeedsVocoder 的时间转帧语义并列）：
+    // 任一帧命中掩码即 true；空区间/越界帧为 false。
+    bool rangeNeedsVocoder(int startFrame, int endFrameExclusive) const {
+        for (int f = startFrame; f < endFrameExclusive; ++f)
+            if (isVocoderFrame(f)) return true;
+        return false;
+    }
+
 private:
     const std::vector<float> originalF0_;
-    const std::vector<float> originalEnergy_;
+    const EnergyRef originalEnergy_;
     const std::vector<PitchCorrectionSegment> correctionSegments_;
     const int hopSize_;
     const double sampleRate_;
@@ -239,11 +286,13 @@ public:
 
     void setOriginalF0(const std::vector<float>& f0) {
         auto oldSnapshot = getSnapshot();
+        // 长度相同共享原能量对象；长度改变按原逻辑发布同长全零能量。
+        EnergyRef energy = oldSnapshot->getOriginalEnergy().size() == f0.size()
+            ? oldSnapshot->getOriginalEnergyRef()
+            : std::make_shared<const OriginalEnergy>(std::vector<float>(f0.size(), 0.0f));
         auto newSnapshot = std::make_shared<const PitchCurveSnapshot>(
             f0,
-            oldSnapshot->getOriginalEnergy().size() != f0.size() 
-                ? std::vector<float>(f0.size(), 0.0f) 
-                : oldSnapshot->getOriginalEnergy(),
+            std::move(energy),
             oldSnapshot->getCorrectionSegments(),
             oldSnapshot->getHopSize(),
             oldSnapshot->getSampleRate(),
@@ -254,17 +303,16 @@ public:
 
     void setOriginalEnergy(const std::vector<float>& energy) {
         auto oldSnapshot = getSnapshot();
+        const auto& originalF0 = oldSnapshot->getOriginalF0();
+        // 补零/截断到 F0 长度后发布一次新能量对象，峰值随之更新。
+        std::vector<float> adjusted = energy;
+        if (adjusted.size() < originalF0.size())
+            adjusted.resize(originalF0.size(), 0.0f);
+        else if (adjusted.size() > originalF0.size())
+            adjusted.resize(originalF0.size());
         auto newSnapshot = std::make_shared<const PitchCurveSnapshot>(
-            oldSnapshot->getOriginalF0(),
-            energy.size() < oldSnapshot->getOriginalF0().size()
-                ? [&]() {
-                    auto e = energy;
-                    e.resize(oldSnapshot->getOriginalF0().size(), 0.0f);
-                    return e;
-                }()
-                : energy.size() > oldSnapshot->getOriginalF0().size()
-                    ? std::vector<float>(energy.begin(), energy.begin() + oldSnapshot->getOriginalF0().size())
-                    : energy,
+            originalF0,
+            std::make_shared<const OriginalEnergy>(std::move(adjusted)),
             oldSnapshot->getCorrectionSegments(),
             oldSnapshot->getHopSize(),
             oldSnapshot->getSampleRate(),
@@ -284,15 +332,21 @@ public:
             originalF0.resize(endFrame, 0.0f);
         }
         std::copy(f0Fragment.begin(), f0Fragment.end(), originalF0.begin() + static_cast<std::ptrdiff_t>(startFrame));
-        
-        auto originalEnergy = oldSnapshot->getOriginalEnergy();
-        if (originalEnergy.size() < originalF0.size()) {
-            originalEnergy.resize(originalF0.size(), 0.0f);
+
+        // 原能量长度足够时共享；确需扩长按原逻辑补零并发布新能量。
+        const auto& oldEnergy = oldSnapshot->getOriginalEnergy();
+        EnergyRef energy;
+        if (oldEnergy.size() >= originalF0.size()) {
+            energy = oldSnapshot->getOriginalEnergyRef();
+        } else {
+            auto padded = oldEnergy;
+            padded.resize(originalF0.size(), 0.0f);
+            energy = std::make_shared<const OriginalEnergy>(std::move(padded));
         }
-        
+
         auto newSnapshot = std::make_shared<const PitchCurveSnapshot>(
             std::move(originalF0),
-            std::move(originalEnergy),
+            std::move(energy),
             oldSnapshot->getCorrectionSegments(),
             oldSnapshot->getHopSize(),
             oldSnapshot->getSampleRate(),
@@ -321,18 +375,9 @@ public:
             if (clippedStart < clippedEnd)
                 normalized.push_back({clippedStart, clippedEnd});
         }
-        std::sort(normalized.begin(), normalized.end(), [](const auto& a, const auto& b) {
-            return a.startFrame < b.startFrame;
-        });
-        std::vector<F0FrameRange> merged;
-        for (const auto& range : normalized) {
-            if (range.endFrameExclusive <= range.startFrame) continue;
-            if (!merged.empty() && range.startFrame <= merged.back().endFrameExclusive)
-                merged.back().endFrameExclusive = std::max(merged.back().endFrameExclusive, range.endFrameExclusive);
-            else merged.push_back(range);
-        }
+        auto merged = mergeFrameRanges(std::move(normalized));
         auto newSnapshot = std::make_shared<const PitchCurveSnapshot>(
-            oldSnapshot->getOriginalF0(), oldSnapshot->getOriginalEnergy(),
+            oldSnapshot->getOriginalF0(), oldSnapshot->getOriginalEnergyRef(),
             oldSnapshot->getCorrectionSegments(), oldSnapshot->getHopSize(),
             oldSnapshot->getSampleRate(), incrementGeneration(), std::move(merged));
         std::atomic_store(&snapshot_, newSnapshot);
@@ -354,10 +399,10 @@ public:
         if (originalF0.size() < originalEnergy.size()) {
             originalF0.resize(originalEnergy.size(), 0.0f);
         }
-        
+
         auto newSnapshot = std::make_shared<const PitchCurveSnapshot>(
             std::move(originalF0),
-            std::move(originalEnergy),
+            std::make_shared<const OriginalEnergy>(std::move(originalEnergy)),
             oldSnapshot->getCorrectionSegments(),
             oldSnapshot->getHopSize(),
             oldSnapshot->getSampleRate(),
@@ -403,7 +448,7 @@ public:
         uint64_t newGen = incrementGeneration();
         auto newSnapshot = std::make_shared<const PitchCurveSnapshot>(
             oldSnapshot->getOriginalF0(),
-            oldSnapshot->getOriginalEnergy(),
+            oldSnapshot->getOriginalEnergyRef(),
             std::move(normalized),
             oldSnapshot->getHopSize(),
             oldSnapshot->getSampleRate(),
@@ -440,7 +485,7 @@ public:
         uint64_t newGen = incrementGeneration();
         auto newSnapshot = std::make_shared<const PitchCurveSnapshot>(
             oldSnapshot->getOriginalF0(),
-            oldSnapshot->getOriginalEnergy(),
+            oldSnapshot->getOriginalEnergyRef(),
             segments,
             oldSnapshot->getHopSize(),
             oldSnapshot->getSampleRate(),
@@ -466,7 +511,7 @@ public:
         auto oldSnapshot = getSnapshot();
         auto newSnapshot = std::make_shared<const PitchCurveSnapshot>(
             oldSnapshot->getOriginalF0(),
-            oldSnapshot->getOriginalEnergy(),
+            oldSnapshot->getOriginalEnergyRef(),
             oldSnapshot->getCorrectionSegments(),
             hopSize,
             oldSnapshot->getSampleRate(),
@@ -479,7 +524,7 @@ public:
         auto oldSnapshot = getSnapshot();
         auto newSnapshot = std::make_shared<const PitchCurveSnapshot>(
             oldSnapshot->getOriginalF0(),
-            oldSnapshot->getOriginalEnergy(),
+            oldSnapshot->getOriginalEnergyRef(),
             oldSnapshot->getCorrectionSegments(),
             oldSnapshot->getHopSize(),
             sampleRate,
@@ -495,10 +540,22 @@ public:
 
         auto copiedCurve = std::make_shared<PitchCurve>();
         copiedCurve->snapshot_ = std::make_shared<const PitchCurveSnapshot>(
-            snapshot->getOriginalF0(), snapshot->getOriginalEnergy(), snapshot->getCorrectionSegments(),
+            snapshot->getOriginalF0(), snapshot->getOriginalEnergyRef(), snapshot->getCorrectionSegments(),
             snapshot->getHopSize(), snapshot->getSampleRate(), copiedCurve->incrementGeneration(),
             snapshot->getErasedRanges());
         return copiedCurve;
+    }
+
+    /// 派生可变副本：新 PitchCurve 对象共享当前不可变快照（拷贝构造因
+    /// atomic 成员不可用），后续 replaceXXX 在副本上发布新快照，不回写本对象。
+    /// 用于内容 owner 的「读出-修改-整体提交」写入模式。
+    std::shared_ptr<PitchCurve> deriveCopy() const
+    {
+        auto derived = std::make_shared<PitchCurve>();
+        std::atomic_store(&derived->snapshot_, getSnapshot());
+        derived->nextRenderGeneration_.store(
+            nextRenderGeneration_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        return derived;
     }
 
 private:

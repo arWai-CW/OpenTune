@@ -347,6 +347,8 @@ constexpr const char* kZoomHorizontalIn = "Horizontal Zoom In";
 constexpr const char* kZoomHorizontalOut = "Horizontal Zoom Out";
 constexpr const char* kZoomVerticalIn = "Vertical Zoom In";
 constexpr const char* kZoomVerticalOut = "Vertical Zoom Out";
+constexpr const char* kHorizontalZoom = "Horizontal Zoom";
+constexpr const char* kVerticalZoom = "Vertical Zoom";
 constexpr const char* kFitSelectedNotes = "Fit Selected Notes";
 constexpr const char* kFitAllNotes = "Fit All Notes";
 
@@ -411,9 +413,7 @@ constexpr const char* kExportFailed = "Export Failed";
 constexpr const char* kOpenProjectDialog = "Open Project";
 constexpr const char* kAutoDialog = "AUTO";
 constexpr const char* kAudioImportInProgress = "Audio import is already in progress. Please try again later.";
-constexpr const char* kUnsupportedFileType = "Unsupported file type.\nSupported extensions: {0}";
 constexpr const char* kMultipleFilesDetected = "Multiple files detected. Only the first file will be imported.";
-constexpr const char* kNoAvailableTracksAfterCurrent = "There are no available tracks after the current track.";
 constexpr const char* kImportCountTrimmed = "Only {0} tracks are available after the current track. Extra files were not queued.";
 constexpr const char* kAudioImportPreprocessingFailed = "Audio import preprocessing failed. Please try again.";
 constexpr const char* kAudioImportCommitFailed = "Audio import commit failed. Please try again.";
@@ -732,6 +732,8 @@ inline juce::String get(Language lang, const char* key)
         { Keys::kZoomHorizontalOut, "Horizontal Zoom Out", "水平缩小", "水平ズームアウト", "Уменьшить по горизонтали", "Reducir horizontalmente" },
         { Keys::kZoomVerticalIn, "Vertical Zoom In", "垂直放大", "垂直ズームイン", "Увеличить по вертикали", "Ampliar verticalmente" },
         { Keys::kZoomVerticalOut, "Vertical Zoom Out", "垂直缩小", "垂直ズームアウト", "Уменьшить по вертикали", "Reducir verticalmente" },
+        { Keys::kHorizontalZoom, "Horizontal Zoom", "水平缩放", "水平ズーム", "Масштаб по горизонтали", "Zoom horizontal" },
+        { Keys::kVerticalZoom, "Vertical Zoom", "垂直缩放", "垂直ズーム", "Масштаб по вертикали", "Zoom vertical" },
         { Keys::kFitSelectedNotes, "Fit Selected Notes", "缩放至所选音符", "選択したノートに合わせる", "По выбранным нотам", "Ajustar a notas seleccionadas" },
         { Keys::kFitAllNotes, "Fit All Notes", "缩放至全部音符", "すべてのノートに合わせる", "По всем нотам", "Ajustar a todas las notas" },
         { Keys::kToolDrawNote, "Tool: Draw Note", "工具：绘制音符", "ツール：ノート描画", "Инструмент: рисование нот", "Herram: dibujar nota" },
@@ -786,9 +788,7 @@ inline juce::String get(Language lang, const char* key)
         { Keys::kOpenProjectDialog, "Open Project", "打开工程", "プロジェクトを開く", "Открыть проект", "Abrir proyecto" },
         { Keys::kAutoDialog, "AUTO", "AUTO", "AUTO", "AUTO", "AUTO" },
         { Keys::kAudioImportInProgress, "Audio import is already in progress. Please try again later.", "音频导入正在进行中，请稍后再试。", "オーディオのインポートは既に進行中です。後でもう一度お試しください。", "Импорт аудио уже выполняется. Повторите попытку позже.", "La importación de audio ya está en curso. Inténtalo de nuevo más tarde." },
-        { Keys::kUnsupportedFileType, "Unsupported file type.\nSupported extensions: {0}", "不支持的文件类型。\n支持的扩展名：{0}", "サポートされていないファイル形式です。\n対応する拡張子：{0}", "Неподдерживаемый тип файла.\nПоддерживаемые расширения: {0}", "Tipo de archivo no compatible.\nExtensiones compatibles: {0}" },
         { Keys::kMultipleFilesDetected, "Multiple files detected. Only the first file will be imported.", "检测到多个文件。只会导入第一个文件。", "複数のファイルが検出されました。最初のファイルのみインポートされます。", "Обнаружено несколько файлов. Будет импортирован только первый файл.", "Se detectaron varios archivos. Solo se importará el primero." },
-        { Keys::kNoAvailableTracksAfterCurrent, "There are no available tracks after the current track.", "当前轨道之后没有可用轨道。", "現在のトラック以降に使用できるトラックがありません。", "После текущей дорожки нет доступных дорожек.", "No hay pistas disponibles después de la pista actual." },
         { Keys::kImportCountTrimmed, "Only {0} tracks are available after the current track. Extra files were not queued.", "当前轨道之后只有 {0} 条可用轨道，多余文件未加入队列。", "現在のトラック以降で使用できるトラックは {0} 個だけです。余分なファイルはキューに追加されませんでした。", "После текущей дорожки доступно только {0} дорожек. Лишние файлы не добавлены в очередь.", "Solo hay {0} pistas disponibles después de la pista actual. Los archivos adicionales no se añadieron a la cola." },
         { Keys::kAudioImportPreprocessingFailed, "Audio import preprocessing failed. Please try again.", "音频导入预处理失败，请重试。", "オーディオのインポート前処理に失敗しました。もう一度お試しください。", "Не удалось выполнить предварительную обработку импорта аудио. Повторите попытку.", "Falló el preprocesamiento de la importación de audio. Inténtalo de nuevo." },
         { Keys::kAudioImportCommitFailed, "Audio import commit failed. Please try again.", "音频导入提交失败，请重试。", "オーディオのインポートの確定に失敗しました。もう一度お試しください。", "Не удалось завершить импорт аудио. Повторите попытку.", "Falló la confirmación de la importación de audio. Inténtalo de nuevo." },
@@ -971,7 +971,9 @@ inline juce::String get(Language lang, const char* key)
         { "Rendering audio", "Rendering audio", "音频渲染", "オーディオのレンダリング", "Рендеринг аудио", "Renderizado de audio" },
         { "The audio is being rendered. Rendering starts after loading a project, editing pitch or transposing; please wait until it finishes. If you play now, you will hear the original pitch.", "The audio is being rendered. Rendering starts after loading a project, editing pitch or transposing; please wait until it finishes. If you play now, you will hear the original pitch.", "音频正在渲染，当加载项目、修改音高或移调后会触发渲染，此时请稍后渲染完成。如果在此时播放，您将听到原始音高。", "オーディオをレンダリングしています。プロジェクトの読み込み、ピッチの編集、移調の後にレンダリングが行われます。完了までお待ちください。今再生すると元のピッチが聞こえます。", "Идёт рендеринг аудио. Он запускается после загрузки проекта, изменения высоты тона или транспонирования; дождитесь завершения. Если начать воспроизведение сейчас, вы услышите исходную высоту тона.", "Se está renderizando el audio. El renderizado se inicia al cargar un proyecto, editar el tono o transponer; espera a que termine. Si reproduces ahora, oirás el tono original." },
         { "Editing tools", "Editing tools", "编辑工具", "編集ツール", "Инструменты редактирования", "Herramientas de edición" },
-        { "The tools at the top edit pitch and notes. Long-press any tool to see its name and how to use it.", "The tools at the top edit pitch and notes. Long-press any tool to see its name and how to use it.", "顶部是修音工具。长按任意工具，即可查看它的名称和用法。", "上部にはピッチとノートを編集するツールがあります。ツールを長押しすると、名前と使い方が表示されます。", "Вверху находятся инструменты для правки высоты тона и нот. Нажмите и удерживайте инструмент, чтобы увидеть его название и способ использования.", "En la parte superior están las herramientas para editar tono y notas. Mantén pulsada cualquier herramienta para ver su nombre y cómo usarla." },
+        { "The tools on the right edit pitch and notes. Long-press any tool to see its name and how to use it.", "The tools on the right edit pitch and notes. Long-press any tool to see its name and how to use it.", "右侧是修音工具。长按任意工具，即可查看它的名称和用法。", "右側はピッチとノートを編集するツールです。ツールを長押しすると、名前と使い方が表示されます。", "Справа находятся инструменты для правки высоты тона и нот. Нажмите и удерживайте инструмент, чтобы увидеть его название и способ использования.", "A la derecha están las herramientas para editar tono y notas. Mantén pulsada cualquier herramienta para ver su nombre y cómo usarla." },
+        { "Done", "Done", "完成", "完了", "Готово", "Listo" },
+        { "Back", "Back", "返回", "戻る", "Назад", "Atrás" },
         { "Skip Tour", "Skip Tour", "跳过引导", "ガイドをスキップ", "Пропустить обучение", "Omitir guía" },
         { "Rendering (", "Rendering (", "渲染中 (", "レンダリング中 (", "Рендеринг (", "Renderizando (" },
         { "Failed to start OriginalF0 analysis.", "Failed to start Original Pitch analysis.", "未能启动原始音高分析。", "元のピッチの解析を開始できませんでした。", "Не удалось запустить анализ исходной высоты тона.", "No se pudo iniciar el análisis del tono original." },
@@ -1148,6 +1150,24 @@ inline juce::String get(Language lang, const char* key)
         { "Save", "Save", "保存", "保存", "Сохранить", "Guardar" },
         { "Do Not Save", "Do Not Save", "不保存", "保存しない", "Не сохранять", "No guardar" },
         { "File name", "File name", "文件名", "ファイル名", "Имя файла", "Nombre de archivo" },
+        { "No saved projects", "No saved projects", "没有已保存的工程", "保存済みのプロジェクトはありません", "Нет сохранённых проектов", "No hay proyectos guardados" },
+        { "Browse Files...", "Browse Files...", "浏览文件...", "ファイルを参照...", "Обзор файлов...", "Explorar archivos..." },
+        { "Tap a note to select it. Drag empty space to scroll.", "Tap a note to select it. Drag empty space to scroll.", "点按音符以选中，拖动空白处滚动视图。", "ノートをタップして選択、空白部分をドラッグしてスクロール。", "Коснитесь ноты, чтобы выбрать её. Перетаскивайте пустое место для прокрутки.", "Toca una nota para seleccionarla. Arrastra un espacio vacío para desplazarte." },
+        { "Tap a note to select it, drag a note to correct its pitch. Drag empty space to scroll.\nAfter editing notes, switch back to this cursor tool so you can scroll and edit normally.", "Tap a note to select it, drag a note to correct its pitch. Drag empty space to scroll.\nAfter editing notes, switch back to this cursor tool so you can scroll and edit normally.", "点按音符以选中，拖动音符修正音高，拖动空白处滚动视图。\n请在编辑音符后切换回光标，以便正常滚动编辑。", "ノートをタップして選択、ノートをドラッグしてピッチを補正、空白部分をドラッグしてスクロール。\nノートの編集後はカーソルに戻すと、通常どおりスクロールと編集ができます。", "Коснитесь ноты, чтобы выбрать её, перетащите ноту для коррекции тона, перетаскивайте пустое место для прокрутки.\nПосле редактирования нот вернитесь к курсору, чтобы нормально прокручивать и редактировать.", "Toca una nota para seleccionarla, arrástrala para corregir su tono. Arrastra un espacio vacío para desplazarte.\nDespués de editar notas, vuelve al cursor para desplazarte y editar con normalidad." },
+        { "Drag sideways to draw a new note.", "Drag sideways to draw a new note.", "左右拖动绘制新音符。", "左右にドラッグして新しいノートを描画。", "Проведите в сторону, чтобы нарисовать новую ноту.", "Arrastra en horizontal para dibujar una nota nueva." },
+        { "Tap to place anchors; the pitch follows straight lines between them.", "Tap to place anchors; the pitch follows straight lines between them.", "点按放置锚点，音高沿锚点之间的直线变化。", "タップでアンカーを置くと、ピッチがアンカー間の直線に沿います。", "Касайтесь, чтобы ставить якоря; тон идёт по прямым между ними.", "Toca para colocar anclas; el tono sigue líneas rectas entre ellas." },
+        { "Drag to draw the pitch curve freehand.", "Drag to draw the pitch curve freehand.", "拖动以手绘音高曲线。", "ドラッグしてピッチカーブを手描き。", "Ведите пальцем, чтобы рисовать кривую тона.", "Arrastra para dibujar la curva de tono a mano alzada." },
+        { "Drag over notes or pitch to erase them.", "Drag over notes or pitch to erase them.", "在音符或音高上拖动以擦除。", "ノートやピッチの上をドラッグして消去。", "Проведите по нотам или тону, чтобы стереть их.", "Arrastra sobre notas o tono para borrarlos." },
+        { "Drag a note up or down to change its pitch.", "Drag a note up or down to change its pitch.", "上下拖动音符改变音高。", "ノートを上下にドラッグしてピッチを変更。", "Перетащите ноту вверх или вниз, чтобы изменить тон.", "Arrastra una nota arriba o abajo para cambiar su tono." },
+        { "Drag a note up or down to scale its vibrato.", "Drag a note up or down to scale its vibrato.", "上下拖动音符调整颤音幅度。", "ノートを上下にドラッグしてビブラートの幅を調整。", "Перетащите ноту вверх или вниз, чтобы изменить вибрато.", "Arrastra una nota arriba o abajo para ajustar su vibrato." },
+        { "Drag a note up or down to scale its slow pitch drift.", "Drag a note up or down to scale its slow pitch drift.", "上下拖动音符调整缓慢的音高漂移。", "ノートを上下にドラッグしてゆっくりしたピッチの揺れを調整。", "Перетащите ноту вверх или вниз, чтобы изменить медленный дрейф тона.", "Arrastra una nota arriba o abajo para ajustar la deriva lenta del tono." },
+        { "Drag a note up or down to change its volume.", "Drag a note up or down to change its volume.", "上下拖动音符改变音量。", "ノートを上下にドラッグして音量を変更。", "Перетащите ноту вверх или вниз, чтобы изменить громкость.", "Arrastra una nota arriba o abajo para cambiar su volumen." },
+        { "Tap inside a note to split it there.", "Tap inside a note to split it there.", "在音符内点按，从该处切分。", "ノート内をタップしてその位置で分割。", "Коснитесь внутри ноты, чтобы разрезать её в этом месте.", "Toca dentro de una nota para dividirla ahí." },
+        { "Save Exported Audio", "Save Exported Audio", "保存导出的音频", "書き出したオーディオを保存", "Сохранение экспортированного аудио", "Guardar audio exportado" },
+        { "Save to the OpenTune Exports folder, or choose another location in Files?", "Save to the OpenTune Exports folder, or choose another location in Files?", "保存到 OpenTune 的 Exports 文件夹，还是在“文件”中选择其他位置？", "OpenTune の Exports フォルダに保存しますか？それとも「ファイル」で別の場所を選びますか？", "Сохранить в папку Exports приложения OpenTune или выбрать другое место в «Файлах»?", "¿Guardar en la carpeta Exports de OpenTune o elegir otra ubicación en Archivos?" },
+        { "OpenTune Exports", "OpenTune Exports", "OpenTune 导出文件夹", "OpenTune の Exports", "Папка OpenTune Exports", "Exports de OpenTune" },
+        { "Choose Location...", "Choose Location...", "选择位置...", "場所を選択...", "Выбрать место...", "Elegir ubicación..." },
+        { "No location was chosen. The file was kept in: ", "No location was chosen. The file was kept in: ", "未选择位置，文件保留在：", "場所が選択されなかったため、ファイルは次の場所に残っています：", "Место не выбрано. Файл сохранён в: ", "No se eligió ubicación. El archivo se conservó en: " },
         { "These files could not be copied into OpenTune:", "These files could not be copied into OpenTune:", "以下文件无法复制到 OpenTune：", "次のファイルを OpenTune にコピーできませんでした：", "Не удалось скопировать эти файлы в OpenTune:", "No se pudieron copiar estos archivos a OpenTune:" },
     };
     

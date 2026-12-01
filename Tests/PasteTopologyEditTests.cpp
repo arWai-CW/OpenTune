@@ -164,12 +164,14 @@ public:
     }
     ContentCommitSnapshot commitNotesAndSegments(
         ContentKey, std::vector<Note>, std::vector<PitchCorrectionSegment>,
-        ContentEditRangeFrames) override { return {}; }
+        ContentEditRangeFrames, std::vector<NoteRangeSeconds>, std::vector<int>) override { return {}; }
     ContentCommitSnapshot commitNotesAndSegmentsWithOriginalF0(
         ContentKey, std::vector<Note>, std::vector<PitchCorrectionSegment>, ContentEditRangeFrames,
-        std::vector<float>, std::optional<std::vector<F0FrameRange>>) override { return {}; }
-    TimeGridReplayResult replaceTimeGridIfCurrent(ContentKey, const std::shared_ptr<const TimeGridSnapshot>&,
-        std::shared_ptr<const TimeGridSnapshot>) override { return TimeGridReplayResult::Conflict; }
+        std::vector<NoteRangeSeconds>, std::vector<float>, std::optional<std::vector<F0FrameRange>>,
+        std::vector<int>) override { return {}; }
+    TimeGridReplayResult replaceTimeGridIfCurrent(ContentKey,
+        const std::shared_ptr<const TimeGridSnapshot>&,
+        std::shared_ptr<const TimeGridSnapshot>) override { return TimeGridReplayResult::Missing; }
     bool applyPitchShiftState(ContentKey, const PitchShiftEditState&) override { return false; }
 };
 
