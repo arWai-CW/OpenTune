@@ -135,14 +135,13 @@ private:
     public:
         ToolIconButton(int toolId, const juce::String& name, const juce::String& tooltip);
         void paintButton(juce::Graphics& g, bool shouldDrawButtonAsHighlighted, bool shouldDrawButtonAsDown) override;
-        void setIcon(const juce::Path& path, bool fill) { iconPath_ = path; fillIcon_ = fill; }
+        void setIcon(const juce::Path& path) { iconPath_ = path; }
         void setTextIcon(const juce::String& iconText) { textIcon_ = iconText; repaint(); }
         void setSubTextIcon(const juce::String& subText) { subTextIcon_ = subText; repaint(); }
 
     private:
         int toolId_ = 0;
         juce::Path iconPath_;
-        bool fillIcon_ = false;
         juce::String textIcon_;
         juce::String subTextIcon_;
 

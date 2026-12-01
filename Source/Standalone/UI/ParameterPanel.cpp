@@ -217,41 +217,7 @@ void ParameterPanel::ToolIconButton::paintButton(juce::Graphics& g, bool shouldD
     const auto active = themeId == ThemeId::Overdose && (getToggleState() || shouldDrawButtonAsDown);
     const bool isOverdose = (themeId == ThemeId::Overdose);
 
-    if (!iconPath_.isEmpty() && textIcon_.isNotEmpty())
-    {
-        // 图标 + 文本组合模式：上半部分图标，下半部分文本
-        auto fullBounds = getLocalBounds().toFloat();
-        auto iconArea = fullBounds.removeFromTop(fullBounds.getHeight() * 0.55f).reduced(4.0f);
-        auto textArea = fullBounds;
-
-        auto iconColor = active ? juce::Colours::white.withAlpha(0.96f)
-                                : (isOverdose ? juce::Colour(Overdose::Colors::PrimaryPink).withAlpha(0.85f)
-                                              : UIColors::textPrimary);
-        ToolbarIcons::drawIcon(g, iconPath_, iconArea, iconColor, 2.0f, fillIcon_);
-
-        if (subTextIcon_.isNotEmpty())
-        {
-            auto mainTextArea = textArea.removeFromTop(textArea.getHeight() * 0.6f);
-            g.setColour(active ? juce::Colours::white.withAlpha(0.96f)
-                               : (isOverdose ? juce::Colour(Overdose::Colors::PrimaryPink).withAlpha(0.90f)
-                                             : UIColors::textPrimary));
-            g.setFont(UIColors::getUIFont(12.0f));
-            g.drawText(textIcon_, mainTextArea, juce::Justification::centredBottom);
-
-            g.setColour(UIColors::textSecondary);
-            g.setFont(UIColors::getUIFont(9.0f));
-            g.drawText(subTextIcon_, textArea, juce::Justification::centredTop);
-        }
-        else
-        {
-            g.setColour(active ? juce::Colours::white.withAlpha(0.96f)
-                               : (isOverdose ? juce::Colour(Overdose::Colors::PrimaryPink).withAlpha(0.90f)
-                                             : UIColors::textPrimary));
-            g.setFont(UIColors::getUIFont(12.0f));
-            g.drawText(textIcon_, textArea, juce::Justification::centred);
-        }
-    }
-    else if (textIcon_.isNotEmpty())
+    if (textIcon_.isNotEmpty())
     {
         if (subTextIcon_.isNotEmpty())
         {
@@ -281,7 +247,10 @@ void ParameterPanel::ToolIconButton::paintButton(juce::Graphics& g, bool shouldD
     }
     else if (!iconPath_.isEmpty())
     {
-        auto iconArea = getLocalBounds().toFloat().reduced(10.0f);
+        const bool legacyIcon = toolId_ == static_cast<int>(ToolId::Eraser);
+        auto iconArea = getLocalBounds().toFloat();
+        if (legacyIcon)
+            iconArea = iconArea.reduced(10.0f);
         auto iconColor = active ? juce::Colours::white.withAlpha(0.96f)
                                 : (isOverdose ? juce::Colour(Overdose::Colors::PrimaryPink).withAlpha(0.85f)
                                               : UIColors::textPrimary);
@@ -294,7 +263,10 @@ void ParameterPanel::ToolIconButton::paintButton(juce::Graphics& g, bool shouldD
             iconColor = active ? iconColor : iconColor.brighter(0.15f);
         }
 
-        ToolbarIcons::drawIcon(g, iconPath_, iconArea, iconColor, 2.0f, fillIcon_);
+        if (legacyIcon)
+            ToolbarIcons::drawIcon(g, iconPath_, iconArea, iconColor);
+        else
+            ToolbarIcons::drawToolButtonIcon(g, iconPath_, iconArea, iconColor);
     }
 
 }
@@ -499,31 +471,31 @@ ParameterPanel::ParameterPanel()
     selectToolButton_ = std::make_unique<ToolIconButton>(1, "Select", LOC(kTooltipSelect));
     selectToolButton_->setRadioGroupId(1001);
     selectToolButton_->setToggleState(true, juce::dontSendNotification);
-    selectToolButton_->setIcon(ToolbarIcons::getSelectIcon(), true);
+    selectToolButton_->setIcon(ToolbarIcons::getSelectIcon());
     selectToolButton_->onClick = [this] { onToolClicked(1); };
     toolStrip_.addAndMakeVisible(*selectToolButton_);
 
     drawNoteToolButton_ = std::make_unique<ToolIconButton>(2, "DrawNote", LOC(kTooltipDrawNote));
     drawNoteToolButton_->setRadioGroupId(1001);
-    drawNoteToolButton_->setIcon(ToolbarIcons::getDrawNoteIcon(), false);
+    drawNoteToolButton_->setIcon(ToolbarIcons::getDrawNoteIcon());
     drawNoteToolButton_->onClick = [this] { onToolClicked(2); };
     toolStrip_.addAndMakeVisible(*drawNoteToolButton_);
 
     lineAnchorToolButton_ = std::make_unique<ToolIconButton>(3, "LineAnchor", LOC(kTooltipLineAnchor));
     lineAnchorToolButton_->setRadioGroupId(1001);
-    lineAnchorToolButton_->setIcon(ToolbarIcons::getLineAnchorIcon(), false);
+    lineAnchorToolButton_->setIcon(ToolbarIcons::getLineAnchorIcon());
     lineAnchorToolButton_->onClick = [this] { onToolClicked(3); };
     toolStrip_.addAndMakeVisible(*lineAnchorToolButton_);
 
     handDrawToolButton_ = std::make_unique<ToolIconButton>(4, "HandDraw", LOC(kTooltipHandDraw));
     handDrawToolButton_->setRadioGroupId(1001);
-    handDrawToolButton_->setIcon(ToolbarIcons::getHandDrawIcon(), false);
+    handDrawToolButton_->setIcon(ToolbarIcons::getHandDrawIcon());
     handDrawToolButton_->onClick = [this] { onToolClicked(4); };
     toolStrip_.addAndMakeVisible(*handDrawToolButton_);
 
     eraserToolButton_ = std::make_unique<ToolIconButton>(12, "Eraser", LOC(kTooltipEraser));
     eraserToolButton_->setRadioGroupId(1001);
-    eraserToolButton_->setIcon(ToolbarIcons::getEraseIcon(), false);
+    eraserToolButton_->setIcon(ToolbarIcons::getEraseIcon());
     eraserToolButton_->onClick = [this] { onToolClicked(12); };
     toolStrip_.addAndMakeVisible(*eraserToolButton_);
 
@@ -542,7 +514,7 @@ ParameterPanel::ParameterPanel()
     // with PianoRollToolHandler::keyPressed binding.
     timeToolButton_ = std::make_unique<ToolIconButton>(5, "TimeTool", LOC(kTooltipTimeTool) + "\nT");
     timeToolButton_->setRadioGroupId(1001);
-    timeToolButton_->setIcon(ToolbarIcons::getTimeToolIcon(), false);
+    timeToolButton_->setIcon(ToolbarIcons::getTimeToolIcon());
     timeToolButton_->onClick = [this] { onToolClicked(5); };
     // Time 两种模式均仅在 experimental 开启时可见
     toolStrip_.addChildComponent(*timeToolButton_);
@@ -550,39 +522,38 @@ ParameterPanel::ParameterPanel()
     // ── OpenDyne 工具按钮（OpenDyne 专属，OpenTune 初态隐藏） ──
     pitchToolButton_ = std::make_unique<ToolIconButton>(6, "Pitch", LOC(kToolODPitch));
     pitchToolButton_->setRadioGroupId(1001);
-    pitchToolButton_->setIcon(ToolbarIcons::getPitchToolIcon(), false);
+    pitchToolButton_->setIcon(ToolbarIcons::getPitchToolIcon());
     pitchToolButton_->onClick = [this] { onToolClicked(6); };
     toolStrip_.addChildComponent(*pitchToolButton_);
 
     volumeEnvelopeToolButton_ = std::make_unique<ToolIconButton>(7, "VolumeEnvelope", LOC(kToolODVolumeEnvelope));
     volumeEnvelopeToolButton_->setRadioGroupId(1001);
-    volumeEnvelopeToolButton_->setIcon(ToolbarIcons::getVolumeEnvelopeToolIcon(), false);
+    volumeEnvelopeToolButton_->setIcon(ToolbarIcons::getVolumeEnvelopeToolIcon());
     volumeEnvelopeToolButton_->onClick = [this] { onToolClicked(7); };
     toolStrip_.addChildComponent(*volumeEnvelopeToolButton_);
 
     scissorsToolButton_ = std::make_unique<ToolIconButton>(8, "Scissors", LOC(kToolODScissors));
     scissorsToolButton_->setRadioGroupId(1001);
-    scissorsToolButton_->setIcon(ToolbarIcons::getScissorsToolIcon(), false);
+    scissorsToolButton_->setIcon(ToolbarIcons::getScissorsToolIcon());
     scissorsToolButton_->onClick = [this] { onToolClicked(8); };
     toolStrip_.addChildComponent(*scissorsToolButton_);
 
     pitchModulationToolButton_ = std::make_unique<ToolIconButton>(9, "PitchModulation", LOC(kToolODPitchModulation));
     pitchModulationToolButton_->setRadioGroupId(1001);
-    pitchModulationToolButton_->setIcon(ToolbarIcons::getPitchModulationToolIcon(), false);
+    pitchModulationToolButton_->setIcon(ToolbarIcons::getPitchModulationToolIcon());
     pitchModulationToolButton_->onClick = [this] { onToolClicked(9); };
     toolStrip_.addChildComponent(*pitchModulationToolButton_);
 
     pitchDriftToolButton_ = std::make_unique<ToolIconButton>(10, "PitchDrift", LOC(kToolODPitchDrift));
     pitchDriftToolButton_->setRadioGroupId(1001);
-    pitchDriftToolButton_->setIcon(ToolbarIcons::getPitchDriftToolIcon(), false);
+    pitchDriftToolButton_->setIcon(ToolbarIcons::getPitchDriftToolIcon());
     pitchDriftToolButton_->onClick = [this] { onToolClicked(10); };
     toolStrip_.addChildComponent(*pitchDriftToolButton_);
 
     // EQ tool button (visible in both OpenTune and OpenDyne modes)
     eqToolButton_ = std::make_unique<ToolIconButton>(11, "EQ", LOC_RAW("EQ frequency equalizer"));
     eqToolButton_->setRadioGroupId(1001);
-    eqToolButton_->setIcon(ToolbarIcons::getEqIcon(), false);
-    eqToolButton_->setTextIcon("EQ");
+    eqToolButton_->setIcon(ToolbarIcons::getEqIcon());
     eqToolButton_->onClick = [this] { onToolClicked(11); };
     toolStrip_.addAndMakeVisible(*eqToolButton_);
 

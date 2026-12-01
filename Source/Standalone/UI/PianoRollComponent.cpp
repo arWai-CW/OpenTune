@@ -1023,23 +1023,17 @@ void PianoRollComponent::showToolSelectionBar(juce::Point<int> screenPos)
                 g.fillRoundedRectangle(bounds, radius);
             }
 
-            if (tid_ == ToolId::Eq) {
-                // EQ tool uses bold text "EQ" instead of graphical icon
-                auto textColor = active ? juce::Colours::white : UIColors::textPrimary;
-                if (themeId == ThemeId::Overdose)
-                    textColor = active ? juce::Colours::white
-                                       : juce::Colour(Overdose::Colors::PrimaryPink).withAlpha(0.85f);
-                g.setColour(textColor);
-                g.setFont(UIColors::getUIFontExact(bounds.getHeight() * 0.5f, juce::Font::bold));
-                g.drawText("EQ", bounds, juce::Justification::centred);
-            } else if (!iconPath_.isEmpty()) {
-                const float iconSz = bounds.getWidth() * 0.55f;
-                auto iconRect = bounds.withSizeKeepingCentre(iconSz, iconSz);
+            if (!iconPath_.isEmpty()) {
                 auto iconColor = active ? juce::Colours::white : UIColors::textPrimary;
                 if (themeId == ThemeId::Overdose)
                     iconColor = active ? juce::Colours::white
                                        : juce::Colour(Overdose::Colors::PrimaryPink).withAlpha(0.85f);
-                ToolbarIcons::drawIcon(g, iconPath_, iconRect, iconColor, 2.0f, false);
+                if (tid_ == ToolId::Eraser) {
+                    const auto size = bounds.getWidth() * 0.55f;
+                    ToolbarIcons::drawIcon(g, iconPath_, bounds.withSizeKeepingCentre(size, size), iconColor);
+                } else {
+                    ToolbarIcons::drawToolButtonIcon(g, iconPath_, getLocalBounds().toFloat(), iconColor);
+                }
             }
 
             // Pitch 下拉小三角

@@ -1,7 +1,6 @@
 #pragma once
 
-#include <juce_gui_basics/juce_gui_basics.h>
-#include "UIColors.h"
+#include <juce_graphics/juce_graphics.h>
 
 namespace OpenTune {
 
@@ -73,14 +72,13 @@ public:
      */
     static juce::Path getSelectIcon() {
         juce::Path path;
-        // Standard mouse cursor arrow
-        path.startNewSubPath(6.0f, 3.0f);
-        path.lineTo(6.0f, 19.0f);
-        path.lineTo(10.0f, 15.0f);
-        path.lineTo(14.0f, 23.0f);
-        path.lineTo(17.0f, 21.0f);
-        path.lineTo(13.0f, 13.0f);
-        path.lineTo(19.0f, 13.0f);
+        path.startNewSubPath(4.5f, 2.5f);
+        path.lineTo(20.0f, 10.0f);
+        path.lineTo(14.9f, 12.0f);
+        path.lineTo(20.0f, 18.1f);
+        path.lineTo(16.4f, 21.0f);
+        path.lineTo(11.2f, 14.9f);
+        path.lineTo(8.2f, 19.2f);
         path.closeSubPath();
         return path;
     }
@@ -104,23 +102,16 @@ public:
     }
 
     /**
-     * @brief Get draw note/brush icon path
-     * Brush with note blocks for drawing notes
+     * @brief Pencil drawing a note
      */
     static juce::Path getDrawNoteIcon() {
         juce::Path path;
-        // Brush handle (tilted)
-        path.startNewSubPath(16.0f, 2.0f);
-        path.lineTo(18.0f, 4.0f);
-        path.lineTo(10.0f, 12.0f);
-        path.lineTo(8.0f, 10.0f);
-        path.closeSubPath();
-
-        // Note blocks painted by brush
-        path.addRoundedRectangle(3.0f, 14.0f, 4.0f, 3.0f, 1.0f);
-        path.addRoundedRectangle(9.0f, 16.0f, 5.0f, 3.0f, 1.0f);
-        path.addRoundedRectangle(16.0f, 13.0f, 4.0f, 3.0f, 1.0f);
-
+        path.startNewSubPath(9.4f, 14.0f);
+        path.lineTo(6.0f, 14.0f);
+        path.cubicTo(1.3f, 14.0f, 1.3f, 21.0f, 6.0f, 21.0f);
+        path.lineTo(13.4f, 21.0f);
+        path.cubicTo(16.0f, 21.0f, 17.6f, 18.4f, 16.5f, 16.0f);
+        addPencil(path, 1.0f, -1.0f);
         return path;
     }
 
@@ -145,10 +136,17 @@ public:
 
     static juce::Path getLineAnchorIcon() {
         juce::Path path;
-        path.addEllipse(3.0f, 16.0f, 4.0f, 4.0f);
-        path.addEllipse(17.0f, 4.0f, 4.0f, 4.0f);
-        path.startNewSubPath(5.0f, 18.0f);
-        path.lineTo(19.0f, 6.0f);
+        constexpr float radius = 1.65f;
+        const juce::Point<float> nodes[] { { 3.5f, 18.7f }, { 8.8f, 10.2f },
+                                           { 15.1f, 14.2f }, { 20.5f, 5.3f } };
+        for (auto node : nodes)
+            path.addEllipse(node.x - radius, node.y - radius, 2.0f * radius, 2.0f * radius);
+
+        for (int i = 1; i < 4; ++i) {
+            const juce::Line<float> segment(nodes[i - 1], nodes[i]);
+            path.startNewSubPath(segment.getPointAlongLine(radius));
+            path.lineTo(segment.getPointAlongLine(segment.getLength() - radius));
+        }
         return path;
     }
 
@@ -240,13 +238,11 @@ public:
 
     static juce::Path getHandDrawIcon() {
         juce::Path path;
-        path.startNewSubPath(2.0f, 15.0f);
-        path.cubicTo(6.0f, 7.0f, 10.0f, 19.0f, 14.0f, 11.0f);
-        path.cubicTo(16.0f, 7.0f, 19.0f, 6.0f, 22.0f, 9.0f);
-
-        juce::Path nib;
-        nib.addTriangle(14.5f, 18.5f, 18.5f, 14.5f, 20.0f, 20.0f);
-        path.addPath(nib);
+        path.startNewSubPath(2.0f, 16.5f);
+        path.cubicTo(5.0f, 11.3f, 11.2f, 10.8f, 8.6f, 14.7f);
+        path.cubicTo(7.3f, 16.6f, 3.2f, 21.0f, 7.1f, 21.0f);
+        path.quadraticTo(9.0f, 21.0f, 11.1f, 19.0f);
+        addPencil(path, 0.0f, 0.5f);
         return path;
     }
 
@@ -258,75 +254,60 @@ public:
      */
     static juce::Path getTimeToolIcon() {
         juce::Path path;
-        // Center horizontal track (timeline)
-        path.addRoundedRectangle(3.0f, 11.0f, 18.0f, 2.0f, 1.0f);
-        // Left handle (square anchor)
-        path.addRoundedRectangle(2.0f, 8.0f, 4.0f, 8.0f, 1.0f);
-        // Right handle (square anchor)
-        path.addRoundedRectangle(18.0f, 8.0f, 4.0f, 8.0f, 1.0f);
-        // Movable middle handle (circle, slightly offset to suggest drag)
-        path.addEllipse(11.0f, 7.0f, 5.0f, 5.0f);
+        path.addRoundedRectangle(5.4f, 11.2f, 13.2f, 6.8f, 3.4f);
+        path.startNewSubPath(2.0f, 9.0f);
+        path.lineTo(2.0f, 20.0f);
+        path.startNewSubPath(22.0f, 9.0f);
+        path.lineTo(22.0f, 20.0f);
+        path.startNewSubPath(8.0f, 4.0f);
+        path.lineTo(5.8f, 6.2f);
+        path.lineTo(8.0f, 8.4f);
+        path.startNewSubPath(5.8f, 6.2f);
+        path.lineTo(18.2f, 6.2f);
+        path.startNewSubPath(16.0f, 4.0f);
+        path.lineTo(18.2f, 6.2f);
+        path.lineTo(16.0f, 8.4f);
         return path;
     }
 
     // ── OpenDyne 工具图标（原创，非 Melodyne 复制） ────────────
-    /**
-     * @brief Pitch Tool icon: note block with waving pitch line above
-     * 表示音高可编辑的波浪线 + 音符块
-     */
     static juce::Path getPitchToolIcon() {
         juce::Path p;
-        // 底部音符块
-        p.addRoundedRectangle(4.0f, 14.0f, 16.0f, 6.0f, 2.0f);
-        // 顶部波浪（音高线）
-        p.startNewSubPath(4.0f, 8.0f);
-        p.cubicTo(8.0f, 4.0f, 12.0f, 12.0f, 16.0f, 8.0f);
-        p.cubicTo(18.0f, 6.0f, 20.0f, 10.0f, 20.0f, 8.0f);
+        p.addRoundedRectangle(2.0f, 8.2f, 13.7f, 7.6f, 3.8f);
+        p.startNewSubPath(17.8f, 9.2f);
+        p.lineTo(20.0f, 7.0f);
+        p.lineTo(22.2f, 9.2f);
+        p.startNewSubPath(20.0f, 7.0f);
+        p.lineTo(20.0f, 17.0f);
+        p.startNewSubPath(17.8f, 14.8f);
+        p.lineTo(20.0f, 17.0f);
+        p.lineTo(22.2f, 14.8f);
         return p;
     }
 
-    /**
-     * @brief Pitch Modulation Tool icon: note block with symmetric sine wave
-     * 音符块 + 对称正弦波（2个完整周期，表示 vibrato 颤音深度）
-     */
     static juce::Path getPitchModulationToolIcon() {
         juce::Path p;
-        // 底部音符块（与 getPitchToolIcon 相同位置）
-        p.addRoundedRectangle(4.0f, 14.0f, 16.0f, 6.0f, 2.0f);
-        // 顶部：对称正弦波（2个完整周期，表示 vibrato）
-        p.startNewSubPath(4.0f, 10.0f);
-        p.cubicTo(6.0f, 4.0f, 8.0f, 4.0f, 10.0f, 10.0f);   // 第一个周期上半
-        p.cubicTo(12.0f, 16.0f, 14.0f, 16.0f, 16.0f, 10.0f); // 第一个周期下半
-        p.cubicTo(18.0f, 4.0f, 20.0f, 4.0f, 20.0f, 10.0f);   // 第二个周期上半（缩短）
+        p.addRoundedRectangle(2.0f, 8.5f, 20.0f, 7.0f, 3.5f);
+        p.startNewSubPath(4.5f, 11.8f);
+        p.cubicTo(7.0f, 2.0f, 10.0f, 2.0f, 12.0f, 12.0f);
+        p.cubicTo(14.0f, 22.0f, 17.0f, 22.0f, 19.5f, 12.2f);
         return p;
     }
 
-    /**
-     * @brief Pitch Drift Tool icon: note block with slow ascending slope line
-     * 音符块 + 缓慢上升倾斜线（表示 pitch drift 慢漂移趋势）
-     */
     static juce::Path getPitchDriftToolIcon() {
         juce::Path p;
-        // 底部音符块（与 getPitchToolIcon 相同位置）
-        p.addRoundedRectangle(4.0f, 14.0f, 16.0f, 6.0f, 2.0f);
-        // 顶部：缓慢漂移曲线，从左下到右上微微弯曲（表示 pitch drift 慢漂移趋势）
-        p.startNewSubPath(4.0f, 12.0f);
-        p.cubicTo(8.0f, 11.0f, 14.0f, 8.0f, 20.0f, 5.0f);
+        p.addRoundedRectangle(4.5f, 9.0f, 15.0f, 7.0f, 3.5f);
+        p.startNewSubPath(2.0f, 20.0f);
+        p.cubicTo(9.5f, 17.5f, 16.5f, 12.0f, 22.0f, 4.0f);
         return p;
     }
 
-    /**
-     * @brief Volume Envelope Tool icon: note with amplitude envelope curve
-     * 音符 + 振幅包络线（上下对称衰减曲线）
-     */
     static juce::Path getVolumeEnvelopeToolIcon() {
         juce::Path p;
-        // 音符轮廓
-        p.addRoundedRectangle(2.0f, 6.0f, 20.0f, 14.0f, 2.0f);
-        // 内部包络线
-        p.startNewSubPath(4.0f, 13.0f);
-        p.cubicTo(8.0f, 13.0f, 10.0f, 9.0f, 12.0f, 9.0f);
-        p.cubicTo(16.0f, 9.0f, 18.0f, 13.0f, 20.0f, 13.0f);
+        p.addRoundedRectangle(3.5f, 12.5f, 17.0f, 7.5f, 3.75f);
+        p.startNewSubPath(19.5f, 4.0f);
+        p.lineTo(4.5f, 7.0f);
+        p.lineTo(19.5f, 10.0f);
         return p;
     }
 
@@ -336,20 +317,20 @@ public:
      */
     static juce::Path getScissorsToolIcon() {
         juce::Path p;
-        // 左刀刃
-        p.addEllipse(3.0f, 3.0f, 5.0f, 5.0f);
-        p.startNewSubPath(5.0f, 8.0f);
-        p.lineTo(12.0f, 14.0f);
-        // 右刀刃
-        p.addEllipse(3.0f, 16.0f, 5.0f, 5.0f);
-        p.startNewSubPath(5.0f, 16.0f);
-        p.lineTo(12.0f, 10.0f);
-        // 切割线
-        p.startNewSubPath(12.0f, 6.0f);
-        p.lineTo(12.0f, 18.0f);
-        // 被切音符块（两侧）
-        p.addRoundedRectangle(14.0f, 8.0f, 4.0f, 4.0f, 1.0f);
-        p.addRoundedRectangle(18.0f, 8.0f, 4.0f, 4.0f, 1.0f);
+        p.addEllipse(1.5f, 10.6f, 4.2f, 4.2f);
+        p.addEllipse(5.7f, 16.6f, 4.2f, 4.2f);
+        p.startNewSubPath(5.6f, 12.2f);
+        p.lineTo(11.0f, 9.5f);
+        p.startNewSubPath(7.9f, 16.6f);
+        p.lineTo(8.8f, 4.0f);
+        p.startNewSubPath(14.1f, 9.0f);
+        p.cubicTo(10.4f, 9.0f, 10.4f, 16.0f, 14.1f, 16.0f);
+        p.startNewSubPath(19.2f, 9.0f);
+        p.cubicTo(23.6f, 9.0f, 23.6f, 16.0f, 19.2f, 16.0f);
+        for (float y : { 4.0f, 9.3f, 14.6f, 19.9f }) {
+            p.startNewSubPath(16.7f, y);
+            p.lineTo(16.7f, y + 1.5f);
+        }
         return p;
     }
 
@@ -568,7 +549,7 @@ public:
     static juce::Image createIconImage(const juce::Path& path, juce::Colour color) {
         juce::Image image(juce::Image::ARGB, 16, 16, true);
         juce::Graphics g(image);
-        drawIcon(g, path, juce::Rectangle<float>(0, 0, 16, 16), color, 1.5f, false);
+        drawToolIcon(g, path, juce::Rectangle<float>(0.0f, 0.0f, 16.0f, 16.0f), color);
         return image;
     }
 
@@ -607,30 +588,39 @@ public:
         return createIconImage(getTimeToolIcon(), juce::Colours::white);
     }
 
-    /**
-     * @brief Get EQ icon path (empty - uses text "EQ" instead)
-     */
     static juce::Path getEqIcon() {
         juce::Path path;
-        // EQ uses bold text "EQ" instead of graphical icon
+        constexpr float knobRadius = 2.15f;
+        constexpr juce::Point<float> knobs[] { { 4.5f, 15.7f }, { 12.0f, 11.6f }, { 19.5f, 8.5f } };
+        for (auto knob : knobs) {
+            path.startNewSubPath(knob.x, 3.0f);
+            path.lineTo(knob.x, knob.y - knobRadius);
+            path.addEllipse(knob.x - knobRadius, knob.y - knobRadius,
+                            2.0f * knobRadius, 2.0f * knobRadius);
+            path.startNewSubPath(knob.x, knob.y + knobRadius);
+            path.lineTo(knob.x, 21.0f);
+        }
         return path;
     }
 
-    /**
-     * @brief Create EQ icon image
-     * Draws white bold "EQ" text directly onto a transparent 16×16 canvas.
-     * The path from getEqIcon() is intentionally empty (the toolbar button
-     * renders its own text), so we must not delegate to createIconImage()
-     * which would produce an all-transparent image (→ black cursor on Windows).
-     */
     static juce::Image createEqIconImage() {
-        juce::Image image(juce::Image::ARGB, 16, 16, true);
-        juce::Graphics g(image);
-        g.setColour(juce::Colours::white);
-        g.setFont(UIColors::getUIFontExact(10.0f, juce::Font::bold));
-        g.drawText("EQ", juce::Rectangle<float>(0.0f, 0.0f, 16.0f, 16.0f),
-                   juce::Justification::centred);
-        return image;
+        return createIconImage(getEqIcon(), juce::Colours::white);
+    }
+
+    static void drawToolIcon(juce::Graphics& g, const juce::Path& path,
+                             juce::Rectangle<float> bounds, juce::Colour color) {
+        const auto scale = juce::jmin(bounds.getWidth(), bounds.getHeight()) / 24.0f;
+        const auto transform = juce::AffineTransform::scale(scale)
+            .translated(bounds.getCentreX() - 12.0f * scale, bounds.getCentreY() - 12.0f * scale);
+        g.setColour(color);
+        g.strokePath(path, juce::PathStrokeType(1.5f * scale, juce::PathStrokeType::curved,
+                                                juce::PathStrokeType::rounded), transform);
+    }
+
+    static void drawToolButtonIcon(juce::Graphics& g, const juce::Path& path,
+                                   juce::Rectangle<float> bounds, juce::Colour color) {
+        const auto size = juce::jmin(bounds.getWidth(), bounds.getHeight()) * 0.8f;
+        drawToolIcon(g, path, bounds.withSizeKeepingCentre(size, size), color);
     }
 
     /**
@@ -665,6 +655,23 @@ public:
     }
 
 private:
+    static void addPencil(juce::Path& path, float x, float y) {
+        juce::Path pencil;
+        pencil.startNewSubPath(11.0f, 15.5f);
+        pencil.lineTo(12.2f, 11.2f);
+        pencil.lineTo(18.7f, 4.7f);
+        pencil.quadraticTo(20.2f, 3.2f, 21.6f, 4.7f);
+        pencil.lineTo(21.8f, 4.9f);
+        pencil.quadraticTo(23.3f, 6.3f, 21.8f, 7.8f);
+        pencil.lineTo(15.3f, 14.3f);
+        pencil.closeSubPath();
+        pencil.startNewSubPath(12.2f, 11.2f);
+        pencil.lineTo(15.3f, 14.3f);
+        pencil.startNewSubPath(17.5f, 5.9f);
+        pencil.lineTo(20.6f, 9.0f);
+        path.addPath(pencil, juce::AffineTransform::translation(x, y));
+    }
+
     ToolbarIcons() = delete;
 };
 
