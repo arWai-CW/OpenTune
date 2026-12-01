@@ -420,7 +420,9 @@ bool runPlaybackRendererLifecycleRegression(ARA::ARADocumentControllerRef docume
         tailProperties.durationInModificationTime = 0.25;
         tailProperties.startInPlaybackTime = 2.0;
         tailProperties.durationInPlaybackTime = 0.25;
+        hostDocumentController.beginEditing();
         const auto tail = hostDocumentController.createPlaybackRegion(modificationRef, nullptr, &tailProperties);
+        hostDocumentController.endEditing();
         if (!expect(tail != nullptr, "pooled_sibling_create_failed"))
             return false;
         firstInstance->playbackRendererInterface->addPlaybackRegion(firstInstance->playbackRendererRef, tail);
@@ -471,7 +473,9 @@ bool runPlaybackRendererLifecycleRegression(ARA::ARADocumentControllerRef docume
                "undo_restore_did_not_reinstate_timing_alignment");
         expect(firstProcessor->getUndoManager().undo() != nullptr, "pooled_timing_undo_failed");
         firstInstance->playbackRendererInterface->removePlaybackRegion(firstInstance->playbackRendererRef, tail);
+        hostDocumentController.beginEditing();
         hostDocumentController.destroyPlaybackRegion(tail);
+        hostDocumentController.endEditing();
 
         auto* secondTarget = ARA::PlugIn::fromRef<juce::ARAPlaybackRegion>(secondTargetRef);
         const auto secondRegions = controller->getPlaybackRegionProjectionsFor({secondTarget});
@@ -536,10 +540,12 @@ bool runPlaybackRendererLifecycleRegression(ARA::ARADocumentControllerRef docume
         if (!expect(beforeDelete && earlier && hasGrid(key, laterWarp) && hasGrid(secondKey, warp),
                     "delete_fixture_alignment_failed"))
             return false;
+        hostDocumentController.beginEditing();
         hostDocumentController.destroyPlaybackRegion(secondTargetRef);
         secondTargetRef = nullptr;
         hostDocumentController.destroyAudioModification(secondModificationRef);
         secondModificationRef = nullptr;
+        hostDocumentController.endEditing();
         expect(!controller->readContentSnapshot(secondKey)
                    && history.undo() == beforeDelete && hasGrid(key, warp)
                    && history.undo() == earlier && hasGrid(key, before->timeGrid),
@@ -2310,9 +2316,14 @@ bool runDocumentScenario()
     regionProperties.startInPlaybackTime = 0.0;
     regionProperties.durationInPlaybackTime = 1.0;
     const auto region = documentController.createPlaybackRegion (modification, nullptr, &regionProperties);
-    regionProperties.startInPlaybackTime = 1.0;
-    auto secondTarget = documentController.createPlaybackRegion(
-        extraModifications.front(), nullptr, &regionProperties);
+    auto timingModificationProperties = modificationProperties;
+    timingModificationProperties.persistentID = "modification-timing-target";
+    auto timingModification = documentController.createAudioModification(source, nullptr, &timingModificationProperties);
+    auto timingRegionProperties = regionProperties;
+    timingRegionProperties.startInPlaybackTime = 1.0;
+    auto secondTarget = timingModification != nullptr
+        ? documentController.createPlaybackRegion(timingModification, nullptr, &timingRegionProperties)
+        : nullptr;
     documentController.endEditing();
     if (! check (region != nullptr, "playback_region_create_failed")
         || ! check(secondTarget != nullptr, "second_timing_region_create_failed"))
@@ -2320,7 +2331,7 @@ bool runDocumentScenario()
 
     const bool rendererLifecyclePassed = runPlaybackRendererLifecycleRegression(
         instance->documentControllerRef, documentController, source, region, modification, regionSequence,
-        secondTarget, extraModifications.front());
+        secondTarget, timingModification);
     documentController.enableAudioSourceSamplesAccess(source, false);
 
     auto* controller = juce::ARADocumentControllerSpecialisation::getSpecialisedDocumentController<
@@ -2354,6 +2365,8 @@ bool runDocumentScenario()
     documentController.destroyPlaybackRegion (region);
     if (secondTarget != nullptr)
         documentController.destroyPlaybackRegion (secondTarget);
+    if (timingModification != nullptr)
+        documentController.destroyAudioModification(timingModification);
     documentController.destroyAudioModification (modification);
     for (auto* extra : extraModifications)
         if (extra != nullptr)
