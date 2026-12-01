@@ -119,8 +119,7 @@ DrawNoteEditPlan planDrawNoteEdit(const EditableContentSnapshot& snapshot,
     }
     plan.beforePatch = std::move(noteDraftPlan.beforePatch);
     plan.afterPatch = std::move(noteDraftPlan.afterPatch);
-    // N = 被替换音符旧秒区 ∪ 新音符秒区：draft patch 的秒区（旧记录 ∪ 新记录）。
-    plan.noteRanges = {plan.beforePatch.affectedRange, plan.afterPatch.affectedRange};
+    plan.noteRanges = std::move(noteDraftPlan.changedNoteRanges);
 
     if (snapshot.pitchCurve != nullptr) {
         const auto& curveSnapshot = snapshot.pitchCurve;
@@ -136,7 +135,8 @@ DrawNoteEditPlan planDrawNoteEdit(const EditableContentSnapshot& snapshot,
             params.vibratoRate = input.vibratoRate;
             // 唯一修正规划：noteRange 扩张、完整手工段覆盖与烘焙共用共享 planner。
             const auto correction = ContentEditCommands::planNoteCorrectionInRanges(
-                snapshot, plan.afterNotes, {noteRange}, plan.noteRanges, params);
+                snapshot, plan.afterNotes, {noteRange}, plan.noteRanges, params,
+                input.preserveManualOutsideEdits);
             if (correction) {
                 plan.pitchCurveEdited = true;
                 plan.affectedRange = correction->writes.front();

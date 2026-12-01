@@ -375,7 +375,7 @@ bool runPlaybackRendererLifecycleRegression(ARA::ARADocumentControllerRef docume
             {2, 0.5, 0.65, HandleKind::UserAdded},
             {3, 1.0, 1.0, HandleKind::ClipEnd}
         });
-        if (!expect(firstProcessor.applyTimeGridEdit(key, before->timeGrid, warp, "Stretch"),
+        if (!expect(firstProcessor->applyTimeGridEdit(key, before->timeGrid, warp, "Stretch"),
                     "stretch_grid_commit_failed"))
             return false;
 
@@ -404,7 +404,7 @@ bool runPlaybackRendererLifecycleRegression(ARA::ARADocumentControllerRef docume
         });
         expect(invalid != nullptr && !controller->applyTimeGridToModification(key, invalid),
                "stretch_unsupported_ratio_accepted");
-        if (!expect(firstProcessor.getUndoManager().undo() != nullptr,
+        if (!expect(firstProcessor->getUndoManager().undo() != nullptr,
                     "stretch_undo_action_missing"))
             return false;
         const auto undone = controller->readContentSnapshot(key);
@@ -430,7 +430,7 @@ bool runPlaybackRendererLifecycleRegression(ARA::ARADocumentControllerRef docume
             {3, 0.65, 0.65, HandleKind::InternalOnset},
             {4, 1.0, 1.0, HandleKind::ClipEnd}
         });
-        expect(firstProcessor.applyTimeGridEdit(key, before->timeGrid, headWarp, "Pooled timing"),
+        expect(firstProcessor->applyTimeGridEdit(key, before->timeGrid, headWarp, "Pooled timing"),
                "pooled_timing_grid_commit_failed");
         service->drainRenderWorker();
         controller->collectPlaybackSnapshots();
@@ -446,7 +446,7 @@ bool runPlaybackRendererLifecycleRegression(ARA::ARADocumentControllerRef docume
         expect(processed && siblingAudio.getSample(0, 0) == 0.375f && siblingAudio.getSample(0, 1) == 0.125f,
                "pooled_sibling_lost_native_rate_pcm");
         const auto restored = restoreOriginalTimingInRange(*headWarp, {0.0, 0.65}, {{0.75, 1.0}});
-        if (!expect(restored && firstProcessor.applyTimeGridEdit(key, headWarp, restored, "Restore timing"),
+        if (!expect(restored && firstProcessor->applyTimeGridEdit(key, headWarp, restored, "Restore timing"),
                     "restore_original_clip_timing_failed"))
             return false;
         const auto restoredSnapshot = controller->readContentSnapshot(key);
@@ -459,17 +459,17 @@ bool runPlaybackRendererLifecycleRegression(ARA::ARADocumentControllerRef docume
         expect(firstRenderer->processBlock(siblingAudio, juce::AudioProcessor::Realtime::yes, tailPosition)
                    && siblingAudio.getSample(0, 0) == 0.375f && siblingAudio.getSample(0, 1) == 0.125f,
                "restore_timing_changed_pooled_sibling_pcm");
-        auto& pooledHistory = firstProcessor.getUndoManager();
+        auto& pooledHistory = firstProcessor->getUndoManager();
         const auto* restoreAction = pooledHistory.peekUndo();
-        expect(secondProcessor.applyTimeGridEdit(key, restored, warp, "Newer timing")
+        expect(secondProcessor->applyTimeGridEdit(key, restored, warp, "Newer timing")
                    && pooledHistory.undo() == nullptr && pooledHistory.peekUndo() == restoreAction
                    && controller->readContentSnapshot(key)->timeGrid == warp,
                "restore_undo_overwrote_newer_timing");
-        expect(secondProcessor.getUndoManager().undo() != nullptr,
+        expect(secondProcessor->getUndoManager().undo() != nullptr,
                "undo_newer_timing_failed");
         expect(pooledHistory.undo() != nullptr && controller->readContentSnapshot(key)->timeGrid == headWarp,
                "undo_restore_did_not_reinstate_timing_alignment");
-        expect(firstProcessor.getUndoManager().undo() != nullptr, "pooled_timing_undo_failed");
+        expect(firstProcessor->getUndoManager().undo() != nullptr, "pooled_timing_undo_failed");
         firstInstance->playbackRendererInterface->removePlaybackRegion(firstInstance->playbackRendererRef, tail);
         hostDocumentController.destroyPlaybackRegion(tail);
 
@@ -489,14 +489,14 @@ bool runPlaybackRendererLifecycleRegression(ARA::ARADocumentControllerRef docume
             const auto snapshot = controller->readContentSnapshot(content);
             return snapshot && snapshot->timeGrid == grid;
         };
-        auto& history = firstProcessor.getUndoManager();
+        auto& history = firstProcessor->getUndoManager();
         const auto priorUndo = history.peekUndo();
-        expect(!firstProcessor.commitTimeGridEdits({
+        expect(!firstProcessor->commitTimeGridEdits({
                    {key, before->timeGrid, warp}, {secondKey, secondBefore->timeGrid, invalid}}, "Align")
                    && history.peekUndo() == priorUndo
                    && hasGrid(key, before->timeGrid) && hasGrid(secondKey, secondBefore->timeGrid),
                "rejected_timing_batch_left_partial_edit");
-        const auto* group = firstProcessor.commitTimeGridEdits({
+        const auto* group = firstProcessor->commitTimeGridEdits({
             {key, before->timeGrid, warp}, {secondKey, secondBefore->timeGrid, warp}}, "Align");
         if (!expect(group && hasGrid(key, warp) && hasGrid(secondKey, warp),
                     "timing_batch_not_committed"))
@@ -510,9 +510,9 @@ bool runPlaybackRendererLifecycleRegression(ARA::ARADocumentControllerRef docume
             {2, 0.5, 0.55, HandleKind::UserAdded},
             {3, 1.0, 1.0, HandleKind::ClipEnd}
         });
-        expect(secondProcessor.applyTimeGridEdit(key, warp, laterWarp, "Manual timing"),
+        expect(secondProcessor->applyTimeGridEdit(key, warp, laterWarp, "Manual timing"),
                "other_instance_timing_edit_failed");
-        auto& otherHistory = secondProcessor.getUndoManager();
+        auto& otherHistory = secondProcessor->getUndoManager();
         const auto* manual = otherHistory.peekUndo();
         expect(history.undo() == nullptr && history.peekUndo() == group
                    && hasGrid(key, laterWarp) && hasGrid(secondKey, warp),
@@ -528,10 +528,10 @@ bool runPlaybackRendererLifecycleRegression(ARA::ARADocumentControllerRef docume
         otherHistory.undo();
         history.undo();
 
-        expect(firstProcessor.applyTimeGridEdit(key, before->timeGrid, warp, "Earlier timing"),
+        expect(firstProcessor->applyTimeGridEdit(key, before->timeGrid, warp, "Earlier timing"),
                "earlier_timing_edit_failed");
         const auto* earlier = history.peekUndo();
-        const auto* beforeDelete = firstProcessor.commitTimeGridEdits({
+        const auto* beforeDelete = firstProcessor->commitTimeGridEdits({
             {key, warp, laterWarp}, {secondKey, secondBefore->timeGrid, warp}}, "Align");
         if (!expect(beforeDelete && earlier && hasGrid(key, laterWarp) && hasGrid(secondKey, warp),
                     "delete_fixture_alignment_failed"))
@@ -2310,8 +2310,12 @@ bool runDocumentScenario()
     regionProperties.startInPlaybackTime = 0.0;
     regionProperties.durationInPlaybackTime = 1.0;
     const auto region = documentController.createPlaybackRegion (modification, nullptr, &regionProperties);
+    regionProperties.startInPlaybackTime = 1.0;
+    auto secondTarget = documentController.createPlaybackRegion(
+        extraModifications.front(), nullptr, &regionProperties);
     documentController.endEditing();
-    if (! check (region != nullptr, "playback_region_create_failed"))
+    if (! check (region != nullptr, "playback_region_create_failed")
+        || ! check(secondTarget != nullptr, "second_timing_region_create_failed"))
         return false;
 
     const bool rendererLifecyclePassed = runPlaybackRendererLifecycleRegression(

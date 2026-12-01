@@ -21,7 +21,7 @@ PianoRollComponent::AutoTuneApplyResult PianoRollComponent::tuneToPitchReference
         return { AutoTuneApplyStatus::NoAnalyzedReferencePitch };
 
     std::vector<F0FrameRange> ranges;
-    const auto selection = toolHandler_->collectSelectedFrameRanges();
+    const auto selection = toolHandler_->collectSelectedFrameRanges(snapshot.get());
     for (const auto& [start, end] : selection.ranges)
         ranges.push_back({start, end});
     if (ranges.empty())
@@ -43,13 +43,11 @@ PianoRollComponent::AutoTuneApplyResult PianoRollComponent::tuneToPitchReference
     for (const auto& segment : plan.segments)
         affected.push_back({segment.startFrame, segment.endFrame});
     auto edit = contentCommands_->commitNotesAndSegmentsUndoableInRanges(
-        editedContentKey_, snapshot->notes, std::move(plan.segments), affected, LOC(kTuneToPitchReference));
+        editedContentKey_, {}, std::move(plan.segments), affected, {}, LOC(kTuneToPitchReference));
     if (edit.snapshot == nullptr)
         return { AutoTuneApplyStatus::NoContent };
 
-    lastKnownNotesRevision_ = edit.snapshot->notesRevision;
-    lastKnownPitchRevision_ = edit.snapshot->pitchRevision;
-    setEditedContent(editedContentKey_, edit.snapshot->pitchCurve, audioBuffer_, audioBufferSampleRate_);
+    applyCommittedContentEditSync(edit.snapshot);
     pendingUndoDescription_ = {};
     return { AutoTuneApplyStatus::Applied };
 }

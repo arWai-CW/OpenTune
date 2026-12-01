@@ -67,12 +67,13 @@ public:
 
     ContentCommitSnapshot commitNotesAndSegmentsInRanges(
         ContentKey content, std::vector<Note> notes, std::vector<PitchCorrectionSegment> segments,
-        const std::vector<ContentEditRangeFrames>& ranges) override
+        const std::vector<ContentEditRangeFrames>& ranges, std::vector<NoteRangeSeconds>,
+        std::vector<int> joinAt) override
     {
         require(content == key, "reset replay targeted the wrong content");
         auto curve = PitchCurve::fromSnapshot(state.pitchCurve);
-        curve->replaceCorrectionSegments(
-            patchSegments(state.pitchCurve->getCorrectionSegments(), segments, ranges));
+        curve->replaceCorrectionSegments(joinCorrectionSegmentsAtBoundaries(
+            patchSegments(state.pitchCurve->getCorrectionSegments(), segments, ranges), joinAt));
         state.pitchCurve = curve->getSnapshot();
         state.notes = std::move(notes);
         return std::make_shared<EditableContentSnapshot>(state);
@@ -117,7 +118,8 @@ void checkReset()
     auto commands = std::make_shared<RecordingCommands>(before);
     auto action = std::make_unique<PianoRollEditAction>(
         commands, key, "Restore Selected Notes", before.notes, plan.notes,
-        beforeSegments, std::vector<PitchCorrectionSegment>{}, plan.pitchRanges);
+        beforeSegments, std::vector<PitchCorrectionSegment>{}, plan.pitchRanges,
+        plan.noteRanges, plan.noteRanges, std::vector<int>{}, std::vector<int>{});
     action->setVolumeEnvelopePatch(before.volumeEnvelope, *plan.volumeEnvelope);
     action->redo();
     UndoManager manager;

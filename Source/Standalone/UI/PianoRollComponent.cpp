@@ -512,7 +512,8 @@ PianoRollToolHandler::Context PianoRollComponent::buildToolHandlerContext() {
         params.retuneSpeed = currentRetuneSpeed_;
         params.vibratoDepth = currentVibratoDepth_;
         params.vibratoRate = currentVibratoRate_;
-        return ContentEditCommands::planNoteCorrectionInRanges(*snapshot, notes, ranges, noteRanges, params);
+        return ContentEditCommands::planNoteCorrectionInRanges(
+            *snapshot, notes, ranges, noteRanges, params, openDyneMixEnabled_);
     };
     toolCtx.applyAutoSnap = [this](const std::vector<std::size_t>& targets,
                                    const ScaleSnapConfig& scaleSnap,

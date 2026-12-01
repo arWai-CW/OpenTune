@@ -1,7 +1,6 @@
 #include "ContentEditCommandsStub.h"
 #include "Content/ContentPatchGeometry.h"
 #include "Content/EditableContentSnapshot.h"
-#include "Content/ContentPatchGeometry.h"
 #include "Utils/PianoRollEditAction.h"
 #include "Utils/SelectedNoteParameterEdit.h"
 #include <algorithm>
@@ -425,22 +424,34 @@ bool checkMixEditActionPreservesManualPieces()
                 return segment.source;
         return Source::None;
     };
-    const auto range = patch->affectedRange;
-    const auto replace = [&](const auto& current, const auto& replacement) {
-        return replaceSegmentsInFrameRange(current, replacement, range.startFrame, range.endFrameExclusive);
+    std::vector<ContentEditRangeFrames> writes;
+    std::vector<PitchCorrectionSegment> beforeSegments;
+    for (const auto& range : patch->affectedRanges) {
+        writes.push_back({range.startFrame, range.endFrameExclusive});
+        auto segments = clipSegmentsToFrameRange(initial, range.startFrame, range.endFrameExclusive);
+        beforeSegments.insert(beforeSegments.end(), segments.begin(), segments.end());
+    }
+    const auto replace = [&](auto current, const auto& replacement, const std::vector<int>& joinAt) {
+        for (const auto& write : writes)
+            current = replaceSegmentsInFrameRange(
+                current, clipSegmentsToFrameRange(replacement, write.startFrame, write.endFrameExclusive),
+                write.startFrame, write.endFrameExclusive);
+        return joinCorrectionSegmentsAtBoundaries(std::move(current), joinAt);
     };
-    const auto committed = replace(initial, patch->afterSegments);
+    const auto committed = replace(initial, patch->afterSegments, patch->joinAt);
     PianoRollEditAction action(
-        commands, key, "Edit note", patch->beforeNotes, patch->afterNotes,
-        patch->beforeSegments, patch->afterSegments, {{range.startFrame, range.endFrameExclusive}});
+        commands, key, "Edit note", snapshot.notes, patch->afterNotes,
+        beforeSegments, patch->afterSegments, writes, patch->noteRanges, patch->noteRanges,
+        collectManualJoinBoundaries(initial, patch->affectedRanges), patch->joinAt);
     action.undo();
-    const auto undone = replace(committed, commands->lastSegments);
+    const auto undone = replace(committed, commands->lastSegments,
+                                collectManualJoinBoundaries(initial, patch->affectedRanges));
     if (sourceAt(undone, 30) != Source::LineAnchor
-        || !sameNotes(commands->lastNotes, patch->beforeNotes))
+        || !sameNotes(commands->lastNotes, snapshot.notes))
         return false;
 
     action.redo();
-    const auto redone = replace(undone, commands->lastSegments);
+    const auto redone = replace(undone, commands->lastSegments, patch->joinAt);
     return sameNotes(commands->lastNotes, patch->afterNotes)
         && sameSegments(committed, redone)
         && sourceAt(redone, 15) == Source::LineAnchor

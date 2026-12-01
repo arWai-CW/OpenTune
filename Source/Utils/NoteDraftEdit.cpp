@@ -23,11 +23,8 @@ void forEachChangedNoteRange(const std::vector<Note>& baselineNotes,
             && left.eq == right.eq;
     };
 
-    double dirtyStartTime = 1e30;
-    double dirtyEndTime = -1e30;
-    std::vector<NoteRangeSeconds> changedRanges;
-    const auto noteChangedRange = [&changedRanges](const Note& before) {
-        changedRanges.push_back({before.startTime, before.endTime});
+    const auto noteChangedRange = [&addRange](const Note& note) {
+        addRange(note.startTime, note.endTime);
     };
     std::size_t beforeIndex = 0;
     std::size_t workingIndex = 0;
@@ -37,28 +34,18 @@ void forEachChangedNoteRange(const std::vector<Note>& baselineNotes,
         if (hasBefore && hasWorking
             && baselineNotes[beforeIndex].startTime == workingNotes[workingIndex].startTime) {
             if (!notesContentEqual(baselineNotes[beforeIndex], workingNotes[workingIndex])) {
-                dirtyStartTime = std::min(dirtyStartTime, baselineNotes[beforeIndex].startTime);
-                dirtyEndTime = std::max({ dirtyEndTime,
-                                          baselineNotes[beforeIndex].endTime,
-                                          workingNotes[workingIndex].endTime });
                 noteChangedRange(baselineNotes[beforeIndex]);
-                changedRanges.push_back({workingNotes[workingIndex].startTime,
-                                         workingNotes[workingIndex].endTime});
+                noteChangedRange(workingNotes[workingIndex]);
             }
             ++beforeIndex;
             ++workingIndex;
         } else if (!hasWorking
                    || (hasBefore && baselineNotes[beforeIndex].startTime
                        < workingNotes[workingIndex].startTime)) {
-            dirtyStartTime = std::min(dirtyStartTime, baselineNotes[beforeIndex].startTime);
-            dirtyEndTime = std::max(dirtyEndTime, baselineNotes[beforeIndex].endTime);
             noteChangedRange(baselineNotes[beforeIndex]);
             ++beforeIndex;
         } else {
-            dirtyStartTime = std::min(dirtyStartTime, workingNotes[workingIndex].startTime);
-            dirtyEndTime = std::max(dirtyEndTime, workingNotes[workingIndex].endTime);
-            changedRanges.push_back({workingNotes[workingIndex].startTime,
-                                     workingNotes[workingIndex].endTime});
+            noteChangedRange(workingNotes[workingIndex]);
             ++workingIndex;
         }
     }
@@ -86,9 +73,11 @@ NoteDraftEditPlan planNoteDraftEdit(const std::vector<Note>& baselineNotes,
     NoteDraftEditPlan plan;
     double dirtyStartTime = 1e30;
     double dirtyEndTime = -1e30;
+    std::vector<NoteRangeSeconds> changedRanges;
     forEachChangedNoteRange(baselineNotes, workingNotes, [&](double start, double end) {
         dirtyStartTime = std::min(dirtyStartTime, start);
         dirtyEndTime = std::max(dirtyEndTime, end);
+        changedRanges.push_back({start, end});
     });
 
     if (dirtyEndTime <= dirtyStartTime)
