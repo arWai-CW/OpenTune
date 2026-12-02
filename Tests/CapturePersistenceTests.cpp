@@ -1,4 +1,5 @@
 #include "../Source/Plugin/Capture/CaptureSession.h"
+#include "../Source/Utils/TimeCoordinate.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -63,6 +64,47 @@ bool testReplaceRetireSemantics()
         && containsObjectId(retired, 7);
 }
 
+bool testTrimmedCaptureOrigins()
+{
+    constexpr double rate = 48000.0;
+    constexpr int64_t takeStart = 48000;
+    constexpr int64_t localStart = 12000;
+    constexpr int frames = 8000;
+    const auto seconds = [&](int64_t sample) { return OpenTune::TimeCoordinate::samplesToSeconds(sample, rate); };
+    const ContentKey key{DomainKind::RegularVST3Capture, 5, 0};
+    auto pcm = makeAudio(frames);
+    pcm->setSample(0, 0, 0.5f);
+    CaptureSession source({});
+    source.testInjectEditedSegment(seconds(takeStart + localStart), seconds(frames), key.objectId, pcm, rate);
+    source.findSegmentByContentKey(key)->takeOriginHostSample = takeStart;
+
+    CaptureSession restored({});
+    CaptureSession reopened({});
+    if (!restored.deserialize(source.serialize()) || !reopened.deserialize(restored.serialize()))
+        return false;
+    bool passed = true;
+    for (const auto* session : {&restored, &reopened}) {
+        const auto* segment = session->findSegmentByContentKey(key);
+        if (segment == nullptr)
+            return false;
+        const auto snapshot = segment->content->snapshotContent();
+        if (snapshot->firstCanonicalSample != localStart
+            || snapshot->nativeSource.firstSourceSample != localStart
+            || snapshot->sourceWindow.sourceStartSeconds != seconds(localStart)
+            || snapshot->sourceWindow.sourceEndSeconds != seconds(localStart + frames)
+            || snapshot->nativeSource.buffer == nullptr
+            || snapshot->nativeSource.buffer->getSample(0, 0) != 0.5f) {
+            std::fputs("FAIL: restored trimmed PCM does not start at the source-window offset\n", stderr);
+            passed = false;
+        }
+        if (segment->takeOriginHostSample != takeStart) {
+            std::fputs("FAIL: restored take origin is not preserved on re-save\n", stderr);
+            passed = false;
+        }
+    }
+    return passed;
+}
+
 } // namespace
 
 int main()
@@ -79,6 +121,8 @@ int main()
         return 1;
     }
 
+    if (!testTrimmedCaptureOrigins())
+        return 1;
     std::puts("CapturePersistence tests passed.");
     return 0;
 }
