@@ -5,6 +5,7 @@
 
 #include <juce_cryptography/juce_cryptography.h>
 #include <algorithm>
+#include <type_traits>
 #include <unordered_set>
 
 namespace OpenTune {
@@ -73,7 +74,8 @@ struct ProjectBackupAccess
                 return false;
             if (actual == expected)
                 return true;
-            const std::unordered_set members(actual.begin(), actual.end());
+            using Object = typename std::decay_t<decltype(actual)>::value_type;
+            const std::unordered_set<Object> members(actual.begin(), actual.end());
             return std::all_of(expected.begin(), expected.end(),
                                [&](const auto* object) { return members.count(object) != 0; });
         };
