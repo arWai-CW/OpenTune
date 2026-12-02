@@ -98,6 +98,33 @@ struct PianoRollComponentTestProbe
         roll.beginZoomPreviewAt(x, factor);
     }
 
+    static void zoomPitch(PianoRollComponent& roll, float y, float factor)
+    {
+        roll.handleVerticalZoomAt(factor, y);
+    }
+
+    static float maxPitchScroll(const PianoRollComponent& roll)
+    {
+        return roll.getTotalHeight() - static_cast<float>(roll.getTimelineContentViewportHeight());
+    }
+
+    static bool partiallyVisibleBlackKeyDrawn(PianoRollComponent& roll)
+    {
+        juce::Image keys(juce::Image::ARGB, roll.getWidth(), roll.getHeight(), true);
+        juce::Graphics g(keys);
+        roll.drawPianoKeyboard(g, roll.viewportState(), keys.getBounds());
+        const int y = roll.rulerHeight_ + 50;
+        const auto black = keys.getPixelAt(roll.pianoKeyWidth_ / 4, y);
+        const auto white = keys.getPixelAt(roll.pianoKeyWidth_ * 3 / 4, y);
+        if (black == white || black.isTransparent() || white.isTransparent())
+        {
+            std::fprintf(stderr, "Vertical zoom: partially visible black key did not draw (%08x, %08x)\n",
+                         black.getARGB(), white.getARGB());
+            return false;
+        }
+        return true;
+    }
+
     static void endGesture(PianoRollComponent& roll)
     {
         roll.zoomDeadlineTicks_ = 0;
@@ -439,6 +466,56 @@ bool verifyZoom(const std::shared_ptr<const EditableContentSnapshot>& snapshot,
     reference.restoreViewportState(detail);
     return check(samePixels(Probe::capture(live, scale), Probe::capture(reference, scale)),
                  "deep zoom pan differs from a fresh current-camera render");
+}
+
+bool verifyVerticalZoom(const std::shared_ptr<const EditableContentSnapshot>& snapshot)
+{
+    PlayHeadState playhead;
+    UndoManager undo;
+    PianoRollComponent roll(playhead, undo, {}, false);
+    roll.setSize(1000, 600);
+    roll.setShowPianoKeyboard(true);
+    roll.setShowWaveform(false);
+    const ContentKey key{DomainKind::StandaloneClip, 1};
+    const ContentTimelineProjection placement{2.0, 48.0, 0.0, 48.0};
+    roll.setReadContentSnapshot([=](ContentKey requested) { return requested == key ? snapshot : nullptr; });
+    roll.setEditedContentAndProjection(key, snapshot->pitchCurve, snapshot->audioBuffer,
+                                       snapshot->audioSampleRate, placement);
+
+    constexpr float centreY = 340.0f;
+    auto view = roll.viewportState();
+    view.camera.visibleStartSeconds = 31.0;
+    view.camera.pixelsPerSecond = 220.0;
+    view.pixelsPerSemitone = 18.0f;
+    const auto coords = Probe::viewMapper(roll);
+    view.verticalScrollOffset = (coords.maxMidi - coords.freqToMidi(440.0f)) * view.pixelsPerSemitone - centreY;
+    roll.restoreViewportState(view);
+    Probe::zoomPitch(roll, centreY, 100.0f);
+    const auto zoomed = roll.viewportState();
+    const auto mapper = Probe::viewMapper(roll);
+    Probe::capture(roll, 1.0f);
+    const PianoRollTimeMap map(placement, *snapshot->timeGrid, mapper);
+    const auto ink = Probe::contentSurfaceCopy(roll);
+    if (zoomed.pixelsPerSemitone != 400.0f || std::abs(mapper.freqToY(440.0f) - centreY) > 0.01f
+        || !Probe::visibleInk(ink, {map.sourceToX(32.0) - 3,
+                                  Probe::rulerTop(roll) + static_cast<int>(centreY) - 3, 7, 7}, 1.0f)
+        || !Probe::partiallyVisibleBlackKeyDrawn(roll))
+    {
+        std::fputs("Vertical zoom: max zoom, pitch anchor, F0 or keyboard failed\n", stderr);
+        return false;
+    }
+
+    view = zoomed;
+    view.verticalScrollOffset = -1000.0f;
+    roll.restoreViewportState(view);
+    if (roll.viewportState().verticalScrollOffset != 0.0f)
+        return false;
+    view.verticalScrollOffset = 1000000.0f;
+    roll.restoreViewportState(view);
+    if (roll.viewportState().verticalScrollOffset != Probe::maxPitchScroll(roll))
+        return false;
+    std::puts("Vertical zoom: 400 px/semitone, anchored F0 and keyboard, scroll clamped at both ends.");
+    return true;
 }
 
 // ── F0 中心线几何期望（独立前向投影：帧 → source 时间 → 时间轴 → 屏幕 X；频率 → 纵向 Y） ──
@@ -1060,6 +1137,8 @@ int main()
     juce::ScopedJuceInitialiser_GUI gui;
     const auto snapshot = makeSnapshot();
     if (!verifyNotesWithoutAnalysis(snapshot))
+        return 1;
+    if (!verifyVerticalZoom(snapshot))
         return 1;
     for (auto scheme : {AudioEditingScheme::Scheme::CorrectedF0Primary, AudioEditingScheme::Scheme::NotesPrimary})
         for (float scale : {1.0f, 1.25f})

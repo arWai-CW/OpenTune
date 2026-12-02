@@ -502,7 +502,7 @@ private:
     SmallButton timeUnitToggleButton_;
 
     static constexpr float kMinPixelsPerSemitone = 5.0f;
-    static constexpr float kMaxPixelsPerSemitone = 60.0f;
+    static constexpr float kMaxPixelsPerSemitone = 400.0f;
 
     juce::Slider horizontalZoomSlider_;
     juce::Slider verticalZoomSlider_;
