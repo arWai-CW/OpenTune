@@ -81,7 +81,7 @@ struct AraF0Pcm {
 };
 
 enum class AraF0Admission { Accepted, Attached, QueueFull, InvalidInput, Closing };
-enum class AraF0Abort { SamplesDisabled, SourceUndo, SamplesChanged, Orphaned };
+enum class AraF0Abort { SourceUndo, SamplesChanged, Orphaned };
 
 struct AraF0Submission {
     AraF0Admission admission;
