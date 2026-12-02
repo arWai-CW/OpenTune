@@ -887,6 +887,8 @@ set(OPENTUNE_COMMON_SOURCES
         Source/Utils/ContextMenuKey.cpp
         Source/Utils/ContextMenuKey.h
         Source/Utils/AppLogger.cpp
+        Source/Utils/AtomicFileCommit.cpp
+        Source/Utils/AtomicFileCommit.h
         Source/Utils/AppLogger.h
         Source/Utils/ExternalEditSession.cpp
         Source/Utils/ExternalEditSession.h
@@ -1026,8 +1028,6 @@ set(OPENTUNE_STANDALONE_SOURCES
         Source/Utils/ProjectModel.h
         Source/Utils/ProjectPersistence.cpp
         Source/Utils/ProjectPersistence.h
-        Source/Utils/AtomicFileCommit.cpp
-        Source/Utils/AtomicFileCommit.h
         Source/Utils/ProjectSession.cpp
         Source/Utils/ProjectSession.h
         Source/Utils/PlacementActions.cpp
