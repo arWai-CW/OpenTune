@@ -22,7 +22,7 @@ double TimelineViewportPolicy::maxPixelsPerSecond(TimelineViewportRequest::ViewK
     switch (viewKind)
     {
     case TimelineViewportRequest::ViewKind::PianoRoll:
-        return 500.0;
+        return 10000.0;
     case TimelineViewportRequest::ViewKind::Arrangement:
         return 1000.0;
     }
