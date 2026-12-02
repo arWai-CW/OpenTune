@@ -2,6 +2,7 @@
 #include "Inference/RenderCache.h"
 #include "Inference/TimeStretchCache.h"
 #include "Reference/TimingAlignment.h"
+#include "Utils/TimeCoordinate.h"
 
 #include <atomic>
 #include <cmath>
@@ -622,7 +623,7 @@ namespace {
 bool testStereoRenderCache()
 {
     using OpenTune::RenderCache;
-    using OpenTune::PlaybackSampleGeometry::projectToSample;
+    using OpenTune::TimeCoordinate::sampleRateProject;
     constexpr int frames = 128;
     constexpr int origin = 64;
     constexpr int nativeFrames = 384;
@@ -673,8 +674,8 @@ bool testStereoRenderCache()
 
     if (!cache.prepareForPlaybackSampleRate(targetRate))
         return false;
-    const auto start = projectToSample(origin * targetRate / sourceRate);
-    const int count = static_cast<int>(projectToSample((origin + 2 * frames) * targetRate / sourceRate) - start);
+    const auto start = sampleRateProject(origin, sourceRate, targetRate);
+    const int count = static_cast<int>(sampleRateProject(origin + 2 * frames, sourceRate, targetRate) - start);
     output.setSize(2, count);
     output.clear();
     cache.overlayPreparedAudio(output, 0, count, start, targetRate, 1);
