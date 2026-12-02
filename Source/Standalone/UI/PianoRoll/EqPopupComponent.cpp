@@ -546,10 +546,15 @@ void EqPopupComponent::ResizeConstrainer::checkBounds(juce::Rectangle<int>& boun
         juce::jlimit(juce::jmin(kMinEditorHeight, maxHeight), maxHeight, bounds.getHeight()));
 }
 
+void EqPopupComponent::ResizeConstrainer::resizeStart()
+{
+    startSize_ = {popup_.getWidth(), popup_.getHeight()};
+}
+
 void EqPopupComponent::ResizeConstrainer::resizeEnd()
 {
     const juce::Point<int> size{popup_.getWidth(), popup_.getHeight()};
-    if (size == popup_.editorSize_)
+    if (size == startSize_ || size == popup_.editorSize_)
         return;
     popup_.editorSize_ = size;
     if (popup_.onEditorResized)

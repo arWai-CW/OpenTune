@@ -1148,6 +1148,24 @@ bool verifyEqPopupLayout()
     parent.setSize(210, 150);
     if (popup.getBounds() != parent.getLocalBounds())
         return false;
+    const auto manualSize = saved;
+    corner->mouseDown(event(*corner, start, start, 1, false));
+    corner->mouseDrag(event(*corner, start + juce::Point<float>{100, 100}, start, 1, true));
+    corner->mouseUp(event(*corner, start, start, 1, true));
+    if (popup.getBounds() != parent.getLocalBounds() || saved != manualSize)
+    {
+        std::fputs("EQ popup: blocked resize overwrote the remembered size\n", stderr);
+        return false;
+    }
+    parent.setSize(1000, 600);
+    popup.toggleMaximize();
+    popup.toggleMaximize();
+    if (juce::Point<int>{popup.getWidth(), popup.getHeight()} != manualSize)
+    {
+        std::fputs("EQ popup: editor did not reopen at the manual size after parent growth\n", stderr);
+        return false;
+    }
+    std::puts("EQ popup: blocked resize after parent shrink preserves the remembered manual size.");
     parent.setSize(0, 0);
     if (!popup.getBounds().isEmpty())
         return false;

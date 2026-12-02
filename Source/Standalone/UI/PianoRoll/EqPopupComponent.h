@@ -189,10 +189,12 @@ private:
         explicit ResizeConstrainer(EqPopupComponent& popup) : popup_(popup) {}
         void checkBounds(juce::Rectangle<int>&, const juce::Rectangle<int>&,
                          const juce::Rectangle<int>&, bool, bool, bool, bool) override;
+        void resizeStart() override;
         void resizeEnd() override;
 
     private:
         EqPopupComponent& popup_;
+        juce::Point<int> startSize_;
     };
 
     ResizeConstrainer resizeConstrainer_{*this};
