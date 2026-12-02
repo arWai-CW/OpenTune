@@ -2493,9 +2493,14 @@ bool OpenTuneDocumentController::applyOriginalF0ToModification(const ContentKey&
     if (mod == nullptr || !mod->hasContentState()) return false;
     mod->applyOriginalF0(std::move(curve));
 
-    if (getDocumentController()->isHostEditingDocument() || !initializePendingNoteTopology(*mod))
+    const bool requestRender = getDocumentController()->isHostEditingDocument() || !initializePendingNoteTopology(*mod);
+    auto updateScopes = juce::ARAContentUpdateScopes::tuningIsAffected();
+    if (requestRender)
+    {
         requestFullModificationRender(key);
-    mod->audioModification->notifyContentChanged(juce::ARAContentUpdateScopes::tuningIsAffected(), true);
+        updateScopes = updateScopes + juce::ARAContentUpdateScopes::samplesAreAffected();
+    }
+    mod->audioModification->notifyContentChanged(updateScopes, true);
     presentationChanges_.sendChangeMessage();
     return true;
 }
