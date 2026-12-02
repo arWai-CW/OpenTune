@@ -34,6 +34,7 @@
 
 namespace OpenTune {
 
+class UndoManager;
 class OpenTunePlaybackRenderer;
 class OpenTuneAudioProcessor;
 class ResamplingManager;
@@ -90,6 +91,8 @@ public:
             backupProject_ = project;
     }
     juce::ChangeBroadcaster& presentationChanges() noexcept { return presentationChanges_; }
+    void registerUndoHistory(UndoManager&);
+    void unregisterUndoHistory(UndoManager&) noexcept;
     bool generateNotesOnly(ContentKey key, const NoteGeneratorParams& params);
 
     const ContentRenderService* getContentRenderService() const noexcept;
@@ -309,6 +312,7 @@ public:
 private:
     friend struct ProjectBackupAccess;
     ProjectBackup::ReaperProject backupProject_;
+    std::vector<UndoManager*> undoHistories_;
     bool writeArchive(juce::OutputStream&, const std::vector<const AudioModification*>&,
                       const juce::String& logPrefix) const;
     bool restoreArchive(juce::InputStream&, const juce::ARARestoreObjectsFilter*,

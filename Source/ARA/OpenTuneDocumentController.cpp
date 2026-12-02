@@ -19,6 +19,7 @@
 #include "../Render/Stage2TimeStretchRebuilder.h"
 #include "../Utils/SourceWindow.h"
 #include "../Utils/AppLogger.h"
+#include "../Utils/UndoManager.h"
 #include "../Content/ContentEditCommands.h"
 #include "../Content/ContentSnapshotProjection.h"
 
@@ -794,6 +795,17 @@ bool OpenTuneDocumentController::doRestoreObjectsFromStream(juce::ARAInputStream
     return restoreArchive(input, filter, hostFilter, logPrefix, total, applied);
 }
 
+void OpenTuneDocumentController::registerUndoHistory(UndoManager& history)
+{
+    jassert(juce::MessageManager::existsAndIsCurrentThread());
+    undoHistories_.push_back(&history);
+}
+
+void OpenTuneDocumentController::unregisterUndoHistory(UndoManager& history) noexcept
+{
+    undoHistories_.erase(std::remove(undoHistories_.begin(), undoHistories_.end(), &history), undoHistories_.end());
+}
+
 bool OpenTuneDocumentController::restoreArchive(juce::InputStream& input,
     const juce::ARARestoreObjectsFilter* filter, const ARA::ARARestoreObjectsFilter* hostFilter,
     const juce::String& logPrefix, int& total, int& applied)
@@ -909,6 +921,14 @@ bool OpenTuneDocumentController::restoreArchive(juce::InputStream& input,
     if (filter == nullptr && !input.isExhausted())
         return finish(false, 0, " reason=archive_trailing_data");
 
+    std::vector<ContentKey> replacedKeys;
+    if (filter == nullptr && !undoHistories_.empty())
+    {
+        replacedKeys.reserve(pending.size());
+        for (const auto& entry : pending)
+            replacedKeys.push_back(entry.target.contentKey());
+    }
+
     const bool notesPrimary = AudioEditingScheme::usesNotesPrimaryScheme(appPreferences_.getAudioEditingScheme());
     for (auto& entry : pending)
     {
@@ -958,6 +978,8 @@ bool OpenTuneDocumentController::restoreArchive(juce::InputStream& input,
     applied = static_cast<int>(pending.size());
     if (filter == nullptr && applied != 0)
     {
+        for (auto* history : undoHistories_)
+            history->pruneActionsDependingOnContents(replacedKeys);
         readRestoredAudio(nullptr);
         for (const auto& entry : pending)
             entry.target.audioModification->notifyContentChanged(

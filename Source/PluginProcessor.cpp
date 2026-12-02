@@ -1517,12 +1517,16 @@ void OpenTuneAudioProcessor::initializeRuntimeStateOnce()
 
 OpenTuneAudioProcessor::~OpenTuneAudioProcessor() {
 #if JucePlugin_Enable_ARA
-    if (renderTerminalSubscription_ != 0)
+    if (isPlaybackRenderer() || isEditorRenderer() || isEditorView())
     {
         if (auto* dc = getDocumentController())
-            dc->unsubscribeRenderTerminalCallback(renderTerminalSubscription_);
-        renderTerminalSubscription_ = 0;
+        {
+            dc->unregisterUndoHistory(undoManager_);
+            if (renderTerminalSubscription_ != 0)
+                dc->unsubscribeRenderTerminalCallback(renderTerminalSubscription_);
+        }
     }
+    renderTerminalSubscription_ = 0;
 #endif
 #if JucePlugin_Build_Standalone
     contentChangedCallback_ = {};
@@ -2043,10 +2047,14 @@ void OpenTuneAudioProcessor::didBindToARA() noexcept
     // 先完成 JUCE 基类绑定，再延迟初始化运行时态；初始化失败则直接返回，
     // 保留后续 ARA 文档控制器逻辑（仅在初始化成功后执行）。
     juce::AudioProcessorARAExtension::didBindToARA();
-#if !JucePlugin_Build_Standalone
     if (auto* controller = getDocumentController())
+    {
+        if (isPlaybackRenderer() || isEditorRenderer() || isEditorView())
+            controller->registerUndoHistory(undoManager_);
+#if !JucePlugin_Build_Standalone
         controller->setBackupProject(reaperHost_.backupProject());
 #endif
+    }
     if (!initializeRuntimeState()) {
         AppLogger::emergencyError("didBindToARA: runtime initialization failed (processor="
             + juce::String::toHexString(reinterpret_cast<uintptr_t>(this)) + ")");
