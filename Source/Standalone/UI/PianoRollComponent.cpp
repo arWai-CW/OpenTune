@@ -4612,14 +4612,7 @@ void PianoRollComponent::onScrollVBlankCallback(double timestampSec)
         playheadFromPending = true;
     }
 
-    if (playheadFromPending) {
-        lastDisplayedPlayheadSeconds_ = playheadTime;
-    } else {
-        playheadTime = resolvePlayheadDisplaySeconds(
-            playheadTime, lastDisplayedPlayheadSeconds_,
-            playHeadState_.blockDurationSeconds.load(std::memory_order_relaxed));
-        lastDisplayedPlayheadSeconds_ = playheadTime;
-    }
+    playheadTime = resolveDisplayedPlayheadSeconds(playheadTime, playingNow, playheadFromPending);
 
     // 自动跟随：仅 playing && !userScrollHold_
     if (playingNow && !userScrollHold_) {
@@ -4680,6 +4673,15 @@ void PianoRollComponent::onScrollVBlankCallback(double timestampSec)
     }
 
     commitPlayheadPresentation(playheadTime, damage);
+}
+
+double PianoRollComponent::resolveDisplayedPlayheadSeconds(double seconds, bool playing, bool fromPendingSeek)
+{
+    if (playing && !fromPendingSeek)
+        seconds = resolvePlayheadDisplaySeconds(seconds, lastDisplayedPlayheadSeconds_,
+            playHeadState_.blockDurationSeconds.load(std::memory_order_relaxed));
+    lastDisplayedPlayheadSeconds_ = seconds;
+    return seconds;
 }
 
 void PianoRollComponent::commitPlayheadPresentation(double seconds, const juce::Rectangle<int>& dirtyArea)
