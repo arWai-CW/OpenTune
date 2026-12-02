@@ -32,6 +32,42 @@ bool checkRegeneratedNoteOrigins()
         && std::abs(patch->afterNotesInRange.front().endTime - 0.303) < 1e-12;
 }
 
+bool checkTransitionUsesNoteOwnershipGrid()
+{
+    const auto correctedAtOrigin = [](double origin) {
+        PitchCurve curve;
+        curve.setHopSize(1);
+        curve.setSampleRate(100.0);
+        curve.setOriginSeconds(origin);
+        curve.setOriginalF0(std::vector<float>(30, 220.0f));
+
+        std::vector<Note> notes(3);
+        for (int i = 0; i < 3; ++i) {
+            notes[i].startTime = TimeCoordinate::framesToSeconds(i * 10, 1, 100.0, origin);
+            notes[i].endTime = TimeCoordinate::framesToSeconds((i + 1) * 10, 1, 100.0, origin);
+            notes[i].originalPitch = 220.0f;
+            notes[i].pitch = 220.0f + 55.0f * i;
+        }
+        return curve.applyCorrectionToRange(notes, 0, 30, 1.0f, 0.0f)->getCorrectionSegments();
+    };
+
+    const auto baseline = correctedAtOrigin(0.0);
+    const auto sliced = correctedAtOrigin(-0.006);
+    if (baseline.empty() || sliced.size() != baseline.size())
+        return false;
+    for (size_t segment = 0; segment < baseline.size(); ++segment) {
+        const auto& left = baseline[segment];
+        const auto& right = sliced[segment];
+        if (left.startFrame != right.startFrame || left.endFrame != right.endFrame
+            || left.f0Data.size() != right.f0Data.size())
+            return false;
+        for (size_t frame = 0; frame < left.f0Data.size(); ++frame)
+            if (std::abs(left.f0Data[frame] - right.f0Data[frame]) > 1e-4f)
+                return false;
+    }
+    return true;
+}
+
 TimeHandle handle(uint64_t id, double source, double output, HandleKind kind = HandleKind::UserAdded)
 {
     TimeHandle result;
@@ -303,6 +339,10 @@ int main()
 {
     if (!checkRegeneratedNoteOrigins()) {
         std::cerr << "Regenerated notes lost the sliced F0 origin\n";
+        return 1;
+    }
+    if (!checkTransitionUsesNoteOwnershipGrid()) {
+        std::cerr << "Pitch transitions shifted relative to note ownership on an offset F0 grid\n";
         return 1;
     }
     if (!checkSingleHandleClamp()) {
