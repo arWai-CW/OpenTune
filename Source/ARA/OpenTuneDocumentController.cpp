@@ -1710,8 +1710,21 @@ void OpenTuneDocumentController::abortSourceF0(const AudioSource& source, AraF0A
 {
     jassert(juce::MessageManager::getInstance()->isThisTheMessageThread());
     for (auto& modification : audioModifications_)
+    {
         if (modification.audioModification->getAudioSource() == source.getAraAudioSource())
+        {
+            const bool resumeOnSampleAccess = reason == AraF0Abort::SamplesDisabled
+                && (modification.analysisContinuationPending
+                    || (modification.hasContentState()
+                        && modification.content->analysis.originalF0State == OriginalF0State::Extracting));
             modification.revokeAnalysisReception();
+            if (resumeOnSampleAccess)
+            {
+                modification.analysisContinuationPending = true;
+                modification.birthState = AudioModificationBirthState::WaitingForSource;
+            }
+        }
+    }
 
     // Look up tasks by source object identity; the host may have rebound the
     // source's persistentId while its flights were in flight.
