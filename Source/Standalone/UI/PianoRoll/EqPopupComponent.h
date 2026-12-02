@@ -71,7 +71,6 @@ public:
     ~EqPopupComponent() override;
 
     void setEqSettings(const EqSettings& settings);
-    void setPreviewMode(bool isPreview);
     void setRemoveConfirmationSuppressed(bool suppress);
     void setNoteColor(juce::Colour color);
 
@@ -80,9 +79,11 @@ public:
     std::function<void()> onClose;
     std::function<void(bool)> onRemoveConfirmationSuppressed;
     std::function<void(SpectrumArray&, SpectrumArray&)> onReadSpectrum;
+    std::function<void(juce::Point<int>)> onEditorResized;
 
     void paint(juce::Graphics& g) override;
     void resized() override;
+    void parentSizeChanged() override;
     void mouseDown(const juce::MouseEvent& event) override;
     void mouseDrag(const juce::MouseEvent& event) override;
     void mouseUp(const juce::MouseEvent& event) override;
@@ -95,6 +96,7 @@ public:
 
     bool isPreviewMode() const { return isPreview_; }
     void toggleMaximize();
+    void openEditor(juce::Point<int> preferredSize);
 
     // Accessibility: opened from the keyboard. Shows the full editor and focuses the window.
     void startKeyboardEditing();
@@ -123,6 +125,7 @@ private:
     void configureCardControls(int filterIndex);
     void hideCardControls();
     void layoutCardControls();
+    void setPreviewMode(bool isPreview);
     void cardSliderChanged(int parameterIndex);
 
     // 卡片内滤波器类型按钮
@@ -178,6 +181,24 @@ private:
     int pressedViewRange_ = -1;
     int selectedFilterIndex_ = -1;
     juce::Rectangle<int> savedPreviewBounds_;
+    juce::Point<int> editorSize_;
+
+    class ResizeConstrainer : public juce::ComponentBoundsConstrainer
+    {
+    public:
+        explicit ResizeConstrainer(EqPopupComponent& popup) : popup_(popup) {}
+        void checkBounds(juce::Rectangle<int>&, const juce::Rectangle<int>&,
+                         const juce::Rectangle<int>&, bool, bool, bool, bool) override;
+        void resizeStart() override;
+        void resizeEnd() override;
+
+    private:
+        EqPopupComponent& popup_;
+        juce::Point<int> startSize_;
+    };
+
+    ResizeConstrainer resizeConstrainer_{*this};
+    juce::ResizableCornerComponent resizeCorner_{this, &resizeConstrainer_};
 
     // 浮动参数卡状态
     int cardBand_ = -1;
@@ -223,6 +244,8 @@ private:
 
     static constexpr int kFullWidth = 600;
     static constexpr int kFullHeight = 450;  // 4:3 比例
+    static constexpr int kMinEditorWidth = 320;
+    static constexpr int kMinEditorHeight = 240;
     static constexpr float kTopBarHeight = 28.0f;
     static constexpr float kBtnSize = 20.0f;
     static constexpr float kBtnGap = 3.0f;

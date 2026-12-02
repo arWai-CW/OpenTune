@@ -127,6 +127,9 @@ EqPopupComponent::EqPopupComponent()
     confirmPanel_.addAndMakeVisible(cancelButton_);
     confirmPanel_.addAndMakeVisible(dontShowToggle_);
     addChildComponent(confirmPanel_);
+    resizeCorner_.setAccessible(false);
+    resizeCorner_.setAlwaysOnTop(true);
+    addChildComponent(resizeCorner_);
 }
 
 EqPopupComponent::~EqPopupComponent()
@@ -476,6 +479,7 @@ void EqPopupComponent::setPreviewMode(bool isPreview)
     hideCardControls();
     isPreview_ = isPreview;
     isMaximized_ = !isPreview;
+    resizeCorner_.setVisible(!isPreview);
     cardBand_ = -1;
     if (isPreview)
         renderer_.setPreviewFreqRange(50.0, 20000.0);
@@ -501,17 +505,60 @@ juce::Rectangle<float> EqPopupComponent::topBarBounds() const
 
 void EqPopupComponent::resized()
 {
-    auto bounds = getLocalBounds().toFloat();
+    constexpr int resizeFooterHeight = 18;
+    auto graphArea = getLocalBounds();
+    if (!isPreview_)
+        resizeCorner_.setBounds(graphArea.removeFromBottom(resizeFooterHeight).removeFromRight(resizeFooterHeight));
+    const auto bounds = graphArea.toFloat();
     // 图谱边界从顶部栏下方开始，左右和底部保留3像素内边距
     const float left = bounds.getX() + 3.0f;
     const float right = bounds.getRight() - 3.0f;
     const float top = kTopBarHeight;
     const float bottom = bounds.getBottom() - 3.0f;
-    renderer_.setGraphBounds({left, top, right - left, bottom - top});
+    renderer_.setGraphBounds({left, top, juce::jmax(0.0f, right - left), juce::jmax(0.0f, bottom - top)});
+    if (showingRemoveConfirmation_)
+        confirmPanel_.setBounds(removeDialogBounds().getSmallestIntegerContainer());
     if (cardBand_ >= 0)
     {
         layoutCardControls();
     }
+}
+
+void EqPopupComponent::parentSizeChanged()
+{
+    if (auto* parent = getParentComponent())
+    {
+        const auto available = parent->getLocalBounds();
+        setBounds(getBounds().withSize(juce::jmin(getWidth(), available.getWidth()),
+                                      juce::jmin(getHeight(), available.getHeight())).constrainedWithin(available));
+    }
+}
+
+void EqPopupComponent::ResizeConstrainer::checkBounds(juce::Rectangle<int>& bounds,
+                                                      const juce::Rectangle<int>& previous,
+                                                      const juce::Rectangle<int>& limits,
+                                                      bool, bool, bool, bool)
+{
+    const int maxWidth = juce::jmax(0, limits.getRight() - previous.getX());
+    const int maxHeight = juce::jmax(0, limits.getBottom() - previous.getY());
+    bounds = previous.withSize(
+        juce::jlimit(juce::jmin(kMinEditorWidth, maxWidth), maxWidth, bounds.getWidth()),
+        juce::jlimit(juce::jmin(kMinEditorHeight, maxHeight), maxHeight, bounds.getHeight()));
+}
+
+void EqPopupComponent::ResizeConstrainer::resizeStart()
+{
+    startSize_ = {popup_.getWidth(), popup_.getHeight()};
+}
+
+void EqPopupComponent::ResizeConstrainer::resizeEnd()
+{
+    const juce::Point<int> size{popup_.getWidth(), popup_.getHeight()};
+    if (size == startSize_ || size == popup_.editorSize_)
+        return;
+    popup_.editorSize_ = size;
+    if (popup_.onEditorResized)
+        popup_.onEditorResized(size);
 }
 
 // ============================================================================
@@ -1367,57 +1414,39 @@ void EqPopupComponent::updateHoverBandFade(double dt)
 
 void EqPopupComponent::toggleMaximize()
 {
-    hideCardControls();
     if (isMaximized_)
     {
-        isMaximized_ = false;
-        isPreview_ = true;
-        cardBand_ = -1;
-        renderer_.setPreviewFreqRange(50.0, 20000.0);
+        setPreviewMode(true);
         if (!savedPreviewBounds_.isEmpty())
             setBounds(savedPreviewBounds_);
-        resized();
-        repaint();
+        parentSizeChanged();
+    }
+    else
+        openEditor(editorSize_);
+}
+
+void EqPopupComponent::openEditor(juce::Point<int> preferredSize)
+{
+    savedPreviewBounds_ = getBounds();
+    editorSize_ = preferredSize;
+    setPreviewMode(false);
+
+    if (auto* parent = getParentComponent())
+    {
+        const auto available = parent->getLocalBounds();
+        const float defaultExtent = std::sqrt(0.7f);
+        const int width = juce::jmax(kMinEditorWidth, preferredSize.x > 0 ? preferredSize.x
+            : juce::roundToInt(available.getWidth() * defaultExtent));
+        const int height = juce::jmax(kMinEditorHeight, preferredSize.y > 0 ? preferredSize.y
+            : juce::roundToInt(available.getHeight() * defaultExtent));
+        setBounds(available.withSizeKeepingCentre(juce::jmin(width, available.getWidth()),
+                                                  juce::jmin(height, available.getHeight())));
     }
     else
     {
-        isMaximized_ = true;
-        isPreview_ = false;
-        renderer_.clearPreviewFreqRange();
-        savedPreviewBounds_ = getBounds();
-
-        const int targetW = kFullWidth;
-        const int targetH = kFullHeight;
-        int w = targetW;
-        int h = targetH;
-
-        if (auto* parent = getParentComponent())
-        {
-            const auto parentBounds = parent->getLocalBounds();
-            if (w > parentBounds.getWidth() || h > parentBounds.getHeight())
-            {
-                const double scaleX = static_cast<double>(parentBounds.getWidth()) / w;
-                const double scaleY = static_cast<double>(parentBounds.getHeight()) / h;
-                const double scale = juce::jmin(scaleX, scaleY);
-                w = static_cast<int>(w * scale);
-                h = static_cast<int>(h * scale);
-            }
-            const int x = juce::jlimit(parentBounds.getX(),
-                                       juce::jmax(parentBounds.getX(), parentBounds.getRight() - w),
-                                       getX());
-            const int y = juce::jlimit(parentBounds.getY(),
-                                       juce::jmax(parentBounds.getY(), parentBounds.getBottom() - h),
-                                       getY());
-            setBounds(x, y, w, h);
-        }
-        else
-        {
-            setBounds(getX(), getY(), w, h);
-        }
-        resized();
-        updateCardState();
-        repaint();
+        setSize(kFullWidth, kFullHeight);
     }
+    updateCardState();
 }
 
 void EqPopupComponent::commitSettings()
