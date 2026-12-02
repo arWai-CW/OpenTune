@@ -505,8 +505,11 @@ juce::Rectangle<float> EqPopupComponent::topBarBounds() const
 
 void EqPopupComponent::resized()
 {
-    resizeCorner_.setBounds(getLocalBounds().removeFromBottom(18).removeFromRight(18));
-    auto bounds = getLocalBounds().toFloat();
+    constexpr int resizeFooterHeight = 18;
+    auto graphArea = getLocalBounds();
+    if (!isPreview_)
+        resizeCorner_.setBounds(graphArea.removeFromBottom(resizeFooterHeight).removeFromRight(resizeFooterHeight));
+    const auto bounds = graphArea.toFloat();
     // 图谱边界从顶部栏下方开始，左右和底部保留3像素内边距
     const float left = bounds.getX() + 3.0f;
     const float right = bounds.getRight() - 3.0f;

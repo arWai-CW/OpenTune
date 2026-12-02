@@ -1113,6 +1113,32 @@ bool verifyEqPopupLayout()
         return false;
     }
 
+    EqSettings edgeSettings;
+    edgeSettings.filters = {{EqFilterType::HighShelf, 20000.0f, -12.0f}};
+    popup.setEqSettings(edgeSettings);
+    bool removed = false;
+    float gain = -12.0f;
+    popup.onRemoveEq = [&] { removed = true; };
+    popup.onCommitSettings = [&](const EqSettings& settings) { gain = settings.filters.front().gainDb; };
+    const juce::Point<float> edge{static_cast<float>(popup.getWidth() - 3),
+                                 static_cast<float>(corner->getY() - 3)};
+    const auto moved = edge - juce::Point<float>{0, 30};
+    if (popup.getComponentAt(edge.toInt()) != &popup)
+    {
+        std::fputs("EQ popup: resize handle intercepts the bottom-right band\n", stderr);
+        return false;
+    }
+    popup.mouseDown(event(popup, edge, edge, 1, false));
+    popup.mouseDrag(event(popup, moved, edge, 1, true));
+    popup.mouseUp(event(popup, moved, edge, 1, true));
+    popup.mouseDoubleClick(event(popup, moved, moved, 2, false));
+    if (gain <= -12.0f || !removed)
+    {
+        std::fputs("EQ popup: bottom-right band did not drag or double-click\n", stderr);
+        return false;
+    }
+    std::puts("EQ popup: bottom-right 20 kHz / -12 dB band can be selected, dragged and removed.");
+
     corner->mouseDown(event(*corner, start, start, 1, false));
     corner->mouseDrag(event(*corner, start - juce::Point<float>{1000, 1000}, start, 1, true));
     corner->mouseUp(event(*corner, start, start, 1, true));
