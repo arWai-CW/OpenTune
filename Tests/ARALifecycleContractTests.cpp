@@ -2008,9 +2008,11 @@ bool runPreUpstreamArchiveRegression(ARA::Host::DocumentController& host,
         ctx.contentStartX = 0;
         ctx.pixelsPerSemitone = 4.0f;
         ctx.coords = {0.0, 100.0, 0, ctx.width, ctx.height, 4.0f, 200.0f};
-        juce::Image canvas(juce::Image::ARGB, ctx.width, ctx.height, true);
-        juce::Graphics graphics(canvas);
-        renderer.drawNotes(graphics, ctx, {placement, item});
+        juce::Image canvas(juce::Image::ARGB, ctx.width, ctx.height, true, juce::SoftwareImageType{});
+        {
+            juce::Graphics graphics(canvas);
+            renderer.drawNotes(graphics, ctx, {placement, item});
+        }
         for (const auto& note : pending->notes)
         {
             const int x = ctx.coords.timeToX(note.startTime);
