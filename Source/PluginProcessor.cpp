@@ -4653,15 +4653,7 @@ bool OpenTuneAudioProcessor::requestContentRefresh(const OpenTuneAudioProcessor:
                 return;
             }
 
-            auto pitchCurve = std::make_shared<PitchCurve>();
-            pitchCurve->setHopSize(result.hopSize);
-            pitchCurve->setSampleRate(static_cast<double>(result.f0SampleRate));
-            if (currentSnap->pitchCurve != nullptr)
-                pitchCurve->setOriginSeconds(currentSnap->pitchCurve->getOriginSeconds());
-            pitchCurve->setOriginalF0(result.f0);
-            if (!result.energy.empty()) {
-                pitchCurve->setOriginalEnergy(result.energy);
-            }
+            auto pitchCurve = makeImportedClipF0Curve(result);
 
             // Re-extraction replaces the curve object, but must not turn the
             // user's erased frames back into ordinary F0 gaps.
@@ -4685,8 +4677,7 @@ bool OpenTuneAudioProcessor::requestContentRefresh(const OpenTuneAudioProcessor:
                                 static_cast<double>(result.f0SampleRate),
                                 maxFrame,
                                 capturedRequest.changedStartSeconds,
-                                capturedRequest.changedEndSeconds,
-                                pitchCurve->getOriginSeconds())) {
+                                capturedRequest.changedEndSeconds)) {
                             const int changedStartFrame = changedRange->startFrame;
                             const int changedEndFrame = changedRange->endFrameExclusive;
 

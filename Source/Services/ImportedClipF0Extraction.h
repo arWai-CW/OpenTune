@@ -10,6 +10,18 @@
 
 namespace OpenTune {
 
+inline std::shared_ptr<PitchCurve> makeImportedClipF0Curve(
+    const F0ExtractionService::Result& result)
+{
+    auto curve = std::make_shared<PitchCurve>();
+    curve->setHopSize(result.hopSize);
+    curve->setSampleRate(static_cast<double>(result.f0SampleRate));
+    curve->setOriginalF0(result.f0);
+    if (!result.energy.empty())
+        curve->setOriginalEnergy(result.energy);
+    return curve;
+}
+
 /// Pure energy computation shared by ARA and Standalone paths.
 /// Returns energy[f0.size()], voiced-gated RMS per F0 frame using ±10ms center-aligned window.
 /// centerSample = round(frameIndex * hopSize / f0SampleRate * sourceSampleRate)

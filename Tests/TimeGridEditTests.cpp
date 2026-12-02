@@ -1,5 +1,7 @@
 #include "Content/ContentEditCommands.h"
 #include "Content/EditableContentSnapshot.h"
+#include "Services/ImportedClipF0Extraction.h"
+#include "Utils/F0Timeline.h"
 #include "Utils/TimeGridEdit.h"
 #include "Utils/LegacyNoteGenerator.h"
 #include <cmath>
@@ -11,6 +13,26 @@
 namespace {
 
 using namespace OpenTune;
+
+bool checkFreshImportedF0Origin()
+{
+    constexpr double savedOrigin = -0.003;
+    PitchCurve savedCurve;
+    savedCurve.setOriginSeconds(savedOrigin);
+
+    F0ExtractionService::Result extracted;
+    extracted.hopSize = 1;
+    extracted.f0SampleRate = 100;
+    extracted.f0 = {220.0f, 221.0f};
+    extracted.energy = {0.5f, 0.7f};
+    const auto fresh = makeImportedClipF0Curve(extracted);
+    const auto snapshot = fresh->getSnapshot();
+    const auto timeline = F0Timeline::forCurve(*snapshot);
+    return timeline.timeAtFrame(0) == 0.0 && timeline.timeAtFrame(1) == 0.01
+        && snapshot->getOriginalF0() == extracted.f0
+        && snapshot->getOriginalEnergy() == extracted.energy
+        && savedCurve.getOriginSeconds() == savedOrigin;
+}
 
 bool checkRegeneratedNoteOrigins()
 {
@@ -337,6 +359,10 @@ bool checkResetClampsBoundaryStretchAndResetsInterior()
 
 int main()
 {
+    if (!checkFreshImportedF0Origin()) {
+        std::cerr << "Fresh imported F0 inherited the saved clip origin\n";
+        return 1;
+    }
     if (!checkRegeneratedNoteOrigins()) {
         std::cerr << "Regenerated notes lost the sliced F0 origin\n";
         return 1;
