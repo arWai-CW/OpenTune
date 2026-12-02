@@ -15,12 +15,16 @@ bool ProjectFileEditor::choose(bool saving, bool saveAs)
         return false;
     if (chooser_ != nullptr)
         return true;
-    auto start = directoryFor(*controller);
-    if (!start.isDirectory() && start.createDirectory().failed())
-        start = juce::File::getSpecialLocation(juce::File::userDocumentsDirectory);
+    juce::File start;
     if (saving)
         start = currentFile_ != juce::File{} ? currentFile_
             : juce::File::getSpecialLocation(juce::File::userDocumentsDirectory).getChildFile("OpenTune.otedits");
+    else
+    {
+        start = openDirectoryFor(*controller);
+        if (!start.isDirectory() && start.createDirectory().failed())
+            start = juce::File::getSpecialLocation(juce::File::userDocumentsDirectory);
+    }
     chooser_ = std::make_unique<juce::FileChooser>(
         saving ? (saveAs ? LOC(kSaveProjectAs) : LOC(kSaveProject)) : LOC(kOpenProjectDialog),
                                                    start, "*.otedits", true, false, &parent_);

@@ -1336,6 +1336,7 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
 
     namespace Backup = OpenTune::ProjectBackup;
     const auto previousDirectory = Backup::directoryFor(controller);
+    const auto fallbackOpenDirectory = Backup::openDirectoryFor(controller);
     documentController.beginEditing();
     const auto archiveSource = documentController.createAudioSource(nullptr, &archiveSourceProps);
     const auto pasteSource = documentController.createAudioSource(nullptr, &pasteSourceProps);
@@ -1349,6 +1350,10 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
                && documentDirectory == Backup::directoryFor(controller)
                && documentDirectory.getFileName().startsWith("ARALifecycleContractTests-"),
            "edit_backup_directory_did_not_use_stable_source_identity");
+    expect(fallbackOpenDirectory == previousDirectory.getParentDirectory()
+               && fallbackOpenDirectory == documentDirectory.getParentDirectory()
+               && fallbackOpenDirectory == Backup::openDirectoryFor(controller),
+           "edit_backup_open_directory_did_not_preserve_older_fallback_folders");
     static int activeTab = 0, owningTab = 0;
     static juce::String owningFilename;
     const auto enumerate = +[](int index, char* fileName, int capacity) -> void* {
@@ -1367,6 +1372,8 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
     expect(Backup::directoryFor(controller)
                == mockProject.getSiblingFile("OpenTune Backups").getChildFile("Owning tab"),
            "edit_backup_not_beside_owning_reaper_project");
+    expect(Backup::openDirectoryFor(controller) == Backup::directoryFor(controller),
+           "edit_backup_open_directory_not_beside_owning_reaper_project");
     owningFilename = mockProject.withFileExtension("rpp-bak").getFullPathName();
     expect(Backup::directoryFor(controller) == documentDirectory,
            "edit_backup_invalid_reaper_project_path_did_not_fall_back");

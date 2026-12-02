@@ -127,24 +127,42 @@ juce::String backupName(juce::Time time)
     return time.formatted("%Y%m%d-%H%M%S") + ".otedits";
 }
 
-} // namespace
-
-juce::File directoryFor(OpenTuneDocumentController& controller)
+juce::File reaperBackupDirectory(OpenTuneDocumentController& controller)
 {
     if (const auto project = ProjectBackupAccess::projectFile(controller); project != juce::File{})
         return project.getSiblingFile("OpenTune Backups").getChildFile(project.getFileNameWithoutExtension());
+    return {};
+}
 
+juce::File fallbackBackupRoot()
+{
     auto data = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory).getChildFile("OpenTune");
 #if defined(OPENTUNE_LIFECYCLE_TEST_DATA_DIR)
     const auto override = juce::SystemStats::getEnvironmentVariable("OPENTUNE_DATA_DIR", {});
     if (juce::File::isAbsolutePath(override))
         data = juce::File(override);
 #endif
+    return data.getChildFile("Backups");
+}
+
+} // namespace
+
+juce::File openDirectoryFor(OpenTuneDocumentController& controller)
+{
+    const auto reaper = reaperBackupDirectory(controller);
+    return reaper != juce::File{} ? reaper : fallbackBackupRoot();
+}
+
+juce::File directoryFor(OpenTuneDocumentController& controller)
+{
+    if (const auto reaper = reaperBackupDirectory(controller); reaper != juce::File{})
+        return reaper;
+
     const auto documentName = ProjectBackupAccess::documentName(controller).trim();
     auto name = juce::File::createLegalFileName(documentName);
     if (name.isEmpty() || name == "." || name == "..")
         name = "Untitled";
-    return data.getChildFile("Backups").getChildFile(
+    return fallbackBackupRoot().getChildFile(
         name + "-" + ProjectBackupAccess::documentSuffix(controller, documentName));
 }
 
