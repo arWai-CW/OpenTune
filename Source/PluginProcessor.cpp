@@ -391,7 +391,8 @@ ReferenceFeatureSet OpenTuneAudioProcessor::buildStandardAutoReferenceFeatureSet
         static_cast<int>(originalF0.size()),
         hopSize,
         sampleRate,
-        params);
+        params,
+        pitchSnapshot->getOriginSeconds());
     LegacyNoteGenerator::validate(notes);
 
     const double sourceDurationSeconds = TimeCoordinate::framesToSeconds(

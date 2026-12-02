@@ -26,7 +26,8 @@ public:
         int                        endFrameExclusive,
         int                        hopSize,
         double                     f0SampleRate,
-        const NoteGeneratorParams& params = {});
+        const NoteGeneratorParams& params = {},
+        double                     originSeconds = 0.0);
 
     static bool validate(const std::vector<Note>& notes);
 

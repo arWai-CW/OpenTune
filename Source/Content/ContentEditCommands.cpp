@@ -168,7 +168,8 @@ std::optional<ContentNoteRangePatch> ContentEditCommands::planGenerateNotesOnly(
     const auto& f0 = curve.getOriginalF0();
     const int count = static_cast<int>(f0.size());
     auto generated = LegacyNoteGenerator::generate(
-        f0.data(), count, nullptr, 0, count, curve.getHopSize(), curve.getSampleRate(), params);
+        f0.data(), count, nullptr, 0, count, curve.getHopSize(), curve.getSampleRate(), params,
+        curve.getOriginSeconds());
     if (!LegacyNoteGenerator::validate(generated))
         return std::nullopt;
     for (auto& note : generated)
@@ -470,7 +471,7 @@ std::optional<ContentAutoTuneRangesPlan> ContentEditCommands::planAutoTuneRanges
         // 生成器请求段用请求帧界。
         auto generated = LegacyNoteGenerator::generate(
             f0.data(), count, nullptr, request.startFrame, request.endFrameExclusive,
-            curve.getHopSize(), curve.getSampleRate(), params);
+            curve.getHopSize(), curve.getSampleRate(), params, curve.getOriginSeconds());
         if (!LegacyNoteGenerator::validate(generated))
             continue;
 

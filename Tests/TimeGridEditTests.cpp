@@ -1,4 +1,7 @@
+#include "Content/ContentEditCommands.h"
+#include "Content/EditableContentSnapshot.h"
 #include "Utils/TimeGridEdit.h"
+#include "Utils/LegacyNoteGenerator.h"
 #include <cmath>
 #include <iostream>
 #include <memory>
@@ -8,6 +11,26 @@
 namespace {
 
 using namespace OpenTune;
+
+bool checkRegeneratedNoteOrigins()
+{
+    constexpr double origin = 0.003;
+    auto curve = std::make_shared<PitchCurve>();
+    curve->setHopSize(1);
+    curve->setSampleRate(100.0);
+    curve->setOriginSeconds(origin);
+    curve->setOriginalF0(std::vector<float>(30, 220.0f));
+    EditableContentSnapshot snapshot;
+    snapshot.pitchCurve = curve->getSnapshot();
+    snapshot.originalF0State = OriginalF0State::Ready;
+    NoteGeneratorParams params;
+    params.policy.minDurationMs = 0.0f;
+    params.policy.tailExtendMs = 0.0f;
+    const auto patch = ContentEditCommands::planGenerateNotesOnly(snapshot, params);
+    return patch && patch->afterNotesInRange.size() == 1
+        && std::abs(patch->afterNotesInRange.front().startTime - origin) < 1e-12
+        && std::abs(patch->afterNotesInRange.front().endTime - 0.303) < 1e-12;
+}
 
 TimeHandle handle(uint64_t id, double source, double output, HandleKind kind = HandleKind::UserAdded)
 {
@@ -278,6 +301,10 @@ bool checkResetClampsBoundaryStretchAndResetsInterior()
 
 int main()
 {
+    if (!checkRegeneratedNoteOrigins()) {
+        std::cerr << "Regenerated notes lost the sliced F0 origin\n";
+        return 1;
+    }
     if (!checkSingleHandleClamp()) {
         std::cerr << "TimeGrid single-handle clamp failed\n";
         return 1;
