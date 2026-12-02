@@ -45,6 +45,35 @@ struct F0ExtractionServiceTestAccess
     {
         return std::unique_ptr<F0ExtractionService>(new F0ExtractionService(maxQueueSize));
     }
+
+    static bool checkAraProgress()
+    {
+        F0ExtractionService service(1, 4, {});
+        const F0TaskId owner{1};
+        const F0TaskId follower{2};
+        const auto ownerState = std::make_shared<F0RunOwnerState>();
+        {
+            std::lock_guard lock(service.state_->entriesMutex_);
+            auto& state = *service.state_;
+            const auto group = state.araGroups_.emplace(juce::String{}, F0ExtractionService::AraGroup{
+                {}, owner, {owner, follower}, nullptr, {}, {}, F0ExtractionService::AraGroupPhase::Running});
+            state.araEntries_.emplace(owner, F0ExtractionService::AraEntry{
+                std::make_shared<const F0ExtractionService::AraTask>(
+                    F0ExtractionService::AraTask{owner, {}, {}, ownerState}), {}, group});
+            state.araEntries_.emplace(follower, F0ExtractionService::AraEntry{
+                std::make_shared<const F0ExtractionService::AraTask>(
+                    F0ExtractionService::AraTask{follower, {}, {}, std::make_shared<F0RunOwnerState>()}), {}, group});
+        }
+
+        const bool startsAtZero = service.araProgressPercent(owner) == 0
+            && service.araProgressPercent(follower) == 0 && service.araProgressPercent({}) == 0;
+        ownerState->analysisProgressPercent.store(60, std::memory_order_relaxed);
+        const bool sharesProgress = service.araProgressPercent(owner) == 60
+            && service.araProgressPercent(follower) == 60;
+        service.abortTasks({owner, follower}, AraF0Abort::SamplesChanged);
+        return startsAtZero && sharesProgress && service.araProgressPercent(owner) == 0
+            && service.araProgressPercent(follower) == 0;
+    }
 };
 
 struct OpenTunePlaybackRendererTestAccess
@@ -2789,6 +2818,10 @@ bool runShutdownScenario()
     juce::ScopedJuceInitialiser_GUI juceInitialiser;
     auto& f0Runtime = OpenTune::ProcessF0Runtime::getInstance();
     auto& renderRuntime = OpenTune::ProcessRenderRuntime::getInstance();
+    if (!check(OpenTune::F0ExtractionServiceTestAccess::checkAraProgress(),
+               "ara_analysis_progress_did_not_follow_batch_or_clear_on_abort"))
+        return false;
+    std::puts("ARA progress: missing work starts at zero, batch receivers share milestones, and abort clears progress.");
     f0Runtime.shutdownAraAnalysisAndJoin();
 
     // Pump-shutdown convergence: a delivery queued without a running dispatch

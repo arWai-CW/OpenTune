@@ -397,9 +397,10 @@ Result<std::vector<float>> F0InferenceService::extractF0ForAnalysis(
     const F0ModelVersion& model,
     int& actualHopSize,
     int& actualSampleRate,
-    std::string& actualBackend)
+    std::string& actualBackend,
+    std::function<void(float)> progressCallback)
 {
-    return pImpl_->extractF0(audio, length, sampleRate, std::move(ownerState), {}, {},
+    return pImpl_->extractF0(audio, length, sampleRate, std::move(ownerState), std::move(progressCallback), {},
                              &config, &model, &actualHopSize, &actualSampleRate, &actualBackend);
 }
 

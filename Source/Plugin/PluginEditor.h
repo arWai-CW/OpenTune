@@ -196,6 +196,7 @@ private:
     void changeListenerCallback(juce::ChangeBroadcaster*) override;
     void refreshAraPresentation();
     void syncOriginalF0Overlay();
+    void updateOriginalF0OverlayProgress();
     PianoRollContentSync araPresentation_;
     std::vector<double> araOverviewSampleRates_;
     bool araPresentationAttached_ = false;

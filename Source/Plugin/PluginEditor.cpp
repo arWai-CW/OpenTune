@@ -732,6 +732,10 @@ void OpenTuneAudioProcessorEditor::timerCallback()
                                       lastPianoRollSampleRate_);
     }
 
+#if JucePlugin_Enable_ARA
+    if (autoRenderOverlay_.isVisible())
+        updateOriginalF0OverlayProgress();
+#endif
     // 离散：渲染徽标（活动内容 chunk stats）与无障碍播报。
     if (hasDirty(EditorDiscrete::RenderWork) || hasDirty(EditorDiscrete::ActiveContent))
         updateRenderBadgeFromDiscreteState();
@@ -1054,6 +1058,17 @@ void OpenTuneAudioProcessorEditor::refreshAraPresentation()
     syncOriginalF0Overlay();
 }
 
+void OpenTuneAudioProcessorEditor::updateOriginalF0OverlayProgress()
+{
+    if (!originalF0OverlayTargetContentKey_.isValid())
+        return;
+
+    const auto* dc = processorRef_.getDocumentController();
+    const int percent = dc != nullptr
+        ? dc->readOriginalF0ProgressPercent(originalF0OverlayTargetContentKey_) : 0;
+    autoRenderOverlay_.setMessageText(LOC_RAW("Processing audio") + " (" + juce::String(percent) + "%)");
+}
+
 void OpenTuneAudioProcessorEditor::syncOriginalF0Overlay()
 {
     if (!originalF0OverlayTargetContentKey_.isValid())
@@ -1063,7 +1078,7 @@ void OpenTuneAudioProcessorEditor::syncOriginalF0Overlay()
     if (snapshot != nullptr) {
         if (snapshot->originalF0State != OriginalF0State::Ready
             && snapshot->originalF0State != OriginalF0State::Failed) {
-            autoRenderOverlay_.setMessageText(LOC_RAW("Processing audio"));
+            updateOriginalF0OverlayProgress();
             autoRenderOverlay_.setVisible(true);
             return;
         }

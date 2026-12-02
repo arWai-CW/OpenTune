@@ -20,6 +20,7 @@ namespace OpenTune {
 // closing it also rejects a late admission after cold initialization.
 struct F0RunOwnerState {
     std::atomic<bool> closed{false};
+    std::atomic<int> analysisProgressPercent{0};
 };
 
 struct F0ModelVersion
@@ -113,7 +114,8 @@ public:
         const F0ModelVersion& model,
         int& actualHopSize,
         int& actualSampleRate,
-        std::string& actualBackend);
+        std::string& actualBackend,
+        std::function<void(float)> progressCallback);
 
     /**
      * Permanently close the given owner: set state->closed, flag all pending
