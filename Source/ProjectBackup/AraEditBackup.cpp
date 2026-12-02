@@ -23,7 +23,7 @@ struct ProjectBackupAccess
         juce::StringArray sourceIds;
         if (const auto* document = controller.getDocument())
             for (const auto* source : document->getAudioSources())
-                sourceIds.add(juce::String::fromUTF8(source->getPersistentID()));
+                sourceIds.add(juce::String(source->getPersistentID()));
         sourceIds.sort(false);
         juce::MemoryOutputStream identity;
         identity.writeString(name);
