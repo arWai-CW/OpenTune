@@ -17,6 +17,7 @@
 #include <unordered_set>
 #include <vector>
 #include <set>
+#include <map>
 #include <optional>
 #include "UIColors.h"
 #include "SmallButton.h"
@@ -35,6 +36,8 @@ namespace OpenTune {
 
 class OpenTuneAudioProcessor;
 struct PlayHeadState;
+
+struct ArrangementViewComponentTestProbe;
 
 // ============================================================================
 // Arrangement Vertical Window — defines the vertical viewport state
@@ -93,6 +96,7 @@ public:
         // The editor owns transport decisions; the view never drives transport state.
         virtual bool playheadPositionChangeRequested(double /*timeSeconds*/) { return false; }
         virtual bool pointerShortcutRequested(KeyShortcutConfig::ShortcutId /*id*/) { return false; }
+        virtual void playPauseToggleRequested() {}
     };
 
     ArrangementViewComponent(OpenTuneAudioProcessor& processor);
@@ -101,6 +105,8 @@ public:
     void paint(juce::Graphics& g) override;
     void resized() override;
     void onHeartbeatTick();
+    // 命令提交当次把呈现秒写入播放头缓存并重绘：暂停 seek 的首个新帧提前一帧。
+    void commitPresentedPlayhead();
 
     void mouseDown(const juce::MouseEvent& e) override;
     void mouseDrag(const juce::MouseEvent& e) override;
@@ -153,12 +159,13 @@ public:
     int getRulerHeight() const noexcept { return rulerHeight_; }
     juce::Rectangle<int> getClipBounds(int trackId, int placementIndex) const { return getPlacementBounds(trackId, placementIndex); }
 
-#if JucePlugin_Build_Standalone && defined(OPENTUNE_ENABLE_CONTROL_API)
-    // OpenTune Control API hook: public selection commit, see Source/Control/README.md#hooks
-    void commitControlSelection(int trackId, uint64_t placementId);
-#endif
+    // Commits a plain click on one clip, or an empty area when placementId is 0: the selection the editor's
+    // selection context and the control API's ui.setSelection both predict and observe.
+    void commitSinglePlacementSelection(int trackId, uint64_t placementId);
 
 private:
+    friend struct ArrangementViewComponentTestProbe;
+
     bool matchesShortcut(KeyShortcutConfig::ShortcutId id, const juce::KeyPress& key) const;
     bool handlePointerShortcut(const KeyShortcutConfig::KeyBinding& binding);
 
@@ -206,6 +213,9 @@ private:
 
     void onScrollVBlankCallback(double timestampSec);
     double readPlayheadSeconds() const;
+
+    // 播放头呈现提交：缓存、脏区账本与重绘的唯一写点。
+    void commitPlayheadPresentation(double seconds);
 
 private:
     void updateScrollBars();
@@ -376,6 +386,44 @@ private:
     bool isAdjustingGain_{false};
     bool isDraggingPlayhead_{false};
     bool isPanning_{false};
+
+    // 手指手势（仅 TouchInput 判定为手指时启用）：空白处拖动平移，双击空白处播放/暂停，
+    // 双指捏合按手指连线方向分别缩放时间轴与轨道高度。
+    struct FingerGesture
+    {
+        enum class Mode { Idle, Forwarded, EmptyTap, Panning, Pinch, Ignore };
+
+        Mode mode = Mode::Idle;
+        std::map<int, juce::Point<float>> fingers;
+        int primaryIndex = -1;
+        std::optional<juce::MouseEvent> lastPrimaryEvent;
+
+        juce::Point<float> panStartPos;
+        double panStartVisibleSeconds = 0.0;
+        int panStartScrollY = 0;
+
+        int pinchA = -1;
+        int pinchB = -1;
+        juce::Point<float> pinchStartSpan;
+        bool pinchZoomsTime = false;
+        bool pinchZoomsTracks = false;
+        double pinchStartPps = 0.0;
+        int pinchStartTrackHeight = 100;
+        double pinchAnchorTime = 0.0;
+        double pinchAnchorTrack = 0.0;
+
+        bool suppressDoubleClick = false;
+    };
+    FingerGesture fingerGesture_;
+
+    bool beginFingerPress(const juce::MouseEvent& e);
+    bool continueFingerDrag(const juce::MouseEvent& e);
+    bool endFingerPress(const juce::MouseEvent& e);
+    void beginFingerPinch();
+    void updateFingerPinch();
+    void dispatchMouseDown(const juce::MouseEvent& e);
+    void dispatchMouseDrag(const juce::MouseEvent& e);
+    void dispatchMouseUp(const juce::MouseEvent& e);
     // 轴锁定状态（与 InteractionState::AxisLockState 同构，避免跨模块依赖）
     struct AxisLockState {
         enum class Axis { None, Horizontal, Vertical };

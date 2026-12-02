@@ -95,6 +95,8 @@ struct ProcessorBindings
     PublishPlaybackSourceFn publishPlaybackSource;
     RequestFullRenderFn requestFullRender;
     GetPlaybackReadSourceFn getPlaybackReadSource;
+    /** 片段视图发布（消息线程）后置 Capture 离散位；编辑器心跳消费。 */
+    std::function<void()> notifySegmentsPublished;
 };
 
 /**
@@ -198,15 +200,9 @@ public:
                                std::shared_ptr<PitchCurve> pitchCurve,
                                OriginalF0State state,
                                std::string failureReason = {});
-    bool applyAutoTuneGeneratedNotes(ContentKey segmentContentKey,
-                                     std::vector<Note> notes,
-                                     std::shared_ptr<PitchCurve> pitchCurve);
     bool applyNotes(ContentKey segmentContentKey, std::vector<Note> notes);
     // Volume envelope 编辑不触发神经渲染。
     bool applyVolumeEnvelope(ContentKey segmentContentKey, AutomationLane envelope);
-    bool applyNotesAndPitchCurve(ContentKey segmentContentKey,
-                                 std::vector<Note> notes,
-                                 std::shared_ptr<PitchCurve> pitchCurve);
     bool applyPitchCurve(ContentKey segmentContentKey, std::shared_ptr<PitchCurve> pitchCurve);
     bool applyTimeGrid(ContentKey segmentContentKey, std::shared_ptr<const TimeGridSnapshot> grid);
     // 内容/TimeGrid 发布后重建已发布替换条目（冻结来源 + 固定几何，消息线程）。
@@ -238,6 +234,8 @@ public:
     std::vector<SegmentInfo> listSegments() const;
     std::vector<SegmentInfo> listEditedSegments() const;
     bool resolveDisplaySegment(double hostTimeSeconds, SegmentInfo& out) const;
+    /** 当前显示片段 id（与 listEditedSegments 同一快照缓存使用，消息线程）。 */
+    uint64_t getActiveDisplaySegmentId() const;
 
     // ─── Persistence (message thread) ──────────────────────────────────────
     juce::MemoryBlock serialize() const;
@@ -310,6 +308,9 @@ private:
     uint64_t nextId() noexcept;
 
     ProcessorBindings bindings_;
+
+    /** 消息线程：置 Capture 离散位（与分段视图发布同一绑定，不重建音频视图）。 */
+    void notifyCaptureDiscreteState() const;
 
     // Configured at prepareToPlay
     double currentSampleRate_ = 0.0;

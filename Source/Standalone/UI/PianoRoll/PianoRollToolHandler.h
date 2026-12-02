@@ -134,7 +134,7 @@ public:
         std::function<DrawNoteCommitResult(const DrawNoteEditInput&, uint64_t, juce::String)> commitDrawNote;
         std::function<void(const DrawNoteCommitResult&, const std::vector<Note>&, int)> applyDrawNoteResult;
         // Uses the revision captured by beginNoteDraft for note-based correction edits.
-        std::function<bool(uint64_t, const std::vector<Note>&, F0FrameRange)> commitNoteCorrectionDraft;
+        std::function<bool(uint64_t, const std::vector<Note>&, const std::vector<F0FrameRange>&)> commitNoteCorrectionDraft;
         std::function<bool(uint64_t, int, NoteResizeEdge, double, double,
                            const std::vector<PitchCorrectionSegment>&, F0FrameRange, juce::String)>
             commitNoteResize;
@@ -157,7 +157,9 @@ public:
         std::function<std::shared_ptr<const EditableContentSnapshot>()> getEditableContentSnapshot;
         std::function<ContentNoteValueEditPlan(const std::vector<Note>&,
                                                const ContentNoteValueEditRequest&)> planNoteValueEdit;
-        std::function<std::optional<ContentNoteCorrectionPlan>(const std::vector<Note>&, F0FrameRange)>
+        std::function<std::optional<ContentCorrectionRangesPlan>(const std::vector<Note>&,
+                                                                 const std::vector<F0FrameRange>&,
+                                                                 const std::vector<NoteRangeSeconds>&)>
             planNoteCorrection;
         std::function<bool(const std::vector<std::size_t>&, const ScaleSnapConfig&, const juce::String&)>
             applyAutoSnap;
@@ -292,9 +294,14 @@ public:
     // 删除键命令入口（Delete/Backspace/'1'/Cut 共用）：删除选中音符与选区内容
     void handleDeleteKey();
 
-    // 收集当前完整 F0 选择范围（音符派生 + 显式帧选择，排序归并）。
-    // 唯一派生路径：渲染高亮、参数操作、auto-tune 都从这里取范围。
-    FrameSelection collectSelectedFrameRanges() const;
+    // 收集完整 F0 选择范围（音符派生 + 显式帧选择，排序归并）。
+    // 唯一派生路径：渲染高亮、参数操作、auto-tune 都从这里取范围；
+    // committed 由调用方取得一次传入，空内容只贡献显式帧选择。
+    FrameSelection collectSelectedFrameRanges(const EditableContentSnapshot* committed) const;
+
+    // 唯一纯瞬态清理入口：清理 InteractionState::resetTransient 覆盖的全部拖拽/绘制/选择瞬态
+    // （含 note draft 与 note/frame drag 状态），不触 seek 与参数完成。
+    void resetTransientInteraction() noexcept;
 
 private:
     struct ParameterTargetSelection
@@ -329,9 +336,9 @@ private:
     bool endNotePitchDrag(const juce::MouseEvent& e);
     // 唯一拖拽 editRange：只聚合实际变化的音符（普通 Pitch 比 pitchOffset、
     // Modulation 比有效 retuneSpeed、Drift 比 pitchDriftScale，阈值 0.001f），
-    // 无变化或范围无效时返回空 F0FrameRange。预览与 mouseUp 提交共用。
-    F0FrameRange noteDragEditRange(const std::vector<Note>& notes) const;
-    // 拖拽预览：经 noteDragEditRange 获取 editRange，
+    // 无变化时返回空列表。预览与 mouseUp 提交共用。
+    std::vector<F0FrameRange> noteDragEditRanges(const std::vector<Note>& notes) const;
+    // 拖拽预览：经 noteDragEditRanges 获取逐段帧范围，
     // 再经 buildNoteBasedCorrectionState 构建临时 snapshot 写入 noteDrag.previewSnapshot。
     void updateNoteBasedCorrectionPreview(const std::vector<Note>& notes);
     void handlePitchToolMouseDown(const juce::MouseEvent& e);
@@ -420,11 +427,10 @@ private:
     void selectAllNotes(const std::vector<Note>& notes);
     int findLastSelectedNoteIndex(const std::vector<Note>& notes);
     void selectNotesBetween(const std::vector<Note>& notes, int startIndex, int endIndex);
-    // 收集指定时间范围内所有有效 F0 帧的连续段
+    // 收集指定时间范围内所有有效 F0 帧的连续段（committed 由调用方取得一次传入）
     void collectF0StretchesInRange(double startTime, double endTime, FrameSelection& out) const;
-    void collectF0StretchesInFrames(int startFrame, int endFrameExclusive, FrameSelection& out) const;
-    // 为选中音符构建帧选择（含前后间隙）
-    FrameSelection buildFrameSelectionForNotes(const std::vector<Note>& notes) const;
+    static void collectF0StretchesInFrames(const EditableContentSnapshot& committed,
+                                           int startFrame, int endFrameExclusive, FrameSelection& out);
     // 找到指定帧所在的连续 F0 段
     bool findF0ContiguousStretch(int frame, int& outStart, int& outEndExclusive) const;
 

@@ -33,9 +33,9 @@ struct DrawNoteEditPlan
     ContentNoteRangePatch afterPatch;
     bool pitchCurveEdited = false;
     F0FrameRange affectedRange;
-    std::vector<Note> beforeNotesInPitchRange;
-    std::vector<PitchCorrectionSegment> beforeSegments;
     std::vector<PitchCorrectionSegment> segmentsToCommit;
+    std::vector<NoteRangeSeconds> noteRanges;
+    std::vector<int> joinAt;
 };
 
 enum class DrawNoteCommitStatus

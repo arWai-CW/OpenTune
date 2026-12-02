@@ -10,11 +10,14 @@
  * PlayHeadPresentationProjection — seqlock-based smooth projection anchor.
  * Audio thread publishes anchors; UI thread reads snapshots and projects.
  *
- * Multi-writer variant (tryPublish): ARA realtime editor renderers may share
- * one PlayHeadState. Duplicate observations of the same canonical time are
- * idempotent: they do not advance presentationEpoch or publish another anchor.
- * Only the writer that advances canonical time publishes the anchor for that
- * transport generation.
+ * One publish entry: publish() and tryPublish() both write the four anchor
+ * fields through writeAnchorFields(). Two writer eligibilities are kept:
+ *   - publish():    single writer (ordinary host block with time, Standalone
+ *                   local path); writes unconditionally.
+ *   - tryPublish(): multi-writer CAS for ARA realtime editor renderers sharing
+ *                   one PlayHeadState; rejects stale epochs and lost races.
+ * Duplicate observations of the same canonical time are de-duplicated by the
+ * caller (timeChanged), not by the projection.
  */
 
 #include <atomic>
@@ -38,9 +41,10 @@ static_assert(std::atomic<bool>::is_always_lock_free);
 // projectAt(nowClockSeconds) = min(horizon, anchorPosition + max(0, nowClock - anchorClock))
 // The horizon is the end of the committed audio block; UI never paints beyond it.
 //
-// All anchor fields are std::atomic to avoid UB from concurrent reads under seqlock.
-// Field accesses use memory_order_relaxed; ordering between field stores/loads
-// and the seqlock sequence is provided by the two acquire loads.
+// Anchor fields are std::atomic to avoid UB from concurrent reads under the seqlock,
+// and are written only by writeAnchorFields(). Field accesses use memory_order_relaxed;
+// ordering between field stores/loads and the seqlock sequence is provided by the
+// sequence acquire loads.
 struct PlayHeadPresentationProjection
 {
     // seqlock sequence (even=valid snapshot, odd=writer active, 0=never published)
@@ -105,16 +109,13 @@ struct PlayHeadPresentationProjection
 
     // Single-writer publish: fetch_add acq_rel enters odd phase; fetch_add release
     // commits even phase and makes field stores visible to readers.
-    // Use only from codepaths that guarantee a single writer (Standalone local path).
+    // Use only from codepaths that guarantee a single writer.
     void publish(double positionSec, double nowClockSec, double horizonSec, uint64_t epoch)
     {
         const auto previous = load();
         retainAnchor(previous, positionSec, nowClockSec, horizonSec);
         sequence.fetch_add(1, std::memory_order_acq_rel);  // enter write (odd)
-        anchorPositionSeconds.store(positionSec,  std::memory_order_relaxed);
-        anchorClockSeconds.store(nowClockSec,      std::memory_order_relaxed);
-        horizonPositionSeconds.store(horizonSec,    std::memory_order_relaxed);
-        anchorEpoch.store(epoch,                    std::memory_order_relaxed);
+        writeAnchorFields(positionSec, nowClockSec, horizonSec, epoch);
         sequence.fetch_add(1, std::memory_order_release);  // commit (even)
     }
 
@@ -152,10 +153,7 @@ struct PlayHeadPresentationProjection
         }
         retainAnchor(previous, positionSec, nowClockSec, horizonSec);
 
-        anchorPositionSeconds.store(positionSec,  std::memory_order_relaxed);
-        anchorClockSeconds.store(nowClockSec,      std::memory_order_relaxed);
-        horizonPositionSeconds.store(horizonSec,    std::memory_order_relaxed);
-        anchorEpoch.store(epoch,                    std::memory_order_relaxed);
+        writeAnchorFields(positionSec, nowClockSec, horizonSec, epoch);
 
         sequence.fetch_add(1, std::memory_order_release);  // commit (even)
         return true;
@@ -180,6 +178,17 @@ private:
             positionSec = previous.anchorPosition;
             nowClockSec = previous.anchorClock;
         }
+    }
+
+private:
+    // The single implementation of the anchor field stores, shared by both
+    // publish eligibilities above. Order is fixed: epoch last.
+    void writeAnchorFields(double positionSec, double nowClockSec, double horizonSec, uint64_t epoch) noexcept
+    {
+        anchorPositionSeconds.store(positionSec, std::memory_order_relaxed);
+        anchorClockSeconds.store(nowClockSec, std::memory_order_relaxed);
+        horizonPositionSeconds.store(horizonSec, std::memory_order_relaxed);
+        anchorEpoch.store(epoch, std::memory_order_relaxed);
     }
 };
 
@@ -229,16 +238,24 @@ struct PlayHeadState
 
     PlayHeadPresentationProjection presentationProjection;
 
-    // ---- presented-position API (UI entry point) ----
+    // ---- position reads: presented projection vs canonical truth ----
+    //
+    // Presented read (getPresentedPositionAt / getPresentedPositionSeconds): UI
+    // presentation, the command-acceptance freeze value and immediate echo, and
+    // press-time locate. Falls back to canonical seconds when paused, when no
+    // anchor is valid, or when the anchor epoch does not match presentationEpoch.
+    //
+    // Canonical read (getCanonicalPositionSeconds): block-boundary truth and
+    // device-cursor reconciliation. Advances only at audio block boundaries.
 
     double getPresentedPositionAt(double nowClockSeconds) const
     {
         if (!isPlaying.load(std::memory_order_acquire))
-            return timeInSeconds.load(std::memory_order_relaxed);
+            return getCanonicalPositionSeconds();
 
         const auto snap = presentationProjection.load();
         if (!snap.valid || snap.epoch != presentationEpoch.load(std::memory_order_acquire))
-            return timeInSeconds.load(std::memory_order_relaxed);
+            return getCanonicalPositionSeconds();
 
         return snap.projectAt(nowClockSeconds);
     }
@@ -246,6 +263,11 @@ struct PlayHeadState
     double getPresentedPositionSeconds() const
     {
         return getPresentedPositionAt(juce::Time::getMillisecondCounterHiRes() * 0.001);
+    }
+
+    double getCanonicalPositionSeconds() const
+    {
+        return timeInSeconds.load(std::memory_order_relaxed);
     }
 
     // ---- canonical-state update (audio thread only) ----

@@ -157,23 +157,29 @@ bool RenderCache::markFailureNotificationForContentRevision(uint64_t contentRevi
     return true;
 }
 
-void RenderCache::publishLocked() {
+void RenderCache::publishLocked(CanonicalOwner snapshot) noexcept {
+    publishedSnapshot_.publish(std::move(snapshot));
+}
+
+RenderCache::CanonicalOwner RenderCache::buildCanonicalSnapshotFor(const Chunk* projected) const {
     auto snapshot = std::make_shared<PublishedRenderSnapshot>();
     snapshot->chunks.reserve(chunks_.size());
     for (const auto& [key, chunk] : chunks_) {
         juce::ignoreUnused(key);
-        if (chunk.publishedRevision == 0 || chunk.audio == nullptr || chunk.audio->empty())
+        const Chunk& candidate = projected != nullptr && projected->startSample == key
+            ? *projected : chunk;
+        if (candidate.publishedRevision == 0 || candidate.audio == nullptr
+            || candidate.audio->empty())
             continue;
         PublishedChunk pc;
-        pc.startSample = chunk.startSample;
-        pc.endSampleExclusive = chunk.endSampleExclusive;
-        pc.audio = chunk.audio;
-        pc.contentRevision = chunk.lastRequestedContentRevision;
-        pc.audioRevision = chunk.audioRevision;
+        pc.startSample = candidate.startSample;
+        pc.endSampleExclusive = candidate.endSampleExclusive;
+        pc.audio = candidate.audio;
+        pc.contentRevision = candidate.lastRequestedContentRevision;
+        pc.audioRevision = candidate.audioRevision;
         snapshot->chunks.push_back(pc);
     }
-    publishedSnapshot_.publish(std::move(snapshot));
-    publishedSnapshot_.collect();
+    return snapshot;
 }
 
 // ============================================================================
@@ -632,23 +638,25 @@ void RenderCache::overlayCanonicalAudio(juce::AudioBuffer<float>& destination,
 }
 
 void RenderCache::clear() {
-    std::lock_guard<std::mutex> transactionGuard(snapshotTransactionMutex_);
     std::map<int64_t, Chunk> chunksToRelease;
     {
-        const juce::SpinLock::ScopedLockType guard(lock_);
-        chunksToRelease = std::move(chunks_);
-        pendingChunks_.clear();
-        publishLocked();
-    }
-
-    {
-        std::lock_guard<std::mutex> lg(preparedBuildMutex_);
-        preparedSnapshot_.clear();
-        preparedSnapshot_.collect();
+        std::lock_guard<std::mutex> transactionGuard(snapshotTransactionMutex_);
+        {
+            const juce::SpinLock::ScopedLockType guard(lock_);
+            chunksToRelease = std::move(chunks_);
+            pendingChunks_.clear();
+            publishLocked(std::make_shared<PublishedRenderSnapshot>());
+            publishedSnapshot_.collect();
+        }
+        {
+            std::lock_guard<std::mutex> lg(preparedBuildMutex_);
+            preparedSnapshot_.clear();
+            preparedSnapshot_.collect();
+        }
     }
 }
 
-void RenderCache::collectPlaybackSnapshots(bool waitForPrepared)
+void RenderCache::collectPlaybackSnapshotsLocked_(bool waitForPrepared)
 {
     {
         const juce::SpinLock::ScopedLockType guard(lock_);
@@ -660,6 +668,16 @@ void RenderCache::collectPlaybackSnapshots(bool waitForPrepared)
     else if (!preparedLock.try_lock())
         return;
     preparedSnapshot_.collect();
+}
+
+void RenderCache::collectPlaybackSnapshots(bool waitForPrepared)
+{
+    std::unique_lock<std::mutex> transactionGuard(snapshotTransactionMutex_, std::defer_lock);
+    if (waitForPrepared)
+        transactionGuard.lock();
+    else if (!transactionGuard.try_lock())
+        return;
+    collectPlaybackSnapshotsLocked_(waitForPrepared);
 }
 
 // ---------------------------------------------------------------------------
@@ -682,6 +700,7 @@ RenderCache::ReconcileResult RenderCache::reconcileFullPlanAndRequest(
     std::vector<std::shared_ptr<const std::vector<float>>> audioReleases;
 
     {
+        std::lock_guard<std::mutex> transactionGuard(snapshotTransactionMutex_);
         const juce::SpinLock::ScopedLockType guard(lock_);
 
         std::map<int64_t, Chunk> newChunks;
@@ -761,7 +780,7 @@ RenderCache::ReconcileResult RenderCache::reconcileFullPlanAndRequest(
                     else if (contentUnchanged && newChunk.status == Chunk::Status::Failed)
                     {
                         // Same revision retry: re-queue
-                        ++newChunk.desiredRevision;
+                        newChunk.desiredRevision = nextTargetRevision_++;
                         newChunk.status = Chunk::Status::Pending;
                         newChunk.runningRevision = 0;
                         newChunk.publishedRevision = 0;
@@ -771,7 +790,7 @@ RenderCache::ReconcileResult RenderCache::reconcileFullPlanAndRequest(
                     }
                     else
                     {
-                        ++newChunk.desiredRevision;
+                        newChunk.desiredRevision = nextTargetRevision_++;
                         newChunk.lastRequestedContentRevision = contentRevision;
                         newChunk.audioRevision = ++audioRevisionCounter_;
                         if (newChunk.status == Chunk::Status::Pending)
@@ -797,15 +816,9 @@ RenderCache::ReconcileResult RenderCache::reconcileFullPlanAndRequest(
                 geometryChanged = true;
 
                 if (oldIt != oldChunksToRelease.end() && oldIt->first == startSample)
-                {
-                    newChunk.desiredRevision = oldIt->second.desiredRevision + 1;
                     ++oldIt;
-                }
-                else
-                {
-                    newChunk.desiredRevision = 1;
-                }
 
+                newChunk.desiredRevision = nextTargetRevision_++;
                 newChunk.status = Chunk::Status::Pending;
                 newChunk.runningRevision = 0;
                 newChunk.publishedRevision = 0;
@@ -832,11 +845,11 @@ RenderCache::ReconcileResult RenderCache::reconcileFullPlanAndRequest(
         pendingChunkCount = pendingChunks_.size();
         // Do NOT publish or rebuild on geometry change: the old snapshot (or empty
         // initial) stays visible to the audio thread until all chunks are settled.
-        // completeChunkRenderWithAudio / markChunkAsBlank gate on isCanonicalSettled.
+        // prepareChunkCompletion gates the canonical publish on isCanonicalSettled.
     }
 
-    // Do NOT rebuild prepared on geometry change: completeChunkRenderWithAudio /
-    // markChunkAsBlank will rebuild only when all chunks are canonical settled.
+    // Do NOT rebuild prepared on geometry change: the completion transaction
+    // rebuilds only when all chunks are canonical settled.
 
     AppLogger::log("RenderCache::reconcileFullPlanAndRequest"
         " fullPlan=" + juce::String(static_cast<juce::int64>(fullPlan.size()))
@@ -849,37 +862,41 @@ RenderCache::ReconcileResult RenderCache::reconcileFullPlanAndRequest(
 }
 
 bool RenderCache::claimPendingJob(const RenderCache::PendingJob& expectedJob) {
-    const juce::SpinLock::ScopedLockType guard(lock_);
-    auto pendingIt = pendingChunks_.find(expectedJob.startSample);
-    if (pendingIt == pendingChunks_.end()) {
-        return false;
-    }
+    bool claimed = false;
+    {
+        std::lock_guard<std::mutex> transactionGuard(snapshotTransactionMutex_);
+        const juce::SpinLock::ScopedLockType guard(lock_);
+        auto pendingIt = pendingChunks_.find(expectedJob.startSample);
+        if (pendingIt == pendingChunks_.end())
+            return false;
 
-    auto it = chunks_.find(expectedJob.startSample);
-    if (it == chunks_.end()) {
+        auto it = chunks_.find(expectedJob.startSample);
+        if (it == chunks_.end()) {
+            pendingChunks_.erase(pendingIt);
+            return false;
+        }
+
+        auto& chunk = it->second;
+        if (chunk.startSample != expectedJob.startSample
+            || chunk.endSampleExclusive != expectedJob.endSampleExclusive
+            || chunk.desiredRevision != expectedJob.targetRevision
+            || chunk.status != Chunk::Status::Pending) {
+            return false;
+        }
+
         pendingChunks_.erase(pendingIt);
-        return false;
+
+        chunk.status = Chunk::Status::Running;
+        chunk.runningRevision = chunk.desiredRevision;
+        claimed = true;
     }
-
-    auto& chunk = it->second;
-    if (chunk.startSample != expectedJob.startSample
-        || chunk.endSampleExclusive != expectedJob.endSampleExclusive
-        || chunk.desiredRevision != expectedJob.targetRevision
-        || chunk.status != Chunk::Status::Pending) {
-        return false;
-    }
-
-    pendingChunks_.erase(pendingIt);
-
-    chunk.status = Chunk::Status::Running;
-    chunk.runningRevision = chunk.desiredRevision;
 
     AppLogger::log("RenderCache::claimPendingJob start=" + juce::String(projectRenderSeconds(expectedJob.startSample), 3)
-        + " startSample=" + juce::String(chunk.startSample)
-        + " endSampleExclusive=" + juce::String(chunk.endSampleExclusive)
-        + " revision=" + juce::String(static_cast<juce::int64>(chunk.desiredRevision)));
+        + " startSample=" + juce::String(expectedJob.startSample)
+        + " endSampleExclusive=" + juce::String(expectedJob.endSampleExclusive)
+        + " revision=" + juce::String(static_cast<juce::int64>(expectedJob.targetRevision)));
 
-    return true;
+    return claimed;
 }
 
 std::vector<RenderCache::PendingJob> RenderCache::getPendingJobs() const
@@ -907,198 +924,249 @@ bool RenderCache::getRunningChunk(int64_t startSample, RunningChunkSnapshot& out
     return true;
 }
 
-RenderCache::ChunkRenderResult RenderCache::completeChunkRenderWithAudio(int64_t startSample,
-                                                                           int64_t endSampleExclusive,
-                                                                           std::vector<float>&& audio,
-                                                                           uint64_t revision,
-                                                                           int numChannels) {
-    collectPlaybackSnapshots();
-    if (audio.empty() || revision == 0 || endSampleExclusive <= startSample || numChannels <= 0) {
-        jassert(!audio.empty() && revision != 0 && endSampleExclusive > startSample && numChannels > 0);
-        AppLogger::log("RenderCache::completeChunkRenderWithAudio INVALID_INPUT"
-            " startSample=" + juce::String(startSample)
-            + " audioEmpty=" + juce::String(audio.empty() ? 1 : 0)
-            + " revision=" + juce::String(static_cast<juce::int64>(revision)));
-        return ChunkRenderResult::InvalidInput;
+ChunkCompletionTransaction RenderCache::prepareChunkCompletion(int64_t startSample,
+                                                               int64_t endSampleExclusive,
+                                                               uint64_t revision,
+                                                               std::optional<std::vector<float>> audio,
+                                                               int numChannels) {
+    ChunkCompletionTransaction tx;
+    tx.cache_ = this;
+    tx.writeTransaction_ = std::unique_lock<std::mutex>(snapshotTransactionMutex_);
+    tx.startSample_ = startSample;
+    tx.endSampleExclusive_ = endSampleExclusive;
+    tx.revision_ = revision;
+    tx.audioCompletion_ = audio.has_value();
+
+    // 原入口前置收集：域锁外、写事务内，合并到唯一入口。
+    collectPlaybackSnapshotsLocked_();
+
+    if (tx.audioCompletion_) {
+        const auto& samples = *audio;
+        if (samples.empty() || revision == 0 || endSampleExclusive <= startSample) {
+            jassert(!samples.empty() && revision != 0 && endSampleExclusive > startSample);
+            AppLogger::log("RenderCache::completeChunkRenderWithAudio INVALID_INPUT"
+                " startSample=" + juce::String(startSample)
+                + " audioEmpty=" + juce::String(samples.empty() ? 1 : 0)
+                + " revision=" + juce::String(static_cast<juce::int64>(revision)));
+            tx.outcome_ = ChunkRenderResult::InvalidInput;
+            return tx;
+        }
+        const int64_t expectedSamples = endSampleExclusive - startSample;
+        const bool validLayout = numChannels > 0
+            && samples.size() % static_cast<size_t>(numChannels) == 0
+            && samples.size() / static_cast<size_t>(numChannels) == static_cast<size_t>(expectedSamples);
+        if (!validLayout) {
+            jassert(validLayout);
+            AppLogger::log("RenderCache::completeChunkRenderWithAudio SAMPLE_SPAN_MISMATCH"
+                " expected=" + juce::String(expectedSamples)
+                + " actual=" + juce::String(static_cast<int64_t>(samples.size())));
+            tx.outcome_ = ChunkRenderResult::InvalidInput;
+            return tx;
+        }
     }
 
-    const int64_t expectedSamples = endSampleExclusive - startSample;
-    const bool validLayout = audio.size() % numChannels == 0
-        && audio.size() / numChannels == static_cast<uint64_t>(expectedSamples);
-    if (!validLayout) {
-        jassert(validLayout);
-        AppLogger::log("RenderCache::completeChunkRenderWithAudio SAMPLE_SPAN_MISMATCH"
-            " expected=" + juce::String(expectedSamples)
-            + " actual=" + juce::String(static_cast<int64_t>(audio.size())));
-        return ChunkRenderResult::InvalidInput;
-    }
-
-    const double startSeconds = projectRenderSeconds(startSample);
-
-    std::shared_ptr<const std::vector<float>> oldAudio;
+    // 资格复核 + 被替代 owner 捕获。写事务已排除其他写者，快照到此稳定。
     {
         const juce::SpinLock::ScopedLockType guard(lock_);
         const auto it = chunks_.find(startSample);
-        if (it == chunks_.end()
-            || it->second.startSample != startSample
-            || it->second.endSampleExclusive != endSampleExclusive
-            || it->second.runningRevision != revision)
-            return ChunkRenderResult::Stale;
+        if (it == chunks_.end()) {
+            tx.outcome_ = ChunkRenderResult::Stale;
+            return tx;
+        }
+        const Chunk& chunk = it->second;
+        const bool identity = tx.audioCompletion_
+            ? (chunk.startSample == startSample
+               && chunk.endSampleExclusive == endSampleExclusive
+               && chunk.status == RenderCache::Chunk::Status::Running
+               && chunk.runningRevision == revision)
+            : (chunk.status == RenderCache::Chunk::Status::Running
+               && chunk.runningRevision == revision);
+        if (!identity) {
+            tx.outcome_ = ChunkRenderResult::Stale;
+            return tx;
+        }
+        if (!tx.audioCompletion_)
+            tx.endSampleExclusive_ = chunk.endSampleExclusive;
+        tx.projectedChunk_ = chunk;
+        tx.previousPublishedRevision_ = chunk.publishedRevision;
+        tx.replacedAudio_ = chunk.audio;
+        tx.replacedCanonical_ = publishedSnapshot_.latestOwner();
+        tx.replacedPrepared_ = preparedSnapshot_.latestOwner();
     }
 
-    auto immutableAudio = makeTrackedPcm(std::move(audio));
-    if (!immutableAudio)
-        return ChunkRenderResult::MemoryLimitExceeded;
+    // 域外构建候选：预算拒绝发生在写 chunk 之前，claim 仍为 Running。
+    if (tx.audioCompletion_) {
+        tx.newAudio_ = makeTrackedPcm(std::move(*audio));
+        if (!tx.newAudio_) {
+            tx.outcome_ = ChunkRenderResult::MemoryLimitExceeded;
+            return tx;
+        }
+    }
 
-    std::lock_guard<std::mutex> transactionGuard(snapshotTransactionMutex_);
-    bool staleAfterAllocation = false;
-    Chunk::Status previousStatus = Chunk::Status::Running;
-    uint64_t previousRunningRevision = revision;
-    uint64_t previousPublishedRevision = 0;
+    // 投影视图判定 settled 并构建 canonical 候选；不写 chunk。
     {
         const juce::SpinLock::ScopedLockType guard(lock_);
-        auto it = chunks_.find(startSample);
-        if (it == chunks_.end())
-            staleAfterAllocation = true;
-        else
-        {
-            auto& chunk = it->second;
-
-            // 身份检查：span 不符视为过期完成（chunk 已被重新规划）
-            if (chunk.startSample != startSample || chunk.endSampleExclusive != endSampleExclusive
-                || chunk.runningRevision != revision)
-                staleAfterAllocation = true;
-            else
-            {
-                previousStatus = chunk.status;
-                previousRunningRevision = chunk.runningRevision;
-                previousPublishedRevision = chunk.publishedRevision;
-                oldAudio = std::move(chunk.audio);
-                chunk.audio = std::move(immutableAudio);
-                chunk.publishedRevision = revision;
-                chunk.status = Chunk::Status::Idle;
-                chunk.runningRevision = 0;
-            }
+        Chunk projected = tx.projectedChunk_;
+        if (tx.audioCompletion_) {
+            projected.audio = tx.newAudio_;
+            projected.publishedRevision = revision;
+            projected.status = Chunk::Status::Idle;
+            projected.runningRevision = 0;
+        } else {
+            projected.audio = nullptr;
+            projected.publishedRevision = 0;
+            projected.status = Chunk::Status::Blank;
+            projected.runningRevision = 0;
         }
-
-    } // SpinLock released
-
-    if (staleAfterAllocation)
-        return ChunkRenderResult::Stale;
-
-    // Only publish and rebuild prepared when ALL chunks are canonical settled.
-    // Partial chunk completion must not update the audio-thread-visible snapshot.
-    bool shouldPublish = false;
-    std::shared_ptr<const PublishedRenderSnapshot> previousSnapshot;
-    std::shared_ptr<const PublishedRenderSnapshot> transactionSnapshot;
-    uint64_t transactionRenderGeneration = 0;
-    {
-        const juce::SpinLock::ScopedLockType guard2(lock_);
-        shouldPublish = isCanonicalSettledLocked_();
-        if (shouldPublish) {
-            previousSnapshot = publishedSnapshot_.latestOwner();
-            publishLocked();
-            transactionSnapshot = publishedSnapshot_.latestOwner();
-            transactionRenderGeneration = renderGeneration_;
-        }
-    }
-    if (shouldPublish && !rebuildPrepared()) {
-        std::shared_ptr<const std::vector<float>> failedAudio;
-        {
-            const juce::SpinLock::ScopedLockType guard3(lock_);
-            if (renderGeneration_ == transactionRenderGeneration
-                && publishedSnapshot_.latestOwner() == transactionSnapshot) {
-                auto it = chunks_.find(startSample);
-                if (it != chunks_.end()
-                    && it->second.status == Chunk::Status::Idle
-                    && it->second.publishedRevision == revision) {
-                    failedAudio = std::move(it->second.audio);
-                    it->second.audio = std::move(oldAudio);
-                    it->second.status = previousStatus;
-                    it->second.runningRevision = previousRunningRevision;
-                    it->second.publishedRevision = previousPublishedRevision;
-                    publishedSnapshot_.publish(previousSnapshot);
-                    publishedSnapshot_.collect();
-                }
-            }
-        }
-        collectPlaybackSnapshots();
-        return ChunkRenderResult::MemoryLimitExceeded;
+        tx.settled_ = isCanonicalSettledLocked_(&projected);
+        if (tx.settled_)
+            tx.canonicalCandidate_ = buildCanonicalSnapshotFor(&projected);
     }
 
-    AppLogger::log("RenderCache::completeChunkRenderWithAudio "
-        + juce::String(shouldPublish ? "PUBLISHED" : "SETTLED")
-        + " start=" + juce::String(startSeconds, 3)
-        + " revision=" + juce::String(static_cast<juce::int64>(revision)));
-    collectPlaybackSnapshots();
-    return ChunkRenderResult::Published;
+    tx.commitReady_ = true;
+    return tx;
 }
 
-bool RenderCache::completeChunkRenderFailure(int64_t startSample, uint64_t revision) {
-    collectPlaybackSnapshots();
-    const double startSeconds = projectRenderSeconds(startSample);
-    std::shared_ptr<const std::vector<float>> oldAudio;
-    {
-        const juce::SpinLock::ScopedLockType guard(lock_);
-        auto it = chunks_.find(startSample);
-        if (it == chunks_.end()) {
-            AppLogger::log("RenderCache::completeChunkRenderFailure NOT_FOUND start=" + juce::String(startSeconds, 3));
-            return false;
-        }
+bool ChunkCompletionTransaction::commit() noexcept
+{
+    if (!commitReady_ || !writeTransaction_.owns_lock())
+        return false;
 
-        auto& chunk = it->second;
+    const juce::SpinLock::ScopedLockType guard(cache_->lock_);
+    auto it = cache_->chunks_.find(startSample_);
+    if (it == cache_->chunks_.end())
+        return false;
+    auto& chunk = it->second;
+    const bool identity = audioCompletion_
+        ? (chunk.startSample == startSample_
+           && chunk.endSampleExclusive == endSampleExclusive_
+           && chunk.status == RenderCache::Chunk::Status::Running
+           && chunk.runningRevision == revision_)
+        : (chunk.status == RenderCache::Chunk::Status::Running
+           && chunk.runningRevision == revision_);
+    if (!identity)
+        return false;
 
-        const bool runningMatch = chunk.status == Chunk::Status::Running
-            && chunk.runningRevision == revision;
-        const bool pendingMatch = chunk.status == Chunk::Status::Pending
-            && chunk.desiredRevision == revision;
-        if (!runningMatch && !pendingMatch) {
-            AppLogger::log("RenderCache::completeChunkRenderFailure STALE runningRevision="
-                + juce::String(static_cast<juce::int64>(chunk.runningRevision))
-                + " != completionRev=" + juce::String(static_cast<juce::int64>(revision))
-                + " -> ignore");
-            return false;
-        }
-
-        oldAudio = std::move(chunk.audio);
-        chunk.publishedRevision = 0;
-        chunk.status = Chunk::Status::Failed;
+    replacedAudio_ = std::move(chunk.audio);
+    if (audioCompletion_) {
+        chunk.audio = std::move(newAudio_);
+        chunk.publishedRevision = revision_;
+        chunk.status = RenderCache::Chunk::Status::Idle;
         chunk.runningRevision = 0;
-        pendingChunks_.erase(startSample);
-        // Do NOT publish on failure: the old snapshot (or empty) remains visible
-        // to the audio thread. Failure keeps this chunk unsettled.
-
-        AppLogger::log("RenderCache::completeChunkRenderFailure start=" + juce::String(startSeconds, 3)
-            + " revision=" + juce::String(static_cast<juce::int64>(revision))
-            + " desired=" + juce::String(static_cast<juce::int64>(chunk.desiredRevision)));
+    } else {
+        chunk.publishedRevision = 0;
+        chunk.status = RenderCache::Chunk::Status::Blank;
+        chunk.runningRevision = 0;
     }
-
-    // Failure must NOT trigger rebuildPrepared: the old snapshot stays visible.
-    collectPlaybackSnapshots();
+    if (settled_)
+        cache_->publishLocked(std::move(canonicalCandidate_));
+    committed_ = true;
     return true;
 }
 
-bool RenderCache::requeueRunningChunk(int64_t startSample, uint64_t runningRevision) {
-    const juce::SpinLock::ScopedLockType guard(lock_);
-    const double startSeconds = projectRenderSeconds(startSample);
-    auto it = chunks_.find(startSample);
-    if (it == chunks_.end())
-        return false;
+RenderCache::ChunkRenderResult ChunkCompletionTransaction::finish()
+{
+    if (!committed_)
+        return outcome_;
+
+    // 发布后、SRC 前：canonical 收集（等价基线 publishLocked 的 publish+collect，
+    // 只有 settled 才发布；域锁内禁止 collect，故在域锁外恢复）。
+    if (settled_) {
+        const juce::SpinLock::ScopedLockType guard(cache_->lock_);
+        cache_->publishedSnapshot_.collect();
+    }
+
+    RenderCache::ChunkRenderResult result = RenderCache::ChunkRenderResult::Published;
+    if (settled_ && !cache_->rebuildPrepared()) {
+        rollbackPreparedFailure();
+        result = RenderCache::ChunkRenderResult::MemoryLimitExceeded;
+    }
+
+    // 基线日志语义：Audio 完成区分 PUBLISHED/SETTLED，Blank 完成单独一条；
+    // prepared 失败路径保持静默（返回 MemoryLimitExceeded 前不打印）。
+    if (result == RenderCache::ChunkRenderResult::Published) {
+        if (audioCompletion_) {
+            AppLogger::log("RenderCache::completeChunkRenderWithAudio "
+                + juce::String(settled_ ? "PUBLISHED" : "SETTLED")
+                + " start=" + juce::String(projectRenderSeconds(startSample_), 3)
+                + " revision=" + juce::String(static_cast<juce::int64>(revision_)));
+        } else {
+            AppLogger::log("RenderCache::markChunkAsBlank start="
+                + juce::String(projectRenderSeconds(startSample_), 3)
+                + " endSampleExclusive=" + juce::String(endSampleExclusive_)
+                + " revision=" + juce::String(static_cast<juce::int64>(revision_)));
+        }
+    }
+
+    // 尾收集：canonical 后 prepared（与基线 collectPlaybackSnapshots 一致）。
+    cache_->collectPlaybackSnapshotsLocked_();
+    return result;
+}
+
+void ChunkCompletionTransaction::rollbackPreparedFailure() noexcept
+{
+    const juce::SpinLock::ScopedLockType guard(cache_->lock_);
+    // 仅 committed_ 事务可回滚；commit() 已在同一写事务内确认该 chunk 存在。
+    const auto it = cache_->chunks_.find(startSample_);
+    jassert(it != cache_->chunks_.end());
 
     auto& chunk = it->second;
-    if (chunk.startSample != startSample
-        || chunk.status != Chunk::Status::Running
-        || chunk.runningRevision != runningRevision)
-        return false;
+    std::shared_ptr<const std::vector<float>> failedAudio = std::move(chunk.audio);
+    chunk.audio = std::move(replacedAudio_);
+    replacedAudio_ = std::move(failedAudio);
+    chunk.status = projectedChunk_.status;
+    chunk.runningRevision = revision_;
+    chunk.publishedRevision = audioCompletion_ ? previousPublishedRevision_ : 0;
+    cache_->publishedSnapshot_.publish(replacedCanonical_);
+    cache_->publishedSnapshot_.collect();
+}
 
-    // 仅 Running→Pending 状态回退：不 bump desired、不改几何、不发布快照。
-    // worker 下轮经 claimPendingJob 重拉 span/revision。
-    chunk.status = Chunk::Status::Pending;
-    chunk.runningRevision = 0;
-    pendingChunks_.insert(startSample);
+bool RenderCache::completeChunkRenderFailure(int64_t startSample, uint64_t revision,
+                                             FailureMatch match) {
+    const double startSeconds = projectRenderSeconds(startSample);
+    std::shared_ptr<const std::vector<float>> oldAudio;
+    {
+        std::lock_guard<std::mutex> transactionGuard(snapshotTransactionMutex_);
+        collectPlaybackSnapshotsLocked_();
+        {
+            const juce::SpinLock::ScopedLockType guard(lock_);
+            auto it = chunks_.find(startSample);
+            if (it == chunks_.end()) {
+                AppLogger::log("RenderCache::completeChunkRenderFailure NOT_FOUND start=" + juce::String(startSeconds, 3));
+                return false;
+            }
 
-    AppLogger::log("RenderCache::requeueRunningChunk start=" + juce::String(startSeconds, 3)
-        + " revision=" + juce::String(static_cast<juce::int64>(runningRevision)));
+            auto& chunk = it->second;
+
+            const bool matched = match == FailureMatch::ClaimedChunk
+                ? (chunk.status == RenderCache::Chunk::Status::Running && chunk.runningRevision == revision)
+                : (chunk.status == Chunk::Status::Pending && chunk.desiredRevision == revision);
+            if (!matched) {
+                AppLogger::log("RenderCache::completeChunkRenderFailure STALE match="
+                    + juce::String(match == FailureMatch::ClaimedChunk ? "claimed" : "rejected")
+                    + " runningRevision=" + juce::String(static_cast<juce::int64>(chunk.runningRevision))
+                    + " desired=" + juce::String(static_cast<juce::int64>(chunk.desiredRevision))
+                    + " != completionRev=" + juce::String(static_cast<juce::int64>(revision))
+                    + " -> ignore");
+                return false;
+            }
+
+            oldAudio = std::move(chunk.audio);
+            chunk.publishedRevision = 0;
+            chunk.status = Chunk::Status::Failed;
+            chunk.runningRevision = 0;
+            pendingChunks_.erase(startSample);
+            // Do NOT publish on failure: the old snapshot (or empty) remains visible
+            // to the audio thread. Failure keeps this chunk unsettled.
+
+            AppLogger::log("RenderCache::completeChunkRenderFailure start=" + juce::String(startSeconds, 3)
+                + " revision=" + juce::String(static_cast<juce::int64>(revision))
+                + " desired=" + juce::String(static_cast<juce::int64>(chunk.desiredRevision)));
+        }
+
+        // Failure must NOT trigger rebuildPrepared: the old snapshot stays visible.
+        collectPlaybackSnapshotsLocked_();
+    }
     return true;
 }
 
@@ -1148,28 +1216,29 @@ RenderCache::StateSnapshot RenderCache::getStateSnapshot() const {
     return snapshot;
 }
 
-bool RenderCache::isCanonicalSettledLocked_() const
+bool RenderCache::isCanonicalSettledLocked_(const Chunk* projected) const
 {
     if (chunks_.empty())
         return false;
 
     for (const auto& [key, chunk] : chunks_)
     {
-        juce::ignoreUnused(key);
-        if (chunk.status == Chunk::Status::Pending || chunk.status == Chunk::Status::Running)
+        const Chunk& candidate = projected != nullptr && projected->startSample == key
+            ? *projected : chunk;
+        if (candidate.status == Chunk::Status::Pending || candidate.status == Chunk::Status::Running)
             return false;
 
-        if (chunk.status == Chunk::Status::Blank)
+        if (candidate.status == Chunk::Status::Blank)
             continue;
 
-        if (chunk.status == Chunk::Status::Failed)
+        if (candidate.status == Chunk::Status::Failed)
             return false;
 
-        if (chunk.status != Chunk::Status::Idle
-            || chunk.audio == nullptr
-            || chunk.audio->empty()
-            || chunk.publishedRevision == 0
-            || chunk.publishedRevision != chunk.desiredRevision)
+        if (candidate.status != Chunk::Status::Idle
+            || candidate.audio == nullptr
+            || candidate.audio->empty()
+            || candidate.publishedRevision == 0
+            || candidate.publishedRevision != candidate.desiredRevision)
         {
             return false;
         }
@@ -1181,85 +1250,6 @@ bool RenderCache::isCanonicalSettled() const
 {
     const juce::SpinLock::ScopedLockType guard(lock_);
     return isCanonicalSettledLocked_();
-}
-
-RenderCache::ChunkRenderResult RenderCache::markChunkAsBlank(int64_t startSample, uint64_t revision) {
-    std::lock_guard<std::mutex> transactionGuard(snapshotTransactionMutex_);
-    collectPlaybackSnapshots();
-    const double startSeconds = projectRenderSeconds(startSample);
-    int64_t endSample = 0;
-    std::shared_ptr<const std::vector<float>> oldAudio;
-    {
-        const juce::SpinLock::ScopedLockType guard(lock_);
-        auto it = chunks_.find(startSample);
-        if (it == chunks_.end()) {
-            return ChunkRenderResult::Stale;
-        }
-
-        auto& chunk = it->second;
-
-        if (chunk.status != Chunk::Status::Running) {
-            return ChunkRenderResult::Stale;
-        }
-
-        if (chunk.runningRevision != revision) {
-            AppLogger::log("RenderCache::markChunkAsBlank STALE runningRevision="
-                + juce::String(static_cast<juce::int64>(chunk.runningRevision))
-                + " != revision=" + juce::String(static_cast<juce::int64>(revision)));
-            return ChunkRenderResult::Stale;
-        }
-
-        chunk.status = Chunk::Status::Blank;
-        chunk.runningRevision = 0;
-
-        oldAudio = std::move(chunk.audio);
-        chunk.publishedRevision = 0;
-        endSample = chunk.endSampleExclusive;
-    } // SpinLock released
-
-    // Only publish and rebuild prepared when ALL chunks are canonical settled.
-    // Partial chunk completion must not update the audio-thread-visible snapshot.
-    bool shouldPublish = false;
-    std::shared_ptr<const PublishedRenderSnapshot> previousSnapshot;
-    std::shared_ptr<const PublishedRenderSnapshot> transactionSnapshot;
-    uint64_t transactionRenderGeneration = 0;
-    {
-        const juce::SpinLock::ScopedLockType guard2(lock_);
-        shouldPublish = isCanonicalSettledLocked_();
-        if (shouldPublish) {
-            previousSnapshot = publishedSnapshot_.latestOwner();
-            publishLocked();
-            transactionSnapshot = publishedSnapshot_.latestOwner();
-            transactionRenderGeneration = renderGeneration_;
-        }
-    }
-    if (shouldPublish && !rebuildPrepared()) {
-        {
-            const juce::SpinLock::ScopedLockType guard3(lock_);
-            if (renderGeneration_ == transactionRenderGeneration
-                && publishedSnapshot_.latestOwner() == transactionSnapshot) {
-                auto it = chunks_.find(startSample);
-                if (it != chunks_.end()
-                    && it->second.endSampleExclusive == endSample
-                    && it->second.status == Chunk::Status::Blank) {
-                    it->second.status = Chunk::Status::Running;
-                    it->second.runningRevision = revision;
-                    it->second.publishedRevision = 0;
-                    it->second.audio = std::move(oldAudio);
-                    publishedSnapshot_.publish(previousSnapshot);
-                    publishedSnapshot_.collect();
-                }
-            }
-        }
-        collectPlaybackSnapshots();
-        return ChunkRenderResult::MemoryLimitExceeded;
-    }
-
-    AppLogger::log("RenderCache::markChunkAsBlank start=" + juce::String(startSeconds, 3)
-        + " endSampleExclusive=" + juce::String(endSample)
-        + " revision=" + juce::String(static_cast<juce::int64>(revision)));
-    collectPlaybackSnapshots();
-    return ChunkRenderResult::Published;
 }
 
 } // namespace OpenTune

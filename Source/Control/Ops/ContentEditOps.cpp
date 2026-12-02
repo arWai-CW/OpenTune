@@ -7,12 +7,14 @@
 
 #include "Content/ContentEditCommands.h"
 #include "Content/EditableContentSnapshot.h"
-#include "Control/Edit/ControlOriginAction.h"
+#include "Control/Edit/ControlUndoId.h"
 #include "PluginProcessor.h"
 #include "Utils/LocalizationManager.h"
 #include "Utils/PianoRollEditAction.h"
 #include "Utils/PitchShiftEditAction.h"
+#include "Utils/PitchUtils.h"
 #include "Utils/ScaleUiMapping.h"
+#include "Utils/UndoActionNames.h"
 
 #include <algorithm>
 #include <cmath>
@@ -23,14 +25,6 @@ namespace {
 
 /** Changes lists at most this many notes. */
 constexpr std::size_t kMaxListedNotes = 200;
-
-Result<std::shared_ptr<ControlHistory>> historyOf(ControlOpContext& context)
-{
-    auto history = context.history();
-    if (history == nullptr)
-        return controlOpError("INTERNAL", "", "the undo history of the control API is not available");
-    return history;
-}
 
 JsonValue contentRef(const std::string& contentId)
 {
@@ -125,6 +119,9 @@ bool parseSelect(const JsonValue* value, NoteSelection& out, ControlParamReader&
         std::optional<ControlTimeRange> range;
         if (!controlParseRange(reader, "range", false, range) || !range)
             return outer.fail("select." + reader.why());
+        // 空区间与反向区间不是合法选择，与 autoTune.ranges 同一校验。
+        if (range->end <= range->start)
+            return outer.fail("select.range needs end greater than start");
         out.kind = NoteSelection::Kind::Range;
         out.startSec = range->start;
         out.endSec = range->end;
@@ -316,9 +313,6 @@ Result<JsonValue> runEditNotes(ControlOpContext& context, const EditNotesParams&
             return positions.error();
         selections.push_back(std::move(positions).value());
     }
-    auto history = historyOf(context);
-    if (!history.ok())
-        return history.error();
 
     auto& processor = context.processor();
     auto commands = processor.getContentCommands();
@@ -328,93 +322,97 @@ Result<JsonValue> runEditNotes(ControlOpContext& context, const EditNotesParams&
     std::vector<Note> working = before;
     juce::String description;
     std::size_t plannedOps = 0;
-    std::vector<ContentEditRangeFrames> correctionRanges;
+    std::vector<F0FrameRange> correctionRanges;
+    std::vector<NoteRangeSeconds> noteRanges;
+    std::vector<int> joinAt;
     for (std::size_t i = 0; i < params.ops.size(); ++i) {
         const auto& op = params.ops[i];
         const auto previous = working;
-        F0FrameRange editRange;
-        std::optional<ContentNoteCorrectionPlan> correction;
-        if (op.kind == NoteOpKind::SnapToScale) {
-            const std::optional<std::vector<std::size_t>> targets{selections[i]};
-            const auto scaleSnap = makeScaleSnapConfig(op.clipKey ? snapshot.detectedKey : *op.key)
-                                       .value_or(ScaleSnapConfig{});
-            auto snap = commands->planAutoSnap(planning, targets, scaleSnap, NoteGeneratorParams{});
-            if (snap.status != ContentAutoSnapPlan::Status::Commit)
-                continue;
-            editRange = commands->noteFrameRange(*planning.pitchCurve, working, selections[i]);
-            if (editRange.isEmpty())
-                continue;
-            correction = std::move(snap.correction);
-        } else {
-            ContentNoteValueEditRequest request;
-            for (const auto position : selections[i]) {
-                ContentNoteValueEdit edit;
-                edit.position = position;
-                switch (op.kind) {
-                    case NoteOpKind::SetTargetPitch:
-                        edit.kind = ContentNoteValueEdit::Kind::TargetPitch;
-                        edit.targetMidi = op.targetMidi;
-                        break;
-                    case NoteOpKind::ShiftCents:
-                        edit.kind = ContentNoteValueEdit::Kind::ShiftCents;
-                        edit.deltaCents = op.deltaCents;
-                        break;
-                    case NoteOpKind::SetParams:
-                        edit.kind = ContentNoteValueEdit::Kind::Parameters;
-                        edit.retuneSpeed = op.retuneSpeed;
-                        edit.vibratoDepth = op.vibratoDepth;
-                        edit.vibratoRate = op.vibratoRateHz;
-                        edit.pitchDriftScale = op.pitchDriftScale;
-                        break;
-                    case NoteOpKind::SnapToScale:
-                        break;
+        std::vector<F0FrameRange> affected;
+        ContentNoteValueEditRequest request;
+        for (const auto position : selections[i]) {
+            ContentNoteValueEdit edit;
+            edit.position = position;
+            switch (op.kind) {
+                case NoteOpKind::SetTargetPitch:
+                    edit.kind = ContentNoteValueEdit::Kind::TargetPitch;
+                    edit.targetMidi = op.targetMidi;
+                    break;
+                case NoteOpKind::ShiftCents:
+                    edit.kind = ContentNoteValueEdit::Kind::ShiftCents;
+                    edit.deltaCents = op.deltaCents;
+                    break;
+                case NoteOpKind::SnapToScale: {
+                    // 吸附只改 pitchOffset（值编辑路径）：产品默认值只作为哨兵音符的
+                    // 计算回退，不写进任何音符的存储参数。
+                    const auto scaleSnap = makeScaleSnapConfig(
+                                               op.clipKey ? snapshot.detectedKey : *op.key)
+                                               .value_or(ScaleSnapConfig{});
+                    const float midi = PitchUtils::freqToMidi(working[position].pitch);
+                    edit.kind = ContentNoteValueEdit::Kind::SetPitchOffset;
+                    edit.pitchOffset = scaleSnap.quantizeMidiToActiveScale(midi) - midi;
+                    break;
                 }
-                request.edits.push_back(std::move(edit));
+                case NoteOpKind::SetParams:
+                    edit.kind = ContentNoteValueEdit::Kind::Parameters;
+                    edit.retuneSpeed = op.retuneSpeed;
+                    edit.vibratoDepth = op.vibratoDepth;
+                    edit.vibratoRate = op.vibratoRateHz;
+                    edit.pitchDriftScale = op.pitchDriftScale;
+                    break;
             }
-            auto valuePlan = commands->planNoteValueEdit(working, request);
-            working = std::move(valuePlan.notes);
-            auto changed = std::move(valuePlan.changedPositions);
-            if (changed.empty())
-                continue;
-            // Keep the original note edit range; the correction planner expands it for the commit.
-            editRange = commands->noteFrameRange(*planning.pitchCurve, working, changed);
-            if (editRange.isEmpty()) {
-                working = previous;
-                continue;
-            }
-            correction = commands->planNoteCorrection(planning, working, editRange, NoteGeneratorParams{});
+            request.edits.push_back(std::move(edit));
+        }
+        auto valuePlan = commands->planNoteValueEdit(working, request);
+        working = std::move(valuePlan.notes);
+        const auto changed = std::move(valuePlan.changedPositions);
+        if (changed.empty())
+            continue;
+
+        // N = 本 op 目标音符旧秒区 ∪ 新秒区（旧记录来自 previous 的同一位置）。
+        std::vector<NoteRangeSeconds> opNoteRanges;
+        opNoteRanges.reserve(changed.size());
+        for (const auto position : changed) {
+            const auto& beforeNote = previous[position];
+            const auto& afterNote = working[position];
+            opNoteRanges.push_back({std::min(beforeNote.startTime, afterNote.startTime),
+                                    std::max(beforeNote.endTime, afterNote.endTime)});
+        }
+
+        // 每个改动音符各自的精确帧界：逐段重算曲线，不做首尾包络。
+        const auto ranges = ContentEditCommands::noteFrameRanges(*planning.pitchCurve, working, changed);
+        if (ranges.empty()) {
+            // 帧空短音没有曲线写区：按 N 纯音符提交，不丢弃该次字段改动。
+            planning.notes = working;
+            noteRanges.insert(noteRanges.end(), opNoteRanges.begin(), opNoteRanges.end());
+        } else {
+            const auto correction = ContentEditCommands::planNoteCorrectionInRanges(
+                planning, working, ranges, std::move(opNoteRanges),
+                productNoteGenerationDefaults(context));
             if (!correction) {
                 working = previous;
                 continue;
             }
+            planning.notes = working;
+            planning.pitchCurve = correction->curve;
+            affected = correction->writes;
+            noteRanges.insert(noteRanges.end(),
+                              correction->noteRanges.begin(), correction->noteRanges.end());
+            joinAt.insert(joinAt.end(), correction->joinAt.begin(), correction->joinAt.end());
         }
-        if (correction->affectedRange.isEmpty()) {
-            working = previous;
-            continue;
-        }
-        working = correction->notes;
-        planning.notes = working;
-        planning.pitchCurve = correction->correctedCurve;
         if (plannedOps == 0)
             description = descriptionOf(op);
-        correctionRanges.push_back({correction->affectedRange.startFrame,
-                                    correction->affectedRange.endFrameExclusive});
+        for (const auto& range : affected)
+            correctionRanges.push_back(range);
         ++plannedOps;
     }
 
     std::vector<Note> after = planning.notes;
-    std::sort(correctionRanges.begin(), correctionRanges.end(), [](const auto& a, const auto& b) {
-        return a.startFrame < b.startFrame;
-    });
     std::vector<ContentEditRangeFrames> affectedRanges;
-    for (const auto& range : correctionRanges) {
-        if (!affectedRanges.empty() && range.startFrame <= affectedRanges.back().endFrameExclusive) {
-            affectedRanges.back().endFrameExclusive =
-                std::max(affectedRanges.back().endFrameExclusive, range.endFrameExclusive);
-        } else {
-            affectedRanges.push_back(range);
-        }
-    }
+    const auto mergedCorrectionRanges = mergeFrameRanges(std::move(correctionRanges));
+    affectedRanges.reserve(mergedCorrectionRanges.size());
+    for (const auto& range : mergedCorrectionRanges)
+        affectedRanges.push_back({range.startFrame, range.endFrameExclusive});
 
     std::vector<PitchCorrectionSegment> segments;
     if (plannedOps != 0 && planning.pitchCurve != nullptr) {
@@ -427,16 +425,16 @@ Result<JsonValue> runEditNotes(ControlOpContext& context, const EditNotesParams&
     std::string revisionAfter = versions.revision();
     if (plannedOps != 0) {
         if (!params.dryRun) {
+            // The commit's entries are the API's, not the user's.
+            UndoOriginScope originScope(processor.getUndoManager(), UndoOrigin::Control);
             auto edit = commands->commitNotesAndSegmentsUndoableInRanges(
-                ref.key, after, segments, affectedRanges, description);
+                ref.key, after, segments, affectedRanges, noteRanges, description, joinAt);
             if (edit.snapshot == nullptr || edit.undoAction == nullptr)
                 return controlOpError("INTERNAL", "", "OpenTune did not commit the note edit");
 
-            auto& manager = processor.getUndoManager();
-            const auto undoId = history.value()->assignUndoId(
-                manager, *edit.undoAction, manager.cursor() - 1, controlContentEpoch(context),
-                context.instanceShort());
-            const std::vector<std::string> names{controlUndoActionName(*edit.undoAction)};
+            const auto undoId = controlUndoId(
+                context.instanceShort(), processor.getUndoManager().entryIdOf(edit.undoAction));
+            const std::vector<std::string> names{undoActionName(*edit.undoAction)};
             envelope.setUndoable(undoId, description.toStdString(), names);
         }
     }
@@ -510,9 +508,6 @@ Result<JsonValue> runSetPitchShift(ControlOpContext& context, const SetPitchShif
         return *busy;
     if (auto notReady = controlCheckContentReady(context, ref))
         return *notReady;
-    auto history = historyOf(context);
-    if (!history.ok())
-        return history.error();
 
     auto& processor = context.processor();
     ControlWriteEnvelope envelope(context);
@@ -520,14 +515,13 @@ Result<JsonValue> runSetPitchShift(ControlOpContext& context, const SetPitchShif
     const auto before = controlCaptureEditState(context);
     // The shared command applies the shift and pushes its action; its non-owning result identifies that history entry.
     auto commands = processor.getContentCommands();
+    UndoOriginScope originScope(processor.getUndoManager(), UndoOrigin::Control);
     auto* shift = commands->commitPitchShiftEdit(ref.key, params.shift);
     if (shift == nullptr)
         return envelope.committed(context);
     const auto description = shift->getDescription();
-    auto& manager = processor.getUndoManager();
-    const auto undoId = history.value()->assignUndoId(
-        manager, *shift, manager.cursor() - 1, controlContentEpoch(context), context.instanceShort());
-    const std::vector<std::string> names{controlUndoActionName(*shift)};
+    const auto undoId = controlUndoId(context.instanceShort(), processor.getUndoManager().entryIdOf(shift));
+    const std::vector<std::string> names{undoActionName(*shift)};
 
     // Pitch-shift-only edits keep the content revision; the pitchShift token reflects the change.
     controlDescribeEffect(context, before, controlCaptureEditState(context), envelope);

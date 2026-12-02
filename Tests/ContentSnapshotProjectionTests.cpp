@@ -16,11 +16,15 @@
 #include "../Source/Utils/F0Timeline.h"
 #include "../Source/Utils/SourceWindow.h"
 #include "../Source/Utils/PlacementFade.h"
+#include "../Source/Content/ContentPatchGeometry.h"
 #include "../Source/ARA/OpenTunePlaybackRenderer.h"
+#include "ContentEditCommandsStub.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <memory>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -560,6 +564,19 @@ bool testContentRangeFrameConversionAndExactOverlap()
                                                selection->endFrameExclusive);
 }
 
+// 帧号归属由乘法谓词决定：0.07s / 0.01s 在除法下会落到 6.999999999999999，
+// 断言 0.07s 归属第 7 帧，不依赖任何容差。
+bool testF0TimelineFramePredicateAtCentisecond()
+{
+    OpenTune::F0Timeline centisecond(160, 16000.0, 100);
+    return centisecond.exclusiveFrameAt(0.07) == 7
+        && centisecond.frameAtOrBefore(0.07) == 7
+        && centisecond.exclusiveFrameAt(0.0) == 0
+        && centisecond.frameAtOrBefore(0.0) == 0
+        && centisecond.exclusiveFrameAt(1.0e100) == centisecond.endFrameExclusive()
+        && centisecond.frameAtOrBefore(-1.0e100) == 0;
+}
+
 bool testF0TimelineNearestSplitBoundary()
 {
     OpenTune::F0Timeline timeline(160, 16000.0, 100);
@@ -772,10 +789,421 @@ bool testAutomationLaneMergeSeamAndEmptySides()
         && laneEvalNear(trailingOnly, 3.0, -6.0f);
 }
 
+// ── StandaloneClipContent 快照复用（snapshotToken）──────────────────────
+// 同一内容状态重复 snapshotContent 返回同一不可变对象；每个变更入口推进令牌
+// 使缓存失效并反映新内容；幂等入口（状态未变）不失效。
+
+bool snapshotReuseStablePointer(OpenTune::StandaloneClipContent& clip)
+{
+    const auto first = clip.snapshotContent();
+    const auto second = clip.snapshotContent();
+    return first.get() == second.get();
+}
+
+OpenTune::ContentState makePopulatedState()
+{
+    OpenTune::ContentState state;
+    state.sourceWindow = OpenTune::SourceWindow{91, {}, 0.5, 2.25};
+    state.audioBuffer = std::make_shared<juce::AudioBuffer<float>>(2, 48000);
+    state.sampleRate = 48000.0;
+    state.notes.push_back({});
+    state.notes.front().startTime = 0.5;
+    state.notes.front().endTime = 1.5;
+    state.volumeEnvelope = OpenTune::AutomationLane::fromSnapshot(
+        std::vector<OpenTune::AutomationPoint>{{0.0, -2.0f}, {2.0, -6.0f}});
+    state.pitchShiftSettings = OpenTune::PitchShiftSettings{2, -30};
+    state.analysis.detectedKey.root = OpenTune::Key::C;
+    state.analysis.detectedKey.scale = OpenTune::Scale::Major;
+    state.analysis.detectedKey.confidence = 0.8f;
+    state.analysis.detectedKey.origin = OpenTune::Origin::Automatic;
+    state.analysis.silentGaps.push_back({1000, 2000, -51.0f});
+    state.analysis.pitchCurve = makeUsableOriginalF0Curve();
+    state.analysis.originalF0State = OpenTune::OriginalF0State::Ready;
+    state.timeGrid = OpenTune::TimeGridSnapshot::makeIdentity(2.25);
+    return state;
+}
+
+bool testStandaloneSnapshotReuseSameState()
+{
+    OpenTune::StandaloneClipContent clip(42);
+    clip.initializeContent(makePopulatedState());
+    return snapshotReuseStablePointer(clip);
+}
+
+bool testStandaloneSnapshotInvalidatedPerMutationEntry()
+{
+    OpenTune::StandaloneClipContent clip(43);
+    clip.initializeContent(makePopulatedState());
+    if (!snapshotReuseStablePointer(clip))
+        return false;
+
+    bool ok = true;
+    auto expectInvalidated = [&](auto&& mutate) {
+        const auto before = clip.snapshotContent();
+        mutate();
+        const auto after = clip.snapshotContent();
+        if (before.get() == after.get())
+            ok = false;
+        return after;
+    };
+
+    auto snap = expectInvalidated([&] {
+        clip.applyTimeGrid(OpenTune::TimeGridSnapshot::makeIdentity(3.0));
+    });
+    if (!snap->timeGrid || !nearlyEqual(snap->timeGrid->totalDurationSeconds(), 3.0))
+        ok = false;
+
+    snap = expectInvalidated([&] {
+        clip.applyVolumeEnvelope(OpenTune::AutomationLane::fromSnapshot(
+            std::vector<OpenTune::AutomationPoint>{{0.0, -1.0f}, {3.0, -4.0f}}));
+    });
+    if (!nearlyEqual(snap->volumeEnvelope.evalAt(0.0), -1.0))
+        ok = false;
+
+    snap = expectInvalidated([&] {
+        clip.applyPitchCurve(makeUsableOriginalF0Curve());
+    });
+    if (snap->pitchCurve == nullptr || snap->pitchCurve->getOriginalF0().empty())
+        ok = false;
+
+    snap = expectInvalidated([&] {
+        clip.applyOriginalF0(makeUsableOriginalF0Curve());
+    });
+    if (snap->originalF0State != OpenTune::OriginalF0State::Ready)
+        ok = false;
+
+    snap = expectInvalidated([&] {
+        OpenTune::DetectedKey key;
+        key.root = OpenTune::Key::G;
+        key.scale = OpenTune::Scale::Minor;
+        key.confidence = 0.6f;
+        key.origin = OpenTune::Origin::Automatic;
+        clip.applyDetectedKey(key);
+    });
+    if (snap->detectedKey.root != OpenTune::Key::G)
+        ok = false;
+
+    expectInvalidated([&] {
+        clip.applyReferenceFeatures(OpenTune::ReferenceFeatureSet{});
+    });
+
+    snap = expectInvalidated([&] {
+        clip.applyOriginalF0FailureReason("inference failed");
+    });
+    if (snap->originalF0FailureReason != "inference failed")
+        ok = false;
+
+    snap = expectInvalidated([&] {
+        clip.applyAudioBuffer(std::make_shared<juce::AudioBuffer<float>>(2, 960), 48000.0);
+    });
+    if (snap->audioBuffer == nullptr || snap->audioBuffer->getNumSamples() != 960)
+        ok = false;
+
+    snap = expectInvalidated([&] {
+        clip.applyPitchShiftSettings(OpenTune::PitchShiftSettings{5, 40});
+    });
+    if (snap->pitchShiftSettings.semitone != 5 || snap->pitchShiftSettings.cents != 40)
+        ok = false;
+
+    snap = expectInvalidated([&] {
+        clip.applySilentGaps({{10, 20, -60.0f}});
+    });
+    if (snap->silentGaps.size() != 1 || snap->silentGaps.front().startSample != 10)
+        ok = false;
+
+    snap = expectInvalidated([&] {
+        clip.applyImportedSource(OpenTune::SourceWindow{77, {}, 1.0, 2.0},
+                                 OpenTune::NativePcmSource{}, 480);
+    });
+    if (snap->sourceWindow.sourceId != 77 || snap->firstCanonicalSample != 480)
+        ok = false;
+
+    snap = expectInvalidated([&] {
+        clip.applyNotes(std::vector<OpenTune::Note>{{}}, false);
+    });
+    if (snap->noteTopologyInitialized)
+        ok = false;
+
+    snap = expectInvalidated([&] {
+        clip.retireContent(clip.contentKey());
+    });
+    if (snap->notesRevision != 0)
+        ok = false;
+    snap = expectInvalidated([&] {
+        clip.reviveContent(clip.contentKey());
+    });
+    if (snap->notes.size() != 1 || snap->sourceWindow.sourceId != 77)
+        ok = false;
+
+    return ok;
+}
+
+bool testStandaloneSnapshotIdempotentOriginalF0State()
+{
+    OpenTune::StandaloneClipContent clip(44);
+    clip.initializeContent(makePopulatedState());
+    if (!snapshotReuseStablePointer(clip))
+        return false;
+
+    // 状态未变（Ready → Ready，无失败原因需清理）：不失效，同一对象。
+    const auto before = clip.snapshotContent();
+    clip.applyOriginalF0State(OpenTune::OriginalF0State::Ready);
+    const auto afterSame = clip.snapshotContent();
+    if (before.get() != afterSame.get())
+        return false;
+
+    // 状态变更：失效。
+    clip.applyOriginalF0State(OpenTune::OriginalF0State::NotRequested);
+    const auto afterChanged = clip.snapshotContent();
+    if (afterChanged.get() == before.get()
+        || afterChanged->originalF0State != OpenTune::OriginalF0State::NotRequested)
+        return false;
+
+    // 同状态但失败原因被清理：失效并反映清理结果；此前快照保留旧原因。
+    clip.applyOriginalF0FailureReason("stale");
+    const auto withStaleReason = clip.snapshotContent();
+    clip.applyOriginalF0State(OpenTune::OriginalF0State::NotRequested);
+    const auto afterReasonCleared = clip.snapshotContent();
+    return withStaleReason->originalF0FailureReason == "stale"
+        && afterReasonCleared.get() != withStaleReason.get()
+        && afterReasonCleared->originalF0FailureReason.empty();
+}
+
+bool testStandaloneSnapshotMatchesDirectProjection()
+{
+    OpenTune::StandaloneClipContent clip(45);
+    clip.initializeContent(makePopulatedState());
+    clip.applyNotes(std::vector<OpenTune::Note>{{}}, false);
+    clip.applyOriginalF0State(OpenTune::OriginalF0State::Ready);
+    clip.applyOriginalF0FailureReason("earlier");
+    clip.applyAudioBuffer(std::make_shared<juce::AudioBuffer<float>>(1, 512), 44100.0);
+
+    const auto cached = clip.snapshotContent();
+    const auto direct = OpenTune::makeContentSnapshot(clip.content());
+
+    return cached->sourceWindow.sourceId == direct.sourceWindow.sourceId
+        && cached->audioBuffer == direct.audioBuffer
+        && nearlyEqual(cached->audioSampleRate, direct.audioSampleRate)
+        && cached->audioRevision == direct.audioRevision
+        && cached->notesRevision == direct.notesRevision
+        && cached->noteTopologyInitialized == direct.noteTopologyInitialized
+        && cached->pitchRevision == direct.pitchRevision
+        && cached->timeGridRevision == direct.timeGridRevision
+        && cached->contentRevision == direct.contentRevision
+        && cached->firstCanonicalSample == direct.firstCanonicalSample
+        && cached->notes.size() == direct.notes.size()
+        && nearlyEqual(cached->notes.front().startTime, direct.notes.front().startTime)
+        && cached->pitchCurve == direct.pitchCurve
+        && cached->timeGrid == direct.timeGrid
+        && nearlyEqual(cached->volumeEnvelope.evalAt(1.0), direct.volumeEnvelope.evalAt(1.0))
+        && cached->pitchShiftSettings.semitone == direct.pitchShiftSettings.semitone
+        && cached->pitchShiftSettings.cents == direct.pitchShiftSettings.cents
+        && cached->originalF0State == direct.originalF0State
+        && cached->originalF0FailureReason == direct.originalF0FailureReason
+        && cached->detectedKey.root == direct.detectedKey.root
+        && cached->silentGaps.size() == direct.silentGaps.size();
+}
+
+bool testStandaloneCommitDoesNotRetainCallerHandle()
+{
+    // 发布边界转交独立对象：直接比较指针验证 owner 内容与调用方句柄分属
+    // 两个 PitchCurve 对象；提交后再写保留句柄，调用方对象发布新快照而
+    // owner 快照不变（不依赖外层缓存失效行为）。
+    OpenTune::StandaloneClipContent clip(50);
+    clip.initializeContent(makePopulatedState());
+    auto curve = std::make_shared<OpenTune::PitchCurve>();
+    curve->setHopSize(128);
+    curve->setSampleRate(16000.0);
+    curve->setOriginalF0(std::vector<float>(96, 220.0f));
+    clip.applyOriginalF0(curve);
+
+    const auto* ownerCurve = clip.content().analysis.pitchCurve.get();
+    if (ownerCurve == nullptr || ownerCurve == curve.get())
+        return false;
+
+    const auto committed = clip.snapshotContent();
+    if (clip.content().analysis.pitchCurve->getSnapshot() != committed->pitchCurve)
+        return false;
+
+    curve->replaceOriginalAnalysis(std::vector<float>(96, 880.0f), {},
+                                   curve->getHopSize(), curve->getSampleRate());
+    return clip.content().analysis.pitchCurve->getSnapshot() == committed->pitchCurve
+        && curve->getSnapshot()->getOriginalF0().size() == 96
+        && curve->getSnapshot()->getOriginalF0().front() == 880.0f
+        && committed->pitchCurve->getOriginalF0().front() == 220.0f;
+}
+
+bool testStandaloneColdSnapshotConcurrentReaders()
+{
+    // 冷快照发布在同一 clip 的互斥边界内串行化：两个并发冷读者
+    // 取得同一份已发布快照对象。
+    OpenTune::StandaloneClipContent clip(51);
+    clip.initializeContent(makePopulatedState());
+    std::shared_ptr<const OpenTune::EditableContentSnapshot> readerA;
+    std::shared_ptr<const OpenTune::EditableContentSnapshot> readerB;
+    std::thread threadA([&] { readerA = clip.snapshotContent(); });
+    std::thread threadB([&] { readerB = clip.snapshotContent(); });
+    threadA.join();
+    threadB.join();
+    return readerA != nullptr && readerA.get() == readerB.get();
+}
+
+// 帧参数烘焙是纯曲线提交：提交入口不得收到音符，音符秒区 N 为空，
+// 音符域由提交核心原样保留。
+class RecordingBakeCommands final : public OpenTune::TestSupport::ContentEditCommandsStub
+{
+public:
+    OpenTune::ContentCommitSnapshot published;
+    int commitCount = 0;
+    std::vector<OpenTune::Note> notesSeen;
+    std::vector<OpenTune::NoteRangeSeconds> noteRangesSeen;
+    std::vector<OpenTune::ContentEditRangeFrames> writesSeen;
+    std::vector<OpenTune::PitchCorrectionSegment> segmentsSeen;
+    std::vector<int> joinAtSeen;
+
+    OpenTune::ContentEditCommitResult commitNotesAndSegmentsUndoableInRanges(
+        OpenTune::ContentKey, std::vector<OpenTune::Note> notes,
+        std::vector<OpenTune::PitchCorrectionSegment> segments,
+        const std::vector<OpenTune::ContentEditRangeFrames>& writes,
+        std::vector<OpenTune::NoteRangeSeconds> noteRanges,
+        const juce::String&, std::vector<int> joinAt) override
+    {
+        ++commitCount;
+        notesSeen = std::move(notes);
+        noteRangesSeen = std::move(noteRanges);
+        writesSeen = writes;
+        segmentsSeen = std::move(segments);
+        joinAtSeen = std::move(joinAt);
+        return {published, nullptr};
+    }
+};
+
+bool testFrameParameterBakeKeepsNoteDomain()
+{
+    auto curve = makeUsableOriginalF0Curve();
+    OpenTune::PitchCorrectionSegment segment(
+        0, 3, {300.0f, 301.0f, 302.0f}, OpenTune::PitchCorrectionSegment::Source::NoteBased);
+    curve->replaceCorrectionSegments({segment});
+
+    OpenTune::Note early;
+    early.startTime = 0.010;
+    early.endTime = 0.020;
+    OpenTune::Note late;
+    late.startTime = 0.030;
+    late.endTime = 0.040;
+    // 故意逆序存储：纯曲线提交不得重排音符表。
+    OpenTune::EditableContentSnapshot presented;
+    presented.pitchCurve = curve->getSnapshot();
+    presented.notes = {late, early};
+
+    auto published = std::make_shared<const OpenTune::EditableContentSnapshot>(presented);
+    RecordingBakeCommands commands;
+    commands.published = published;
+    const auto result = OpenTune::ContentEditCommands::commitFrameParameterBake(
+        &commands, OpenTune::ContentKey{OpenTune::DomainKind::StandaloneClip, 91, 0},
+        presented.pitchCurve, presented.notes, {{0, 3}}, presented, 0.5f, 0.0f, 7.5f, "Bake");
+
+    return result.status == OpenTune::ContentFrameParameterBakeResult::Status::Committed
+        && commands.commitCount == 1
+        && commands.notesSeen.empty()
+        && commands.noteRangesSeen.empty()
+        && commands.writesSeen.size() == 1
+        && published->notes.size() == 2
+        && published->notesRevision == presented.notesRevision
+        && published->noteTopologyInitialized == presented.noteTopologyInitialized;
+}
+
+// 两个不相交帧选区各自扩到同一手绘段后先取并集：写区只提交一次，
+// 撤销补丁与重放后的曲线里都不存在 startFrame 相同的重复段。
+bool testBakeMultiRangeNoDuplicateSegments()
+{
+    auto curve = std::make_shared<OpenTune::PitchCurve>();
+    curve->setSampleRate(16000.0);
+    curve->setHopSize(256);
+    curve->setOriginalF0(std::vector<float>(30, 200.0f));
+    OpenTune::PitchCorrectionSegment manualA(
+        0, 10, std::vector<float>(10, 300.0f), OpenTune::PitchCorrectionSegment::Source::HandDraw);
+    OpenTune::PitchCorrectionSegment autoSeg(
+        10, 20, std::vector<float>(10, 250.0f), OpenTune::PitchCorrectionSegment::Source::NoteBased);
+    OpenTune::PitchCorrectionSegment manualB(
+        20, 30, std::vector<float>(10, 320.0f), OpenTune::PitchCorrectionSegment::Source::HandDraw);
+    curve->replaceCorrectionSegments({manualA, autoSeg, manualB});
+
+    // 覆盖帧 15 的音符让 [15,16) 的烘焙真的产生变化（手绘帧只被扩展、不被重算）。
+    OpenTune::Note note;
+    note.startTime = 15.0 * 256.0 / 16000.0;
+    note.endTime = 17.0 * 256.0 / 16000.0;
+    note.pitch = 200.0f;
+    note.originalPitch = 200.0f;
+
+    OpenTune::EditableContentSnapshot presented;
+    presented.pitchCurve = curve->getSnapshot();
+    presented.notes = {note};
+    RecordingBakeCommands commands;
+    commands.published = std::make_shared<const OpenTune::EditableContentSnapshot>(presented);
+    const auto result = OpenTune::ContentEditCommands::commitFrameParameterBake(
+        &commands, OpenTune::ContentKey{OpenTune::DomainKind::StandaloneClip, 91, 0},
+        presented.pitchCurve, presented.notes, {{2, 3}, {8, 9}, {15, 16}}, presented,
+        0.5f, 0.0f, 7.5f, "Bake");
+    // 前两个选区都扩到整条手绘段 [0,10)：并集后只剩 [0,10) 与 [15,16) 两个写区。
+    if (result.status != OpenTune::ContentFrameParameterBakeResult::Status::Committed
+        || commands.commitCount != 1
+        || commands.writesSeen.size() != 2
+        || commands.writesSeen[0].startFrame != 0
+        || commands.writesSeen[0].endFrameExclusive != 10
+        || commands.writesSeen[1].startFrame != 15
+        || commands.writesSeen[1].endFrameExclusive != 16)
+        return false;
+
+    // 撤销补丁按写区各切一次：同一段不会被两个写区重复收入。
+    std::vector<int> patchStarts;
+    for (const auto& write : commands.writesSeen) {
+        for (const auto& piece : OpenTune::clipSegmentsToFrameRange(
+                 presented.pitchCurve->getCorrectionSegments(), write.startFrame,
+                 write.endFrameExclusive))
+            patchStarts.push_back(piece.startFrame);
+    }
+    std::sort(patchStarts.begin(), patchStarts.end());
+    if (std::adjacent_find(patchStarts.begin(), patchStarts.end()) != patchStarts.end())
+        return false;
+
+    // 提交核心的合并原语重放：按写区并集逐个替换，再按登记边界重接。
+    auto merged = presented.pitchCurve->getCorrectionSegments();
+    for (const auto& write : commands.writesSeen) {
+        merged = OpenTune::replaceSegmentsInFrameRange(
+            merged,
+            OpenTune::clipSegmentsToFrameRange(commands.segmentsSeen, write.startFrame,
+                                               write.endFrameExclusive),
+            write.startFrame,
+            write.endFrameExclusive);
+    }
+    merged = OpenTune::joinCorrectionSegmentsAtBoundaries(std::move(merged), commands.joinAtSeen);
+
+    std::vector<int> starts;
+    starts.reserve(merged.size());
+    for (const auto& segment : merged)
+        starts.push_back(segment.startFrame);
+    std::sort(starts.begin(), starts.end());
+    return !merged.empty()
+        && std::adjacent_find(starts.begin(), starts.end()) == starts.end();
+}
+
 } // namespace
 
 int main()
 {
+    if (!testStandaloneCommitDoesNotRetainCallerHandle())
+    {
+        std::fputs("FAIL: caller-retained curve handle does not fork owner snapshot\n", stderr);
+        return 1;
+    }
+
+    if (!testStandaloneColdSnapshotConcurrentReaders())
+    {
+        std::fputs("FAIL: cold snapshot concurrent readers share one published snapshot\n", stderr);
+        return 1;
+    }
+
     if (!testErasedRangesSurviveContentSnapshotProjection())
     {
         std::fputs("FAIL: erased ranges content snapshot projection\n", stderr);
@@ -884,6 +1312,12 @@ int main()
         return 1;
     }
 
+    if (!testF0TimelineFramePredicateAtCentisecond())
+    {
+        std::fputs("FAIL: F0Timeline frame predicate at centisecond", stderr);
+        return false;
+    }
+
     if (!testF0TimelineNearestSplitBoundary())
     {
         std::fputs("FAIL: F0Timeline nearest split boundary\n", stderr);
@@ -935,6 +1369,42 @@ int main()
     if (!testAutomationLaneMergeSeamAndEmptySides())
     {
         std::fputs("FAIL: AutomationLane mergeContiguous seam and empty sides\n", stderr);
+        return 1;
+    }
+
+    if (!testStandaloneSnapshotReuseSameState())
+    {
+        std::fputs("FAIL: StandaloneClipContent snapshot reuse same-state pointer identity\n", stderr);
+        return 1;
+    }
+
+    if (!testStandaloneSnapshotInvalidatedPerMutationEntry())
+    {
+        std::fputs("FAIL: StandaloneClipContent snapshot invalidated per mutation entry\n", stderr);
+        return 1;
+    }
+
+    if (!testStandaloneSnapshotIdempotentOriginalF0State())
+    {
+        std::fputs("FAIL: StandaloneClipContent idempotent applyOriginalF0State keeps cache\n", stderr);
+        return 1;
+    }
+
+    if (!testStandaloneSnapshotMatchesDirectProjection())
+    {
+        std::fputs("FAIL: StandaloneClipContent cached snapshot matches direct makeContentSnapshot\n", stderr);
+        return 1;
+    }
+
+    if (!testFrameParameterBakeKeepsNoteDomain())
+    {
+        std::fputs("FAIL: frame parameter bake keeps the note domain\n", stderr);
+        return 1;
+    }
+
+    if (!testBakeMultiRangeNoDuplicateSegments())
+    {
+        std::fputs("FAIL: multi-range bake produces no duplicate segments\n", stderr);
         return 1;
     }
 

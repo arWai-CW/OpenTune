@@ -24,7 +24,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
     if(CMAKE_OSX_ARCHITECTURES STREQUAL "")
         set(CMAKE_OSX_ARCHITECTURES "arm64" CACHE STRING "iPadOS architectures" FORCE)
     endif()
-    option(OPENTUNE_IOS_SIMULATOR "Link the ONNX Runtime iOS simulator slice" OFF)
+    option(OPENTUNE_IOS_SIMULATOR "Link the ONNX Runtime iOS simulator slice and omit the vocoder model" OFF)
 elseif(CMAKE_HOST_SYSTEM_NAME STREQUAL "Darwin")
     set(OPENTUNE_IOS FALSE)
     set(OPENTUNE_MACOS TRUE)
@@ -45,11 +45,11 @@ endif()
 # ==============================================================================
 # Project Definition
 # ==============================================================================
-project(OpenTune VERSION 1.8.2 LANGUAGES CXX C)
+project(OpenTune VERSION 1.8.3 LANGUAGES CXX C)
 
 # 产品版本串：上面的数值核心供给版本码与资源（必须纯数字），产品串携带
 # 预发布限定符，用于 Control API 自报、启动日志、工程持久化与安装包标识。
-set(OPENTUNE_PRODUCT_VERSION "1.8.2-beta")
+set(OPENTUNE_PRODUCT_VERSION "1.8.3")
 
 # 为 clangd/LSP 导出编译数据库（compile_commands.json）
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
@@ -277,9 +277,9 @@ if(WIN32)
     endif()
 
 elseif(OPENTUNE_IOS)
-    # ---- iPadOS: upstream ONNX Runtime 1.20.0 static xcframework (CoreML EP) ----
-    # scripts/github_actions/fetch-ios-onnxruntime.sh unpacks the official
-    # onnxruntime-c pod archive as include/ + onnxruntime.xcframework/.
+    # ---- iOS: upstream ONNX Runtime 1.20.0 static xcframework (CoreML EP) ----
+    # scripts/github_actions/fetch-ios-onnxruntime.sh unpacks the iOS xcframework
+    # from the official 1.20.0 NuGet package as include/ + onnxruntime.xcframework/.
     set(OPENTUNE_ONNXRUNTIME_VERSION "1.20.0")
     set(OPENTUNE_DEFAULT_ONNXRUNTIME_ROOT
         "${OPENTUNE_THIRDPARTY_DIR}/onnxruntime-ios-${OPENTUNE_ONNXRUNTIME_VERSION}")
@@ -302,10 +302,11 @@ elseif(OPENTUNE_IOS)
     endif()
 
 elseif(APPLE)
-    # ---- macOS: project-built ONNX Runtime 1.20.0 universal2 ----
-    # The runtime is built from the upstream v1.20.0 source with CoreML
-    # enabled and CMAKE_OSX_DEPLOYMENT_TARGET=12.0. The project-built package
-    # is required because the upstream prebuilt macOS package targets 13.3+.
+    # ---- macOS: ONNX Runtime 1.20.0 universal2 ----
+    # The runtime is assembled by scripts/build-onnxruntime-macos.sh from the
+    # 1.8.2 macOS package (built from upstream v1.20.0 with CoreML and a 12.0
+    # deployment target) plus the official 1.20.0 NuGet headers. The upstream
+    # prebuilt macOS package targets 13.3+, so it cannot be used here.
     set(OPENTUNE_ONNXRUNTIME_VERSION "1.20.0")
 
     set(OPENTUNE_DEFAULT_ONNXRUNTIME_ROOT
@@ -324,7 +325,7 @@ elseif(APPLE)
     endif()
 
 else()
-    message(FATAL_ERROR "Unsupported platform. Only Windows, macOS and iPadOS are supported.")
+    message(FATAL_ERROR "Unsupported platform. Only Windows, macOS and iOS are supported.")
 endif()
 set(ONNXRUNTIME_INCLUDE_DIR "${ONNXRUNTIME_ROOT}/include")
 set(ONNXRUNTIME_LIB_DIR "${ONNXRUNTIME_ROOT}/lib")
@@ -340,8 +341,8 @@ if(OPENTUNE_MACOS)
     if(NOT EXISTS "${ONNXRUNTIME_DYLIB}")
         message(FATAL_ERROR
             "ONNX Runtime dylib not found at ${ONNXRUNTIME_DYLIB}. "
-            "Place the project-built onnxruntime-osx-universal2-${OPENTUNE_ONNXRUNTIME_VERSION} "
-            "package under ThirdParty/ (see scripts/build-onnxruntime-macos.sh).")
+            "Run scripts/build-onnxruntime-macos.sh to assemble "
+            "onnxruntime-osx-universal2-${OPENTUNE_ONNXRUNTIME_VERSION} under ThirdParty/.")
     endif()
 endif()
 
@@ -451,20 +452,34 @@ set(OPENTUNE_PLUGIN_COMMON_ARGS
 )
 
 if(OPENTUNE_IOS)
-    # iPad only, landscape only: the editor needs at least 900x500 points.
-    # Files the user saves land in the app's Documents folder, which the
-    # Files app shows as "On My iPad > OpenTune".
+    # One Standalone target and one app. iPhone and iPad pick a shell at runtime
+    # (Source/Utils/IosFormFactor.h). The default family is iPad; set
+    # OPENTUNE_IOS_DEVICE_FAMILY to "1,2" before an iPhone upload.
+    # Files the user saves land in the app's Documents folder.
+    set(OPENTUNE_IOS_DEVICE_FAMILY "2" CACHE STRING
+        "UIDeviceFamily of the single iOS app: 2 = iPad, 1,2 = iPhone and iPad")
+    # App Store builds (scripts/makeXcodeProject.sh) set their own registered
+    # bundle ID and an increasing build number; the defaults match the desktop app.
+    set(OPENTUNE_IOS_BUNDLE_ID "com.daya.opentune" CACHE STRING "iOS bundle identifier")
+    set(OPENTUNE_IOS_BUILD_NUMBER "${PROJECT_VERSION}" CACHE STRING
+        "iOS CFBundleVersion; must increase with every App Store upload")
     juce_add_plugin(OpenTuneStandalone
         ${OPENTUNE_PLUGIN_COMMON_ARGS}
+        BUNDLE_ID "${OPENTUNE_IOS_BUNDLE_ID}"
+        BUILD_VERSION "${OPENTUNE_IOS_BUILD_NUMBER}"
         FORMATS Standalone
         IS_ARA_EFFECT FALSE
-        TARGETED_DEVICE_FAMILY "2"
+        TARGETED_DEVICE_FAMILY "${OPENTUNE_IOS_DEVICE_FAMILY}"
         IPAD_SCREEN_ORIENTATIONS UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
+        IPHONE_SCREEN_ORIENTATIONS UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
         REQUIRES_FULL_SCREEN TRUE
         STATUS_BAR_HIDDEN TRUE
         FILE_SHARING_ENABLED TRUE
-        MICROPHONE_PERMISSION_ENABLED TRUE
-        MICROPHONE_PERMISSION_TEXT "OpenTune needs microphone access for real-time audio monitoring."
+        # Shown by iOS before main(). Labels are localized .strings, not drawn
+        # by the app, so they do not add to process startup.
+        LAUNCH_STORYBOARD_FILE "${CMAKE_CURRENT_SOURCE_DIR}/Resources/ios/LaunchScreen.storyboard"
+        # iPad edits imported files and plays them back. It does not record or
+        # monitor live input, so the binary must not declare NSMicrophoneUsageDescription.
         PLIST_TO_MERGE
         "<plist version=\"1.0\">
         <dict>
@@ -472,11 +487,57 @@ if(OPENTUNE_IOS)
             <true/>
             <key>UIApplicationSupportsIndirectInputEvents</key>
             <true/>
+            <key>UTExportedTypeDeclarations</key>
+            <array>
+                <dict>
+                    <key>UTTypeIdentifier</key>
+                    <string>com.daya.opentune.project</string>
+                    <key>UTTypeDescription</key>
+                    <string>OpenTune Project</string>
+                    <key>UTTypeConformsTo</key>
+                    <array>
+                        <string>public.xml</string>
+                        <string>public.data</string>
+                    </array>
+                    <key>UTTypeTagSpecification</key>
+                    <dict>
+                        <key>public.filename-extension</key>
+                        <array>
+                            <string>otproj</string>
+                        </array>
+                    </dict>
+                </dict>
+            </array>
             <key>NSHumanReadableCopyright</key>
             <string>Copyright © 2024-2026 DAYA. All rights reserved.</string>
+            <key>ITSAppUsesNonExemptEncryption</key>
+            <false/>
+            <key>CFBundleDevelopmentRegion</key>
+            <string>en</string>
+            <key>CFBundleLocalizations</key>
+            <array>
+                <string>en</string>
+                <string>zh-Hans</string>
+                <string>zh-Hant</string>
+                <string>ja</string>
+                <string>ru</string>
+                <string>es</string>
+            </array>
         </dict>
         </plist>"
     )
+
+    # LaunchLogo lives in its own catalog so it does not replace the app icon
+    # catalog JUCE generates. The per-language LaunchScreen.strings share one
+    # file name, so they are copied into <lang>.lproj by CopyIntoIosBundle
+    # rather than listed as Xcode resources (which would flatten and collide).
+    set(OPENTUNE_IOS_LAUNCH_LANGUAGES en zh-Hans zh-Hant ja ru es)
+    set(_opentune_launch_assets "${CMAKE_CURRENT_SOURCE_DIR}/Resources/ios/Launch.xcassets")
+    target_sources(OpenTuneStandalone_Standalone PRIVATE "${_opentune_launch_assets}")
+    set_property(TARGET OpenTuneStandalone_Standalone APPEND PROPERTY RESOURCE
+        "${_opentune_launch_assets}")
+    set_target_properties(OpenTuneStandalone_Standalone PROPERTIES
+        XCODE_ATTRIBUTE_DEVELOPMENT_LANGUAGE en)
 else()
 juce_add_plugin(OpenTune
     ${OPENTUNE_PLUGIN_COMMON_ARGS}
@@ -701,7 +762,6 @@ set(OPENTUNE_COMMON_SOURCES
         Source/Inference/SoundTouchStretcher.h
         Source/Inference/TimeStretchCache.cpp
         Source/Inference/TimeStretchCache.h
-        Source/Inference/ChunkRenderStrategy.h
         # AI Model Interfaces
         Source/Inference/IF0Extractor.h
         Source/Inference/VocoderInterface.h
@@ -721,7 +781,6 @@ set(OPENTUNE_COMMON_SOURCES
         Source/Runtime/ProcessRenderRuntime.cpp
         Source/Inference/VocoderDomain.cpp
         Source/Inference/VocoderInferenceService.cpp
-        Source/Inference/VocoderRenderScheduler.cpp
 
         # DSP
         Source/DSP/ResamplingManager.cpp
@@ -760,10 +819,12 @@ set(OPENTUNE_COMMON_SOURCES
         Source/Standalone/UI/ParameterPanel.h
         Source/Standalone/UI/PianoRollComponent.cpp
         Source/Standalone/UI/PianoRollComponent.h
-        Source/Standalone/UI/PianoRoll/PianoRollOverlayComponent.cpp
         Source/Standalone/UI/PianoRoll/PianoRollRenderer.cpp
         Source/Standalone/UI/PianoRoll/PianoRollRenderer.h
         Source/Standalone/UI/PianoRoll/PianoRollTimeMap.h
+        Source/Standalone/UI/PianoRoll/F0VisualCache.cpp
+        Source/Standalone/UI/PianoRoll/F0VisualCache.h
+        Source/Standalone/UI/PianoRoll/F0VisualSegments.h
 
         Source/Standalone/UI/PianoRoll/PianoRollToolHandler.cpp
         Source/Standalone/UI/PianoRoll/PianoRollToolHandler.h
@@ -785,6 +846,8 @@ set(OPENTUNE_COMMON_SOURCES
         Source/Standalone/UI/TopBarComponent.cpp
         Source/Standalone/UI/TopBarComponent.h
         Source/Standalone/UI/TouchTooltipPresenter.h
+        Source/Standalone/UI/TouchSubmenuOpener.h
+        Source/Standalone/UI/DemoTourCallout.h
         Source/Standalone/UI/TimelineOverviewComponent.cpp
         Source/Standalone/UI/TimelineOverviewComponent.h
 
@@ -963,10 +1026,14 @@ set(OPENTUNE_STANDALONE_SOURCES
         Source/Utils/ProjectModel.h
         Source/Utils/ProjectPersistence.cpp
         Source/Utils/ProjectPersistence.h
+        Source/Utils/AtomicFileCommit.cpp
+        Source/Utils/AtomicFileCommit.h
         Source/Utils/ProjectSession.cpp
         Source/Utils/ProjectSession.h
         Source/Utils/PlacementActions.cpp
         Source/Utils/PlacementActions.h
+        Source/Utils/UndoActionNames.cpp
+        Source/Utils/UndoActionNames.h
 
         Source/Content/StandaloneRetiredContentRecord.h
         Source/Content/StandaloneClipContent.h
@@ -1002,7 +1069,10 @@ if(OPENTUNE_IOS)
     target_sources(OpenTuneStandalone PRIVATE
         Source/Utils/TouchInput_ios.mm
         Source/Utils/IosDocumentPicker.h
-        Source/Utils/IosDocumentPicker.mm)
+        Source/Utils/IosDocumentPicker.mm
+        Source/Utils/IosFormFactor.h
+        Source/Utils/IosFormFactor.mm
+        Source/Standalone/UI/WebDrawer.h)
 endif()
 if(NOT OPENTUNE_IOS)
     target_sources(OpenTune PRIVATE ${OPENTUNE_NON_STANDALONE_SOURCES})
@@ -1029,6 +1099,8 @@ set(OPENTUNE_STANDALONE_APP_SOURCES
     Source/Editor/Preferences/StandalonePreferencePages.h
     Source/Utils/PlatformFileDialogs.cpp
     Source/Utils/PlatformFileDialogs.h
+    Source/Utils/IosFormFactor.h
+    Source/Utils/IosFormFactor.cpp
     Source/Utils/DemoProject.h
     Source/Utils/DemoProject.cpp
     Source/Utils/DemoTourGate.h
@@ -1075,6 +1147,8 @@ set(OPENTUNE_ARA_SOURCES
     Source/ARA/AudioModification.h
     Source/ARA/PlaybackRegion.cpp
     Source/ARA/PlaybackRegion.h
+    Source/ARA/AraContentArchive.cpp
+    Source/ARA/AraContentArchive.h
     Source/ARA/OpenTuneDocumentController.cpp
     Source/ARA/OpenTuneDocumentController.h
     Source/ARA/OpenTunePlaybackRenderer.cpp
@@ -1254,7 +1328,8 @@ endif()
 foreach(_opentune_target IN LISTS OPENTUNE_SHARED_CODE_TARGETS)
     target_compile_definitions(${_opentune_target}
         PUBLIC
-            JUCE_WEB_BROWSER=0
+            # iOS opens help pages in an in-app WKWebView drawer (Source/Standalone/UI/WebDrawer.h).
+            JUCE_WEB_BROWSER=$<IF:$<BOOL:${OPENTUNE_IOS}>,1,0>
             JUCE_USE_CURL=0
             JUCE_VST3_CAN_REPLACE_VST2=0
             JUCE_REPORT_APP_USAGE=0
@@ -1308,12 +1383,9 @@ if(WIN32)
         foreach(_opentune_target IN LISTS OPENTUNE_SHARED_CODE_TARGETS)
             target_compile_options(${_opentune_target} PRIVATE /utf-8 /MP /wd4100 /wd4127)
         endforeach()
-        # AVX2 仅对 SIMD 热点文件开启，避免影响 JUCE 编译单元和老 CPU 兼容性
-        set_source_files_properties(
-            Source/Utils/SimdAccelerator.cpp
-            Source/DSP/MelSpectrogram.cpp
-            PROPERTIES COMPILE_FLAGS "/arch:AVX2"
-        )
+        # MelSpectrogram/SimdAccelerator 保持基线指令集：/arch:AVX2 会把 vmovaps 等指令
+        # 编进 pre-Haswell CPU 无法执行的代码路径，触发 0xC000001D 闪退；
+        # FFT 性能由 juce::dsp::FFT 自身实现保证，与编译旗标无关
         # Delay load the renamed ONNX Runtime DLL for the Standalone application
         target_link_options(OpenTuneStandalone_Standalone PRIVATE "/DELAYLOAD:${OPENTUNE_ORT_DLL_NAME}")
         target_link_libraries(OpenTuneStandalone_Standalone PRIVATE delayimp)
@@ -1432,30 +1504,47 @@ if(WIN32)
     )
 
 elseif(OPENTUNE_IOS)
-    # iOS bundles are flat: ModelPathResolver finds <executable dir>/models.
-    add_custom_command(TARGET OpenTuneStandalone_Standalone POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E make_directory
-            "$<TARGET_BUNDLE_DIR:OpenTuneStandalone_Standalone>/models"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${HIFIGAN_MODEL_COMMUNITY}"
-            "$<TARGET_BUNDLE_DIR:OpenTuneStandalone_Standalone>/models/hifigan.onnx"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${FCPE_MODEL}"
-            "$<TARGET_BUNDLE_DIR:OpenTuneStandalone_Standalone>/models/fcpe.onnx"
-        COMMENT "Copying AI models into the iPadOS app bundle..."
-    )
+    # iOS bundles are flat: ModelPathResolver finds <executable dir>/models, the
+    # first-run demo lives in Demo/ (Source/Utils/DemoProject.cpp; only the project
+    # file is generated under Documents/Projects) and the User Guide in docs/.
+    # CopyIntoIosBundle.cmake also targets the right bundle during Xcode Archive.
+    set(OPENTUNE_IOS_BUNDLE_MANIFEST "${CMAKE_CURRENT_BINARY_DIR}/ios-bundle-resources.txt")
+    set(_opentune_ios_resources
+        "${FCPE_MODEL}\tmodels/fcpe.onnx")
+    # 模拟器不加载修音声码器（回放无声），音符识别仍需要 fcpe.onnx。
+    if(NOT OPENTUNE_IOS_SIMULATOR)
+        list(APPEND _opentune_ios_resources
+            "${HIFIGAN_MODEL_COMMUNITY}\tmodels/hifigan.onnx")
+    endif()
+    list(APPEND _opentune_ios_resources
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/Demo.otproj\tDemo/Demo.otproj"
+        "${OPENTUNE_DEMO_AUDIO}\tDemo/Demo.wav")
+    foreach(_opentune_guide UserGuide UserGuide_en UserGuide_ja UserGuide_ru UserGuide_es)
+        list(APPEND _opentune_ios_resources
+            "${CMAKE_CURRENT_SOURCE_DIR}/userguide/${_opentune_guide}.html\tdocs/${_opentune_guide}.html")
+    endforeach()
+    foreach(_opentune_lang IN LISTS OPENTUNE_IOS_LAUNCH_LANGUAGES)
+        list(APPEND _opentune_ios_resources
+            "${CMAKE_CURRENT_SOURCE_DIR}/Resources/ios/${_opentune_lang}.lproj/LaunchScreen.strings\t${_opentune_lang}.lproj/LaunchScreen.strings")
+    endforeach()
+    list(JOIN _opentune_ios_resources "\n" _opentune_ios_manifest)
+    file(WRITE "${OPENTUNE_IOS_BUNDLE_MANIFEST}" "${_opentune_ios_manifest}\n")
 
     add_custom_command(TARGET OpenTuneStandalone_Standalone POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E make_directory
-            "$<TARGET_BUNDLE_DIR:OpenTuneStandalone_Standalone>/Demo"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${CMAKE_CURRENT_SOURCE_DIR}/assets/Demo.otproj"
-            "$<TARGET_BUNDLE_DIR:OpenTuneStandalone_Standalone>/Demo/Demo.otproj"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${OPENTUNE_DEMO_AUDIO}"
-            "$<TARGET_BUNDLE_DIR:OpenTuneStandalone_Standalone>/Demo/Demo.wav"
-        COMMENT "Copying the demo project into the iPadOS app bundle..."
+        COMMAND ${CMAKE_COMMAND}
+            "-DBUNDLE_DIR=$<TARGET_BUNDLE_DIR:OpenTuneStandalone_Standalone>"
+            "-DMANIFEST=${OPENTUNE_IOS_BUNDLE_MANIFEST}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CopyIntoIosBundle.cmake"
+        COMMENT "Copying models, demo and User Guide into the iOS app bundle..."
+        VERBATIM
     )
+
+    # Product > Archive must install only the app, otherwise Xcode produces a
+    # "Generic Xcode Archive" (scripts/makeXcodeProject.sh sets SKIP_INSTALL=YES
+    # for every other target).
+    set_target_properties(OpenTuneStandalone_Standalone PROPERTIES
+        XCODE_ATTRIBUTE_SKIP_INSTALL NO
+        XCODE_ATTRIBUTE_INSTALL_PATH "$(LOCAL_APPS_DIR)")
 
 elseif(APPLE)
     add_custom_command(TARGET OpenTuneStandalone_Standalone POST_BUILD
@@ -1532,8 +1621,8 @@ if(OPENTUNE_MACOS)
             "$<TARGET_BUNDLE_DIR:OpenTuneStandalone_Standalone>/Contents/Resources/docs/UserGuide_es.html"
         COMMENT "Copying UserGuide translations to app bundle Resources..."
     )
-else()
-    # Windows and the flat iPadOS bundle: docs go alongside the executable
+elseif(NOT OPENTUNE_IOS)  # iOS copies docs with its other bundle resources
+    # Windows: docs go alongside the executable. iOS copies them with the bundle manifest.
     add_custom_command(TARGET OpenTuneStandalone_Standalone POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E make_directory
             "$<TARGET_FILE_DIR:OpenTuneStandalone_Standalone>/docs"
@@ -1732,7 +1821,7 @@ message(STATUS "Plugin Code:      De77")
 message(STATUS "ONNX Runtime:     ${ONNXRUNTIME_ROOT}")
 message(STATUS "JUCE Path:        ${OPENTUNE_JUCE_DIR}")
 if(OPENTUNE_IOS)
-    message(STATUS "Plugin Formats:   Standalone (iPadOS)")
+    message(STATUS "Plugin Formats:   Standalone (iOS)")
 else()
     message(STATUS "Plugin Formats:   Standalone + VST3")
 endif()
@@ -1759,6 +1848,30 @@ if(OPENTUNE_BUILD_TESTS)
     if(MSVC)
         target_compile_options(OpenTuneRealtimeSnapshotTests PRIVATE /utf-8 /EHsc)
     endif()
+
+    add_executable(OpenTuneBeatLengthTests Tests/BeatLengthTests.cpp)
+    target_include_directories(OpenTuneBeatLengthTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/Source)
+    add_test(NAME BeatLengthTests COMMAND OpenTuneBeatLengthTests)
+    if(MSVC)
+        target_compile_options(OpenTuneBeatLengthTests PRIVATE /utf-8 /EHsc)
+    endif()
+
+    # PlayHeadState header-only contract test (projection publish entry, read boundaries)
+    add_executable(OpenTunePlayHeadStateTests Tests/PlayHeadStateTests.cpp)
+    target_include_directories(OpenTunePlayHeadStateTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/Source)
+    target_link_libraries(OpenTunePlayHeadStateTests PRIVATE juce::juce_audio_processors)
+    if(MSVC)
+        target_compile_options(OpenTunePlayHeadStateTests PRIVATE /utf-8 /EHsc)
+    endif()
+    add_test(NAME PlayHeadStateTests COMMAND OpenTunePlayHeadStateTests)
+
+    add_executable(OpenTunePlayHeadPresentationTests Tests/PlayHeadPresentationTests.cpp)
+    target_include_directories(OpenTunePlayHeadPresentationTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/Source)
+    target_link_libraries(OpenTunePlayHeadPresentationTests PRIVATE juce::juce_audio_processors)
+    if(MSVC)
+        target_compile_options(OpenTunePlayHeadPresentationTests PRIVATE /utf-8 /EHsc)
+    endif()
+    add_test(NAME PlayHeadPresentationTests COMMAND OpenTunePlayHeadPresentationTests)
 
     add_executable(OpenTuneComponentListenerSubscriptionTests
         Tests/ComponentListenerSubscriptionTests.cpp
@@ -1896,7 +2009,7 @@ if(OPENTUNE_BUILD_TESTS)
         Source/Utils/VolumeEnvelopeRegionEdit.cpp
     )
     target_include_directories(OpenTuneSelectedNoteResetTests PRIVATE Source)
-    target_link_libraries(OpenTuneSelectedNoteResetTests PRIVATE juce::juce_audio_basics)
+    target_link_libraries(OpenTuneSelectedNoteResetTests PRIVATE juce::juce_audio_basics juce::juce_events)
     if(APPLE)
         target_link_libraries(OpenTuneSelectedNoteResetTests PRIVATE "-framework Accelerate")
     endif()
@@ -1995,6 +2108,7 @@ if(OPENTUNE_BUILD_TESTS)
         Tests/PitchReferenceTests.cpp
         Source/Reference/PitchReferenceSnapshot.cpp
         Source/Utils/AppLogger.cpp
+        Source/Utils/PitchCurve.cpp
         Source/Utils/TimeGrid.cpp
     )
     target_include_directories(OpenTunePitchReferenceTests PRIVATE Source Source/Standalone)
@@ -2024,10 +2138,6 @@ if(OPENTUNE_BUILD_TESTS)
     endif()
     add_test(NAME TimeStretchTests COMMAND OpenTuneTimeStretchTests)
 
-    add_executable(OpenTunePlayHeadStateTests Tests/PlayHeadStateTests.cpp)
-    target_link_libraries(OpenTunePlayHeadStateTests PRIVATE juce::juce_audio_processors)
-    add_test(NAME PlayHeadStateTests COMMAND OpenTunePlayHeadStateTests)
-
     # Scissors topology planner + undo action tests — pure planner, no plugin runtime
     add_executable(OpenTuneScissorsTopologyEditTests
         Tests/ScissorsTopologyEditTests.cpp
@@ -2046,14 +2156,20 @@ if(OPENTUNE_BUILD_TESTS)
 
     add_executable(OpenTuneManualCorrectionEditTests
         Tests/ManualCorrectionEditTests.cpp
-        Source/Utils/ManualCorrectionEdit.cpp
+        Tests/HeadlessEditorFactory.cpp
     )
     target_include_directories(OpenTuneManualCorrectionEditTests
-        PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/Source)
+        PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/Source
+            ${ONNXRUNTIME_INCLUDE_DIR})
     target_compile_definitions(OpenTuneManualCorrectionEditTests PRIVATE
-        JUCE_GLOBAL_MODULE_SETTINGS_INCLUDED=1 JUCE_USE_CURL=0)
+        JUCE_GLOBAL_MODULE_SETTINGS_INCLUDED=1 JUCE_USE_CURL=0
+        JucePlugin_Build_Standalone=1)
     target_link_libraries(OpenTuneManualCorrectionEditTests PRIVATE
+        OpenTuneStandalone
+        OpenTuneResources
         juce::juce_audio_basics
+        juce::juce_gui_basics
         juce::juce_core
     )
     if(MSVC)
@@ -2248,6 +2364,11 @@ if(OPENTUNE_BUILD_TESTS)
         target_compile_options(OpenTuneExternalEditSessionTests PRIVATE /utf-8 /EHsc)
     endif()
     add_test(NAME ExternalEditSessionTests COMMAND OpenTuneExternalEditSessionTests)
+    # 会话夹具经 JUCE tempDirectory（GetTempPath → TEMP/TMP）落盘。与 render 合同
+    # 套件的 ot-test-data 注入同一机制：把临时根收敛到本套件自有的构建树目录，
+    # 不依赖系统临时目录对 freshly-built 测试进程的写权限。
+    set_tests_properties(ExternalEditSessionTests PROPERTIES
+        ENVIRONMENT "TEMP=${CMAKE_CURRENT_BINARY_DIR}/ot-test-data/ExternalEditSessionTests;TMP=${CMAKE_CURRENT_BINARY_DIR}/ot-test-data/ExternalEditSessionTests")
 
     # Shared VST3 editor size preference survives stale per-instance preference saves.
     add_executable(OpenTuneAppPreferencesEditorSizeTests
@@ -2321,6 +2442,7 @@ if(OPENTUNE_BUILD_TESTS)
     target_include_directories(OpenTuneStandaloneArrangementMoveTests
         PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/Source
+            ${CMAKE_CURRENT_SOURCE_DIR}/Source/Standalone
             ${ONNXRUNTIME_INCLUDE_DIR})
     target_link_libraries(OpenTuneStandaloneArrangementMoveTests PRIVATE
         OpenTuneStandalone
@@ -2352,12 +2474,120 @@ if(OPENTUNE_BUILD_TESTS)
     endif()
     add_test(NAME NoteDraftTransactionTests COMMAND OpenTuneNoteDraftTransactionTests)
 
+    add_executable(OpenTunePlayFromLastStartTests
+        Tests/PlayFromLastStartTests.cpp
+        Tests/HeadlessEditorFactory.cpp
+    )
+    target_include_directories(OpenTunePlayFromLastStartTests
+        PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/Source
+            ${CMAKE_CURRENT_SOURCE_DIR}/Source/Standalone
+            ${ONNXRUNTIME_INCLUDE_DIR})
+    target_link_libraries(OpenTunePlayFromLastStartTests PRIVATE
+        OpenTuneStandalone
+        OpenTuneResources
+        juce::juce_audio_basics
+        juce::juce_gui_basics)
+    target_compile_definitions(OpenTunePlayFromLastStartTests PRIVATE JucePlugin_Build_Standalone=1)
+    if(MSVC)
+        target_compile_options(OpenTunePlayFromLastStartTests PRIVATE /utf-8 /EHsc)
+    endif()
+    add_test(NAME PlayFromLastStartTests COMMAND OpenTunePlayFromLastStartTests)
+
+    add_executable(OpenTuneProcessorStaticNotifyTests
+        Tests/ProcessorStaticNotifyTests.cpp
+        Tests/HeadlessEditorFactory.cpp
+    )
+    target_include_directories(OpenTuneProcessorStaticNotifyTests
+        PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/Source
+            ${CMAKE_CURRENT_SOURCE_DIR}/Source/Standalone
+            ${ONNXRUNTIME_INCLUDE_DIR})
+    target_link_libraries(OpenTuneProcessorStaticNotifyTests PRIVATE
+        OpenTuneStandalone
+        OpenTuneResources
+        juce::juce_events
+        juce::juce_audio_basics
+        juce::juce_gui_basics)
+    target_compile_definitions(OpenTuneProcessorStaticNotifyTests PRIVATE
+        JucePlugin_Build_Standalone=1
+        JUCE_MODAL_LOOPS_PERMITTED=1)
+    if(MSVC)
+        target_compile_options(OpenTuneProcessorStaticNotifyTests PRIVATE /utf-8 /EHsc)
+    endif()
+    add_test(NAME ProcessorStaticNotifyTests COMMAND OpenTuneProcessorStaticNotifyTests)
+
+    add_executable(OpenTuneArrangementPlayheadCommitTests
+        Tests/ArrangementPlayheadCommitTests.cpp
+        Tests/HeadlessEditorFactory.cpp
+    )
+    target_include_directories(OpenTuneArrangementPlayheadCommitTests
+        PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/Source
+            ${CMAKE_CURRENT_SOURCE_DIR}/Source/Standalone
+            ${ONNXRUNTIME_INCLUDE_DIR})
+    target_link_libraries(OpenTuneArrangementPlayheadCommitTests PRIVATE
+        OpenTuneStandalone
+        OpenTuneResources
+        juce::juce_audio_basics
+        juce::juce_gui_basics)
+    target_compile_definitions(OpenTuneArrangementPlayheadCommitTests PRIVATE JucePlugin_Build_Standalone=1)
+    if(MSVC)
+        target_compile_options(OpenTuneArrangementPlayheadCommitTests PRIVATE /utf-8 /EHsc)
+    endif()
+    add_test(NAME ArrangementPlayheadCommitTests COMMAND OpenTuneArrangementPlayheadCommitTests)
+
+    add_executable(OpenTunePianoRollZoomRenderTests
+        Tests/PianoRollZoomRenderTests.cpp
+        Tests/HeadlessEditorFactory.cpp
+    )
+    target_include_directories(OpenTunePianoRollZoomRenderTests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/Source
+        ${CMAKE_CURRENT_SOURCE_DIR}/Source/Standalone
+        ${ONNXRUNTIME_INCLUDE_DIR})
+    target_link_libraries(OpenTunePianoRollZoomRenderTests PRIVATE
+        OpenTuneStandalone
+        OpenTuneResources
+        juce::juce_audio_basics
+        juce::juce_gui_basics)
+    target_compile_definitions(OpenTunePianoRollZoomRenderTests PRIVATE JucePlugin_Build_Standalone=1)
+
+    add_executable(OpenTuneF0VisualCacheTests
+        Tests/F0VisualCacheTests.cpp
+    )
+    target_include_directories(OpenTuneF0VisualCacheTests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/Source
+        ${CMAKE_CURRENT_SOURCE_DIR}/Source/Standalone)
+    target_link_libraries(OpenTuneF0VisualCacheTests PRIVATE
+        OpenTuneStandalone
+        OpenTuneResources
+        juce::juce_audio_basics
+        juce::juce_core
+        juce::juce_gui_basics)
+    target_compile_definitions(OpenTuneF0VisualCacheTests PRIVATE JucePlugin_Build_Standalone=1)
+    if(MSVC)
+        target_compile_options(OpenTuneF0VisualCacheTests PRIVATE /utf-8 /EHsc)
+    endif()
+    add_test(NAME F0VisualCacheTests COMMAND OpenTuneF0VisualCacheTests)
+
+    add_executable(OpenTuneWaveformRangePeakTests
+        Tests/WaveformRangePeakTests.cpp
+        Source/Standalone/UI/WaveformMipmap.cpp
+    )
+    target_include_directories(OpenTuneWaveformRangePeakTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/Source)
+    target_link_libraries(OpenTuneWaveformRangePeakTests PRIVATE juce::juce_audio_basics)
+    if(MSVC)
+        target_compile_options(OpenTunePianoRollZoomRenderTests PRIVATE /utf-8 /EHsc)
+        target_compile_options(OpenTuneWaveformRangePeakTests PRIVATE /utf-8 /EHsc)
+    endif()
+    add_test(NAME PianoRollZoomRenderTests COMMAND OpenTunePianoRollZoomRenderTests)
+    add_test(NAME WaveformRangePeakTests COMMAND OpenTuneWaveformRangePeakTests)
+
     # Render/ARA contract tests use the production objects and their real worker
     # threads.  They intentionally link the application target instead of
     # providing test doubles for the render backends.
     foreach(render_contract IN ITEMS
             RenderRuntimeLifecycleTests
-            RenderRuntimeDeferredRetryTests
             ARALifecycleContractTests)
         add_executable(${render_contract} Tests/${render_contract}.cpp)
         target_include_directories(${render_contract} PRIVATE
@@ -2391,22 +2621,17 @@ if(OPENTUNE_BUILD_TESTS)
         endif()
     endforeach()
 
-    # Deferred retry contracts exercise more than one hundred cache entries and
-    # deliberately run outside the short Lifecycle watchdog scenarios.
-    set_tests_properties(RenderRuntimeDeferredRetryTests PROPERTIES TIMEOUT 120)
+    # Three watchdog-guarded child scenarios run sequentially (3 s each).
+    set_tests_properties(ARALifecycleContractTests PROPERTIES TIMEOUT 15)
 
     # Linking the production SharedCode into the runtime lifecycle tests pulls
     # the JUCE ARA model object implementations.  Keep the SDK plug-in side
     # dispatch test-only, just as for the dedicated ARA host harness.
-    foreach(_runtime_contract IN ITEMS
-            RenderRuntimeLifecycleTests
-            RenderRuntimeDeferredRetryTests)
-        target_sources(${_runtime_contract} PRIVATE
-            "${ARA_SDK_PATH}/ARA_Library/Dispatch/ARAPlugInDispatch.cpp"
-            "${ara_plugin_source}"
-            "${ARA_SDK_PATH}/ARA_Library/Utilities/ARAPitchInterpretation.cpp"
-            "${ARA_SDK_PATH}/ARA_Library/Utilities/ARAChannelFormat.cpp")
-    endforeach()
+    target_sources(RenderRuntimeLifecycleTests PRIVATE
+        "${ARA_SDK_PATH}/ARA_Library/Dispatch/ARAPlugInDispatch.cpp"
+        "${ara_plugin_source}"
+        "${ARA_SDK_PATH}/ARA_Library/Utilities/ARAPitchInterpretation.cpp"
+        "${ARA_SDK_PATH}/ARA_Library/Utilities/ARAChannelFormat.cpp")
 
     # Real SDK host/plugin-dispatch lifecycle harness.  This is deliberately a
     # test-only link; the shipping targets do not enable JUCE_PLUGINHOST_ARA or

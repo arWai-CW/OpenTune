@@ -1,7 +1,14 @@
 #include "Utils/ManualCorrectionEdit.h"
+#include "PluginProcessor.h"
+#include "Utils/NoteDraftEdit.h"
+#include "Utils/UndoManager.h"
+#include <algorithm>
 #include <cmath>
 #include <iostream>
+#include <memory>
 #include <vector>
+
+#include <juce_gui_basics/juce_gui_basics.h>
 
 namespace {
 
@@ -169,20 +176,55 @@ bool checkSourceTrendFitIgnoresUnvoicedFrames()
 
 bool checkLineAnchorSourceShapeAtRetuneEndpoints()
 {
-    const std::vector<float> originalF0{ 0.0f, 4.0f, 1.0f };
-    const ManualCorrectionLogLineFit trend{};
-    const float fullyShaped = lineAnchorF0WithSourceShape(
-        originalF0, 1, 0, 2, 100.0f, 100.0f, 0.0f, trend);
-    const float fullyRetuned = lineAnchorF0WithSourceShape(
-        originalF0, 1, 0, 2, 100.0f, 100.0f, 1.0f, trend);
-    const float halfRetuned = lineAnchorF0WithSourceShape(
-        originalF0, 1, 0, 2, 100.0f, 100.0f, 0.5f, trend);
-    const float unvoiced = lineAnchorF0WithSourceShape(
-        originalF0, 0, 0, 2, 100.0f, 100.0f, 0.0f, { 8.0f, 0.0f });
-    return near(fullyShaped, 400.0f)
-        && near(fullyRetuned, 100.0f)
-        && near(halfRetuned, 200.0f)
-        && near(unvoiced, 100.0f);
+    // 真实量纲：目标线 100→200 Hz（8 帧跨度），拟合趋势与目标线一致，
+    // 原始音高带 ±0.5 半音内波动，末帧无声。
+    const int spanFrames = 8;
+    const ManualCorrectionLogLineFit trend{ std::log2(100.0f),
+        (std::log2(200.0f) - std::log2(100.0f)) / static_cast<float>(spanFrames) };
+    const auto targetLine = [&](int frame) {
+        return interpolateLogF0(100.0f, 200.0f,
+                                static_cast<float>(frame) / static_cast<float>(spanFrames));
+    };
+    const std::vector<float> deviations{ 0.5f, -0.5f, 0.3f, 0.0f, -0.3f, 0.4f, -0.4f, 0.25f };
+    std::vector<float> originalF0;
+    for (int frame = 0; frame < spanFrames; ++frame)
+        originalF0.push_back(targetLine(frame)
+            * std::pow(2.0f, deviations[static_cast<std::size_t>(frame)] / 12.0f));
+    originalF0.push_back(0.0f);
+
+    for (int frame = 0; frame <= spanFrames; ++frame) {
+        const float line = targetLine(frame);
+        const bool unvoiced = frame == spanFrames;
+        const float source = originalF0[static_cast<std::size_t>(frame)];
+        const float dev = unvoiced ? 0.0f : deviations[static_cast<std::size_t>(frame)];
+        // retune=1：纯目标直线；retune=0：残差全额传递；retune=0.5：残差减半。
+        if (!near(lineAnchorF0WithSourceShape(originalF0, frame, 0, spanFrames,
+                                             100.0f, 200.0f, 1.0f, trend), line))
+            return false;
+        if (!near(lineAnchorF0WithSourceShape(originalF0, frame, 0, spanFrames,
+                                             100.0f, 200.0f, 0.0f, trend),
+                  unvoiced ? line : source))
+            return false;
+        if (!near(lineAnchorF0WithSourceShape(originalF0, frame, 0, spanFrames,
+                                             100.0f, 200.0f, 0.5f, trend),
+                  unvoiced ? line : line * std::pow(2.0f, dev / 24.0f)))
+            return false;
+    }
+
+    // 钳制：相对趋势 ±1 八度的帧在 retune=0 时形状被钳到 ±3 半音（期望值独立于
+    // 生产常量书写，钳制上限被显式改动时此处失败）。
+    std::vector<float> octaveErrorF0(spanFrames, 100.0f);
+    octaveErrorF0[3] = targetLine(3) * 2.0f;
+    octaveErrorF0[5] = targetLine(5) * 0.5f;
+    const auto shaped = [&](int frame) {
+        return lineAnchorF0WithSourceShape(octaveErrorF0, frame, 0, spanFrames,
+                                           100.0f, 200.0f, 0.0f, trend);
+    };
+    return near(shaped(3), targetLine(3) * std::pow(2.0f, 3.0f / 12.0f))
+        && near(shaped(5), targetLine(5) * std::pow(2.0f, -3.0f / 12.0f))
+        && near(shaped(0), targetLine(0))
+        && near(lineAnchorF0WithSourceShape(octaveErrorF0, 3, 0, spanFrames,
+                                            100.0f, 200.0f, 1.0f, trend), targetLine(3));
 }
 
 bool checkEmptyPlans()
@@ -194,6 +236,385 @@ bool checkEmptyPlans()
         AudioEditingScheme::Scheme::CorrectedF0Primary, { 100.0f, 110.0f }, { 1, 1 },
         [](int) { return 100.0f; }, PitchCorrectionSegment::Source::HandDraw);
     return emptySource.empty() && emptyRange.empty();
+}
+
+// ── 处理器级事务（纯曲线提交 / 手工段撤销重接）────────────────────────────────
+
+struct ProcessorFixture
+{
+    juce::ScopedJuceInitialiser_GUI juceInitialiser;
+    OpenTuneAudioProcessor processor;
+
+    ProcessorFixture()
+    {
+        processor.prepareToPlay(44100.0, 512);
+    }
+};
+
+ContentKey createCurveClip(OpenTuneAudioProcessor& processor,
+                           int hopSize, double sampleRate, int frameCount,
+                           const std::vector<float>& originalF0,
+                           std::vector<Note> notes,
+                           std::vector<PitchCorrectionSegment> segments,
+                           bool noteTopologyInitialized,
+                           uint64_t notesRevision)
+{
+    auto* repository = processor.getStandaloneContentRepository();
+    if (repository == nullptr)
+        return {};
+    const auto contentKey = repository->createClip();
+    auto* content = repository->findClip(contentKey);
+    if (content == nullptr)
+        return {};
+
+    ContentState state;
+    state.sampleRate = sampleRate;
+    auto audio = std::make_shared<juce::AudioBuffer<float>>(1, frameCount * hopSize);
+    audio->clear();
+    state.audioBuffer = std::move(audio);
+    auto curve = std::make_shared<PitchCurve>();
+    curve->setSampleRate(sampleRate);
+    curve->setHopSize(hopSize);
+    curve->setOriginalF0(originalF0);
+    curve->replaceCorrectionSegments(std::move(segments));
+    state.analysis.originalF0State = OriginalF0State::Ready;
+    state.analysis.pitchCurve = std::move(curve);
+    state.notes = std::move(notes);
+    state.noteTopologyInitialized = noteTopologyInitialized;
+    state.notesRevision = notesRevision;
+    content->initializeContent(std::move(state));
+    return contentKey;
+}
+
+bool sameF0Data(const std::vector<float>& left, const std::vector<float>& right)
+{
+    if (left.size() != right.size())
+        return false;
+    for (std::size_t i = 0; i < left.size(); ++i)
+        if (left[i] != right[i])
+            return false;
+    return true;
+}
+
+bool checkManualCorrectionUndoRestoresSingleSegment()
+{
+    ProcessorFixture fixture;
+    auto& processor = fixture.processor;
+    const int frameCount = 100;
+    std::vector<float> initialF0(static_cast<std::size_t>(frameCount));
+    std::vector<float> initialBase(static_cast<std::size_t>(frameCount));
+    for (int i = 0; i < frameCount; ++i) {
+        initialF0[static_cast<std::size_t>(i)] = 300.0f + static_cast<float>(i);
+        initialBase[static_cast<std::size_t>(i)] = 200.0f + static_cast<float>(i);
+    }
+    PitchCorrectionSegment initial(0, frameCount, initialF0,
+                                   PitchCorrectionSegment::Source::HandDraw);
+    initial.baseF0Data = initialBase;
+    Note note;
+    note.startTime = 0.0;
+    note.endTime = 1.0;
+    const auto key = createCurveClip(processor, 10, 1000.0, frameCount,
+                                     std::vector<float>(static_cast<std::size_t>(frameCount), 220.0f),
+                                     {note}, {initial}, true, 3);
+    if (key.isValid() == false) {
+        std::cerr << "manual correction fixture could not be created\n";
+        return false;
+    }
+
+    ManualCorrectionOp op;
+    op.startFrame = 40;
+    op.endFrameExclusive = 60;
+    op.f0Data = std::vector<float>(20, 500.0f);
+    op.source = PitchCorrectionSegment::Source::HandDraw;
+    const auto drawn = processor.applyManualCorrection(key, {op}, 40, 59, "Hand draw");
+    if (drawn.status != ManualCorrectionEditStatus::Applied || drawn.contentSnapshot == nullptr) {
+        std::cerr << "hand draw must apply\n";
+        return false;
+    }
+    // 首提后：原单段被手绘段切成三段。
+    if (drawn.contentSnapshot->pitchCurve->getCorrectionSegments().size() != 3) {
+        std::cerr << "hand draw must split the manual segment into three pieces\n";
+        return false;
+    }
+
+    auto& history = processor.getUndoManager();
+    if (history.peekUndo() == nullptr || history.undo() == nullptr) {
+        std::cerr << "hand draw must be undoable\n";
+        return false;
+    }
+    const auto restored = processor.getContentSnapshot(key);
+    const auto& segments = restored->pitchCurve->getCorrectionSegments();
+    if (segments.size() != 1
+        || segments[0].startFrame != 0
+        || segments[0].endFrame != frameCount
+        || !sameF0Data(segments[0].f0Data, initialF0)
+        || !sameF0Data(segments[0].baseF0Data, initialBase)) {
+        std::cerr << "undo must rejoin the manual segment value identical\n";
+        return false;
+    }
+    return true;
+}
+
+bool checkPureCurveCommitKeepsNoteDomain()
+{
+    ProcessorFixture fixture;
+    auto& processor = fixture.processor;
+    const int frameCount = 100;
+    Note late;
+    late.startTime = 0.6;
+    late.endTime = 0.8;
+    late.pitch = 300.0f;
+    late.originalPitch = 300.0f;
+    Note early;
+    early.startTime = 0.2;
+    early.endTime = 0.4;
+    early.pitch = 200.0f;
+    early.originalPitch = 200.0f;
+    const std::vector<Note> notes{late, early};  // 故意不按时间排序
+    const auto key = createCurveClip(processor, 10, 1000.0, frameCount,
+                                     std::vector<float>(static_cast<std::size_t>(frameCount), 220.0f),
+                                     notes, {}, false, 5);
+    if (key.isValid() == false) {
+        std::cerr << "pure curve fixture could not be created\n";
+        return false;
+    }
+
+    const auto before = processor.getContentSnapshot(key);
+    ManualCorrectionOp op;
+    op.startFrame = 20;
+    op.endFrameExclusive = 30;
+    op.f0Data = std::vector<float>(10, 400.0f);
+    op.source = PitchCorrectionSegment::Source::HandDraw;
+    const auto drawn = processor.applyManualCorrection(key, {op}, 20, 29, "Hand draw");
+    if (drawn.status != ManualCorrectionEditStatus::Applied || drawn.contentSnapshot == nullptr) {
+        std::cerr << "pure curve hand draw must apply\n";
+        return false;
+    }
+
+    const auto& after = *drawn.contentSnapshot;
+    if (after.notes.size() != before->notes.size()
+        || after.notesRevision != before->notesRevision
+        || after.noteTopologyInitialized != before->noteTopologyInitialized) {
+        std::cerr << "pure curve commit must not touch the note domain\n";
+        return false;
+    }
+    for (std::size_t i = 0; i < after.notes.size(); ++i) {
+        if (after.notes[i].startTime != before->notes[i].startTime
+            || after.notes[i].endTime != before->notes[i].endTime
+            || after.notes[i].pitch != before->notes[i].pitch) {
+            std::cerr << "pure curve commit must keep stored note order and values\n";
+            return false;
+        }
+    }
+    return after.pitchCurve->getCorrectionSegments().size() == 1
+        && after.pitchCurve->getCorrectionSegments()[0].startFrame == 20
+        && after.pitchCurve->getCorrectionSegments()[0].endFrame == 30;
+}
+
+// 手绘覆盖 [40,60) 后 undo 回单段，redo 必须回到三段，两向段界与 f0 数据逐值一致。
+bool testManualCorrectionRedoRestoresThreeSegments()
+{
+    ProcessorFixture fixture;
+    auto& processor = fixture.processor;
+    const int frameCount = 100;
+    std::vector<float> initialF0(static_cast<std::size_t>(frameCount));
+    std::vector<float> initialBase(static_cast<std::size_t>(frameCount));
+    for (int i = 0; i < frameCount; ++i) {
+        initialF0[static_cast<std::size_t>(i)] = 300.0f + static_cast<float>(i);
+        initialBase[static_cast<std::size_t>(i)] = 200.0f + static_cast<float>(i);
+    }
+    PitchCorrectionSegment initial(0, frameCount, initialF0,
+                                   PitchCorrectionSegment::Source::HandDraw);
+    initial.baseF0Data = initialBase;
+    Note note;
+    note.startTime = 0.0;
+    note.endTime = 1.0;
+    const auto key = createCurveClip(processor, 10, 1000.0, frameCount,
+                                     std::vector<float>(static_cast<std::size_t>(frameCount), 220.0f),
+                                     {note}, {initial}, true, 3);
+    if (!key.isValid()) {
+        std::cerr << "redo fixture could not be created\n";
+        return false;
+    }
+
+    ManualCorrectionOp op;
+    op.startFrame = 40;
+    op.endFrameExclusive = 60;
+    op.f0Data = std::vector<float>(20, 500.0f);
+    op.source = PitchCorrectionSegment::Source::HandDraw;
+    const auto drawn = processor.applyManualCorrection(key, {op}, 40, 59, "Hand draw");
+    if (drawn.status != ManualCorrectionEditStatus::Applied || drawn.contentSnapshot == nullptr) {
+        std::cerr << "hand draw must apply\n";
+        return false;
+    }
+
+    const auto checkThreeSegments = [&](const std::shared_ptr<const EditableContentSnapshot>& snapshot) {
+        if (snapshot == nullptr || snapshot->pitchCurve == nullptr)
+            return false;
+        const auto& segments = snapshot->pitchCurve->getCorrectionSegments();
+        if (segments.size() != 3)
+            return false;
+        if (segments[0].startFrame != 0 || segments[0].endFrame != 40
+            || segments[1].startFrame != 40 || segments[1].endFrame != 60
+            || segments[2].startFrame != 60 || segments[2].endFrame != frameCount)
+            return false;
+        if (!sameF0Data(segments[0].f0Data,
+                        std::vector<float>(initialF0.begin(), initialF0.begin() + 40))
+            || !sameF0Data(segments[1].f0Data, std::vector<float>(20, 500.0f))
+            || !sameF0Data(segments[2].f0Data,
+                           std::vector<float>(initialF0.begin() + 60, initialF0.end()))
+            || !sameF0Data(segments[0].baseF0Data,
+                           std::vector<float>(initialBase.begin(), initialBase.begin() + 40))
+            || !sameF0Data(segments[2].baseF0Data,
+                           std::vector<float>(initialBase.begin() + 60, initialBase.end())))
+            return false;
+        return true;
+    };
+    if (!checkThreeSegments(drawn.contentSnapshot)) {
+        std::cerr << "hand draw must split the manual segment into three pieces\n";
+        return false;
+    }
+
+    auto& history = processor.getUndoManager();
+    if (history.peekUndo() == nullptr || history.undo() == nullptr) {
+        std::cerr << "hand draw must be undoable\n";
+        return false;
+    }
+    const auto restored = processor.getContentSnapshot(key);
+    const auto& joined = restored->pitchCurve->getCorrectionSegments();
+    if (joined.size() != 1
+        || joined[0].startFrame != 0
+        || joined[0].endFrame != frameCount
+        || !sameF0Data(joined[0].f0Data, initialF0)
+        || !sameF0Data(joined[0].baseF0Data, initialBase)) {
+        std::cerr << "undo must rejoin the manual segment value identical\n";
+        return false;
+    }
+
+    if (history.redo() == nullptr) {
+        std::cerr << "hand draw must be redoable\n";
+        return false;
+    }
+    if (!checkThreeSegments(processor.getContentSnapshot(key))) {
+        std::cerr << "redo must restore the three hand-drawn pieces\n";
+        return false;
+    }
+    return true;
+}
+
+// 拖拽草稿的 N 取真正变动记录（旧 ∪ 新）的各条秒区：不相邻改动之间的未改间隙不进 N。
+bool testNoteDraftChangedRangesExcludeGaps()
+{
+    Note first;
+    first.startTime = 0.10;
+    first.endTime = 0.20;
+    Note middle;
+    middle.startTime = 0.50;
+    middle.endTime = 0.60;
+    Note last;
+    last.startTime = 0.90;
+    last.endTime = 1.00;
+    const std::vector<Note> baseline{first, middle, last};
+
+    std::vector<Note> working = baseline;
+    working[0].endTime = 0.25;
+    working[2].startTime = 0.85;
+    const auto plan = planNoteDraftEdit(baseline, working);
+    if (plan.status != NoteDraftEditStatus::Ready)
+        return false;
+    if (plan.changedNoteRanges.size() != 2)
+        return false;
+    if (!near(static_cast<float>(plan.changedNoteRanges[0].startSeconds), 0.10f)
+        || !near(static_cast<float>(plan.changedNoteRanges[0].endSeconds), 0.25f)
+        || !near(static_cast<float>(plan.changedNoteRanges[1].startSeconds), 0.85f)
+        || !near(static_cast<float>(plan.changedNoteRanges[1].endSeconds), 1.00f))
+        return false;
+    // 中间未改记录既不进 N，也不被并进相邻区间。
+    for (const auto& range : plan.changedNoteRanges)
+        if (range.startSeconds < 0.60 && range.endSeconds > 0.50)
+            return false;
+
+    // 删除记录时 N 覆盖它的旧秒区；新增记录时覆盖它的新秒区。
+    std::vector<Note> deleted = baseline;
+    deleted.erase(deleted.begin() + 1);
+    const auto deletePlan = planNoteDraftEdit(baseline, deleted);
+    if (deletePlan.status != NoteDraftEditStatus::Ready
+        || deletePlan.changedNoteRanges.size() != 1
+        || !near(static_cast<float>(deletePlan.changedNoteRanges[0].startSeconds), 0.50f)
+        || !near(static_cast<float>(deletePlan.changedNoteRanges[0].endSeconds), 0.60f))
+        return false;
+
+    std::vector<Note> added = baseline;
+    Note extra;
+    extra.startTime = 0.70;
+    extra.endTime = 0.75;
+    added.insert(added.begin() + 2, extra);
+    const auto addPlan = planNoteDraftEdit(baseline, added);
+    return addPlan.status == NoteDraftEditStatus::Ready
+        && addPlan.changedNoteRanges.size() == 1
+        && near(static_cast<float>(addPlan.changedNoteRanges[0].startSeconds), 0.70f)
+        && near(static_cast<float>(addPlan.changedNoteRanges[0].endSeconds), 0.75f);
+}
+
+// 帧空短音的字段编辑必须真正提交：快照变更、revision 推进、字段落库、可撤销。
+bool testFrameEmptyShortNoteParameterEditCommits()
+{    ProcessorFixture fixture;
+    auto& processor = fixture.processor;
+    const int frameCount = 100;
+    Note shortNote;
+    shortNote.startTime = 0.201;
+    shortNote.endTime = 0.205;
+    shortNote.pitch = 330.0f;
+    shortNote.originalPitch = 330.0f;
+    shortNote.retuneSpeed = 0.15f;
+    shortNote.vibratoDepth = 0.0f;
+    shortNote.vibratoRate = 7.5f;
+    const auto key = createCurveClip(processor, 10, 1000.0, frameCount,
+                                     std::vector<float>(static_cast<std::size_t>(frameCount), 330.0f),
+                                     {shortNote}, {}, true, 9);
+    if (!key.isValid()) {
+        std::cerr << "frame-empty parameter fixture could not be created\n";
+        return false;
+    }
+
+    const auto before = processor.getContentSnapshot(key);
+    const auto edit = processor.editSelectedNoteParameter(
+        key, {0}, before->notesRevision,
+        AudioEditingScheme::ParameterId::RetuneSpeed, 0.8f, 0.15f, 0.0f, 7.5f,
+        "Edit note");
+    if (edit.status != AudioEditingScheme::ParameterEditStatus::Applied
+        || !edit.changed || !edit.affectedRanges.empty() || edit.contentSnapshot == nullptr) {
+        std::cerr << "frame-empty parameter edit must commit through the note domain\n";
+        return false;
+    }
+    const auto& after = *edit.contentSnapshot;
+    const auto& curveBefore = before->pitchCurve->getCorrectionSegments();
+    const auto& curveAfter = after.pitchCurve->getCorrectionSegments();
+    const bool curveUntouched = curveBefore.size() == curveAfter.size()
+        && std::equal(curveBefore.begin(), curveBefore.end(), curveAfter.begin(),
+                      [](const PitchCorrectionSegment& left, const PitchCorrectionSegment& right) {
+                          return left.startFrame == right.startFrame
+                              && left.endFrame == right.endFrame
+                              && left.f0Data == right.f0Data;
+                      });
+    if (after.notes.size() != 1
+        || after.notes[0].retuneSpeed != 0.8f
+        || after.notesRevision != before->notesRevision + 1
+        || after.pitchRevision != before->pitchRevision
+        || !curveUntouched) {
+        std::cerr << "frame-empty parameter edit must land the field without touching the curve\n";
+        return false;
+    }
+
+    auto& history = processor.getUndoManager();
+    if (history.peekUndo() == nullptr || history.undo() == nullptr) {
+        std::cerr << "frame-empty parameter edit must be undoable\n";
+        return false;
+    }
+    const auto restored = processor.getContentSnapshot(key);
+    return restored->notes.size() == 1
+        && restored->notes[0].retuneSpeed == 0.15f
+        && restored->notesRevision > after.notesRevision;
 }
 
 } // namespace
@@ -238,6 +659,26 @@ int main()
     }
     if (!checkEmptyPlans()) {
         std::cerr << "Manual correction empty-plan check failed\n";
+        return 1;
+    }
+    if (!checkManualCorrectionUndoRestoresSingleSegment()) {
+        std::cerr << "Manual correction undo rejoin check failed\n";
+        return 1;
+    }
+    if (!checkPureCurveCommitKeepsNoteDomain()) {
+        std::cerr << "Manual correction pure-curve note domain check failed\n";
+        return 1;
+    }
+    if (!testManualCorrectionRedoRestoresThreeSegments()) {
+        std::cerr << "Manual correction redo segment restoration check failed\n";
+        return 1;
+    }
+    if (!testFrameEmptyShortNoteParameterEditCommits()) {
+        std::cerr << "Frame-empty short note parameter commit check failed\n";
+        return 1;
+    }
+    if (!testNoteDraftChangedRangesExcludeGaps()) {
+        std::cerr << "Note draft changed-range gap check failed\n";
         return 1;
     }
     return 0;

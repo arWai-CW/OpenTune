@@ -560,6 +560,10 @@ void CaptureSession::onRenderFailed(ContentKey segmentContentKey, const juce::St
     if (!failed)
         return;
 
+    // Failed 迁移是录制 UI 的离散状态变化（Failed 不再计入 HasProcessing）：
+    // 走既有 Capture 位发布点，不重建音频视图。
+    notifyCaptureDiscreteState();
+
     AppLogger::warn("CaptureSession: segment render failed -> Failed id="
         + juce::String(static_cast<juce::int64>(segmentContentKey.objectId))
         + " reason=" + reason);
@@ -605,24 +609,11 @@ bool CaptureSession::commitSegmentF0Result(
             failureReason = "OriginalF0 extraction failed without an error detail";
         seg->content->applyOriginalF0FailureReason(std::move(failureReason));
         seg->setState(SegmentState::Failed);
+        // Failed 迁移：走既有 Capture 位发布点（消息线程位写，不做视图重建）。
+        notifyCaptureDiscreteState();
         return true;
     }
 
-    return true;
-}
-
-bool CaptureSession::applyAutoTuneGeneratedNotes(ContentKey segmentContentKey,
-                                                 std::vector<Note> notes,
-                                                 std::shared_ptr<PitchCurve> pitchCurve)
-{
-    std::lock_guard<std::mutex> lock(mutableMutex_);
-    auto* seg = findMutableSegmentByContentKey(mutableSegments_, segmentContentKey);
-    if (seg == nullptr || !seg->content)
-        return false;
-
-    seg->content->applyNotes(std::move(notes));
-    if (pitchCurve)
-        seg->content->applyPitchCurve(std::move(pitchCurve));
     return true;
 }
 
@@ -645,20 +636,6 @@ bool CaptureSession::applyVolumeEnvelope(ContentKey segmentContentKey, Automatio
         return false;
 
     seg->content->applyVolumeEnvelope(std::move(envelope));
-    return true;
-}
-
-bool CaptureSession::applyNotesAndPitchCurve(ContentKey segmentContentKey,
-                                             std::vector<Note> notes,
-                                             std::shared_ptr<PitchCurve> pitchCurve)
-{
-    std::lock_guard<std::mutex> lock(mutableMutex_);
-    auto* seg = findMutableSegmentByContentKey(mutableSegments_, segmentContentKey);
-    if (seg == nullptr || !seg->content || pitchCurve == nullptr)
-        return false;
-
-    seg->content->applyNotes(std::move(notes));
-    seg->content->applyPitchCurve(std::move(pitchCurve));
     return true;
 }
 
@@ -811,6 +788,12 @@ bool CaptureSession::resolveDisplaySegment(double hostTimeSeconds, SegmentInfo& 
     }
 
     return false;
+}
+
+uint64_t CaptureSession::getActiveDisplaySegmentId() const
+{
+    std::lock_guard<std::mutex> lock(mutableMutex_);
+    return activeDisplaySegmentId_;
 }
 
 // ─── Persistence (delegated to CapturePersistence) ─────────────────────────
@@ -1002,6 +985,15 @@ void CaptureSession::publishSegmentsView()
     if (!publishedSegments_.hasPending())
         ++publishedViewCount_;
     collectPublishedView();
+
+    // 片段集合/状态已发布（消息线程唯一发布点）：置 Capture 位供编辑器心跳消费。
+    notifyCaptureDiscreteState();
+}
+
+void CaptureSession::notifyCaptureDiscreteState() const
+{
+    if (bindings_.notifySegmentsPublished)
+        bindings_.notifySegmentsPublished();
 }
 
 bool CaptureSession::collectPublishedView()

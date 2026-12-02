@@ -225,13 +225,13 @@ std::vector<float> AutoTunePitchShifter::shiftChunk(
     const float* lookbehind, int numLookbehindSamples,
     const AutoTunePeriodDetector::DetectedPeriod* detectorPeriods,
     int numDetectorSamples,
-    bool snapMode)
+    const bool* snapModeFrames)
 {
     return shiftChunkInternal(
         input, numSamples, originalF0, correctedF0, numF0Frames,
         f0FrameRate, firstSampleFramePhase, lookahead, numLookaheadSamples,
         lookbehind, numLookbehindSamples, detectorPeriods, numDetectorSamples,
-        snapMode, true);
+        snapModeFrames, true);
 }
 
 std::vector<float> AutoTunePitchShifter::shiftChunkInternal(
@@ -243,7 +243,7 @@ std::vector<float> AutoTunePitchShifter::shiftChunkInternal(
     const float* lookbehind, int numLookbehindSamples,
     const AutoTunePeriodDetector::DetectedPeriod* detectorPeriods,
     int numDetectorSamples,
-    bool snapMode,
+    const bool* snapModeFrames,
     bool enforceRateContract)
 {
     if (numSamples == 0)
@@ -371,11 +371,12 @@ std::vector<float> AutoTunePitchShifter::shiftChunkInternal(
         const bool updateResampleRate = detectorPeriods == nullptr
             ? true
             : detectorPeriods[i].trackingUpdated;
-        const bool identityTarget =
-            !(correctedF0[frameAt(i)] > 0.0f);
-        output[static_cast<size_t>(i)] =
-            processSample(cyclePeriod, targetRate, updateResampleRate, snapMode,
-                          identityTarget);
+        // snapModeFrames 按块内相对索引 frameAt(i) 读取；轨道为空表示不锁定
+        // （全部走 EMA）。
+        output[static_cast<size_t>(i)] = processSample(
+            cyclePeriod, targetRate, updateResampleRate,
+            snapModeFrames != nullptr && snapModeFrames[frameAt(i)],
+            !(correctedF0[frameAt(i)] > 0.0f));
     }
 
     if (rateHoldExceeded_)
@@ -389,7 +390,7 @@ std::vector<float> AutoTunePitchShifter::shiftChunkWithSharedPeriods(
     int numF0Frames, double f0FrameRate, double firstSampleFramePhase,
     const float* lookahead, int numLookaheadSamples,
     const float* lookbehind, int numLookbehindSamples,
-    const OctaveRepairResult& shared, bool snapMode)
+    const OctaveRepairResult& shared, const bool* snapModeFrames)
 {
     if (!shared.success || numSamples <= 0
         || shared.detectorPeriods.size() < static_cast<size_t>(numSamples))
@@ -398,7 +399,7 @@ std::vector<float> AutoTunePitchShifter::shiftChunkWithSharedPeriods(
         input, numSamples, nullptr, correctedF0, numF0Frames,
         f0FrameRate, firstSampleFramePhase, lookahead, numLookaheadSamples,
         lookbehind, numLookbehindSamples, shared.detectorPeriods.data(),
-        static_cast<int>(shared.detectorPeriods.size()), snapMode, false);
+        static_cast<int>(shared.detectorPeriods.size()), snapModeFrames, false);
 }
 
 AutoTunePitchShifter::OctaveRepairResult
@@ -411,8 +412,7 @@ AutoTunePitchShifter::shiftChunkWithOctaveRepair(
     const float* lookbehind, int numLookbehindSamples,
     const AutoTunePeriodDetector::DetectedPeriod* detectorPeriods,
     int numDetectorSamples,
-    bool snapMode,
-    bool retainDetectorPeriods) const
+    const bool* snapModeFrames, bool retainDetectorPeriods) const
 {
     OctaveRepairResult result;
     if (numSamples <= 0)
@@ -426,7 +426,7 @@ AutoTunePitchShifter::shiftChunkWithOctaveRepair(
             input, numSamples, originalF0, correctedF0, numF0Frames,
             f0FrameRate, firstSampleFramePhase, lookahead,
             numLookaheadSamples, lookbehind, numLookbehindSamples,
-            nullptr, 0, snapMode);
+            nullptr, 0, snapModeFrames);
         result.success = result.audio.size()
             == static_cast<size_t>(numSamples);
         result.octave = 0;
@@ -470,7 +470,7 @@ AutoTunePitchShifter::shiftChunkWithOctaveRepair(
             input, numSamples, originalF0, correctedF0, numF0Frames,
             f0FrameRate, firstSampleFramePhase, lookahead,
             numLookaheadSamples, lookbehind, numLookbehindSamples,
-            periods, numDetectorSamples, snapMode, false);
+            periods, numDetectorSamples, snapModeFrames, false);
     };
 
     const double threshold = static_cast<double>(kPitchShiftThresholdCents);

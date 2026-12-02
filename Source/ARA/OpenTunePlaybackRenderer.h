@@ -3,7 +3,6 @@
 #include "../Content/ContentKey.h"
 #include "../Render/PlaybackReadSource.h"
 #include "../Utils/PlaybackSampleGeometry.h"
-#include "../Utils/RealtimeSnapshot.h"
 #include <juce_core/juce_core.h>
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <atomic>
@@ -67,15 +66,10 @@ public:
         // False while CRS source views still belong to another sample rate.
         // The plan carries the region topology but must not render.
         bool sourceViewsPrepared{true};
-        std::vector<juce::ARAPlaybackRegion*> playbackRegions;
         std::vector<PlaybackRegionRenderItem> items;
     };
 
     ~OpenTunePlaybackRenderer() override;
-
-    // Owner-driven detach: clears documentController_ for matching owner and publishes empty render plan.
-    // Called by OpenTuneDocumentController before clearing playbackRenderers_ in destructor.
-    void detachDocumentController(OpenTuneDocumentController& owner);
 
     void refreshRenderPlanFromDocument();
     void collectPlaybackSnapshots();
@@ -101,41 +95,70 @@ public:
 
 protected:
     void didAddPlaybackRegion(ARA::PlugIn::PlaybackRegion* playbackRegion) noexcept override;
-    void willRemovePlaybackRegion(ARA::PlugIn::PlaybackRegion* playbackRegion) noexcept override;
+    void didRemovePlaybackRegion(ARA::PlugIn::PlaybackRegion* playbackRegion) noexcept override;
 
 private:
     friend struct OpenTunePlaybackRendererTestAccess;
 
-    static constexpr uint32_t lifecycleClosingBit_ = uint32_t{1} << 31;
-    static constexpr uint32_t lifecycleReaderMask_ = lifecycleClosingBit_ - 1;
-    static_assert(std::atomic<uint32_t>::is_always_lock_free,
-                  "ARA playback lifecycle gate must be lock-free");
     static_assert(std::atomic<double>::is_always_lock_free);
     static_assert(std::atomic<const NotePitchAudition*>::is_always_lock_free);
+    static_assert(std::atomic<int>::is_always_lock_free,
+                  "ARA render plan handoff must be lock-free");
 
-    class LifecycleReadGuard
+    // Fixed three-slot handoff between the message-thread publisher and the
+    // single-threaded render reader.
+    //
+    // Slot ownership: writer slot, middle slot and reader slot are three
+    // distinct indices at all times. middle_ carries one index plus a dirty bit.
+    //   · publish() writes only the writer slot, then moves that index into
+    //     middle_ marked dirty and adopts the previous middle index as the next
+    //     writer slot.
+    //   · claimForBlock() exchanges the dirty middle index once at block entry
+    //     and keeps that slot for the whole block; the slot it hands back
+    //     becomes the new middle.
+    //   · A burst of publishes inside one block never recycles the plan the
+    //     reader holds, and the reader touches only its own slot after the
+    //     single exchange.
+    //
+    // Protocol invariants (structural — changing them changes the protocol):
+    //   1. Single exclusive reader. readerSlot_ is a plain int; a second thread
+    //      entering the read side breaks the handoff. A second reader (offline
+    //      export running beside the realtime thread) builds its own plan and
+    //      never shares these slots.
+    //   2. Exactly three slots. The low two bits carry the index; more slots
+    //      need a new protocol, not more bits.
+    //   3. The reader always takes the newest version. Unclaimed publishes keep
+    //      only the final version; the intermediate plans are destroyed inside
+    //      the writer slot.
+    //   4. The reader pays no atomic count: one load per block and one exchange
+    //      only when a new version is ready. No reader registry, no retry, no
+    //      spin.
+    class PlanPublication
     {
     public:
-        explicit LifecycleReadGuard(OpenTunePlaybackRenderer& renderer) noexcept;
-        ~LifecycleReadGuard();
+        PlanPublication() = default;
 
-        LifecycleReadGuard(const LifecycleReadGuard&) = delete;
-        LifecycleReadGuard& operator=(const LifecycleReadGuard&) = delete;
-        explicit operator bool() const noexcept { return renderer_ != nullptr; }
+        // Message thread: hands over the next immutable plan.
+        void publish(std::shared_ptr<const RenderPlan> next) noexcept;
+
+        // Render thread: claims the newest published plan for one block.
+        const RenderPlan* claimForBlock() noexcept;
 
     private:
-        OpenTunePlaybackRenderer* renderer_;
+        static constexpr int slotCount_ = 3;
+        static constexpr int slotMask_ = 0x3;
+        static constexpr int dirtyBit_ = 0x4;
+
+        std::atomic<int> middle_{1};
+        int writerSlot_{0};
+        int readerSlot_{2};
+        std::shared_ptr<const RenderPlan> slots_[slotCount_];
     };
 
-    bool enterLifecycle() noexcept;
-    void leaveLifecycle() noexcept;
-    void closeLifecycleAndWait();
-    void finishPendingRenderPlanPublication();
     void handleAsyncUpdate() override;
 
     std::atomic<double> hostSampleRate_{0.0};
     std::atomic<double> pendingRenderPlanSampleRate_{0.0};
-    std::atomic<uint32_t> lifecycleGate_{0};
     int numChannels_ = 2;
     int maximumSamplesPerBlock_ = 512;
     juce::AudioBuffer<float> playbackScratch_;
@@ -144,7 +167,11 @@ private:
     std::shared_ptr<ContentRenderService> contentRenderService_;
     std::atomic<const NotePitchAudition*> notePitchAudition_{nullptr};
 
-    RealtimeSnapshot<RenderPlan> currentPlan_;
+    PlanPublication planPublication_;
+    // Debug-only pin for the single audio thread that owns readerSlot_.
+#if JUCE_DEBUG
+    juce::Thread::ThreadID renderThreadId_{};
+#endif
 
     // Message thread: reads DC projections and source views into an immutable plan.
     std::shared_ptr<RenderPlan> buildRenderPlan(
@@ -152,7 +179,7 @@ private:
         double targetSampleRate) const;
     void publishRenderPlanFor(std::vector<juce::ARAPlaybackRegion*> playbackRegions,
                               double targetSampleRate);
-    void clearPlaybackSnapshotsAndWait();
+    void publishRegionTopologyChange();
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(OpenTunePlaybackRenderer)
 };

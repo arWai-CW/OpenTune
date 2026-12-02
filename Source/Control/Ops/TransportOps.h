@@ -28,8 +28,10 @@ namespace OpenTune {
  *   range, so the flag has no audible effect (LOOP_NO_EFFECT_STANDALONE when it is turned on); it is not saved with
  *   the project (NOT_PERSISTED), which is not marked as changed.
  *
- * Every write checks the busy state first. The editor is told through
- * ControlUiBridge::onTransportChanged() and onTempoChanged().
+ * Every write checks the busy state first. The editor applies the change
+ * through ControlEditorBridge -> OpenTuneAudioProcessorEditor::applyBpm /
+ * applyTimeSignature / applyTransport*, and publishes UI updates from the
+ * processor's ChangeBroadcaster notification.
  */
 void registerTransportOps(ControlMethodTable& table);
 
@@ -59,7 +61,7 @@ bool controlBpmDiffers(double a, double b);
 void controlReportTempoRounded(ControlOpContext& context, ControlWriteEnvelope& envelope, double fromBpm, double toBpm);
 
 /**
- * The error of a call that asked the editor to switch the view (ControlUiBridge::setWorkspace(), or select() with
+ * The error of a call that asked the editor to switch the view (StandaloneUiControl::setWorkspace(), or select() with
  * openEditor) and found that the editor reports a failure. The view switch moves the keyboard focus, and the BPM field
  * that loses it rewrites a tempo with more than one decimal (see controlReportTempoRounded()), also when the switch
  * breaks off afterwards. So the failure promises `executed` false only while the tempo is still bpmBefore, the tempo

@@ -60,8 +60,9 @@
 #include "Content/ContentEditCommands.h"
 #include "Content/ContentPatchGeometry.h"
 #include "Content/ContentSnapshotProjection.h"
-#if JucePlugin_Build_Standalone && defined(OPENTUNE_ENABLE_CONTROL_API)
-#include "Control/ControlService.h"
+#if JucePlugin_Build_Standalone
+#include "Standalone/StandaloneControlFactory.h"
+#include "Standalone/StandaloneProcessorControl.h"
 #endif
 
 namespace OpenTune {
@@ -116,11 +117,12 @@ ReferenceFeatureSet makeReferenceFeatureSetFromNotes(
 #if JucePlugin_Build_Standalone
 void publishStandalonePlaybackSource(ContentRenderService& crs,
                                      ContentKey key,
+                                     const std::shared_ptr<const EditableContentSnapshot>& snapshot,
                                      const ContentState& payload)
 {
-    auto snapshot = std::make_shared<const EditableContentSnapshot>(makeContentSnapshot(payload));
+    // 与 UI 首读共享同一 snapshotContent() 版本（单一投影，消除重复投影）。
     auto readSource = makePlaybackReadSource(
-        key, std::move(snapshot), payload.nativeSource, payload.audioBuffer,
+        key, snapshot, payload.nativeSource, payload.audioBuffer,
         payload.sampleRate, payload.firstCanonicalSample,
         crs.getOrCreateRenderCache(key), crs.getTimeStretchCache());
     crs.publishPlaybackSource(key, std::move(readSource));
@@ -138,9 +140,9 @@ ContentKey createStandaloneClipOwner(StandaloneContentRepository& repository,
     }
 
     // TimeGrid 由各 owner 入口（import/split/merge/copy/restore）按权威
-    // source window duration 显式初始化；这里只提交完整 payload，不再补造或改写。
-    clip->content() = std::move(payload);
-    publishStandalonePlaybackSource(crs, key, clip->content());
+    // source window duration 显式初始化；owner 入口一次性提交完整 payload。
+    clip->initializeContent(std::move(payload));
+    publishStandalonePlaybackSource(crs, key, clip->snapshotContent(), clip->content());
     return key;
 }
 
@@ -464,8 +466,9 @@ void OpenTuneAudioProcessor::analysisFinished(
     }
 
     setContentReferenceFeatures(key, result);
-#if JucePlugin_Build_Standalone && defined(OPENTUNE_ENABLE_CONTROL_API)
-    controlService_->wakeJobs();
+#if JucePlugin_Build_Standalone
+    if (controlHost_ != nullptr)
+        controlHost_->wakeJobs();
 #endif
 
     const auto pendingIt = pendingTimeToolSeedKeys_.find(key);
@@ -501,15 +504,11 @@ OpenTuneAudioProcessor::OpenTuneAudioProcessor()
     // Pure in-memory state is safe to expose before runtime initialization.
 #if JucePlugin_Build_Standalone
     standaloneArrangement_ = std::make_unique<StandaloneArrangement>();
-    undoManager_.setHistoryPrunedCallback([this] {
-        synchronizeStandaloneHistory();
-        scheduleReclaimSweep();
-    });
-#endif
-#if JucePlugin_Build_Standalone && defined(OPENTUNE_ENABLE_CONTROL_API)
-    // Start the external service after construction, guarded by its liveness token.
-    controlService_ = std::make_unique<ControlService>(*this);
-    controlService_->scheduleStart();
+    undoManager_.setHistoryPrunedCallback([this] { scheduleReclaimSweep(); });
+    // The external service starts after construction, and only when this build and run have it.
+    controlHost_ = makeProcessorControl(*this);
+    if (controlHost_ != nullptr)
+        controlHost_->scheduleStart();
 #endif
 }
 
@@ -597,7 +596,7 @@ void OpenTuneAudioProcessor::initializeRuntimeStateOnce()
                 const bool posted = ProcessRenderRuntime::postAsyncCallback(
                     [this, gate, failedKey]()
                     {
-                        ProcessRenderRuntime::CompletionCallbackLease callbackLease(*gate);
+                        ProcessRenderRuntime::CompletionCallbackLease callbackLease(gate);
                         if (!callbackLease)
                             return;
                         notifyRenderTerminal(failedKey, false);
@@ -608,7 +607,7 @@ void OpenTuneAudioProcessor::initializeRuntimeStateOnce()
                 const auto gate = completionGate_;
                 const auto failedKey = job.contentKey;
                 ProcessRenderRuntime::postAsyncCallback([this, gate, failedKey] {
-                    ProcessRenderRuntime::CompletionCallbackLease callbackLease(*gate);
+                    ProcessRenderRuntime::CompletionCallbackLease callbackLease(gate);
                     if (callbackLease)
                         notifyRenderTerminal(failedKey, false);
                 });
@@ -630,7 +629,7 @@ void OpenTuneAudioProcessor::initializeRuntimeStateOnce()
                     const bool posted = ProcessRenderRuntime::postAsyncCallback(
                         [this, gate, failedKey]()
                         {
-                            ProcessRenderRuntime::CompletionCallbackLease callbackLease(*gate);
+                            ProcessRenderRuntime::CompletionCallbackLease callbackLease(gate);
                             if (!callbackLease)
                                 return;
                             notifyRenderTerminal(failedKey, false);
@@ -645,7 +644,7 @@ void OpenTuneAudioProcessor::initializeRuntimeStateOnce()
                     const auto gate = completionGate_;
                     const auto failedKey = job.contentKey;
                     ProcessRenderRuntime::postAsyncCallback([this, gate, failedKey] {
-                        ProcessRenderRuntime::CompletionCallbackLease callbackLease(*gate);
+                        ProcessRenderRuntime::CompletionCallbackLease callbackLease(gate);
                         if (callbackLease)
                             notifyRenderTerminal(failedKey, false);
                     });
@@ -666,6 +665,9 @@ void OpenTuneAudioProcessor::initializeRuntimeStateOnce()
                                           std::shared_ptr<const EditableContentSnapshot> snapshot,
                                           std::shared_ptr<const juce::AudioBuffer<float>> audioBuffer,
                                           double audioSampleRate) {
+                // 每 chunk 结算（消息线程，已过 completion gate）：徽标 done/total 的
+                // 离散读取点，两个构建都生效。
+                markEditorDiscreteDirty(EditorDiscrete::RenderWork);
 #if JucePlugin_Build_Standalone
                 // Stage2 must enter the worker queue before the Runtime callback
                 // returns; export drain() cannot wait for a MessageManager hop
@@ -699,7 +701,7 @@ void OpenTuneAudioProcessor::initializeRuntimeStateOnce()
 #if !JucePlugin_Build_Standalone
             const bool posted = ProcessRenderRuntime::postAsyncCallback(
                 [this, renderFailureGate, key = job.contentKey, reason]() {
-                    ProcessRenderRuntime::CompletionCallbackLease callbackLease(*renderFailureGate);
+                    ProcessRenderRuntime::CompletionCallbackLease callbackLease(renderFailureGate);
                     if (!callbackLease)
                         return;
                     notifyRenderTerminal(key, false);
@@ -711,7 +713,7 @@ void OpenTuneAudioProcessor::initializeRuntimeStateOnce()
 #else
             ProcessRenderRuntime::postAsyncCallback(
                 [this, renderFailureGate, key = job.contentKey]() {
-                    ProcessRenderRuntime::CompletionCallbackLease callbackLease(*renderFailureGate);
+                    ProcessRenderRuntime::CompletionCallbackLease callbackLease(renderFailureGate);
                     if (callbackLease)
                         notifyRenderTerminal(key, false);
                 });
@@ -719,7 +721,7 @@ void OpenTuneAudioProcessor::initializeRuntimeStateOnce()
         };
         const auto backendChangeGate = completionGate_;
         lease.backendChangedCallback = [this, backendChangeGate]() {
-            ProcessRenderRuntime::CompletionCallbackLease callbackLease(*backendChangeGate);
+            ProcessRenderRuntime::CompletionCallbackLease callbackLease(backendChangeGate);
             if (callbackLease)
                 handleSharedBackendChanged();
         };
@@ -765,36 +767,38 @@ void OpenTuneAudioProcessor::initializeRuntimeStateOnce()
             return proc_.commitPitchShiftEdit(key, newSettings);
         }
 
-        ContentEditCommitResult commitAutoTuneContentRangeUndoable(
+        ContentAutoTuneRangesCommitResult commitAutoTuneRangesUndoable(
             ContentKey key,
-            int startFrame,
-            int endFrameExclusive,
+            const std::vector<F0FrameRange>& ranges,
             const NoteGeneratorParams& params,
             const std::optional<ScaleSnapConfig>& scaleSnap,
             const juce::String& description,
             bool preserveManualOutsideEdits) override
         {
+            ContentAutoTuneRangesCommitResult result;
             const auto before = proc_.getContentSnapshot(key);
-            if (before == nullptr || before->pitchCurve == nullptr
-                || !proc_.autoTuneContentRangeByContentKey(key, startFrame, endFrameExclusive,
-                                                         params, scaleSnap, preserveManualOutsideEdits))
-                return {};
+            if (before == nullptr) {
+                result.status = ContentAutoTuneRangesCommitResult::Status::CommitFailed;
+                return result;
+            }
+            // 唯一一次规划：plan 即本次提交实际使用的计划。
+            auto plan = ContentEditCommands::planAutoTuneRanges(
+                *before, ranges, params, scaleSnap, preserveManualOutsideEdits);
+            if (!plan)
+                return result;
 
-            const auto after = proc_.getContentSnapshot(key);
-            if (after == nullptr || after->pitchCurve == nullptr)
-                return {};
-            const auto affected = PitchCurve::expandNoteBasedCorrectionRange(
-                startFrame, endFrameExclusive, static_cast<int>(before->pitchCurve->size()));
-            auto action = createPianoRollEditAction(
-                key, before->notes, before->pitchCurve->getCorrectionSegments(), after,
-                std::vector<ContentEditRangeFrames>{
-                    {affected.startFrame, affected.endFrameExclusive}}, description);
-            if (action == nullptr)
-                return {};
-            auto* actionPtr = action.get();
-            proc_.getUndoManager().addAction(std::move(action));
-            proc_.notifyContentEditCompleted(key);
-            return {after, actionPtr};
+            std::vector<ContentEditRangeFrames> writes;
+            writes.reserve(plan->writes.size());
+            for (const auto& range : plan->writes)
+                writes.push_back(ContentEditRangeFrames{range.startFrame, range.endFrameExclusive});
+            result.commit = commitNotesAndSegmentsUndoableInRanges(
+                key, plan->notes, plan->segments, writes, plan->noteRanges,
+                description, plan->joinAt);
+            result.plan = std::move(plan);
+            result.status = result.commit.snapshot != nullptr
+                ? ContentAutoTuneRangesCommitResult::Status::Committed
+                : ContentAutoTuneRangesCommitResult::Status::CommitFailed;
+            return result;
         }
 
         bool generateNotesOnly(ContentKey key, const NoteGeneratorParams& params) override
@@ -855,72 +859,110 @@ void OpenTuneAudioProcessor::initializeRuntimeStateOnce()
         ContentCommitSnapshot commitNotesAndSegments(ContentKey key,
                                      std::vector<Note> notes,
                                      std::vector<PitchCorrectionSegment> segments,
-                                     ContentEditRangeFrames affectedRange) override
+                                     ContentEditRangeFrames write,
+                                     std::vector<NoteRangeSeconds> noteRanges,
+                                     std::vector<int> joinAt) override
         {
-            return proc_.commitContentNotesAndSegments(key, std::move(notes), std::move(segments), affectedRange);
+            return proc_.commitContentNotesAndSegments(
+                key, std::move(notes), std::move(segments), write,
+                std::move(noteRanges), std::move(joinAt));
         }
 
         ContentCommitSnapshot commitNotesAndSegmentsInRanges(
             ContentKey key,
             std::vector<Note> notes,
             std::vector<PitchCorrectionSegment> segments,
-            const std::vector<ContentEditRangeFrames>& affectedRanges) override
+            const std::vector<ContentEditRangeFrames>& writes,
+            std::vector<NoteRangeSeconds> noteRanges,
+            std::vector<int> joinAt) override
         {
             return proc_.commitContentNotesAndSegmentsInRanges(
-                key, std::move(notes), std::move(segments), affectedRanges);
+                key, std::move(notes), std::move(segments), writes,
+                std::move(noteRanges), std::move(joinAt));
         }
 
         ContentCommitSnapshot commitNotesAndSegmentsWithOriginalF0(
             ContentKey key,
             std::vector<Note> notes,
             std::vector<PitchCorrectionSegment> segments,
-            ContentEditRangeFrames affectedRange,
+            ContentEditRangeFrames write,
+            std::vector<NoteRangeSeconds> noteRanges,
             std::vector<float> originalF0InRange,
-            std::optional<std::vector<F0FrameRange>> erasedRanges) override
+            std::optional<std::vector<F0FrameRange>> erasedRanges,
+            std::vector<int> joinAt) override
         {
             return proc_.commitContentNotesAndSegmentsWithOriginalF0(
-                key, std::move(notes), std::move(segments), affectedRange,
-                std::move(originalF0InRange), std::move(erasedRanges));
+                key, std::move(notes), std::move(segments), write, std::move(noteRanges),
+                std::move(originalF0InRange), std::move(erasedRanges), std::move(joinAt));
         }
 
         ContentEditCommitResult commitNotesAndSegmentsUndoable(
             ContentKey key,
             std::vector<Note> notes,
             std::vector<PitchCorrectionSegment> segments,
-            ContentEditRangeFrames affectedRange,
+            ContentEditRangeFrames write,
+            std::vector<NoteRangeSeconds> noteRanges,
+            std::vector<int> joinAt,
             const juce::String& description) override
         {
             return commitNotesAndSegmentsUndoableInRanges(
                 key, std::move(notes), std::move(segments),
-                std::vector<ContentEditRangeFrames>{affectedRange}, description);
+                std::vector<ContentEditRangeFrames>{write}, std::move(noteRanges),
+                description, std::move(joinAt));
         }
 
         ContentEditCommitResult commitNotesAndSegmentsUndoableInRanges(
             ContentKey key,
             std::vector<Note> notes,
             std::vector<PitchCorrectionSegment> segments,
-            const std::vector<ContentEditRangeFrames>& affectedRanges,
-            const juce::String& description) override
+            const std::vector<ContentEditRangeFrames>& writes,
+            std::vector<NoteRangeSeconds> noteRanges,
+            const juce::String& description,
+            std::vector<int> joinAt) override
         {
-            if (affectedRanges.empty())
+            auto result = commitNotesAndSegmentsWithUndoInRanges(
+                key, std::move(notes), std::move(segments), writes, std::move(noteRanges),
+                description.isNotEmpty() ? description : LOC_RAW("Edit"),
+                std::move(joinAt));
+            if (result.undoAction == nullptr)
+                return result;
+            proc_.notifyContentEditCompleted(key);
+            return result;
+        }
+
+        ContentEditCommitResult commitNotesAndSegmentsWithUndoInRanges(
+            ContentKey key,
+            std::vector<Note> notes,
+            std::vector<PitchCorrectionSegment> segments,
+            const std::vector<ContentEditRangeFrames>& writes,
+            std::vector<NoteRangeSeconds> noteRanges,
+            const juce::String& description,
+            std::vector<int> joinAt) override
+        {
+            // 写区与音符秒区同时为空才没有可提交的内容。
+            if (writes.empty() && noteRanges.empty())
                 return {};
 
             const auto before = proc_.getContentSnapshot(key);
-            if (before == nullptr || before->pitchCurve == nullptr)
+            if (before == nullptr)
+                return {};
+            if (!writes.empty() && before->pitchCurve == nullptr)
                 return {};
             auto committed = proc_.commitContentNotesAndSegmentsInRanges(
-                key, std::move(notes), std::move(segments), affectedRanges);
-            if (committed == nullptr || committed->pitchCurve == nullptr)
+                key, std::move(notes), std::move(segments), writes, noteRanges, joinAt);
+            if (committed == nullptr)
                 return {};
 
             auto action = createPianoRollEditAction(
-                key, before->notes, before->pitchCurve->getCorrectionSegments(),
-                committed, affectedRanges, description);
+                key, before->notes,
+                before->pitchCurve != nullptr
+                    ? before->pitchCurve->getCorrectionSegments()
+                    : std::vector<PitchCorrectionSegment>{},
+                committed, writes, noteRanges, description);
             if (action == nullptr)
                 return {};
             auto* actionPtr = action.get();
             proc_.getUndoManager().addAction(std::move(action));
-            proc_.notifyContentEditCompleted(key);
             return {std::move(committed), actionPtr};
         }
 
@@ -929,72 +971,30 @@ void OpenTuneAudioProcessor::initializeRuntimeStateOnce()
             const std::vector<Note>& beforeNotes,
             const std::vector<PitchCorrectionSegment>& beforeSegments,
             ContentCommitSnapshot after,
-            const std::vector<ContentEditRangeFrames>& affectedRanges,
+            const std::vector<ContentEditRangeFrames>& writes,
+            std::vector<NoteRangeSeconds> noteRanges,
             const juce::String& description) const override
         {
-            if (after == nullptr || after->pitchCurve == nullptr || affectedRanges.empty())
+            if (after == nullptr || (!writes.empty() && after->pitchCurve == nullptr))
                 return {};
+            const std::vector<PitchCorrectionSegment> afterSegments = after->pitchCurve != nullptr
+                ? after->pitchCurve->getCorrectionSegments()
+                : std::vector<PitchCorrectionSegment>{};
+            std::vector<F0FrameRange> frameWrites;
+            frameWrites.reserve(writes.size());
+            for (const auto& write : writes)
+                frameWrites.push_back({write.startFrame, write.endFrameExclusive});
+            // 音符域由 N 决定，曲线域由 W 决定；重接边界按各自快照的段几何求：
+            // before 用提交前段，after 用提交后段，撤销/重做各重接自己切断的笔画。
             return std::make_unique<PianoRollEditAction>(
-                proc_.getContentCommands(), key,
-                description.isNotEmpty() ? description : LOC_RAW("Edit"),
-                notesInRanges(beforeNotes, *after->pitchCurve, affectedRanges),
-                notesInRanges(after->notes, *after->pitchCurve, affectedRanges),
-                segmentsInRanges(beforeSegments, affectedRanges),
-                segmentsInRanges(after->pitchCurve->getCorrectionSegments(), affectedRanges),
-                affectedRanges);
-        }
-
-        std::optional<ContentNoteCorrectionPlan> planNoteCorrection(
-            const EditableContentSnapshot& snapshot,
-            const std::vector<Note>& notes,
-            F0FrameRange editRange,
-            const NoteGeneratorParams& params,
-            bool preserveManualOutsideEdits) const override
-        {
-            if (snapshot.pitchCurve == nullptr || editRange.isEmpty())
-                return std::nullopt;
-            const auto& curve = *snapshot.pitchCurve;
-            const F0Timeline timeline{curve.getHopSize(), curve.getSampleRate(), static_cast<int>(curve.size())};
-            const auto manualReplacementRanges = preserveManualOutsideEdits
-                ? changedNoteFrameRanges(snapshot.notes, notes, timeline) : std::vector<F0FrameRange>{};
-            auto scratch = PitchCurve::fromSnapshot(snapshot.pitchCurve);
-            auto corrected = scratch->applyCorrectionToRange(
-                notes, editRange.startFrame, editRange.endFrameExclusive,
-                static_cast<float>(snapshot.pitchShiftSettings.getPitchRatio()),
-                params.retuneSpeed, params.vibratoDepth, params.vibratoRate, 1.0f,
-                preserveManualOutsideEdits ? &manualReplacementRanges : nullptr);
-            const auto affected = PitchCurve::expandNoteBasedCorrectionRange(
-                editRange.startFrame, editRange.endFrameExclusive, timeline.endFrameExclusive());
-            if (affected.isEmpty() || corrected == nullptr)
-                return std::nullopt;
-
-            ContentNoteCorrectionPlan plan;
-            plan.affectedRange = affected;
-            plan.notes = notes;
-            plan.correctedCurve = corrected;
-            for (const auto& segment : corrected->getCorrectionSegments())
-                if (segment.startFrame < affected.endFrameExclusive && segment.endFrame > affected.startFrame)
-                    plan.segments.push_back(segment);
-            return plan;
-        }
-
-        F0FrameRange noteFrameRange(
-            const PitchCurveSnapshot& curve,
-            const std::vector<Note>& notes,
-            const std::vector<std::size_t>& positions) const override
-        {
-            double start = 1e30;
-            double end = -1e30;
-            for (const auto position : positions) {
-                if (position >= notes.size())
-                    continue;
-                start = std::min(start, notes[position].startTime);
-                end = std::max(end, notes[position].endTime);
-            }
-            if (end <= start)
-                return {};
-            return F0Timeline{curve.getHopSize(), curve.getSampleRate(), static_cast<int>(curve.size())}
-                .rangeForTimes(start, end);
+                proc_.getContentCommands(), key, description,
+                notesInRanges(beforeNotes, noteRanges),
+                notesInRanges(after->notes, noteRanges),
+                segmentsInRanges(beforeSegments, writes),
+                segmentsInRanges(afterSegments, writes),
+                writes, noteRanges, noteRanges,
+                collectManualJoinBoundaries(beforeSegments, frameWrites),
+                collectManualJoinBoundaries(afterSegments, frameWrites));
         }
 
         ContentAutoSnapPlan planAutoSnap(
@@ -1029,172 +1029,89 @@ void OpenTuneAudioProcessor::initializeRuntimeStateOnce()
             if (indices.empty())
                 return plan;
 
-            double dirtyStart = 1e30;
-            double dirtyEnd = -1e30;
-            bool pitchChanged = false;
-            for (const auto index : indices) {
-                auto& note = plan.notes[index];
-                const float baseMidi = PitchUtils::freqToMidi(note.pitch);
-                const float offset = scaleSnap.quantizeMidiToActiveScale(baseMidi) - baseMidi;
-                if (std::abs(offset - note.pitchOffset) < 0.001f)
-                    continue;
-                note.pitchOffset = offset;
-                note.dirty = true;
-                pitchChanged = true;
-                dirtyStart = std::min(dirtyStart, note.startTime);
-                dirtyEnd = std::max(dirtyEnd, note.endTime);
-            }
-
-            std::vector<Note> targetNotes;
-            double targetStart = 1e30;
-            double targetEnd = -1e30;
-            targetNotes.reserve(indices.size());
-            for (const auto index : indices) {
-                const auto& note = plan.notes[index];
-                targetStart = std::min(targetStart, note.startTime);
-                targetEnd = std::max(targetEnd, note.endTime);
-                targetNotes.push_back(note);
-            }
-            const auto noteFrames = timeline.rangeForTimes(targetStart, targetEnd);
-            std::vector<F0FrameRange> targetNoteFrames;
-            if (selectionActive || preserveManualOutsideEdits) {
-                for (const auto& note : targetNotes) {
-                    const F0FrameRange range{timeline.exclusiveFrameAt(note.startTime),
-                                             timeline.exclusiveFrameAt(note.endTime)};
-                    if (!range.isEmpty())
-                        targetNoteFrames.push_back(range);
-                }
-            }
-            if (!pitchChanged) {
-                const bool alreadyCorrected = preserveManualOutsideEdits
-                    ? std::all_of(targetNoteFrames.begin(), targetNoteFrames.end(),
-                                  [&](F0FrameRange range) {
-                                      return fullyCorrected(curve, range.startFrame, range.endFrameExclusive, true);
-                                  })
-                    : fullyCorrected(curve, noteFrames.startFrame, noteFrames.endFrameExclusive);
-                if (alreadyCorrected)
-                    return plan;
-            }
-
-            if (pitchChanged) {
-                dirtyStart = std::min(dirtyStart, targetStart);
-                dirtyEnd = std::max(dirtyEnd, targetEnd);
-            } else {
-                dirtyStart = targetStart;
-                dirtyEnd = targetEnd;
-            }
-            const auto editRange = timeline.rangeForTimes(dirtyStart, dirtyEnd);
-            if (editRange.isEmpty()) {
+            // 写集 = 每个目标音符各自的帧体（两端 exclusiveFrameAt）：目标之间的音符与手工段不参与写入。
+            const auto targetRanges = noteFrameRanges(curve, plan.notes, indices);
+            if (targetRanges.empty()) {
                 plan.status = ContentAutoSnapPlan::Status::EmptyRange;
                 return plan;
             }
 
-            auto scratch = PitchCurve::fromSnapshot(snapshot.pitchCurve);
-            const auto corrected = scratch->applyCorrectionToRange(
-                targetNotes, editRange.startFrame, editRange.endFrameExclusive,
-                static_cast<float>(snapshot.pitchShiftSettings.getPitchRatio()),
-                params.retuneSpeed, params.vibratoDepth, params.vibratoRate, 1.0f,
-                preserveManualOutsideEdits && !selectionActive ? &targetNoteFrames : nullptr);
-            const auto affected = PitchCurve::expandNoteBasedCorrectionRange(
-                editRange.startFrame, editRange.endFrameExclusive, timeline.endFrameExclusive());
-
-            std::vector<PitchCorrectionSegment> segments;
-            if (!selectionActive) {
-                for (const auto& segment : corrected->getCorrectionSegments())
-                    if (segment.startFrame < affected.endFrameExclusive && segment.endFrame > affected.startFrame)
-                        segments.push_back(segment);
-            } else {
-                std::sort(targetNoteFrames.begin(), targetNoteFrames.end(),
-                          [](const F0FrameRange& a, const F0FrameRange& b) {
-                              return a.startFrame < b.startFrame;
-                          });
-                std::vector<F0FrameRange> targetFrames;
-                for (const auto& frames : targetNoteFrames) {
-                    if (targetFrames.empty() || targetFrames.back().endFrameExclusive < frames.startFrame)
-                        targetFrames.push_back(frames);
-                    else
-                        targetFrames.back().endFrameExclusive =
-                            std::max(targetFrames.back().endFrameExclusive, frames.endFrameExclusive);
+            // 计算用音符副本：三个修音参数都写成本次请求值，params 真实进入 F0 计算；
+            // 存储字段另按哨兵规则写：< 0 保持原值（跟随生效参数），>= 0 写入本次请求值。
+            auto calculationNotes = plan.notes;
+            bool pitchChanged = false;
+            bool paramsChanged = false;
+            for (const auto index : indices) {
+                auto& stored = plan.notes[index];
+                auto& calculation = calculationNotes[index];
+                const float baseMidi = PitchUtils::freqToMidi(stored.pitch);
+                const float offset = scaleSnap.quantizeMidiToActiveScale(baseMidi) - baseMidi;
+                bool noteChanged = false;
+                if (std::abs(offset - stored.pitchOffset) >= 0.001f) {
+                    stored.pitchOffset = offset;
+                    noteChanged = true;
+                    pitchChanged = true;
                 }
 
-                for (const auto& segment : corrected->getCorrectionSegments())
-                    for (const auto& frames : targetFrames)
-                        if (auto cut = clipPitchCorrectionSegment(segment, frames.startFrame, frames.endFrameExclusive))
-                            segments.push_back(std::move(*cut));
+                paramsChanged = parameterChanged(curve, timeline, stored, stored.retuneSpeed,
+                                                 params.retuneSpeed,
+                                                 &PitchCorrectionSegment::ParameterSnapshot::retuneSpeed)
+                    || paramsChanged;
+                paramsChanged = parameterChanged(curve, timeline, stored, stored.vibratoDepth,
+                                                 params.vibratoDepth,
+                                                 &PitchCorrectionSegment::ParameterSnapshot::vibratoDepth)
+                    || paramsChanged;
+                paramsChanged = parameterChanged(curve, timeline, stored, stored.vibratoRate,
+                                                 params.vibratoRate,
+                                                 &PitchCorrectionSegment::ParameterSnapshot::vibratoRate)
+                    || paramsChanged;
 
-                for (const auto& segment : curve.getCorrectionSegments()) {
-                    if (segment.endFrame <= affected.startFrame || segment.startFrame >= affected.endFrameExclusive)
-                        continue;
-                    std::vector<F0FrameRange> spans{{segment.startFrame, segment.endFrame}};
-                    for (const auto& frames : targetFrames) {
-                        std::vector<F0FrameRange> remainder;
-                        for (const auto& span : spans) {
-                            if (frames.startFrame >= span.endFrameExclusive || frames.endFrameExclusive <= span.startFrame) {
-                                remainder.push_back(span);
-                                continue;
-                            }
-                            if (span.startFrame < frames.startFrame)
-                                remainder.push_back({span.startFrame, std::min(span.endFrameExclusive, frames.startFrame)});
-                            if (frames.endFrameExclusive < span.endFrameExclusive)
-                                remainder.push_back({std::max(span.startFrame, frames.endFrameExclusive), span.endFrameExclusive});
-                        }
-                        spans = std::move(remainder);
-                        if (spans.empty())
-                            break;
-                    }
-                    for (const auto& span : spans)
-                        if (auto kept = clipPitchCorrectionSegment(segment,
-                               std::max(span.startFrame, affected.startFrame),
-                               std::min(span.endFrameExclusive, affected.endFrameExclusive)))
-                            segments.push_back(std::move(*kept));
-                }
+                bool storedChanged = storeRequestedParameter(stored.retuneSpeed, params.retuneSpeed);
+                storedChanged = storeRequestedParameter(stored.vibratoDepth, params.vibratoDepth) || storedChanged;
+                storedChanged = storeRequestedParameter(stored.vibratoRate, params.vibratoRate) || storedChanged;
+                stored.dirty = stored.dirty || noteChanged || storedChanged;
+
+                calculation.pitchOffset = stored.pitchOffset;
+                calculation.retuneSpeed = params.retuneSpeed;
+                calculation.vibratoDepth = params.vibratoDepth;
+                calculation.vibratoRate = params.vibratoRate;
             }
 
+            // 音高与参数都没有实际变化、且目标区间已被修正铺满，才没有可提交的内容。
+            if (!pitchChanged && !paramsChanged) {
+                const bool alreadySnapped = std::all_of(
+                    targetRanges.begin(), targetRanges.end(), [&curve, preserveManualOutsideEdits](const F0FrameRange& range) {
+                        if (preserveManualOutsideEdits) {
+                            const auto& segments = curve.getCorrectionSegments();
+                            if (std::any_of(segments.begin(), segments.end(), [&range](const auto& segment) {
+                                return isManualCorrectionSource(segment.source)
+                                    && segment.startFrame < range.endFrameExclusive
+                                    && segment.endFrame > range.startFrame;
+                            }))
+                                return false;
+                        }
+                        return fullyCorrected(curve, range.startFrame, range.endFrameExclusive);
+                    });
+                if (alreadySnapped)
+                    return plan;
+            }
+
+            // N = 目标音符秒区：吸附只改字段不改拓扑，写存储前后是同一批音符。
+            std::vector<NoteRangeSeconds> noteRanges;
+            noteRanges.reserve(indices.size());
+            for (const auto index : indices)
+                noteRanges.push_back({plan.notes[index].startTime, plan.notes[index].endTime});
+
+            const auto correction = planNoteCorrectionInRanges(
+                snapshot, calculationNotes, targetRanges, std::move(noteRanges), params,
+                preserveManualOutsideEdits);
+            if (!correction) {
+                plan.status = ContentAutoSnapPlan::Status::EmptyRange;
+                return plan;
+            }
             plan.status = ContentAutoSnapPlan::Status::Commit;
-            plan.correction.affectedRange = affected;
-            plan.correction.notes = plan.notes;
-            plan.correction.segments = std::move(segments);
-            plan.correction.correctedCurve = corrected;
+            plan.correction = *correction;
             return plan;
-        }
-
-        std::optional<std::vector<Note>> planAutoTuneContentRange(
-            const EditableContentSnapshot& snapshot,
-            int startFrame,
-            int endFrameExclusive,
-            const NoteGeneratorParams& params,
-            const std::optional<ScaleSnapConfig>& scaleSnap) const override
-        {
-            if (snapshot.pitchCurve == nullptr || endFrameExclusive <= startFrame)
-                return std::nullopt;
-            const auto& curve = *snapshot.pitchCurve;
-            const auto& f0 = curve.getOriginalF0();
-            const int count = static_cast<int>(f0.size());
-            if (startFrame < 0 || endFrameExclusive > count || count == 0)
-                return std::nullopt;
-            auto generated = LegacyNoteGenerator::generate(
-                f0.data(), count, nullptr, startFrame, endFrameExclusive,
-                curve.getHopSize(), curve.getSampleRate(), params);
-            if (!LegacyNoteGenerator::validate(generated))
-                return std::nullopt;
-            if (scaleSnap)
-                scaleSnap->applyToNotes(generated);
-            auto normalized = normalizeStoredNotes(std::move(generated));
-            if (normalized.empty())
-                return std::nullopt;
-
-            const F0Timeline timeline{curve.getHopSize(), curve.getSampleRate(), count};
-            const double rangeStart = timeline.timeAtFrame(startFrame);
-            const double rangeEnd = timeline.timeAtFrame(endFrameExclusive);
-            std::vector<Note> merged;
-            merged.reserve(snapshot.notes.size() + normalized.size());
-            for (const auto& note : snapshot.notes)
-                if (note.endTime <= rangeStart || note.startTime >= rangeEnd)
-                    merged.push_back(note);
-            merged.insert(merged.end(), normalized.begin(), normalized.end());
-            std::sort(merged.begin(), merged.end(),
-                      [](const Note& a, const Note& b) { return a.startTime < b.startTime; });
-            return normalizeStoredNotes(std::move(merged));
         }
 
         TimeGridReplayResult replaceTimeGridIfCurrent(
@@ -1219,45 +1136,13 @@ void OpenTuneAudioProcessor::initializeRuntimeStateOnce()
         }
 
     private:
-        static std::pair<double, double> secondsRange(
-            const PitchCurveSnapshot& curve, ContentEditRangeFrames range)
-        {
-            const F0Timeline timeline{curve.getHopSize(), curve.getSampleRate(), static_cast<int>(curve.size())};
-            return {timeline.isEmpty() ? 0.0 : timeline.timeAtFrame(range.startFrame),
-                    timeline.isEmpty() ? 0.0 : timeline.timeAtFrame(range.endFrameExclusive)};
-        }
-
-        static std::vector<Note> notesInRange(const std::vector<Note>& notes, double start, double end)
-        {
-            std::vector<Note> result;
-            for (const auto& note : notes)
-                if (note.startTime < end && note.endTime > start)
-                    result.push_back(note);
-            return result;
-        }
-
-        static std::vector<NoteRangeSeconds> secondsRanges(
-            const PitchCurveSnapshot& curve,
-            const std::vector<ContentEditRangeFrames>& ranges)
-        {
-            std::vector<NoteRangeSeconds> result;
-            result.reserve(ranges.size());
-            for (const auto& range : ranges) {
-                const auto seconds = secondsRange(curve, range);
-                result.push_back({seconds.first, seconds.second});
-            }
-            return result;
-        }
-
         static std::vector<Note> notesInRanges(
             const std::vector<Note>& notes,
-            const PitchCurveSnapshot& curve,
-            const std::vector<ContentEditRangeFrames>& ranges)
+            const std::vector<NoteRangeSeconds>& noteRanges)
         {
-            const auto timeRanges = secondsRanges(curve, ranges);
             std::vector<Note> result;
             for (const auto& note : notes)
-                if (std::any_of(timeRanges.begin(), timeRanges.end(), [&note](const NoteRangeSeconds& range) {
+                if (std::any_of(noteRanges.begin(), noteRanges.end(), [&note](const NoteRangeSeconds& range) {
                         return note.startTime < range.endSeconds && note.endTime > range.startSeconds;
                     }))
                     result.push_back(note);
@@ -1278,27 +1163,63 @@ void OpenTuneAudioProcessor::initializeRuntimeStateOnce()
             return result;
         }
 
-        static bool fullyCorrected(const PitchCurveSnapshot& curve, int start, int end,
-                                   bool ignoreManualCorrections = false)
+        // 存储字段规则：< 0 是哨兵（跟随生效参数），保持原值；>= 0 写入本次请求值。
+        // 返回写入是否改变了存储值。
+        static bool storeRequestedParameter(float& stored, float requested)
+        {
+            if (stored < 0.0f)
+                return false;
+            const bool changed = stored != requested;
+            stored = requested;
+            return changed;
+        }
+
+        // 逐目标音符、逐字段判定本次请求是否带来实际变化：存储值 >= 0 时与存储值比较；
+        // 哨兵（< 0）时以覆盖该音符帧体的现有修正段 parameterSnapshot 为当前生效值，
+        // 任一段与请求值不等（或帧体上没有任何修正段）即变化。
+        static bool parameterChanged(
+            const PitchCurveSnapshot& curve,
+            const F0Timeline& timeline,
+            const Note& note,
+            float stored,
+            float requested,
+            float PitchCorrectionSegment::ParameterSnapshot::*field)
+        {
+            if (stored >= 0.0f)
+                return stored != requested;
+            const auto body = noteFrameBody(note, timeline);
+            if (body.isEmpty())
+                return true;
+            const auto covering = clipSegmentsToFrameRange(
+                curve.getCorrectionSegments(), body.startFrame, body.endFrameExclusive);
+            if (covering.empty())
+                return true;
+            return std::any_of(covering.begin(), covering.end(),
+                               [requested, field](const PitchCorrectionSegment& segment) {
+                                   return segment.parameterSnapshot.*field != requested;
+                               });
+        }
+
+        static bool fullyCorrected(const PitchCurveSnapshot& curve, int start, int end)
         {
             if (start < 0 || end > static_cast<int>(curve.size()) || end <= start)
                 return false;
-            if (ignoreManualCorrections) {
-                const auto& segments = curve.getCorrectionSegments();
-                auto segment = std::lower_bound(segments.begin(), segments.end(), start,
-                    [](const PitchCorrectionSegment& seg, int frame) { return seg.endFrame <= frame; });
-                for (; segment != segments.end() && segment->startFrame < end; ++segment) {
-                    if (segment->source == PitchCorrectionSegment::Source::HandDraw
-                        || segment->source == PitchCorrectionSegment::Source::LineAnchor)
-                        return false;
-                }
-            }
             bool covered = true;
             curve.forEachCorrectionF0Span(start, end, [&](int, const float* values, int) {
                 if (values == nullptr)
                     covered = false;
             });
             return covered;
+        }
+
+        static std::optional<PitchCorrectionSegment> cutSegment(
+            const PitchCorrectionSegment& segment, int start, int end)
+        {
+            const int clipStart = std::max(segment.startFrame, start);
+            const int clipEnd = std::min(segment.endFrame, end);
+            if (clipEnd <= clipStart)
+                return std::nullopt;
+            return sliceCorrectionSegment(segment, clipStart, clipEnd);
         }
 
         OpenTuneAudioProcessor& proc_;
@@ -1408,7 +1329,7 @@ void OpenTuneAudioProcessor::initializeRuntimeStateOnce()
                         return result;
                     },
                     [this, gate, segContentKey](F0ExtractionService::Result&& result) {
-                        ProcessRenderRuntime::CompletionCallbackLease callbackLease(*gate);
+                        ProcessRenderRuntime::CompletionCallbackLease callbackLease(gate);
                         if (!callbackLease)
                             return;
                         if (auto* session = getCaptureSession()) {
@@ -1443,7 +1364,7 @@ void OpenTuneAudioProcessor::initializeRuntimeStateOnce()
                         // Dispatcher rejection path: the mailbox re-delivers the
                         // failed result on the message thread so the waiting
                         // segment settles as Failed with its reason.
-                        ProcessRenderRuntime::CompletionCallbackLease callbackLease(*gate);
+                        ProcessRenderRuntime::CompletionCallbackLease callbackLease(gate);
                         if (!callbackLease)
                             return;
                         const auto reason = result.errorMessage.empty()
@@ -1547,6 +1468,12 @@ void OpenTuneAudioProcessor::initializeRuntimeStateOnce()
             requestFullContentRender(key);
         };
 
+        // 片段视图发布（消息线程）→ Capture 位：录制按钮/PianoRoll tint/外部编辑可用性
+        // 与片段集合的唯一离散读取点。
+        bindings.notifySegmentsPublished = [this] {
+            markEditorDiscreteDirty(EditorDiscrete::Capture);
+        };
+
         capture = std::make_unique<Capture::CaptureSession>(std::move(bindings));
 
         // Log before publishing members so a throwing logger cannot leave partial state.
@@ -1572,6 +1499,8 @@ void OpenTuneAudioProcessor::initializeRuntimeStateOnce()
     if (capture)
     {
         captureSession_ = std::move(capture);
+        // CaptureSession 存在性变化：外部编辑可用性/录制按钮的唯一离散读取点。
+        markEditorDiscreteDirty(EditorDiscrete::Capture);
         startTimerHz(30);
     }
 #endif
@@ -1591,10 +1520,9 @@ OpenTuneAudioProcessor::~OpenTuneAudioProcessor() {
 #endif
 #if JucePlugin_Build_Standalone
     contentChangedCallback_ = {};
-#endif
-#if JucePlugin_Build_Standalone && defined(OPENTUNE_ENABLE_CONTROL_API)
     // Stop external requests before releasing processor state.
-    controlService_->stop();
+    if (controlHost_ != nullptr)
+        controlHost_->stop();
 #endif
     if (!runtimeStateInitialized_.load(std::memory_order_acquire))
         return;
@@ -1656,12 +1584,16 @@ OpenTuneAudioProcessor::~OpenTuneAudioProcessor() {
     f0ExtractionService_->shutdown();
     referenceAnalysisService_->shutdown();
 
-    // Phase 2: 解除 CRS execution lease，取消 pending render jobs
+    // Phase 2: 撤销准入 → 中止本 lane 在途 Run → 等在途归零
     if (contentRenderService_) {
-        contentRenderService_->detachExecutionLease(this);
+        // 先撤销准入：此后不再领新 job，在途 chunk 的发布资格被 leaseEpoch 挡住。
+        contentRenderService_->revokeExecutionLease(this);
+        // 再中止本 lane 的在途 Run：run 就在 render worker 线程上，detach 的
+        // inFlight_ == 0 等待需要它先返回。terminate 只作用于本 lane 的活跃 Run。
+        ProcessRenderRuntime::getInstance().abortInFlightVocoderRun(contentRenderService_.get());
+        // 最后等在途归零。
+        contentRenderService_->waitExecutionLeaseSettled();
     }
-    ProcessRenderRuntime::getInstance().detachDeferredJobs(
-        contentRenderService_.get(), completionGate_);
 
     // Phase 4: 内部清理
 #if JucePlugin_Build_Standalone
@@ -1726,18 +1658,15 @@ void OpenTuneAudioProcessor::handleSharedBackendChanged()
         for (const auto key : keys) {
             if (auto cache = contentRenderService_->getRenderCache(key))
                 cache->clear();
-            if (auto* clip = standaloneContentRepository_->findClip(key)) {
-                const auto snapshot = clip->snapshotContent();
-                if (snapshot != nullptr
-                    && snapshot->originalF0State == OriginalF0State::Extracting)
-                    setContentOriginalF0State(key,
-                        snapshot->hasUsableOriginalF0()
-                            ? OriginalF0State::Ready
-                            : OriginalF0State::NotRequested);
-                requestFullContentRender(key);
-            } else {
-                requestFullContentRender(key);
+            const auto snapshot = standaloneContentRepository_->snapshotFor(key);
+            if (snapshot != nullptr
+                && snapshot->originalF0State == OriginalF0State::Extracting) {
+                setContentOriginalF0State(key,
+                    snapshot->hasUsableOriginalF0()
+                        ? OriginalF0State::Ready
+                        : OriginalF0State::NotRequested);
             }
+            requestFullContentRender(key);
         }
         contentRenderService_->getTimeStretchCache().clear();
     }
@@ -2132,10 +2061,9 @@ void OpenTuneAudioProcessor::didBindToARA() noexcept
         // time-stretch cache。
         contentRenderService_->clearAll();
     }
-    ProcessRenderRuntime::getInstance().detachDeferredJobs(
-        contentRenderService_.get(), completionGate_);
 #if !JucePlugin_Build_Standalone
     captureSession_.reset();
+    markEditorDiscreteDirty(EditorDiscrete::Capture);
 #endif
     contentRenderService_.reset();
 
@@ -2153,14 +2081,30 @@ void OpenTuneAudioProcessor::didBindToARA() noexcept
         if (isEditorView())
             dc->setKeyboardAuditionSource(noteAudition_);
 
-        auditionRoute_.store(dc->getAuditionRoute(), std::memory_order_release);
-        sharedPlayHeadStateForAudio_.store(&dc->getSharedPlayHeadStateForAudio(),
-                                           std::memory_order_release);
+        // Both document roles keep the DC alive for as long as the role exists,
+        // so both borrow the audition route: the note-pitch stop path runs on
+        // prepare/release/audio calls and reads the route instead of the DC. An
+        // instance holding no role borrows nothing. The shared play head stays
+        // with the editor renderer, the only role that publishes transport.
+        if (isEditorRenderer() || isEditorView())
+            auditionRoute_.store(dc->getAuditionRoute(), std::memory_order_release);
+        if (isEditorRenderer())
+            sharedPlayHeadStateForAudio_.store(&dc->getSharedPlayHeadStateForAudio(),
+                                               std::memory_order_release);
         if (isEditorView())
         {
             const std::weak_ptr<RenderTerminalSink> weakSink = renderTerminalSink_;
+            // Every render work-state signal is one RenderWork heartbeat mark and
+            // does not depend on a render terminal sink being installed. Only
+            // Completed/Failed keep the (key, completed) audition contract.
+            const auto dirtyMask = editorDiscreteDirty_;
             renderTerminalSubscription_ = dc->subscribeRenderTerminalCallback(
-                [weakSink](ContentKey key, bool completed) {
+                [weakSink, dirtyMask](ContentKey key, OpenTuneDocumentController::RenderSignal signal) {
+                    OpenTuneAudioProcessor::markEditorDiscreteDirtyOnMask(
+                        dirtyMask, EditorDiscrete::RenderWork);
+                    if (signal == OpenTuneDocumentController::RenderSignal::WorkChanged)
+                        return;
+                    const bool completed = signal == OpenTuneDocumentController::RenderSignal::Completed;
                     if (auto sink = weakSink.lock())
                     {
                         const auto callback = sink->callback;
@@ -2285,6 +2229,14 @@ void OpenTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
 #endif
         playHeadState_.update(hostPosOpt);
 
+    // 循环态离散发布（音频线程）：与上次观察值比较，变化即置位；编辑器心跳 acquire
+    // 消费一次 isLoopEnabled()。acq_rel 交换 + release fetch_or，无锁无分配；
+    // 置位前的循环态写入对消费者可见，不会出现"读到旧值且位已被消费"的丢更新。
+    // ARA 绑定实例的权威状态是 DC 共享 PlayHeadState，同样在此观察。
+    const bool loopNow = getPlayHeadState().isLooping.load(std::memory_order_relaxed);
+    if (loopNow != hostLoopStateObserved_.exchange(loopNow, std::memory_order_acq_rel))
+        markEditorDiscreteDirty(EditorDiscrete::LoopState);
+
 #if JucePlugin_Enable_ARA
     // ARA2 playback renderers can run ahead of the actual playhead on track
     // processing threads. The realtime editor renderer is the current transport
@@ -2301,7 +2253,7 @@ void OpenTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
                     const double blockDuration = static_cast<double>(numSamples)
                         / currentSampleRate_.load(std::memory_order_relaxed);
                     const double nowClock = juce::Time::getMillisecondCounterHiRes() * 0.001;
-                    if (sharedState->timeInSeconds.load(std::memory_order_relaxed) == *timeSec)
+                    if (sharedState->getCanonicalPositionSeconds() == *timeSec)
                         sharedState->presentationProjection.tryPublish(
                             *timeSec, nowClock, *timeSec + blockDuration, updateResult.epoch);
                 }
@@ -2412,164 +2364,27 @@ void OpenTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
     bool controlSnapshotStable = (blockControlSequence & 1u) == 0;
 
     // ==== BLOCK START: Consume seqlock command snapshot ====
-    {
-        const uint64_t seq1 = blockControlSequence;
-        if (controlSnapshotStable && seq1 != 0 && seq1 != appliedControlSequence_) {
-            TransportCommand cmd = pendingCommand_.load(std::memory_order_relaxed);
-            double presTime = pendingPresentationTime_.load(std::memory_order_relaxed);
-            double compTime = pendingCompletionTime_.load(std::memory_order_relaxed);
-            RuntimePhase termPhase = pendingTerminalPhase_.load(std::memory_order_relaxed);
+    if (controlSnapshotStable && blockControlSequence != 0
+        && blockControlSequence != appliedControlSequence_) {
+        const TransportCommand cmd = pendingCommand_.load(std::memory_order_relaxed);
+        const double presTime = pendingPresentationTime_.load(std::memory_order_relaxed);
+        const double compTime = pendingCompletionTime_.load(std::memory_order_relaxed);
+        const RuntimePhase termPhase = pendingTerminalPhase_.load(std::memory_order_relaxed);
 
-            uint64_t seq2 = controlSequence_.load(std::memory_order_acquire);
-            if (seq1 == seq2) {
-                appliedControlSequence_ = seq1;
-
-                const int64_t targetPresSample = TimeCoordinate::secondsToSamples(presTime, deviceSampleRate);
-                const int64_t targetCompSample = TimeCoordinate::secondsToSamples(compTime, deviceSampleRate);
-
-                switch (cmd) {
-                case TransportCommand::Play:
-                    // Fading out: freeze transportCursor_ at play presentation target,
-                    // continue fade to 0, then fade in at completion.
-                    if (transitionActive_ && targetOutputGain_ == 0.0f) {
-                        transportCursor_ = targetPresSample;
-                        transitionCompletionCursor_ = targetCompSample;
-                        transitionCompletionPhase_ = RuntimePhase::Playing;
-                    }
-                    // Fading in or normal Playing: no duplicate action
-                    else if (transitionActive_ || phase_ == RuntimePhase::Playing) {
-                    }
-                    // Paused/Stopped: start from current mute 0→1
-                    else {
-                        audioReadCursor_ = targetPresSample;
-                        transportCursor_ = targetPresSample;
-                        phase_ = RuntimePhase::Playing;
-                        targetOutputGain_ = 1.0f;
-                        rampSamplesRemaining_ = rampTotal;
-                        transitionActive_ = true;
-                    }
-                    break;
-
-                case TransportCommand::Pause:
-                case TransportCommand::PauseAtPosition:
-                    // Same-direction fade-out: update freeze position and completion, keep fading
-                    if (transitionActive_ && targetOutputGain_ == 0.0f) {
-                        transportCursor_ = targetPresSample;
-                        transitionCompletionCursor_ = targetCompSample;
-                        transitionCompletionPhase_ = RuntimePhase::Paused;
-                    }
-                    // Fading in: reverse to fade-out
-                    else if (transitionActive_) {
-                        transportCursor_ = targetPresSample;
-                        targetOutputGain_ = 0.0f;
-                        rampSamplesRemaining_ = rampTotal;
-                        transitionCompletionCursor_ = targetCompSample;
-                        transitionCompletionPhase_ = RuntimePhase::Paused;
-                    }
-                    // Playing: freeze transportCursor_ at presentation target,
-                    // audioReadCursor_ stays at frontier F, start fade-out
-                    else if (phase_ == RuntimePhase::Playing) {
-                        transportCursor_ = targetPresSample;
-                        targetOutputGain_ = 0.0f;
-                        rampSamplesRemaining_ = rampTotal;
-                        transitionCompletionCursor_ = targetCompSample;
-                        transitionCompletionPhase_ = RuntimePhase::Paused;
-                        transitionActive_ = true;
-                    }
-                    // Direct Paused/Stopped: both cursors to completion, gain=0
-                    else {
-                        audioReadCursor_ = targetCompSample;
-                        transportCursor_ = targetCompSample;
-                        phase_ = termPhase;
-                        currentOutputGain_ = 0.0f;
-                        targetOutputGain_ = 0.0f;
-                        rampSamplesRemaining_ = 0;
-                        transitionActive_ = false;
-                    }
-                    break;
-
-                case TransportCommand::Stop:
-                    // Same-direction fade-out: update freeze, completion to targetCompSample
-                    if (transitionActive_ && targetOutputGain_ == 0.0f) {
-                        transportCursor_ = targetPresSample;
-                        transitionCompletionCursor_ = targetCompSample;
-                        transitionCompletionPhase_ = RuntimePhase::Stopped;
-                    }
-                    // Fading in: reverse to fade-out, land at targetCompSample
-                    else if (transitionActive_) {
-                        transportCursor_ = targetPresSample;
-                        targetOutputGain_ = 0.0f;
-                        rampSamplesRemaining_ = rampTotal;
-                        transitionCompletionCursor_ = targetCompSample;
-                        transitionCompletionPhase_ = RuntimePhase::Stopped;
-                    }
-                    // Playing: freeze at presentation target, audioReadCursor_ stays at frontier
-                    else if (phase_ == RuntimePhase::Playing) {
-                        transportCursor_ = targetPresSample;
-                        targetOutputGain_ = 0.0f;
-                        rampSamplesRemaining_ = rampTotal;
-                        transitionCompletionCursor_ = targetCompSample;
-                        transitionCompletionPhase_ = RuntimePhase::Stopped;
-                        transitionActive_ = true;
-                    }
-                    // Direct Paused/Stopped: both cursors to completion, gain=0
-                    else {
-                        audioReadCursor_ = targetCompSample;
-                        transportCursor_ = targetCompSample;
-                        phase_ = RuntimePhase::Stopped;
-                        currentOutputGain_ = 0.0f;
-                        targetOutputGain_ = 0.0f;
-                        rampSamplesRemaining_ = 0;
-                        transitionActive_ = false;
-                    }
-                    break;
-
-                case TransportCommand::Seek:
-                    // Same-direction fade-out: update freeze and landing
-                    if (transitionActive_ && targetOutputGain_ == 0.0f) {
-                        transportCursor_ = targetPresSample;
-                        transitionCompletionCursor_ = targetCompSample;
-                        transitionCompletionPhase_ = termPhase;
-                    }
-                    // Fading in: reverse to fade-out, land at seek completion target
-                    else if (transitionActive_) {
-                        transportCursor_ = targetPresSample;
-                        targetOutputGain_ = 0.0f;
-                        rampSamplesRemaining_ = rampTotal;
-                        transitionCompletionCursor_ = targetCompSample;
-                        transitionCompletionPhase_ = termPhase;
-                    }
-                    // Playing→Playing Seek: freeze at presentation target, fade out, land, fade in
-                    else if (phase_ == RuntimePhase::Playing && termPhase == RuntimePhase::Playing) {
-                        transportCursor_ = targetPresSample;
-                        targetOutputGain_ = 0.0f;
-                        rampSamplesRemaining_ = rampTotal;
-                        transitionCompletionCursor_ = targetCompSample;
-                        transitionCompletionPhase_ = RuntimePhase::Playing;
-                        transitionActive_ = true;
-                    }
-                    // Direct Paused/Stopped: both cursors to completion, gain=0
-                    else {
-                        audioReadCursor_ = targetCompSample;
-                        transportCursor_ = targetCompSample;
-                        phase_ = termPhase;
-                        currentOutputGain_ = 0.0f;
-                        targetOutputGain_ = 0.0f;
-                        rampSamplesRemaining_ = 0;
-                        transitionActive_ = false;
-                    }
-                    break;
-
-                case TransportCommand::None:
-                    break;
-                }
-            }
-            else
-            {
-                controlSnapshotStable = false;
-            }
+        if (controlSequence_.load(std::memory_order_acquire) == blockControlSequence) {
+            appliedControlSequence_ = blockControlSequence;
+            applyTransportTransition(cmd,
+                                     TimeCoordinate::secondsToSamples(presTime, deviceSampleRate),
+                                     TimeCoordinate::secondsToSamples(compTime, deviceSampleRate),
+                                     termPhase, rampTotal);
+        } else {
+            controlSnapshotStable = false;
         }
     }
+
+    // 块首快照：消费之后求值一次，供投影发布使用。锚带代际，旧代际由读者拒绝。
+    const bool controlSnapshotHeldAtStart = controlSnapshotStable
+        && controlSnapshotHeld(blockControlSequence, blockEpoch);
 
     // Determine read cursor for this block (fixed from audioReadCursor_)
     const int64_t blockStartSample = audioReadCursor_;
@@ -2582,12 +2397,12 @@ void OpenTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
         for (int trackId = 0; trackId < MAX_TRACKS; ++trackId) {
             standaloneArrangement_->setTrackRmsDb(trackId, -100.0f);
         }
-        if (controlSnapshotStable
-            && controlSequence_.load(std::memory_order_acquire) == blockControlSequence
-            && playHeadState_.presentationEpoch.load(std::memory_order_acquire) == blockEpoch) {
+        // 本块即块尾：镜像写的是无代际的公开位置与播放态，必须就地重判，
+        // 否则本块期间受理的命令会被旧游标覆盖。
+        if (controlSnapshotStable && controlSnapshotHeld(blockControlSequence, blockEpoch)) {
             const double posSec = TimeCoordinate::samplesToSeconds(transportCursor_, deviceSampleRate);
             playHeadState_.timeInSeconds.store(posSec, std::memory_order_relaxed);
-            playHeadState_.isPlaying.store(false, std::memory_order_release);
+            playHeadState_.isPlaying.store(shouldPresentAsPlaying(), std::memory_order_release);
         }
         return;
     }
@@ -2605,10 +2420,8 @@ void OpenTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
     // Publish projection: Playing (including fade-in), NOT during fade-out
     {
         const bool publishProjection = (phase_ == RuntimePhase::Playing)
-            && !(transitionActive_ && targetOutputGain_ == 0.0f)
-            && controlSnapshotStable
-            && controlSequence_.load(std::memory_order_acquire) == blockControlSequence
-            && playHeadState_.presentationEpoch.load(std::memory_order_acquire) == blockEpoch;
+            && !isFadingOut()
+            && controlSnapshotHeldAtStart;
         if (publishProjection) {
             const double nowClock = juce::Time::getMillisecondCounterHiRes() * 0.001;
             playHeadState_.presentationProjection.publish(currentPosSeconds, nowClock, blockEndSeconds, blockEpoch);
@@ -2747,7 +2560,7 @@ void OpenTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
             if (rampSamplesRemaining_ == 0) {
                 currentOutputGain_ = targetOutputGain_;
 
-                if (targetOutputGain_ == 0.0f) {
+                if (isFadingOut()) {
                     fadeOutCompletedThisBlock = true;
                 } else {
                     transitionActive_ = false;
@@ -2781,25 +2594,15 @@ void OpenTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
     }
 
     // Update transportCursor_: frozen during fade-out, follows audioReadCursor_ otherwise
-    if (!(transitionActive_ && targetOutputGain_ == 0.0f)) {
+    if (!isFadingOut()) {
         transportCursor_ = audioReadCursor_;
     }
 
     // UI mirror update (only if epoch unchanged during this block)
-    if (controlSnapshotStable
-        && controlSequence_.load(std::memory_order_acquire) == blockControlSequence
-        && playHeadState_.presentationEpoch.load(std::memory_order_acquire) == blockEpoch) {
+    if (controlSnapshotStable && controlSnapshotHeld(blockControlSequence, blockEpoch)) {
         const double posSec = TimeCoordinate::samplesToSeconds(transportCursor_, deviceSampleRate);
         playHeadState_.timeInSeconds.store(posSec, std::memory_order_relaxed);
-
-        // isPlaying during fade-out depends on terminal phase, not just target gain
-        bool uiIsPlaying;
-        if (transitionActive_ && targetOutputGain_ == 0.0f) {
-            uiIsPlaying = (transitionCompletionPhase_ == RuntimePhase::Playing);
-        } else {
-            uiIsPlaying = (phase_ == RuntimePhase::Playing);
-        }
-        playHeadState_.isPlaying.store(uiIsPlaying, std::memory_order_release);
+        playHeadState_.isPlaying.store(shouldPresentAsPlaying(), std::memory_order_release);
     }
 #endif // host-plugin / Standalone audio path
 }
@@ -3373,7 +3176,6 @@ std::optional<SplitOutcome> OpenTuneAudioProcessor::splitPlacementAtSeconds(int 
     outcome.trailingContentKey = trailingKey;
     outcome.selectionBefore = selectionBefore;
     outcome.selectionAfter = selectionAfter;
-    notifyPlacementChanged();
     return outcome;
 }
 
@@ -3525,7 +3327,6 @@ std::optional<MergeOutcome> OpenTuneAudioProcessor::mergePlacements(int trackId,
     outcome.mergedContentKey = mergedKey;
     outcome.selectionBefore = selectionBefore;
     outcome.selectionAfter = selectionAfter;
-    notifyPlacementChanged();
     return outcome;
 }
 
@@ -3552,7 +3353,6 @@ std::optional<DeleteOutcome> OpenTuneAudioProcessor::deletePlacement(int trackId
     outcome.sourceId = sourceId;
     outcome.placementId = placement.placementId;
     outcome.contentKey = placement.contentKey;
-    notifyPlacementChanged();
     return outcome;
 }
 
@@ -3662,6 +3462,8 @@ void OpenTuneAudioProcessor::pollReturnedExternalEdit()
         externalEditContentKey_ = {};
         externalEditCorruptCurveShown_ = false;
         ++externalEditAppliedCount_;
+        // 外部编辑应用完成：编辑器心跳的唯一播报读取点。
+        markEditorDiscreteDirty(EditorDiscrete::ExternalEdit);
         AppLogger::log("External edit returned and applied "
                        + completedPath);
     }
@@ -3772,16 +3574,6 @@ void OpenTuneAudioProcessor::settleStandaloneHistory()
         }
 #endif
     }
-    synchronizeStandaloneHistory();
-}
-
-void OpenTuneAudioProcessor::synchronizeStandaloneHistory()
-{
-    jassert(juce::MessageManager::existsAndIsCurrentThread());
-#if defined(OPENTUNE_ENABLE_CONTROL_API)
-    if (controlService_ != nullptr && standaloneContentRepository_ != nullptr)
-        controlService_->synchronizeHistory(undoManager_, standaloneContentRepository_->getContentEpoch());
-#endif
 }
 #endif // JucePlugin_Build_Standalone
 
@@ -3798,8 +3590,9 @@ std::shared_ptr<const EditableContentSnapshot> OpenTuneAudioProcessor::getConten
     switch (key.domainKind) {
 #if JucePlugin_Build_Standalone
         case DomainKind::StandaloneClip: {
-            auto* clip = standaloneContentRepository_->findClip(key);
-            return clip ? clip->snapshotContent() : nullptr;
+            // 快照取得与惰性缓存发布在同一仓库锁保护的操作内完成。
+            return standaloneContentRepository_
+                ? standaloneContentRepository_->snapshotFor(key) : nullptr;
         }
 #endif
 #if JucePlugin_Enable_ARA
@@ -3862,6 +3655,11 @@ void OpenTuneAudioProcessor::notifyPlacementChanged()
     JUCE_ASSERT_MESSAGE_THREAD
     if (placementChangedCallback_)
         placementChangedCallback_();
+#if JucePlugin_Build_Standalone
+    // 结构变更（含内容退役）：等待内容事件的作业在下一次 step 看到退役或消失的内容。
+    if (controlHost_ != nullptr)
+        controlHost_->wakeJobs();
+#endif
 }
 
 #if JucePlugin_Build_Standalone
@@ -3891,22 +3689,21 @@ void OpenTuneAudioProcessor::updateContentRenderStateChangedCallback()
         return;
 
     auto exportCallback = exportReadinessChangedCallback_;
-#if defined(OPENTUNE_ENABLE_CONTROL_API)
     auto controlCallback = controlJobWakeCallback_;
+    auto dirtyMask = editorDiscreteDirty_;
     contentRenderService_->setStateChangedCallback(
-        [exportCallback = std::move(exportCallback), controlCallback = std::move(controlCallback)] {
+        [dirtyMask, exportCallback = std::move(exportCallback),
+         controlCallback = std::move(controlCallback)] {
+            // RenderWork 位：job 完成 / 队列拒绝 / 失败终态都经 worker 工作态事件到来。
+            // 只捕获 mask 的 shared_ptr 副本：worker 回调可在 processor 析构后收尾。
+            OpenTuneAudioProcessor::markEditorDiscreteDirtyOnMask(dirtyMask, EditorDiscrete::RenderWork);
             if (exportCallback)
                 exportCallback();
             if (controlCallback)
                 controlCallback();
         });
-#else
-    contentRenderService_->setStateChangedCallback(std::move(exportCallback));
-#endif
 }
-#endif
 
-#if JucePlugin_Build_Standalone && defined(OPENTUNE_ENABLE_CONTROL_API)
 void OpenTuneAudioProcessor::setControlJobWakeCallback(std::function<void()> callback)
 {
     JUCE_ASSERT_MESSAGE_THREAD
@@ -3921,14 +3718,17 @@ void OpenTuneAudioProcessor::notifyContentChanged(ContentKey key)
     JUCE_ASSERT_MESSAGE_THREAD
 #endif
     collectPlaybackSnapshots();
+    // 非 ARA 内容（本地/Standalone/Capture）的入场事件在这里置位；ARA 内容的
+    // 入场事件只认 DC reconcile 的 stateChanged，避免同一变化被置两次。
+    if (key.domainKind != DomainKind::ARAAudioModification)
+        markEditorDiscreteDirty(EditorDiscrete::RenderWork);
 #if JucePlugin_Build_Standalone
     if (contentChangedCallback_)
         contentChangedCallback_(key);
     if (exportReadinessChangedCallback_)
         exportReadinessChangedCallback_();
-#if defined(OPENTUNE_ENABLE_CONTROL_API)
-    controlService_->wakeJobs();
-#endif
+    if (controlHost_ != nullptr)
+        controlHost_->wakeJobs();
 #else
     juce::ignoreUnused(key);
 #endif
@@ -3938,6 +3738,8 @@ void OpenTuneAudioProcessor::notifyRenderTerminal(ContentKey key, bool completed
 {
     JUCE_ASSERT_MESSAGE_THREAD
     collectPlaybackSnapshots();
+    // 终态（完成/失败/取消）：渲染徽标的离散读取点。
+    markEditorDiscreteDirty(EditorDiscrete::RenderWork);
     if (renderTerminalSink_ == nullptr || !renderTerminalSink_->callback)
         return;
     if (completed)
@@ -4176,11 +3978,11 @@ void OpenTuneAudioProcessor::requestRenderForLocalMutationRanges(
     if (crs == nullptr) return;
 
     PlaybackReadSource readSource;
-    if (!crs->getPlaybackReadSource(key, readSource)) return;
+    if (!crs->resolveRenderSource(key, readSource)) return;
 
     const double crsSampleRate = readSource.canonicalSampleRate;
     auto audioBuffer = readSource.canonicalBuffer;
-    if (crsSampleRate <= 0.0 || audioBuffer == nullptr || audioBuffer->getNumSamples() <= 0) return;
+    if (audioBuffer->getNumSamples() <= 0) return;
 
     collectPlaybackSnapshots();
     if (!crs->republishPlaybackSource(key, snap))
@@ -4215,15 +4017,7 @@ void OpenTuneAudioProcessor::requestRenderForLocalMutationRanges(
     }
     if (requestRanges.empty()) return;
 
-    RenderJob job;
-    job.contentKey = key;
-    job.renderCache = crs->getOrCreateRenderCache(key);
-    job.audioBuffer = audioBuffer;
-    job.audioSampleRate = crsSampleRate;
-    job.contentSnapshot = snap;
-    job.contentRevision = snap->contentRevision;
-
-    crs->enqueueRender(std::move(job), requestRanges);
+    crs->submitRenderRequest(key, readSource, snap, requestRanges);
 }
 
 void OpenTuneAudioProcessor::enqueueStage2WhenCanonicalSettled(
@@ -4291,69 +4085,152 @@ void OpenTuneAudioProcessor::handleStage1ChunkSettled(
 // audio thread executes the state machine in processBlock.
 // ============================================================================
 
-void OpenTuneAudioProcessor::play() {
-    const double posSec = playHeadState_.getPresentedPositionSeconds();
+OpenTuneAudioProcessor::TransportStateDiagnostics
+OpenTuneAudioProcessor::getTransportStateDiagnostics() const
+{
+    TransportStateDiagnostics diagnostics;
+    diagnostics.phase = phase_;
+    diagnostics.audioReadCursor = audioReadCursor_;
+    diagnostics.transportCursor = transportCursor_;
+    diagnostics.transitionCompletionCursor = transitionCompletionCursor_;
+    diagnostics.transitionCompletionPhase = transitionCompletionPhase_;
+    diagnostics.currentOutputGain = currentOutputGain_;
+    diagnostics.targetOutputGain = targetOutputGain_;
+    diagnostics.rampSamplesRemaining = rampSamplesRemaining_;
+    diagnostics.transitionActive = transitionActive_;
+    return diagnostics;
+}
 
-    playStartPosition_.store(posSec);
+void OpenTuneAudioProcessor::postTransportCommand(TransportCommand cmd, double presentationSeconds,
+                                                  double completionSeconds, RuntimePhase terminalPhase)
+{
+    // 起点播放位置：只有起点类命令写（Play 的 L == F，Seek 的 L == 目标秒，
+    // 复合命令把同一起点值写回）。
+    if (cmd == TransportCommand::Play || cmd == TransportCommand::Seek
+        || cmd == TransportCommand::PlayFromLastStart)
+        playStartPosition_.store(completionSeconds);
 
     controlSequence_.fetch_add(1, std::memory_order_acq_rel);
-    playHeadState_.timeInSeconds.store(posSec, std::memory_order_relaxed);
-    playHeadState_.isPlaying.store(true, std::memory_order_release);
+    playHeadState_.timeInSeconds.store(presentationSeconds, std::memory_order_relaxed);
+    if (cmd != TransportCommand::Seek)
+        playHeadState_.isPlaying.store(terminalPhase == RuntimePhase::Playing, std::memory_order_release);
     playHeadState_.presentationEpoch.fetch_add(1, std::memory_order_acq_rel);
-    pendingPresentationTime_.store(posSec, std::memory_order_relaxed);
-    pendingCompletionTime_.store(posSec, std::memory_order_relaxed);
-    pendingTerminalPhase_.store(RuntimePhase::Playing, std::memory_order_relaxed);
-    pendingCommand_.store(TransportCommand::Play, std::memory_order_relaxed);
+    pendingPresentationTime_.store(presentationSeconds, std::memory_order_relaxed);
+    pendingCompletionTime_.store(completionSeconds, std::memory_order_relaxed);
+    pendingTerminalPhase_.store(terminalPhase, std::memory_order_relaxed);
+    pendingCommand_.store(cmd, std::memory_order_relaxed);
     controlSequence_.fetch_add(1, std::memory_order_release);
+}
 
+void OpenTuneAudioProcessor::applyTransportTransition(TransportCommand cmd, int64_t presentationSample,
+                                                     int64_t completionSample, RuntimePhase terminalPhase,
+                                                     int rampTotal)
+{
+    const auto continueFadeOut = [&] {
+        transportCursor_ = presentationSample;
+        transitionCompletionCursor_ = completionSample;
+        transitionCompletionPhase_ = terminalPhase;
+    };
+    const auto startFadeOut = [&] {
+        transportCursor_ = presentationSample;
+        targetOutputGain_ = 0.0f;
+        rampSamplesRemaining_ = rampTotal;
+        transitionCompletionCursor_ = completionSample;
+        transitionCompletionPhase_ = terminalPhase;
+        transitionActive_ = true;
+    };
+    const auto startPlayback = [&] {
+        audioReadCursor_ = presentationSample;
+        transportCursor_ = presentationSample;
+        phase_ = RuntimePhase::Playing;
+        targetOutputGain_ = 1.0f;
+        rampSamplesRemaining_ = rampTotal;
+        transitionActive_ = true;
+    };
+    const auto landNow = [&] {
+        audioReadCursor_ = completionSample;
+        transportCursor_ = completionSample;
+        phase_ = terminalPhase;
+        currentOutputGain_ = 0.0f;
+        targetOutputGain_ = 0.0f;
+        rampSamplesRemaining_ = 0;
+        transitionActive_ = false;
+    };
+
+    switch (cmd) {
+    case TransportCommand::Play:
+        if (isFadingOut())
+            continueFadeOut();
+        else if (!transitionActive_ && phase_ != RuntimePhase::Playing)
+            startPlayback();
+        break;
+    case TransportCommand::Pause:
+    case TransportCommand::PauseAtPosition:
+    case TransportCommand::Stop:
+        if (isFadingOut())
+            continueFadeOut();
+        else if (transitionActive_ || phase_ == RuntimePhase::Playing)
+            startFadeOut();
+        else
+            landNow();
+        break;
+    case TransportCommand::Seek:
+        if (isFadingOut())
+            continueFadeOut();
+        else if (transitionActive_
+                 || (phase_ == RuntimePhase::Playing && terminalPhase == RuntimePhase::Playing))
+            startFadeOut();
+        else
+            landNow();
+        break;
+    case TransportCommand::PlayFromLastStart:
+        // 从起点重新起播：淡出中只改落点与终态；淡入中与稳态播放从当前增益转淡出，
+        // 落到起点后再淡入；空闲直接对齐双游标并起播。
+        if (isFadingOut())
+            continueFadeOut();
+        else if (transitionActive_ || phase_ == RuntimePhase::Playing)
+            startFadeOut();
+        else
+            startPlayback();
+        break;
+    case TransportCommand::None:
+        break;
+    }
+}
+
+void OpenTuneAudioProcessor::play()
+{
+    const double posSec = playHeadState_.getPresentedPositionSeconds();
+    postTransportCommand(TransportCommand::Play, posSec, posSec, RuntimePhase::Playing);
     AppLogger::log("Playback: play posSec=" + juce::String(posSec, 3));
 }
 
-void OpenTuneAudioProcessor::pause() {
+void OpenTuneAudioProcessor::playFromLastStart()
+{
+    const double startSeconds = playStartPosition_.load();
+    postTransportCommand(TransportCommand::PlayFromLastStart, startSeconds, startSeconds,
+                         RuntimePhase::Playing);
+    AppLogger::log("Playback: playFromLastStart posSec=" + juce::String(startSeconds, 3));
+}
+
+void OpenTuneAudioProcessor::pause()
+{
     const double posSec = playHeadState_.getPresentedPositionSeconds();
-
-    controlSequence_.fetch_add(1, std::memory_order_acq_rel);
-    playHeadState_.timeInSeconds.store(posSec, std::memory_order_relaxed);
-    playHeadState_.isPlaying.store(false, std::memory_order_release);
-    playHeadState_.presentationEpoch.fetch_add(1, std::memory_order_acq_rel);
-    pendingPresentationTime_.store(posSec, std::memory_order_relaxed);
-    pendingCompletionTime_.store(posSec, std::memory_order_relaxed);
-    pendingTerminalPhase_.store(RuntimePhase::Paused, std::memory_order_relaxed);
-    pendingCommand_.store(TransportCommand::Pause, std::memory_order_relaxed);
-    controlSequence_.fetch_add(1, std::memory_order_release);
-
+    postTransportCommand(TransportCommand::Pause, posSec, posSec, RuntimePhase::Paused);
     AppLogger::log("Playback: pause posSec=" + juce::String(posSec, 3));
 }
 
-void OpenTuneAudioProcessor::stop() {
+void OpenTuneAudioProcessor::stop()
+{
     const double posSec = playHeadState_.getPresentedPositionSeconds();
-
-    controlSequence_.fetch_add(1, std::memory_order_acq_rel);
-    playHeadState_.timeInSeconds.store(posSec, std::memory_order_relaxed);
-    playHeadState_.isPlaying.store(false, std::memory_order_release);
-    playHeadState_.presentationEpoch.fetch_add(1, std::memory_order_acq_rel);
-    pendingPresentationTime_.store(posSec, std::memory_order_relaxed);
-    pendingCompletionTime_.store(0.0, std::memory_order_relaxed);
-    pendingTerminalPhase_.store(RuntimePhase::Stopped, std::memory_order_relaxed);
-    pendingCommand_.store(TransportCommand::Stop, std::memory_order_relaxed);
-    controlSequence_.fetch_add(1, std::memory_order_release);
-
+    postTransportCommand(TransportCommand::Stop, posSec, 0.0, RuntimePhase::Stopped);
     AppLogger::log("Playback: stop posSec=" + juce::String(posSec, 3));
 }
 
-void OpenTuneAudioProcessor::pauseAtPosition(double targetSeconds) {
+void OpenTuneAudioProcessor::pauseAtPosition(double targetSeconds)
+{
     const double posSec = playHeadState_.getPresentedPositionSeconds();
-
-    controlSequence_.fetch_add(1, std::memory_order_acq_rel);
-    playHeadState_.timeInSeconds.store(posSec, std::memory_order_relaxed);
-    playHeadState_.isPlaying.store(false, std::memory_order_release);
-    playHeadState_.presentationEpoch.fetch_add(1, std::memory_order_acq_rel);
-    pendingPresentationTime_.store(posSec, std::memory_order_relaxed);
-    pendingCompletionTime_.store(targetSeconds, std::memory_order_relaxed);
-    pendingTerminalPhase_.store(RuntimePhase::Paused, std::memory_order_relaxed);
-    pendingCommand_.store(TransportCommand::PauseAtPosition, std::memory_order_relaxed);
-    controlSequence_.fetch_add(1, std::memory_order_release);
-
+    postTransportCommand(TransportCommand::PauseAtPosition, posSec, targetSeconds, RuntimePhase::Paused);
     AppLogger::log("Playback: pauseAtPosition posSec=" + juce::String(posSec, 3)
                    + " target=" + juce::String(targetSeconds, 3));
 }
@@ -4372,18 +4249,8 @@ void OpenTuneAudioProcessor::copyOutputSpectrum(SpectrumArray& spectrum,
 #if JucePlugin_Build_Standalone
 void OpenTuneAudioProcessor::setPosition(double seconds) {
     const bool wasPlaying = playHeadState_.isPlaying.load(std::memory_order_acquire);
-
-    playStartPosition_.store(seconds);
-
-    controlSequence_.fetch_add(1, std::memory_order_acq_rel);
-    playHeadState_.timeInSeconds.store(seconds, std::memory_order_relaxed);
-    playHeadState_.presentationEpoch.fetch_add(1, std::memory_order_acq_rel);
-    pendingPresentationTime_.store(seconds, std::memory_order_relaxed);
-    pendingCompletionTime_.store(seconds, std::memory_order_relaxed);
-    pendingTerminalPhase_.store(wasPlaying ? RuntimePhase::Playing : RuntimePhase::Paused, std::memory_order_relaxed);
-    pendingCommand_.store(TransportCommand::Seek, std::memory_order_relaxed);
-    controlSequence_.fetch_add(1, std::memory_order_release);
-
+    postTransportCommand(TransportCommand::Seek, seconds, seconds,
+                         wasPlaying ? RuntimePhase::Playing : RuntimePhase::Paused);
     AppLogger::log("Playback: seek to " + juce::String(seconds, 3) + "s wasPlaying=" + (wasPlaying ? "true" : "false"));
 }
 
@@ -4396,7 +4263,13 @@ void OpenTuneAudioProcessor::setPosition(double seconds) {
 // ============================================================================
 
 void OpenTuneAudioProcessor::setBpm(double bpm) {
-    bpm_ = juce::jlimit(1.0, 999.0, bpm);
+    // Validated value is committed first; only a real canonical change notifies
+    // observers (BPM/time signature editors, project recovery).
+    const double canonical = juce::jlimit(1.0, 999.0, bpm);
+    if (canonical == bpm_)
+        return;
+    bpm_ = canonical;
+    sendChangeMessage();
 }
 
 void OpenTuneAudioProcessor::setTimeSignature(int numerator, int denominator) {
@@ -4405,11 +4278,15 @@ void OpenTuneAudioProcessor::setTimeSignature(int numerator, int denominator) {
     // to avoid numerator-only change on invalid denominator.
     switch (denominator) {
         case 1: case 2: case 4: case 8: case 16: case 32: case 64:
-            timeSigNumerator_ = juce::jlimit(1, 64, numerator);
-            timeSigDenominator_ = denominator;
             break;
-        default: break; // reject invalid denominator, keep previous canonical pair
+        default: return; // reject invalid denominator, keep previous canonical pair
     }
+    const int canonicalNumerator = juce::jlimit(1, 64, numerator);
+    if (canonicalNumerator == timeSigNumerator_ && denominator == timeSigDenominator_)
+        return;
+    timeSigNumerator_ = canonicalNumerator;
+    timeSigDenominator_ = denominator;
+    sendChangeMessage();
 }
 #endif // JucePlugin_Build_Standalone
 
@@ -4480,8 +4357,8 @@ bool OpenTuneAudioProcessor::prepareImport(juce::AudioBuffer<float>&& inBuffer,
                                      "invalid-channel-count", displayName);
         return false;
     }
-    if (declaredChannels > 2) {
-        // Multichannel (>2) imports are explicitly unsupported per channel-layout-policy.
+    if (declaredChannels > kMaxImportChannels) {
+        // Multichannel imports are explicitly unsupported per channel-layout-policy.
         AppLogger::log("Import rejected: multichannel (>2) audio not supported, channels=" + juce::String(declaredChannels) + " for '" + displayName + "'");
         ChannelLayoutLog::logReject(entrySourceTag, declaredChannels,
                                      "multichannel-not-supported", displayName);
@@ -4746,7 +4623,7 @@ bool OpenTuneAudioProcessor::requestContentRefresh(const OpenTuneAudioProcessor:
         },
         [processor, gate, capturedRequest, capturedContentRevision]
         (F0ExtractionService::Result&& result) {
-            ProcessRenderRuntime::CompletionCallbackLease callbackLease(*gate);
+            ProcessRenderRuntime::CompletionCallbackLease callbackLease(gate);
             if (!callbackLease)
                 return;
 
@@ -4879,7 +4756,7 @@ bool OpenTuneAudioProcessor::requestContentRefresh(const OpenTuneAudioProcessor:
             // Dispatcher rejection path: the processor mailbox re-delivers the
             // failed result on the message thread so waiting content settles
             // as Failed with its reason.
-            ProcessRenderRuntime::CompletionCallbackLease callbackLease(*gate);
+            ProcessRenderRuntime::CompletionCallbackLease callbackLease(gate);
             if (!callbackLease)
                 return;
             const auto currentSnap = processor->getContentSnapshot(capturedRequest.contentKey);
@@ -5142,7 +5019,7 @@ OpenTuneAudioProcessor::preheatReferenceFeatures(ContentKey key)
     auto completion = [processor, gate](const ReferenceAnalysisService::AnalysisJobKey& jobKey,
                                          const ReferenceFeatureSet& result) {
         // ReferenceAnalysisService posts this completion to the message thread.
-        ProcessRenderRuntime::CompletionCallbackLease callbackLease(*gate);
+        ProcessRenderRuntime::CompletionCallbackLease callbackLease(gate);
         if (!callbackLease)
             return;
         processor->analysisFinished(jobKey.contentKey, result);
@@ -5274,34 +5151,42 @@ bool OpenTuneAudioProcessor::applyReturnedExternalEdit(ContentKey key, const Ext
 ContentCommitSnapshot OpenTuneAudioProcessor::commitContentNotesAndSegments(ContentKey key,
                                                              std::vector<Note> notesInRange,
                                                              std::vector<PitchCorrectionSegment> segments,
-                                                             ContentEditRangeFrames affectedRange)
+                                                             ContentEditRangeFrames write,
+                                                             std::vector<NoteRangeSeconds> noteRanges,
+                                                             std::vector<int> joinAt)
 {
     return commitContentNotesAndSegmentsInternal(
         key, std::move(notesInRange), std::move(segments),
-        std::vector<ContentEditRangeFrames>{affectedRange}, {}, std::nullopt);
+        std::vector<ContentEditRangeFrames>{write}, std::move(noteRanges), std::move(joinAt),
+        {}, std::nullopt);
 }
 
 ContentCommitSnapshot OpenTuneAudioProcessor::commitContentNotesAndSegmentsInRanges(
     ContentKey key,
     std::vector<Note> notes,
     std::vector<PitchCorrectionSegment> segments,
-    const std::vector<ContentEditRangeFrames>& affectedRanges)
+    const std::vector<ContentEditRangeFrames>& writes,
+    std::vector<NoteRangeSeconds> noteRanges,
+    std::vector<int> joinAt)
 {
     return commitContentNotesAndSegmentsInternal(
-        key, std::move(notes), std::move(segments), affectedRanges, {}, std::nullopt);
+        key, std::move(notes), std::move(segments), writes, std::move(noteRanges),
+        std::move(joinAt), {}, std::nullopt);
 }
 
 ContentCommitSnapshot OpenTuneAudioProcessor::commitContentNotesAndSegmentsWithOriginalF0(
     ContentKey key,
     std::vector<Note> notesInRange,
     std::vector<PitchCorrectionSegment> segments,
-    ContentEditRangeFrames affectedRange,
+    ContentEditRangeFrames write,
+    std::vector<NoteRangeSeconds> noteRanges,
     std::vector<float> originalF0InRange,
-    std::optional<std::vector<F0FrameRange>> erasedRanges)
+    std::optional<std::vector<F0FrameRange>> erasedRanges,
+    std::vector<int> joinAt)
 {
     return commitContentNotesAndSegmentsInternal(
         key, std::move(notesInRange), std::move(segments),
-        std::vector<ContentEditRangeFrames>{affectedRange},
+        std::vector<ContentEditRangeFrames>{write}, std::move(noteRanges), std::move(joinAt),
         std::move(originalF0InRange), std::move(erasedRanges));
 }
 
@@ -5352,16 +5237,18 @@ SelectedNoteParameterEditResult OpenTuneAudioProcessor::editSelectedNoteParamete
 
     result.status = AudioEditingScheme::ParameterEditStatus::Applied;
     result.changed = patch->changed;
-    result.affectedRange = patch->affectedRange;
-    if (!patch->changed || patch->affectedRange.isEmpty())
+    result.affectedRanges = patch->affectedRanges;
+    if (!patch->changed)
         return result;
 
-    const ContentEditRangeFrames affectedRange{
-        patch->affectedRange.startFrame,
-        patch->affectedRange.endFrameExclusive
-    };
-    const auto edit = contentCommands_->commitNotesAndSegmentsUndoable(
-        patch->contentKey, patch->afterNotes, patch->afterSegments, affectedRange, undoDescription);
+    std::vector<ContentEditRangeFrames> writes;
+    writes.reserve(patch->affectedRanges.size());
+    for (const auto& range : patch->affectedRanges)
+        writes.push_back(ContentEditRangeFrames{range.startFrame, range.endFrameExclusive});
+    // 帧空短音没有曲线写区时仍按 N 提交音符：纯音符提交保住字段改动，不再只报 Applied。
+    const auto edit = contentCommands_->commitNotesAndSegmentsUndoableInRanges(
+        patch->contentKey, patch->afterNotes, patch->afterSegments, writes,
+        patch->noteRanges, undoDescription, patch->joinAt);
     if (edit.snapshot == nullptr || edit.undoAction == nullptr) {
         result.status = AudioEditingScheme::ParameterEditStatus::Failed;
         return result;
@@ -5426,12 +5313,13 @@ ContentCommitSnapshot OpenTuneAudioProcessor::restoreSelectedPianoRollNotes(
     auto after = before;
     std::unique_ptr<PianoRollEditAction> pitchAction;
     if (!plan.pitchRanges.empty()) {
-        after = commitContentNotesAndSegmentsInRanges(key, std::move(plan.notes), {}, plan.pitchRanges);
+        after = commitContentNotesAndSegmentsInRanges(
+            key, std::move(plan.notes), {}, plan.pitchRanges, plan.noteRanges);
         if (after == nullptr)
             return {};
         pitchAction = contentCommands_->createPianoRollEditAction(
             key, before->notes, before->pitchCurve->getCorrectionSegments(), after,
-            plan.pitchRanges, description);
+            plan.pitchRanges, plan.noteRanges, description);
     }
 
     if (plan.volumeEnvelope) {
@@ -5490,14 +5378,16 @@ SelectedNoteDeleteResult OpenTuneAudioProcessor::deleteSelectedPianoRollNotes(
             std::move(edit->beforePatch), std::move(edit->afterPatch)));
     } else {
         auto& curveEdit = std::get<SelectedNotePitchCurveDelete>(plan.edit);
-        result.affectedRange = curveEdit.affectedRange;
+        result.affectedRange = {curveEdit.writes.front().startFrame,
+                                curveEdit.writes.back().endFrameExclusive};
         result.pitchCurveEdited = true;
-        const ContentEditRangeFrames affectedRange{
-            curveEdit.affectedRange.startFrame,
-            curveEdit.affectedRange.endFrameExclusive
-        };
-        result.contentSnapshot = contentCommands_->commitNotesAndSegments(
-            key, curveEdit.afterNotes, curveEdit.afterSegments, affectedRange);
+        std::vector<ContentEditRangeFrames> writes;
+        writes.reserve(curveEdit.writes.size());
+        for (const auto& write : curveEdit.writes)
+            writes.push_back({write.startFrame, write.endFrameExclusive});
+        // 删除由被删音符秒区 N 标识：帧空短音也有秒区，删除不扩到邻居帧。
+        result.contentSnapshot = contentCommands_->commitNotesAndSegmentsInRanges(
+            key, curveEdit.afterNotes, curveEdit.afterSegments, writes, curveEdit.noteRanges);
         if (result.contentSnapshot == nullptr) {
             result.status = SelectedNoteDeleteStatus::Failed;
             return result;
@@ -5506,7 +5396,8 @@ SelectedNoteDeleteResult OpenTuneAudioProcessor::deleteSelectedPianoRollNotes(
             contentCommands_, key, std::move(undoDescription),
             std::move(curveEdit.beforeNotes), std::move(curveEdit.afterNotes),
             std::move(curveEdit.beforeSegments), std::move(curveEdit.afterSegments),
-            std::vector<ContentEditRangeFrames>{affectedRange}));
+            std::move(writes),
+            curveEdit.noteRanges, curveEdit.noteRanges, std::vector<int>{}, std::vector<int>{}));
     }
 
     result.status = SelectedNoteDeleteStatus::Applied;
@@ -5597,7 +5488,7 @@ OpenTuneAudioProcessor::NoteDraftCommitResult OpenTuneAudioProcessor::commitNote
     ContentKey key,
     uint64_t expectedNotesRevision,
     const std::vector<Note>& workingNotes,
-    F0FrameRange editRange,
+    const std::vector<F0FrameRange>& ranges,
     NoteGeneratorParams params,
     juce::String undoDescription,
     bool preserveManualOutsideEdits)
@@ -5623,16 +5514,19 @@ OpenTuneAudioProcessor::NoteDraftCommitResult OpenTuneAudioProcessor::commitNote
         return result;
     }
 
-    const auto correction = contentCommands_->planNoteCorrection(
-        *snapshot, workingNotes, editRange, params, preserveManualOutsideEdits);
+    // N = 真正变动记录（旧 ∪ 新）的各条秒区：未改动的间隙不进入 N。
+    const auto correction = ContentEditCommands::planNoteCorrectionInRanges(
+        *snapshot, workingNotes, ranges, draftPlan.changedNoteRanges, params, preserveManualOutsideEdits);
     if (!correction)
         return result;
 
-    const auto edit = contentCommands_->commitNotesAndSegmentsUndoable(
-        key, correction->notes, correction->segments,
-        ContentEditRangeFrames{correction->affectedRange.startFrame,
-                               correction->affectedRange.endFrameExclusive},
-        undoDescription);
+    std::vector<ContentEditRangeFrames> writes;
+    writes.reserve(correction->writes.size());
+    for (const auto& range : correction->writes)
+        writes.push_back(ContentEditRangeFrames{range.startFrame, range.endFrameExclusive});
+    const auto edit = contentCommands_->commitNotesAndSegmentsUndoableInRanges(
+        key, workingNotes, correction->segments, writes, correction->noteRanges,
+        undoDescription, correction->joinAt);
     if (edit.snapshot == nullptr || edit.undoAction == nullptr)
         return result;
 
@@ -5683,35 +5577,21 @@ DrawNoteCommitResult OpenTuneAudioProcessor::drawNote(
             contentCommands_, key, std::move(undoDescription),
             std::move(plan.beforePatch), std::move(plan.afterPatch)));
     } else {
-        result.contentSnapshot = contentCommands_->commitNotesAndSegments(
+        // 音符拓扑变更：N 由规划器给出的变动秒区（旧记录 ∪ 新记录）决定。
+        const auto edit = contentCommands_->commitNotesAndSegmentsUndoableInRanges(
             key,
             plan.afterNotes,
             plan.segmentsToCommit,
-            ContentEditRangeFrames{ plan.affectedRange.startFrame,
-                                    plan.affectedRange.endFrameExclusive });
-        if (result.contentSnapshot == nullptr) {
+            std::vector<ContentEditRangeFrames>{{plan.affectedRange.startFrame,
+                                                 plan.affectedRange.endFrameExclusive}},
+            plan.noteRanges,
+            std::move(undoDescription),
+            plan.joinAt);
+        if (edit.snapshot == nullptr || edit.undoAction == nullptr) {
             result.contentSnapshot = snapshot;
             return result;
         }
-
-        const auto& curve = snapshot->pitchCurve;
-        const F0Timeline timeline(curve->getHopSize(), curve->getSampleRate(),
-                                  static_cast<int>(curve->size()));
-        const double rangeStartSeconds = timeline.timeAtFrame(plan.affectedRange.startFrame);
-        const double rangeEndSeconds = timeline.timeAtFrame(plan.affectedRange.endFrameExclusive);
-        auto afterNotes = filterNotesToRange(
-            result.contentSnapshot->notes, rangeStartSeconds, rangeEndSeconds);
-        auto afterSegments = clipSegmentsToFrameRange(
-            result.contentSnapshot->pitchCurve->getCorrectionSegments(),
-            plan.affectedRange.startFrame,
-            plan.affectedRange.endFrameExclusive);
-
-        undoManager_.addAction(std::make_unique<PianoRollEditAction>(
-            contentCommands_, key, std::move(undoDescription),
-            std::move(plan.beforeNotesInPitchRange), std::move(afterNotes),
-            std::move(plan.beforeSegments), std::move(afterSegments),
-            std::vector<ContentEditRangeFrames>{{plan.affectedRange.startFrame,
-                                                 plan.affectedRange.endFrameExclusive}}));
+        result.contentSnapshot = edit.snapshot;
     }
 
     result.status = DrawNoteCommitStatus::Applied;
@@ -5772,20 +5652,28 @@ OpenTuneAudioProcessor::NoteResizeCommitResult OpenTuneAudioProcessor::resizePia
     if (snapshot->pitchCurve == nullptr)
         return result;
 
-    const auto& curve = snapshot->pitchCurve;
-    const F0Timeline timeline(curve->getHopSize(), curve->getSampleRate(),
-                              static_cast<int>(curve->size()));
-    const double rangeStartSeconds = timeline.timeAtFrame(affectedRange.startFrame);
-    const double rangeEndSeconds = timeline.timeAtFrame(affectedRange.endFrameExclusive);
     const ContentEditRangeFrames ownerRange{
         affectedRange.startFrame,
         affectedRange.endFrameExclusive
     };
+    // 音符拓扑变更：N = 受影响音符（拖边目标与让位邻居）的旧秒区 ∪ 新秒区；
+    // 写区 W 由调用侧按音符帧体给出，这里只按 W 切段。
+    std::vector<NoteRangeSeconds> noteRanges;
+    const auto collectAffectedNoteRanges = [&noteRanges, &plan](const std::vector<Note>& notes) {
+        for (const auto& note : notes) {
+            if (note.endTime > plan.dirtyStartTime && note.startTime < plan.dirtyEndTime)
+                noteRanges.push_back({note.startTime, note.endTime});
+        }
+    };
+    collectAffectedNoteRanges(snapshot->notes);
+    collectAffectedNoteRanges(plan.afterNotes);
     const auto edit = contentCommands_->commitNotesAndSegmentsUndoable(
         key,
-        filterNotesToRange(plan.afterNotes, rangeStartSeconds, rangeEndSeconds),
+        filterNotesToRange(plan.afterNotes, plan.dirtyStartTime, plan.dirtyEndTime),
         clipSegmentsToFrameRange(segments, affectedRange.startFrame, affectedRange.endFrameExclusive),
         ownerRange,
+        noteRanges,
+        {},
         undoDescription);
     if (edit.snapshot == nullptr || edit.undoAction == nullptr) {
         result.contentSnapshot = snapshot;
@@ -5882,6 +5770,7 @@ EraserStrokeEditResult OpenTuneAudioProcessor::editEraserStroke(
         plan.afterSegments,
         ContentEditRangeFrames{ plan.affectedRange.startFrame,
                                 plan.affectedRange.endFrameExclusive },
+        plan.noteRanges,
         plan.afterOriginalF0,
         plan.afterErasedRanges);
     if (result.contentSnapshot == nullptr) {
@@ -5907,6 +5796,7 @@ EraserStrokeEditResult OpenTuneAudioProcessor::editEraserStroke(
         plan.beforeSegments, plan.afterSegments,
         std::vector<ContentEditRangeFrames>{{plan.affectedRange.startFrame,
                                              plan.affectedRange.endFrameExclusive}},
+        plan.noteRanges, plan.noteRanges, std::vector<int>{}, std::vector<int>{},
         plan.beforeOriginalF0, std::move(afterOriginalF0),
         plan.beforeErasedRanges, std::move(afterErasedRanges));
     action->setErasedRangePatch();
@@ -5945,47 +5835,41 @@ ManualCorrectionEditResult OpenTuneAudioProcessor::applyManualCorrection(
             op.parameterSnapshot);
     }
 
-    const ContentEditRangeFrames affectedRange{ dirtyStartFrame, dirtyEndFrame + 1 };
+    const ContentEditRangeFrames write{ dirtyStartFrame, dirtyEndFrame + 1 };
     const auto curveSnapshot = scratchCurve->getSnapshot();
-    const F0Timeline timeline{ curveSnapshot->getHopSize(), curveSnapshot->getSampleRate(),
-                               static_cast<int>(curveSnapshot->size()) };
-    const double rangeStartSeconds = timeline.isEmpty()
-        ? 0.0
-        : timeline.timeAtFrame(affectedRange.startFrame);
-    const double rangeEndSeconds = timeline.isEmpty()
-        ? 0.0
-        : timeline.timeAtFrame(affectedRange.endFrameExclusive);
 
-    auto scopedNotes = filterNotesToRange(snapshot->notes, rangeStartSeconds, rangeEndSeconds);
-    auto beforeNotes = scopedNotes;
     auto beforeSegments = clipSegmentsToFrameRange(
         snapshot->pitchCurve->getCorrectionSegments(),
-        affectedRange.startFrame,
-        affectedRange.endFrameExclusive);
-    auto committedSnapshot = contentCommands_->commitNotesAndSegments(
-        key,
-        std::move(scopedNotes),
-        clipSegmentsToFrameRange(curveSnapshot->getCorrectionSegments(),
-                                 affectedRange.startFrame,
-                                 affectedRange.endFrameExclusive),
-        affectedRange);
+        write.startFrame,
+        write.endFrameExclusive);
+    auto afterSegments = clipSegmentsToFrameRange(
+        curveSnapshot->getCorrectionSegments(),
+        write.startFrame,
+        write.endFrameExclusive);
+    // 手绘撤销重接：仅当对应快照里同一手工段严格跨过写区端点时登记该边界。
+    // 首提与重做用 after 边界，撤销用 before 边界，三者共用同一提交核心。
+    const std::vector<F0FrameRange> writes{{write.startFrame, write.endFrameExclusive}};
+    auto beforeJoinAt = collectManualJoinBoundaries(
+        snapshot->pitchCurve->getCorrectionSegments(), writes);
+    auto afterJoinAt = collectManualJoinBoundaries(
+        curveSnapshot->getCorrectionSegments(), writes);
+
+    // 纯曲线提交：N 为空，音符域原样保留（不写音符、不推进 notesRevision）。
+    const auto committedSnapshot = contentCommands_->commitNotesAndSegments(
+        key, {}, afterSegments, write, {}, afterJoinAt);
     if (committedSnapshot == nullptr)
         return result;
 
-    auto afterNotes = filterNotesToRange(
-        committedSnapshot->notes, rangeStartSeconds, rangeEndSeconds);
-    auto afterSegments = clipSegmentsToFrameRange(
-        committedSnapshot->pitchCurve->getCorrectionSegments(),
-        affectedRange.startFrame,
-        affectedRange.endFrameExclusive);
     undoManager_.addAction(std::make_unique<PianoRollEditAction>(
         contentCommands_, key, std::move(undoDescription),
-        std::move(beforeNotes), std::move(afterNotes),
+        std::vector<Note>{}, std::vector<Note>{},
         std::move(beforeSegments), std::move(afterSegments),
-        std::vector<ContentEditRangeFrames>{affectedRange}));
+        std::vector<ContentEditRangeFrames>{write},
+        std::vector<NoteRangeSeconds>{}, std::vector<NoteRangeSeconds>{},
+        std::move(beforeJoinAt), std::move(afterJoinAt)));
 
     result.status = ManualCorrectionEditStatus::Applied;
-    result.contentSnapshot = std::move(committedSnapshot);
+    result.contentSnapshot = committedSnapshot;
     return result;
 }
 
@@ -5993,101 +5877,93 @@ ContentCommitSnapshot OpenTuneAudioProcessor::commitContentNotesAndSegmentsInter
     ContentKey key,
     std::vector<Note> notesInRange,
     std::vector<PitchCorrectionSegment> segments,
-    std::vector<ContentEditRangeFrames> affectedRanges,
+    std::vector<ContentEditRangeFrames> writes,
+    std::vector<NoteRangeSeconds> noteRanges,
+    std::vector<int> joinAt,
     std::vector<float> originalF0InRange,
     std::optional<std::vector<F0FrameRange>> erasedRanges)
 {
     auto snap = getContentSnapshot(key);
-    if (!snap || !snap->pitchCurve || affectedRanges.empty()) return {};
+    if (!snap) return {};
 
-    // Remove and replace notes overlapping any affected range, preserving notes
-    // in the gaps between disjoint ranges.
-    const double secondsPerFrame = static_cast<double>(snap->pitchCurve->getHopSize())
-                                 / snap->pitchCurve->getSampleRate();
-    std::vector<NoteRangeSeconds> secondsRanges;
-    secondsRanges.reserve(affectedRanges.size());
-    for (const auto& range : affectedRanges)
-        secondsRanges.push_back({static_cast<double>(range.startFrame) * secondsPerFrame,
-                                 static_cast<double>(range.endFrameExclusive) * secondsPerFrame});
-    const auto overlapsAffectedRanges = [&secondsRanges](const Note& note) {
-        return std::any_of(secondsRanges.begin(), secondsRanges.end(), [&note](const NoteRangeSeconds& range) {
-            return note.endTime > range.startSeconds && note.startTime < range.endSeconds;
-        });
-    };
+    // 两个布尔组合三种提交：写曲线 / 写音符 / 混合；两者皆空才没有可提交的内容。
+    const bool writeCurve = !writes.empty();
+    const bool writeNotes = !noteRanges.empty();
+    if (!writeCurve && !writeNotes) return {};
+    if (writeCurve && !snap->pitchCurve) return {};
 
-    std::vector<Note> mergedNotes;
-    mergedNotes.reserve(snap->notes.size() + notesInRange.size());
-    for (const auto& note : snap->notes)
-        if (!overlapsAffectedRanges(note))
-            mergedNotes.push_back(note);
-    for (const auto& note : notesInRange)
-        if (overlapsAffectedRanges(note))
-            mergedNotes.push_back(note);
-    auto normalizedNotes = normalizeStoredNotes(std::move(mergedNotes));
+    // 曲线写回只落每个写区 W：W 内替换新段，W 外旧段原样保留（跨界段切出段外部分），
+    // 再按登记边界把被写区切断的段重接。
+    std::shared_ptr<PitchCurve> newCurve;
+    if (writeCurve) {
+        const auto& curve = *snap->pitchCurve;
+        auto mergedSegments = curve.getCorrectionSegments();
+        for (const auto& write : writes) {
+            mergedSegments = replaceSegmentsInFrameRange(
+                mergedSegments,
+                clipSegmentsToFrameRange(segments, write.startFrame, write.endFrameExclusive),
+                write.startFrame,
+                write.endFrameExclusive);
+        }
+        mergedSegments = joinCorrectionSegmentsAtBoundaries(std::move(mergedSegments), joinAt);
 
-    auto mergedSegments = snap->pitchCurve->getCorrectionSegments();
-    for (const auto& range : affectedRanges) {
-        mergedSegments = replaceSegmentsInFrameRange(
-            mergedSegments,
-            clipSegmentsToFrameRange(segments, range.startFrame, range.endFrameExclusive),
-            range.startFrame,
-            range.endFrameExclusive);
+        newCurve = PitchCurve::fromSnapshot(snap->pitchCurve);
+        if (!originalF0InRange.empty())
+            newCurve->setOriginalF0Range(static_cast<size_t>(writes.front().startFrame), originalF0InRange);
+        if (erasedRanges)
+            newCurve->replaceErasedRangesInRange(
+                writes.front().startFrame, writes.front().endFrameExclusive, *erasedRanges);
+        newCurve->replaceCorrectionSegments(std::move(mergedSegments));
     }
 
-    auto newCurve = PitchCurve::fromSnapshot(snap->pitchCurve);
-    if (!originalF0InRange.empty())
-        newCurve->setOriginalF0Range(static_cast<size_t>(affectedRanges.front().startFrame), originalF0InRange);
-    if (erasedRanges)
-        newCurve->replaceErasedRangesInRange(
-            affectedRanges.front().startFrame, affectedRanges.front().endFrameExclusive, *erasedRanges);
-    newCurve->replaceCorrectionSegments(mergedSegments);
-    if (!newCurve) return {};
+    // N 非空：按秒区替换音符（旧记录被 incoming 中落在 N 内的记录替换）；
+    // N 为空：纯曲线提交，音符域原样保留。
+    std::vector<Note> storedNotes;
+    if (writeNotes) {
+        const auto inNoteRanges = [&noteRanges](const Note& note) {
+            return std::any_of(noteRanges.begin(), noteRanges.end(),
+                               [&note](const NoteRangeSeconds& range) {
+                                   return note.endTime > range.startSeconds
+                                       && note.startTime < range.endSeconds;
+                               });
+        };
+        std::vector<Note> mergedNotes;
+        mergedNotes.reserve(snap->notes.size() + notesInRange.size());
+        for (const auto& note : snap->notes)
+            if (!inNoteRanges(note))
+                mergedNotes.push_back(note);
+        for (const auto& note : notesInRange)
+            if (inNoteRanges(note))
+                mergedNotes.push_back(note);
+        // 只替换 N 内的记录：N 外记录逐字段保留，不做整表归一化。
+        storedNotes = sortStoredNotes(std::move(mergedNotes));
+    }
 
-    bool ok = false;
-    switch (key.domainKind) {
-#if JucePlugin_Build_Standalone
-        case DomainKind::StandaloneClip: {
-            auto* clip = standaloneContentRepository_->findClip(key);
-            if (!clip) return {};
-            clip->applyNotes(std::move(normalizedNotes));
-            clip->applyPitchCurve(std::move(newCurve));
-            ok = true;
-            break;
-        }
-#endif
-#if JucePlugin_Enable_ARA
-        case DomainKind::ARAAudioModification: {
-            auto* dc = getDocumentController();
-            if (!dc) return {};
-            if (!dc->applyNotesAndPitchCurveToModification(
-                    key, std::move(normalizedNotes), std::move(newCurve)))
-                return {};
-            ok = true;
-            break;
-        }
-#endif
-#if !JucePlugin_Build_Standalone
-        case DomainKind::RegularVST3Capture: {
-            auto* session = getCaptureSession();
-            if (session == nullptr
-                || !session->applyNotesAndPitchCurve(key, std::move(normalizedNotes), std::move(newCurve))) {
-                return {};
-            }
-            ok = true;
-            break;
-        }
-#endif
-        default:
-            break;
+    bool ok = true;
+    if (writeNotes)
+        ok = writeNotesToOwner(key, std::move(storedNotes));
+    if (ok && writeCurve)
+        ok = writePitchCurveToOwner(key, std::move(newCurve));
+    if (!ok)
+        return {};
+    // 三条提交路径（纯曲线 / 纯音符 / 混合）都由核心发布同一次内容变更通知。
+    notifyContentChanged(key);
+
+    // 渲染失效秒区 = 音符秒区 N ∪ 写区 W 的秒区：曲线帧变更与音符替换都要重渲染。
+    std::vector<NoteRangeSeconds> invalidationRanges = noteRanges;
+    if (writeCurve) {
+        const auto& curve = *snap->pitchCurve;
+        const F0Timeline timeline{curve.getHopSize(), curve.getSampleRate(),
+                                  static_cast<int>(curve.size())};
+        invalidationRanges.reserve(noteRanges.size() + writes.size());
+        for (const auto& write : writes)
+            invalidationRanges.push_back({timeline.timeAtFrame(write.startFrame),
+                                          timeline.timeAtFrame(write.endFrameExclusive)});
     }
-    if (ok) {
-        notifyContentChanged(key);
-        auto committedSnap = getContentSnapshot(key);
-        jassert(committedSnap != nullptr);
-        onContentLocalMutationCompletedSeconds(key, secondsRanges, committedSnap);
-        return committedSnap;
-    }
-    return {};
+    auto committedSnap = getContentSnapshot(key);
+    jassert(committedSnap != nullptr);
+    onContentLocalMutationCompletedSeconds(key, invalidationRanges, committedSnap);
+    return committedSnap;
 }
 
 ContentCommitSnapshot OpenTuneAudioProcessor::commitContentNoteTopologyPatch(ContentKey key, ContentNoteRangePatch patch)
@@ -6332,8 +6208,42 @@ bool OpenTuneAudioProcessor::writePitchCurveToOwner(ContentKey key,
         default:
             break;
     }
-    if (ok)
-        notifyContentChanged(key);
+    return ok;
+}
+
+bool OpenTuneAudioProcessor::writeNotesToOwner(ContentKey key, std::vector<Note> notes)
+{
+    bool ok = false;
+    switch (key.domainKind) {
+#if JucePlugin_Build_Standalone
+        case DomainKind::StandaloneClip: {
+            auto* clip = standaloneContentRepository_->findClip(key);
+            if (!clip) return false;
+            clip->applyNotes(std::move(notes));
+            ok = true;
+            break;
+        }
+#endif
+#if JucePlugin_Enable_ARA
+        case DomainKind::ARAAudioModification: {
+            auto* dc = getDocumentController();
+            if (!dc) return false;
+            ok = dc->applyNotesToModification(key, std::move(notes));
+            break;
+        }
+#endif
+#if !JucePlugin_Build_Standalone
+        case DomainKind::RegularVST3Capture: {
+            auto* session = getCaptureSession();
+            if (session == nullptr || !session->applyNotes(key, std::move(notes)))
+                return false;
+            ok = true;
+            break;
+        }
+#endif
+        default:
+            break;
+    }
     return ok;
 }
 
@@ -6544,20 +6454,23 @@ bool OpenTuneAudioProcessor::setContentDetectedKey(ContentKey key, const Detecte
 bool OpenTuneAudioProcessor::setContentReferenceFeatures(ContentKey key,
                                                           const ReferenceFeatureSet& features)
 {
+    bool ok = false;
     switch (key.domainKind) {
 #if JucePlugin_Build_Standalone
         case DomainKind::StandaloneClip: {
             auto* clip = standaloneContentRepository_->findClip(key);
             if (!clip) return false;
             clip->applyReferenceFeatures(features);
-            return true;
+            ok = true;
+            break;
         }
 #endif
 #if JucePlugin_Enable_ARA
         case DomainKind::ARAAudioModification: {
             auto* dc = getDocumentController();
             if (!dc) return false;
-            return dc->applyReferenceFeaturesToModification(key, features);
+            ok = dc->applyReferenceFeaturesToModification(key, features);
+            break;
         }
 #endif
 #if !JucePlugin_Build_Standalone
@@ -6566,13 +6479,16 @@ bool OpenTuneAudioProcessor::setContentReferenceFeatures(ContentKey key,
             auto* seg = session ? session->findSegmentByContentKey(key) : nullptr;
             if (!seg || !seg->content) return false;
             seg->content->applyReferenceFeatures(features);
-            return true;
+            ok = true;
+            break;
         }
 #endif
         default:
             break;
     }
-    return false;
+    if (ok)
+        markEditorDiscreteDirty(EditorDiscrete::Analysis);
+    return ok;
 }
 
 bool OpenTuneAudioProcessor::setContentOriginalF0State(ContentKey key, OriginalF0State state)
@@ -6609,8 +6525,10 @@ bool OpenTuneAudioProcessor::setContentOriginalF0State(ContentKey key, OriginalF
         default:
             break;
     }
-    if (ok)
+    if (ok) {
         notifyContentChanged(key);
+        markEditorDiscreteDirty(EditorDiscrete::Analysis);
+    }
     return ok;
 }
 
@@ -6776,103 +6694,6 @@ void OpenTuneAudioProcessor::notifyContentEditCompleted(ContentKey key)
 #else
     juce::ignoreUnused(key);
 #endif
-}
-
-bool OpenTuneAudioProcessor::autoTuneContentRangeByContentKey(
-    ContentKey key,
-    int startFrame,
-    int endFrameExclusive,
-    const NoteGeneratorParams& params,
-    const std::optional<ScaleSnapConfig>& scaleSnap,
-    bool preserveManualOutsideEdits)
-{
-    auto snap = getContentSnapshot(key);
-    if (snap == nullptr || snap->pitchCurve == nullptr || contentCommands_ == nullptr)
-        return false;
-    auto plannedNotes = contentCommands_->planAutoTuneContentRange(
-        *snap, startFrame, endFrameExclusive, params, scaleSnap);
-    if (!plannedNotes)
-        return false;
-    return commitAutoTunePlanByContentKey(
-        key, std::move(*plannedNotes), startFrame, endFrameExclusive,
-        params.retuneSpeed, params.vibratoDepth, params.vibratoRate, preserveManualOutsideEdits);
-}
-
-bool OpenTuneAudioProcessor::commitAutoTunePlanByContentKey(ContentKey key,
-                                                             std::vector<Note> mergedNotes,
-                                                             int startFrame,
-                                                             int endFrameExclusive,
-                                                             float retuneSpeed,
-                                                             float vibratoDepth,
-                                                             float vibratoRate,
-                                                             bool preserveManualOutsideEdits)
-{
-    auto snap = getContentSnapshot(key);
-    if (!snap || !snap->pitchCurve) return false;
-
-    if (endFrameExclusive <= startFrame || mergedNotes.empty()) return false;
-
-    auto derivedCurve = PitchCurve::fromSnapshot(snap->pitchCurve);
-    const std::vector<F0FrameRange> manualReplacementRanges{{startFrame, endFrameExclusive}};
-    derivedCurve->applyCorrectionToRange(mergedNotes,
-                                         startFrame,
-                                         endFrameExclusive,
-                                         static_cast<float>(snap->pitchShiftSettings.getPitchRatio()),
-                                         retuneSpeed,
-                                         vibratoDepth,
-                                         vibratoRate, 1.0f,
-                                         preserveManualOutsideEdits ? &manualReplacementRanges : nullptr);
-
-    bool ok = false;
-    switch (key.domainKind) {
-#if JucePlugin_Build_Standalone
-        case DomainKind::StandaloneClip: {
-            auto* clip = standaloneContentRepository_->findClip(key);
-            if (!clip) return false;
-            clip->applyNotes(std::move(mergedNotes));
-            clip->applyPitchCurve(std::move(derivedCurve));
-            ok = true;
-            break;
-        }
-#endif
-#if JucePlugin_Enable_ARA
-        case DomainKind::ARAAudioModification: {
-            auto* dc = getDocumentController();
-            if (!dc) return false;
-            if (!dc->applyNotesToModification(key, std::move(mergedNotes))) return false;
-            if (derivedCurve) dc->applyPitchCurveToModification(key, std::move(derivedCurve));
-            ok = true;
-            break;
-        }
-#endif
-#if !JucePlugin_Build_Standalone
-        case DomainKind::RegularVST3Capture: {
-            auto* session = getCaptureSession();
-            if (session == nullptr
-                || !session->applyAutoTuneGeneratedNotes(key, std::move(mergedNotes), std::move(derivedCurve))) {
-                return false;
-            }
-            ok = true;
-            break;
-        }
-#endif
-        default:
-            break;
-    }
-
-    if (!ok) return false;
-
-    notifyContentChanged(key);
-
-    // 渲染请求范围列表必须覆盖 applyCorrectionToRange 的 calculationRange（两侧各
-    // expand getCorrectedF0BoundaryContextFrames 帧），否则边界处 chunk 保留旧
-    // 音频，与新 correction segment 产生不连续 → click。
-    const int maxFrame = static_cast<int>(snap->pitchCurve->getOriginalF0().size());
-    const auto expandedRange = PitchCurve::expandNoteBasedCorrectionRange(
-        startFrame, endFrameExclusive, maxFrame);
-    onContentLocalMutationCompleted(
-        key, std::vector<ContentEditRangeFrames>{{expandedRange.startFrame, expandedRange.endFrameExclusive}});
-    return true;
 }
 
 // ============================================================================

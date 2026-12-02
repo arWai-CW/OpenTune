@@ -4,9 +4,11 @@
 #include "OpsRegistry.h"
 
 #include "Control/ContentHandles.h"
+#include "Standalone/StandaloneUiControl.h"
 #include "Content/ContentKey.h"
 #include "StandaloneArrangement.h"
 #include "Utils/ContentAnalysisState.h"
+#include "Utils/NoteGeneratorTypes.h"
 
 #include <cstdint>
 #include <initializer_list>
@@ -20,6 +22,16 @@ namespace OpenTune {
 
 struct EditableContentSnapshot;
 struct Note;
+
+/** 产品的音符生成缺省参数：取编辑器当前创建默认（StandaloneUiControl），无编辑器时取产品编译期默认。
+    请求里显式给出的字段由调用方在返回值上覆盖，只影响本次操作。 */
+inline NoteGeneratorParams productNoteGenerationDefaults(ControlOpContext& context)
+{
+    NoteGeneratorParams params;
+    if (auto* bridge = context.bridge())
+        bridge->currentNoteGenerationParams(params);
+    return params;
+}
 
 // ---- Building results ----------------------------------------------------------------------------
 
@@ -259,7 +271,7 @@ struct ControlAudioDeviceState
     std::string nullReason;
 };
 
-/** The audio device through the editor's bridge (ControlUiBridge::audioDevice()). Without it nothing is
+/** The audio device through the editor's bridge (StandaloneUiControl::audioDevice()). Without it nothing is
     known: running is false and the other members are null. Message thread. */
 ControlAudioDeviceState controlAudioDeviceState(ControlOpContext& context);
 

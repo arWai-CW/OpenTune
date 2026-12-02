@@ -1,8 +1,10 @@
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <optional>
 #include <utility>
+#include <vector>
 #include <cassert>
 
 namespace OpenTune {
@@ -18,6 +20,28 @@ template <typename T>
 constexpr bool halfOpenRangesOverlap(T aStart, T aEnd, T bStart, T bEnd) noexcept
 {
     return aStart < bEnd && bStart < aEnd;
+}
+
+// 唯一同型帧区间归并：按起点排序，半开区间相邻/重叠合并，空区间丢弃。
+// 不做帧域裁剪（手工段扩张可能越界）。
+inline std::vector<F0FrameRange> mergeFrameRanges(std::vector<F0FrameRange> ranges)
+{
+    ranges.erase(std::remove_if(ranges.begin(), ranges.end(),
+                                [](const F0FrameRange& range) { return range.isEmpty(); }),
+                 ranges.end());
+    std::sort(ranges.begin(), ranges.end(), [](const F0FrameRange& a, const F0FrameRange& b) {
+        return a.startFrame < b.startFrame;
+    });
+    std::vector<F0FrameRange> merged;
+    merged.reserve(ranges.size());
+    for (const auto& range : ranges) {
+        if (!merged.empty() && range.startFrame <= merged.back().endFrameExclusive)
+            merged.back().endFrameExclusive = std::max(merged.back().endFrameExclusive,
+                                                       range.endFrameExclusive);
+        else
+            merged.push_back(range);
+    }
+    return merged;
 }
 
 class F0Timeline {
@@ -49,14 +73,33 @@ public:
                      endFrameExclusive_);
     }
 
+    // 帧号归属由乘法谓词 f * secondsPerFrame 与秒值直接比较确定：
+    // 除法在 0.07 / 0.01 = 7.0000000000000009 这类边界会取整到错误的一侧。
+    // 边界外的秒值先夹到时间线端点，越界量不做整数转换。
     int frameAtOrBefore(double seconds) const noexcept {
         assert(!isEmpty());
-        return clampFrameCoordinate(std::floor(seconds / secondsPerFrame_), endFrameExclusive_ - 1);
+        const double ratio = seconds / secondsPerFrame_;
+        if (ratio <= 0.0)
+            return 0;
+        if (ratio >= static_cast<double>(endFrameExclusive_ - 1))
+            return endFrameExclusive_ - 1;
+        int frame = static_cast<int>(std::floor(ratio));
+        while (static_cast<double>(frame + 1) * secondsPerFrame_ <= seconds)
+            ++frame;
+        return frame;
     }
 
     int exclusiveFrameAt(double seconds) const noexcept {
         assert(!isEmpty());
-        return clampFrameCoordinate(std::ceil(seconds / secondsPerFrame_), endFrameExclusive_);
+        const double ratio = seconds / secondsPerFrame_;
+        if (ratio <= 0.0)
+            return 0;
+        if (ratio >= static_cast<double>(endFrameExclusive_))
+            return endFrameExclusive_;
+        int frame = static_cast<int>(std::ceil(ratio));
+        while (frame > 0 && static_cast<double>(frame - 1) * secondsPerFrame_ >= seconds)
+            --frame;
+        return frame;
     }
 
     F0FrameRange rangeForTimes(double startSeconds, double endSeconds) const noexcept {

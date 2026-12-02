@@ -1071,9 +1071,22 @@ void AppPreferences::pushRecentProject(const juce::String& projectPath)
 
 void AppPreferences::clearRecentProjects()
 {
+    RecentProjectsChanged notify;
+    {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        state_.shared.recentProjects.clear();
+        saveLocked();
+        notify = onRecentProjectsChanged_;
+    }
+    // 回调在锁外触发：菜单同步会回来读列表。
+    if (notify)
+        notify();
+}
+
+void AppPreferences::setOnRecentProjectsChanged(RecentProjectsChanged callback)
+{
     const std::lock_guard<std::mutex> lock(mutex_);
-    state_.shared.recentProjects.clear();
-    saveLocked();
+    onRecentProjectsChanged_ = std::move(callback);
 }
 
 void AppPreferences::setTrackColorMode(TrackColorMode mode)
@@ -1157,9 +1170,13 @@ F0ModelType AppPreferences::getF0ModelType() const
 
 void AppPreferences::setTimelineDisplayMode(TimelineDisplayMode mode)
 {
-    const std::lock_guard<std::mutex> lock(mutex_);
-    state_.shared.timelineDisplayMode = mode;
-    saveLocked();
+    {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        state_.shared.timelineDisplayMode = mode;
+        saveLocked();
+    }
+    // 代际自增：同文档其他实例的编辑器也能观察到本次改写。
+    timelineDisplayModeGeneration_.fetch_add(1, std::memory_order_release);
 }
 
 void AppPreferences::setGridStyle(PianoGridStyle gridStyle)

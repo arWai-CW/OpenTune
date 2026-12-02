@@ -35,7 +35,7 @@ const samples: Record<string, Record<string, unknown>> = {
   'project.open': { path: '/tmp/example.otproj', discardUnsaved: true }, 'project.clearRecent': {},
   'project.saveCopy': { path: '/tmp/copy.otproj' }, 'prefs.set': { tuningHz: 440.123, editingScheme: 'openTune', renderingPriority: 'cpuFirst' },
   'audio.set': { sampleRateHz: 44100, bufferSizeFrame: 512 }, 'app.quit': { discardUnsaved: false },
-  'job.get': { jobId: 'j:01234567:1', waitMs: 30000 }, 'job.cancel': { jobId: 'j:01234567:1' },
+  'job.get': { jobId: 'j:01234567:1' }, 'job.cancel': { jobId: 'j:01234567:1' },
   'import.start': { items: [{ path: '/tmp/voice.wav' }], layout: 'single', newTrack: true, startTimelineSec: 0, generateNotes: true, idempotencyKey: 'import-1' },
   'export.start': { kind: 'master', path: '/tmp/mix.wav', ifExists: 'error', allowDry: false },
 };
@@ -68,7 +68,6 @@ test('mutual exclusions, required revisions and protocol boundaries reject inval
     ['content.getNotes', { contentId, limit: 501 }],
     ['content.getPitchCurve', { contentId, stepFrame: 1001 }],
     ['content.autoTune', { contentId, mode: 'notesOnly', expectedRevision: revision, key: 'clipKey' }],
-    ['content.autoTune', { contentId, mode: 'snapNotes', expectedRevision: revision, key: { root: 0, scale: 'major' }, params: {} }],
     ['content.editNotes', { contentId, expectedRevision: revision, ops: [{ op: 'shiftCents', select: { indices: [0, 0] }, deltaCents: 1 }] }],
     ['content.editNotes', { contentId, expectedRevision: revision, ops: [{ op: 'snapToScale', select: { all: true }, key: 'clipKey' }] }],
     ['content.setPitchShift', { contentId, pitchShift: { semitones: 25, cents: 0 } }],

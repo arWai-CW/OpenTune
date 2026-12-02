@@ -23,6 +23,9 @@ void forEachChangedNoteRange(const std::vector<Note>& baselineNotes,
             && left.eq == right.eq;
     };
 
+    const auto noteChangedRange = [&addRange](const Note& note) {
+        addRange(note.startTime, note.endTime);
+    };
     std::size_t beforeIndex = 0;
     std::size_t workingIndex = 0;
     while (beforeIndex < baselineNotes.size() || workingIndex < workingNotes.size()) {
@@ -38,10 +41,10 @@ void forEachChangedNoteRange(const std::vector<Note>& baselineNotes,
         } else if (!hasWorking
                    || (hasBefore && baselineNotes[beforeIndex].startTime
                        < workingNotes[workingIndex].startTime)) {
-            addRange(baselineNotes[beforeIndex].startTime, baselineNotes[beforeIndex].endTime);
+            noteChangedRange(baselineNotes[beforeIndex]);
             ++beforeIndex;
         } else {
-            addRange(workingNotes[workingIndex].startTime, workingNotes[workingIndex].endTime);
+            noteChangedRange(workingNotes[workingIndex]);
             ++workingIndex;
         }
     }
@@ -69,13 +72,32 @@ NoteDraftEditPlan planNoteDraftEdit(const std::vector<Note>& baselineNotes,
     NoteDraftEditPlan plan;
     double dirtyStartTime = 1e30;
     double dirtyEndTime = -1e30;
+    std::vector<NoteRangeSeconds> changedRanges;
     forEachChangedNoteRange(baselineNotes, workingNotes, [&](double start, double end) {
         dirtyStartTime = std::min(dirtyStartTime, start);
         dirtyEndTime = std::max(dirtyEndTime, end);
+        changedRanges.push_back({start, end});
     });
 
     if (dirtyEndTime <= dirtyStartTime)
         return plan;
+
+    // N = 变动记录各条秒区按相交/相接合并，未改动的间隙不进入 N。
+    std::sort(changedRanges.begin(), changedRanges.end(),
+              [](const NoteRangeSeconds& a, const NoteRangeSeconds& b) {
+                  return a.startSeconds < b.startSeconds;
+              });
+    for (const auto& range : changedRanges) {
+        if (range.endSeconds <= range.startSeconds)
+            continue;
+        if (!plan.changedNoteRanges.empty()
+            && range.startSeconds <= plan.changedNoteRanges.back().endSeconds) {
+            plan.changedNoteRanges.back().endSeconds =
+                std::max(plan.changedNoteRanges.back().endSeconds, range.endSeconds);
+        } else {
+            plan.changedNoteRanges.push_back(range);
+        }
+    }
 
     plan.status = NoteDraftEditStatus::Ready;
     plan.beforePatch.affectedRange = { dirtyStartTime, dirtyEndTime };

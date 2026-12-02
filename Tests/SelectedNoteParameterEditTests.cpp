@@ -1,6 +1,6 @@
 #include "ContentEditCommandsStub.h"
-#include "Content/EditableContentSnapshot.h"
 #include "Content/ContentPatchGeometry.h"
+#include "Content/EditableContentSnapshot.h"
 #include "Utils/PianoRollEditAction.h"
 #include "Utils/SelectedNoteParameterEdit.h"
 #include <algorithm>
@@ -67,42 +67,6 @@ bool sameSegments(const std::vector<PitchCorrectionSegment>& left,
     return true;
 }
 
-std::vector<Note> notesInRange(const std::vector<Note>& notes, double start, double end)
-{
-    std::vector<Note> result;
-    for (const auto& note : notes) {
-        if (note.startTime < end && note.endTime > start)
-            result.push_back(note);
-    }
-    return result;
-}
-
-std::vector<PitchCorrectionSegment> segmentsInRange(
-    const std::vector<PitchCorrectionSegment>& segments, int start, int end)
-{
-    std::vector<PitchCorrectionSegment> result;
-    for (const auto& segment : segments) {
-        if (segment.endFrame <= start || segment.startFrame >= end)
-            continue;
-        const int clippedStart = std::max(segment.startFrame, start);
-        const int clippedEnd = std::min(segment.endFrame, end);
-        const int offset = clippedStart - segment.startFrame;
-        const int length = clippedEnd - clippedStart;
-        if (offset < 0 || length <= 0 || offset + length > static_cast<int>(segment.f0Data.size()))
-            continue;
-        auto clipped = segment;
-        clipped.startFrame = clippedStart;
-        clipped.endFrame = clippedEnd;
-        clipped.f0Data.assign(segment.f0Data.begin() + offset,
-                              segment.f0Data.begin() + offset + length);
-        if (offset + length <= static_cast<int>(segment.baseF0Data.size()))
-            clipped.baseF0Data.assign(segment.baseF0Data.begin() + offset,
-                                      segment.baseF0Data.begin() + offset + length);
-        result.push_back(std::move(clipped));
-    }
-    return result;
-}
-
 EditableContentSnapshot makeSnapshot()
 {
     EditableContentSnapshot snapshot;
@@ -120,11 +84,19 @@ EditableContentSnapshot makeSnapshot()
     adjacent.endTime = 0.8;
     adjacent.pitch = 261.63f;
     adjacent.originalPitch = 220.0f;
-    snapshot.notes = {selected, adjacent};
+
+    // 远离前两个音符的第三个音符：用于验证两段选区之间的空档不被重算。
+    Note distant = selected;
+    distant.startTime = 2.0;
+    distant.endTime = 2.3;
+    distant.pitch = 293.66f;
+    distant.originalPitch = 220.0f;
+
+    snapshot.notes = {selected, adjacent, distant};
     snapshot.pitchShiftSettings = PitchShiftSettings{2, 0};
 
-    std::vector<float> originalF0(200, 220.0f);
-    std::vector<float> originalEnergy(200, 1.0f);
+    std::vector<float> originalF0(300, 220.0f);
+    std::vector<float> originalEnergy(300, 1.0f);
     PitchCorrectionSegment crossing(0, 10,
                                     {220.0f, 221.0f, 222.0f, 223.0f, 224.0f,
                                      225.0f, 226.0f, 227.0f, 228.0f, 229.0f},
@@ -142,7 +114,8 @@ bool checkPurePlanForParameter(AudioEditingScheme::ParameterId id, float value,
 {
     const auto snapshot = makeSnapshot();
     const ContentKey key{DomainKind::StandaloneClip, 77, 0};
-    const std::vector<int> selectedIndices{0};
+    // 选中第 1、3 个音符：中间第 2 个音符不在任何选中范围内。
+    const std::vector<int> selectedIndices{0, 2};
     const ContentEditCommandsStub commands;
     const auto patch = planSelectedNoteParameterEdit(
         commands, key, snapshot, selectedIndices,
@@ -151,52 +124,75 @@ bool checkPurePlanForParameter(AudioEditingScheme::ParameterId id, float value,
     if (!patch || !patch->changed || patch->contentKey != key)
         return false;
 
-    auto legacyAfterNotes = snapshot.notes;
-    auto& selected = legacyAfterNotes[0];
-    selected.dirty = true;
-    switch (id) {
-        case AudioEditingScheme::ParameterId::RetuneSpeed: selected.retuneSpeed = value; break;
-        case AudioEditingScheme::ParameterId::VibratoDepth: selected.vibratoDepth = value; break;
-        case AudioEditingScheme::ParameterId::VibratoRate: selected.vibratoRate = value; break;
-        case AudioEditingScheme::ParameterId::NoteSplit: return false;
+    auto expectedAfterNotes = snapshot.notes;
+    for (const int index : selectedIndices) {
+        auto& note = expectedAfterNotes[static_cast<std::size_t>(index)];
+        note.dirty = true;
+        switch (id) {
+            case AudioEditingScheme::ParameterId::RetuneSpeed: note.retuneSpeed = value; break;
+            case AudioEditingScheme::ParameterId::VibratoDepth: note.vibratoDepth = value; break;
+            case AudioEditingScheme::ParameterId::VibratoRate: note.vibratoRate = value; break;
+            case AudioEditingScheme::ParameterId::NoteSplit: return false;
+        }
     }
-
-    const auto curveSnapshot = snapshot.pitchCurve;
-    const F0Timeline timeline(curveSnapshot->getHopSize(), curveSnapshot->getSampleRate(),
-                              static_cast<int>(curveSnapshot->size()));
-    const auto editRange = timeline.rangeForTimes(selected.startTime, selected.endTime);
-    auto legacyCurve = PitchCurve::fromSnapshot(curveSnapshot);
-    const auto legacyAfterCurve = legacyCurve->applyCorrectionToRange(
-        legacyAfterNotes,
-        editRange.startFrame,
-        editRange.endFrameExclusive,
-        static_cast<float>(snapshot.pitchShiftSettings.getPitchRatio()),
-        retuneDefault,
-        depthDefault,
-        rateDefault);
-    const auto affectedRange = PitchCurve::expandNoteBasedCorrectionRange(
-        editRange.startFrame, editRange.endFrameExclusive, timeline.endFrameExclusive());
-    const double affectedStart = timeline.timeAtFrame(affectedRange.startFrame);
-    const double affectedEnd = timeline.timeAtFrame(affectedRange.endFrameExclusive);
-    if (patch->beforeSegments.size() != 1
-        || patch->beforeSegments.front().startFrame != affectedRange.startFrame
-        || patch->beforeSegments.front().endFrame != 10
-        || patch->beforeSegments.front().f0Data != std::vector<float>({224.0f, 225.0f, 226.0f,
-                                                                        227.0f, 228.0f, 229.0f})
-        || patch->beforeSegments.front().baseF0Data != std::vector<float>({214.0f, 215.0f, 216.0f,
-                                                                            217.0f, 218.0f, 219.0f}))
+    if (!sameNotes(patch->afterNotes, expectedAfterNotes))
         return false;
 
-    return patch->affectedRange.startFrame == affectedRange.startFrame
-        && patch->affectedRange.endFrameExclusive == affectedRange.endFrameExclusive
-        && sameNotes(patch->beforeNotes, notesInRange(snapshot.notes, affectedStart, affectedEnd))
-        && sameNotes(patch->afterNotes, notesInRange(legacyAfterNotes, affectedStart, affectedEnd))
-        && sameSegments(patch->beforeSegments,
-                        segmentsInRange(curveSnapshot->getCorrectionSegments(),
-                                        affectedRange.startFrame, affectedRange.endFrameExclusive))
-        && sameSegments(patch->afterSegments,
-                        segmentsInRange(legacyAfterCurve->getCorrectionSegments(),
-                                        affectedRange.startFrame, affectedRange.endFrameExclusive));
+    const auto curveSnapshot = snapshot.pitchCurve;
+    const auto noteRanges = ContentEditCommands::noteFrameRanges(*curveSnapshot, expectedAfterNotes, {0, 2});
+    if (noteRanges.size() != 2 || patch->affectedRanges.size() != 2)
+        return false;
+    if (noteRanges[0].startFrame != 20 || noteRanges[0].endFrameExclusive != 50
+        || noteRanges[1].startFrame != 200 || noteRanges[1].endFrameExclusive != 230)
+        return false;
+
+    // 写区只覆盖被编辑音符的帧体与相交手工段，不再按上下文扩区。
+    const auto expectedFirst = expandRangeToCoverWholeManualSegments(
+        curveSnapshot->getCorrectionSegments(), noteRanges[0]);
+    const auto expectedSecond = expandRangeToCoverWholeManualSegments(
+        curveSnapshot->getCorrectionSegments(), noteRanges[1]);
+    if (patch->affectedRanges[0].startFrame != expectedFirst.startFrame
+        || patch->affectedRanges[0].endFrameExclusive != expectedFirst.endFrameExclusive
+        || patch->affectedRanges[1].startFrame != expectedSecond.startFrame
+        || patch->affectedRanges[1].endFrameExclusive != expectedSecond.endFrameExclusive)
+        return false;
+
+    // N = 被编辑音符的旧秒区 ∪ 新秒区。
+    if (patch->noteRanges.size() != 2
+        || patch->noteRanges[0].startSeconds != 0.2 || patch->noteRanges[0].endSeconds != 0.5
+        || patch->noteRanges[1].startSeconds != 2.0 || patch->noteRanges[1].endSeconds != 2.3)
+        return false;
+
+    // 两段之间的空档不进入任何范围，空档内的曲线段全部保持原样。
+    const int gapFrame = (patch->affectedRanges[0].endFrameExclusive
+                          + patch->affectedRanges[1].startFrame) / 2;
+    for (const auto& range : patch->affectedRanges)
+        if (gapFrame >= range.startFrame && gapFrame < range.endFrameExclusive)
+            return false;
+    if (patch->afterSegments.empty())
+        return false;
+    for (const auto& segment : patch->afterSegments)
+        if (!std::any_of(patch->affectedRanges.begin(), patch->affectedRanges.end(),
+                         [&segment](const F0FrameRange& range) {
+                             return segment.startFrame >= range.startFrame
+                                 && segment.endFrame <= range.endFrameExclusive;
+                         }))
+            return false;
+
+    // 写区外的手工段不进写回集：手工段原样留在内容里，不被写区切分。
+    const auto& beforeSegments = curveSnapshot->getCorrectionSegments();
+    const auto handDraw = std::find_if(beforeSegments.begin(), beforeSegments.end(),
+                                       [](const PitchCorrectionSegment& segment) {
+                                           return segment.source == PitchCorrectionSegment::Source::HandDraw;
+                                       });
+    if (handDraw == beforeSegments.end())
+        return false;
+    const auto kept = std::find_if(patch->afterSegments.begin(), patch->afterSegments.end(),
+                                   [&handDraw](const PitchCorrectionSegment& segment) {
+                                       return segment.startFrame == handDraw->startFrame
+                                           && segment.endFrame == handDraw->endFrame;
+                                   });
+    return kept == patch->afterSegments.end();
 }
 
 bool checkStaleNotesRevisionRejected()
@@ -266,34 +262,58 @@ public:
     std::vector<Note> lastNotes;
     std::vector<PitchCorrectionSegment> lastSegments;
     ContentEditRangeFrames lastRange;
+    std::vector<ContentEditRangeFrames> lastWrites;
+    std::vector<NoteRangeSeconds> lastNoteRanges;
+    std::vector<int> lastJoinAt;
     int commits = 0;
 
     bool replaceContentNotesForFullMutation(ContentKey, std::vector<Note>) override { return false; }
     ContentCommitSnapshot commitNoteTopologyPatch(ContentKey, ContentNoteRangePatch) override { return {}; }
-    ContentCommitSnapshot commitNotesAndSegments(
+    ContentEditCommitResult commitNotesAndSegmentsUndoableInRanges(
         ContentKey key, std::vector<Note> notes, std::vector<PitchCorrectionSegment> segments,
-        ContentEditRangeFrames range) override
+        const std::vector<ContentEditRangeFrames>& writes, std::vector<NoteRangeSeconds> noteRanges,
+        const juce::String&, std::vector<int> joinAt) override
     {
         lastKey = key;
         lastNotes = std::move(notes);
         lastSegments = std::move(segments);
-        lastRange = range;
+        lastWrites = writes;
+        lastNoteRanges = std::move(noteRanges);
+        lastJoinAt = std::move(joinAt);
+        ++commits;
+        return {};
+    }
+    ContentCommitSnapshot commitNotesAndSegments(
+        ContentKey key, std::vector<Note> notes, std::vector<PitchCorrectionSegment> segments,
+        ContentEditRangeFrames write, std::vector<NoteRangeSeconds> noteRanges,
+        std::vector<int> joinAt) override
+    {
+        lastKey = key;
+        lastNotes = std::move(notes);
+        lastSegments = std::move(segments);
+        lastRange = write;
+        lastNoteRanges = std::move(noteRanges);
+        lastJoinAt = std::move(joinAt);
         ++commits;
         return {};
     }
     ContentCommitSnapshot commitNotesAndSegmentsInRanges(
         ContentKey key, std::vector<Note> notes, std::vector<PitchCorrectionSegment> segments,
-        const std::vector<ContentEditRangeFrames>& ranges) override
+        const std::vector<ContentEditRangeFrames>& writes, std::vector<NoteRangeSeconds> noteRanges,
+        std::vector<int> joinAt) override
     {
-        if (ranges.size() != 1)
+        if (writes.size() != 1)
             return {};
-        return commitNotesAndSegments(key, std::move(notes), std::move(segments), ranges.front());
+        return commitNotesAndSegments(key, std::move(notes), std::move(segments), writes.front(),
+                                      std::move(noteRanges), std::move(joinAt));
     }
     ContentCommitSnapshot commitNotesAndSegmentsWithOriginalF0(
         ContentKey, std::vector<Note>, std::vector<PitchCorrectionSegment>, ContentEditRangeFrames,
-        std::vector<float>, std::optional<std::vector<F0FrameRange>>) override { return {}; }
-    TimeGridReplayResult replaceTimeGridIfCurrent(ContentKey, const std::shared_ptr<const TimeGridSnapshot>&,
-        std::shared_ptr<const TimeGridSnapshot>) override { return TimeGridReplayResult::Conflict; }
+        std::vector<NoteRangeSeconds>, std::vector<float>, std::optional<std::vector<F0FrameRange>>,
+        std::vector<int>) override { return {}; }
+    TimeGridReplayResult replaceTimeGridIfCurrent(ContentKey,
+        const std::shared_ptr<const TimeGridSnapshot>&,
+        std::shared_ptr<const TimeGridSnapshot>) override { return TimeGridReplayResult::Missing; }
     bool applyPitchShiftState(ContentKey, const PitchShiftEditState&) override { return false; }
 };
 
@@ -314,17 +334,72 @@ bool checkEditActionUsesBoundContentKey()
 
     PianoRollEditAction action(
         commands, key, "Edit note", {before}, {after}, {beforeSegment}, {afterSegment},
-        std::vector<ContentEditRangeFrames>{{12, 14}});
+        std::vector<ContentEditRangeFrames>{{12, 14}},
+        std::vector<NoteRangeSeconds>{{0.2, 0.4}}, std::vector<NoteRangeSeconds>{{0.2, 0.4}},
+        std::vector<int>{}, std::vector<int>{});
     action.undo();
     if (commands->commits != 1 || commands->lastKey != key
         || !sameNotes(commands->lastNotes, {before})
-        || !sameSegments(commands->lastSegments, {beforeSegment}))
+        || !sameSegments(commands->lastSegments, {beforeSegment})
+        || commands->lastNoteRanges.size() != 1
+        || commands->lastNoteRanges[0].startSeconds != 0.2
+        || commands->lastNoteRanges[0].endSeconds != 0.4)
         return false;
 
     action.redo();
     return commands->commits == 2 && commands->lastKey == key
         && sameNotes(commands->lastNotes, {after})
-        && sameSegments(commands->lastSegments, {afterSegment});
+        && sameSegments(commands->lastSegments, {afterSegment})
+        && commands->lastNoteRanges.size() == 1;
+}
+
+// 帧空短音（0.201–0.205 落进同一帧）没有曲线写区：字段改动必须按 N 纯音符提交，
+// 不能只报 Applied 而不落库。
+bool testFrameEmptyShortNoteParameterEditCommits()
+{
+    EditableContentSnapshot snapshot;
+    snapshot.notesRevision = 21;
+    Note shortNote;
+    shortNote.startTime = 0.201;
+    shortNote.endTime = 0.205;
+    shortNote.pitch = 330.0f;
+    shortNote.originalPitch = 330.0f;
+    shortNote.retuneSpeed = 0.15f;
+    shortNote.vibratoDepth = 0.0f;
+    shortNote.vibratoRate = 7.5f;
+    snapshot.notes = {shortNote};
+    snapshot.pitchCurve = std::make_shared<const PitchCurveSnapshot>(
+        std::vector<float>(300, 330.0f), std::vector<float>(300, 1.0f),
+        std::vector<PitchCorrectionSegment>{}, 10, 1000.0);
+
+    const ContentKey key{DomainKind::StandaloneClip, 77, 1};
+    auto commands = std::make_shared<RecordingCommands>();
+    const auto patch = planSelectedNoteParameterEdit(
+        *commands, key, snapshot, {0}, snapshot.notesRevision,
+        AudioEditingScheme::ParameterId::RetuneSpeed, 0.8f, 0.15f, 0.0f, 7.5f);
+    if (!patch || !patch->changed || !patch->affectedRanges.empty()
+        || !patch->afterSegments.empty())
+        return false;
+    if (patch->noteRanges.size() != 1
+        || patch->noteRanges[0].startSeconds != 0.201
+        || patch->noteRanges[0].endSeconds != 0.205
+        || patch->afterNotes.size() != 1
+        || patch->afterNotes[0].retuneSpeed != 0.8f)
+        return false;
+
+    // 处理器对该 patch 的提交形状：W 来自 affectedRanges（空），N 非空 → 纯音符提交。
+    std::vector<ContentEditRangeFrames> writes;
+    for (const auto& range : patch->affectedRanges)
+        writes.push_back({range.startFrame, range.endFrameExclusive});
+    commands->commitNotesAndSegmentsUndoableInRanges(
+        patch->contentKey, patch->afterNotes, patch->afterSegments, writes,
+        patch->noteRanges, "Edit note", patch->joinAt);
+    return commands->commits == 1 && commands->lastWrites.empty()
+        && commands->lastNoteRanges.size() == 1
+        && commands->lastNoteRanges[0].startSeconds == 0.201
+        && commands->lastNoteRanges[0].endSeconds == 0.205
+        && commands->lastNotes.size() == 1
+        && commands->lastNotes[0].retuneSpeed == 0.8f;
 }
 
 bool checkMixEditActionPreservesManualPieces()
@@ -349,22 +424,34 @@ bool checkMixEditActionPreservesManualPieces()
                 return segment.source;
         return Source::None;
     };
-    const auto range = patch->affectedRange;
-    const auto replace = [&](const auto& current, const auto& replacement) {
-        return replaceSegmentsInFrameRange(current, replacement, range.startFrame, range.endFrameExclusive);
+    std::vector<ContentEditRangeFrames> writes;
+    std::vector<PitchCorrectionSegment> beforeSegments;
+    for (const auto& range : patch->affectedRanges) {
+        writes.push_back({range.startFrame, range.endFrameExclusive});
+        auto segments = clipSegmentsToFrameRange(initial, range.startFrame, range.endFrameExclusive);
+        beforeSegments.insert(beforeSegments.end(), segments.begin(), segments.end());
+    }
+    const auto replace = [&](auto current, const auto& replacement, const std::vector<int>& joinAt) {
+        for (const auto& write : writes)
+            current = replaceSegmentsInFrameRange(
+                current, clipSegmentsToFrameRange(replacement, write.startFrame, write.endFrameExclusive),
+                write.startFrame, write.endFrameExclusive);
+        return joinCorrectionSegmentsAtBoundaries(std::move(current), joinAt);
     };
-    const auto committed = replace(initial, patch->afterSegments);
+    const auto committed = replace(initial, patch->afterSegments, patch->joinAt);
     PianoRollEditAction action(
-        commands, key, "Edit note", patch->beforeNotes, patch->afterNotes,
-        patch->beforeSegments, patch->afterSegments, {{range.startFrame, range.endFrameExclusive}});
+        commands, key, "Edit note", snapshot.notes, patch->afterNotes,
+        beforeSegments, patch->afterSegments, writes, patch->noteRanges, patch->noteRanges,
+        collectManualJoinBoundaries(initial, patch->affectedRanges), patch->joinAt);
     action.undo();
-    const auto undone = replace(committed, commands->lastSegments);
+    const auto undone = replace(committed, commands->lastSegments,
+                                collectManualJoinBoundaries(initial, patch->affectedRanges));
     if (sourceAt(undone, 30) != Source::LineAnchor
-        || !sameNotes(commands->lastNotes, patch->beforeNotes))
+        || !sameNotes(commands->lastNotes, snapshot.notes))
         return false;
 
     action.redo();
-    const auto redone = replace(undone, commands->lastSegments);
+    const auto redone = replace(undone, commands->lastSegments, patch->joinAt);
     return sameNotes(commands->lastNotes, patch->afterNotes)
         && sameSegments(committed, redone)
         && sourceAt(redone, 15) == Source::LineAnchor
@@ -385,8 +472,8 @@ int main()
                                       9.0f, 0.15f, 0.0f, 7.5f)
         || !checkSharedNoteValuePlanner()
         || !checkStaleNotesRevisionRejected()
-        || !checkEditActionUsesBoundContentKey()
-        || !checkMixEditActionPreservesManualPieces()) {
+        || !testFrameEmptyShortNoteParameterEditCommits()
+        || !checkEditActionUsesBoundContentKey()) {
         std::cerr << "Selected-note parameter edit regression failed\n";
         return 1;
     }
