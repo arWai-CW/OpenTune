@@ -216,6 +216,8 @@ public:
                     // 线性化顺序。terminate 赢得锁时回调返回 false，DML
                     // 失败以取消语义抛出（RetryCancelled），不再建立 CPU session。
                     if (auto* fcpe = dynamic_cast<FCPEExtractor*>(extractor.get())) {
+                        if (requestedConfig != nullptr)
+                            fcpe->setAnalysisProgress(&lease->ownerState->analysisProgress);
                         auto selfLease = lease;
                         fcpe->setCpuRetryAuthorize([this, selfLease]() -> bool {
                             std::lock_guard<std::mutex> lk(runMutex_);

@@ -119,7 +119,7 @@ public:
 
     /** 读取 OriginalF0 状态 */
     OriginalF0State readOriginalF0State(ContentKey key) const;
-    int readOriginalF0ProgressPercent(ContentKey key) const;
+    F0AnalysisProgressSnapshot readOriginalF0Progress(ContentKey key) const;
     std::string readOriginalF0FailureReason(ContentKey key) const;
     std::deque<OriginalF0FailureEvent> takeOriginalF0FailureEvents();
 

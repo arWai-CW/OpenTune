@@ -1064,9 +1064,14 @@ void OpenTuneAudioProcessorEditor::updateOriginalF0OverlayProgress()
         return;
 
     const auto* dc = processorRef_.getDocumentController();
-    const int percent = dc != nullptr
-        ? dc->readOriginalF0ProgressPercent(originalF0OverlayTargetContentKey_) : 0;
-    autoRenderOverlay_.setMessageText(LOC_RAW("Processing audio") + " (" + juce::String(percent) + "%)");
+    const auto progress = dc != nullptr
+        ? dc->readOriginalF0Progress(originalF0OverlayTargetContentKey_) : F0AnalysisProgressSnapshot{};
+    originalF0OverlayPercent_ = std::max(originalF0OverlayPercent_, progress.percent);
+    auto message = LOC_RAW("Processing audio") + " " + juce::String(originalF0OverlayPercent_) + "%";
+    if (progress.secondsLeft)
+        message += juce::String::fromUTF8(" · ")
+            + Loc::format(LOC_RAW("About {0} s left"), juce::String(*progress.secondsLeft));
+    autoRenderOverlay_.setMessageText(message);
 }
 
 void OpenTuneAudioProcessorEditor::syncOriginalF0Overlay()
@@ -1088,6 +1093,7 @@ void OpenTuneAudioProcessorEditor::syncOriginalF0Overlay()
             a11y::SpeechQueue::keepAll);
     }
     originalF0OverlayTargetContentKey_ = {};
+    originalF0OverlayPercent_ = 0;
     autoRenderOverlay_.setVisible(false);
 }
 #endif
@@ -1114,6 +1120,8 @@ void OpenTuneAudioProcessorEditor::readScopeAudio()
 
     AppLogger::log("ReadAudio: refreshed " + juce::String(refreshed)
         + " AudioModification(s) for scoped playback region");
+    if (originalF0OverlayTargetContentKey_ != target.contentKey)
+        originalF0OverlayPercent_ = 0;
     originalF0OverlayTargetContentKey_ = target.contentKey;
 #endif
 }
@@ -1757,6 +1765,8 @@ void OpenTuneAudioProcessorEditor::recordRequested()
 
     AppLogger::log("ReadAudio: refreshed " + juce::String(refreshed)
         + " AudioModification(s) for scoped playback region");
+    if (originalF0OverlayTargetContentKey_ != target.contentKey)
+        originalF0OverlayPercent_ = 0;
     originalF0OverlayTargetContentKey_ = target.contentKey;
     a11y::announce(pianoRoll_, LOC_RAW("Processing audio"), a11y::SpeechQueue::keepAll);
 #endif

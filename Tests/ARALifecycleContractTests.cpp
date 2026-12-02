@@ -65,14 +65,14 @@ struct F0ExtractionServiceTestAccess
                     F0ExtractionService::AraTask{follower, {}, {}, std::make_shared<F0RunOwnerState>()}), {}, group});
         }
 
-        const bool startsAtZero = service.araProgressPercent(owner) == 0
-            && service.araProgressPercent(follower) == 0 && service.araProgressPercent({}) == 0;
-        ownerState->analysisProgressPercent.store(60, std::memory_order_relaxed);
-        const bool sharesProgress = service.araProgressPercent(owner) == 60
-            && service.araProgressPercent(follower) == 60;
+        const bool startsAtZero = service.araProgress(owner).percent == 0
+            && service.araProgress(follower).percent == 0 && service.araProgress({}).percent == 0;
+        ownerState->analysisProgress.setMilestone(60);
+        const bool sharesProgress = service.araProgress(owner).percent == 60
+            && service.araProgress(follower).percent == 60;
         service.abortTasks({owner, follower}, AraF0Abort::SamplesChanged);
-        return startsAtZero && sharesProgress && service.araProgressPercent(owner) == 0
-            && service.araProgressPercent(follower) == 0;
+        return startsAtZero && sharesProgress && service.araProgress(owner).percent == 0
+            && service.araProgress(follower).percent == 0;
     }
 };
 
@@ -2822,6 +2822,39 @@ bool runShutdownScenario()
                "ara_analysis_progress_did_not_follow_batch_or_clear_on_abort"))
         return false;
     std::puts("ARA progress: missing work starts at zero, batch receivers share milestones, and abort clears progress.");
+    {
+        using namespace std::chrono_literals;
+        OpenTune::F0RunDurationEstimate estimate;
+        const auto firstEstimate = estimate.secondsFor(2000);
+        estimate.recordCompletedRun(1000, 4.0);
+        estimate.recordCompletedRun(0, 3.0);
+        const auto learnedEstimate = estimate.secondsFor(2000);
+        OpenTune::F0AnalysisProgress progress;
+        const OpenTune::F0AnalysisProgress::Clock::time_point start{};
+        const auto idle = progress.read(start);
+        progress.beginRun(learnedEstimate, start);
+        const auto beginning = progress.read(start);
+        const auto halfway = progress.read(start + 4s);
+        const auto due = progress.read(start + 8s);
+        const auto overdue = progress.read(start + 16s);
+        const auto veryLate = progress.read(start + 1h);
+        progress.finishRun();
+        progress.setMilestone(80);
+        const auto finishing = progress.read(start + 1h);
+        progress.setMilestone(100);
+        const auto finished = progress.read(start + 1h);
+        if (!check(firstEstimate == 10.0 && learnedEstimate == 8.0
+                       && idle.percent == 0 && !idle.secondsLeft
+                       && beginning.percent == 60 && beginning.secondsLeft == 8
+                       && halfway.percent == 77 && halfway.secondsLeft == 4
+                       && due.percent == 95 && !due.secondsLeft
+                       && overdue.percent > due.percent && veryLate.percent >= overdue.percent
+                       && veryLate.percent < 98 && !veryLate.secondsLeft
+                       && finishing.percent == 98 && !finishing.secondsLeft && finished.percent == 99,
+                   "fcpe_progress_eta_or_interpolation_incorrect"))
+            return false;
+    }
+    std::puts("FCPE progress: learns the prior run rate, shows estimated seconds, and creeps monotonically below 100%.");
     f0Runtime.shutdownAraAnalysisAndJoin();
 
     // Pump-shutdown convergence: a delivery queued without a running dispatch

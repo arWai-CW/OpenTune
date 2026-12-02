@@ -277,16 +277,16 @@ bool F0ExtractionService::isActive(F0TaskId taskId) const
     return !state_->shutdownStarted_ && state_->araEntries_.find(taskId) != state_->araEntries_.end();
 }
 
-int F0ExtractionService::araProgressPercent(F0TaskId taskId) const
+F0AnalysisProgressSnapshot F0ExtractionService::araProgress(F0TaskId taskId) const
 {
     std::lock_guard<std::mutex> lock(state_->entriesMutex_);
     const auto entry = state_->araEntries_.find(taskId);
     if (entry == state_->araEntries_.end() || !entry->second.group)
-        return 0;
+        return {};
 
     const auto owner = state_->araEntries_.find((*entry->second.group)->second.owner);
-    return owner == state_->araEntries_.end() ? 0
-        : owner->second.task->owner->analysisProgressPercent.load(std::memory_order_relaxed);
+    return owner == state_->araEntries_.end() ? F0AnalysisProgressSnapshot{}
+        : owner->second.task->owner->analysisProgress.read();
 }
 
 void F0ExtractionService::abortTask(F0TaskId taskId, AraF0Abort reason)
@@ -707,8 +707,7 @@ void F0ExtractionService::executeAraTask(F0InferenceService& inference, const Ar
     auto extraction = inference.extractF0ForAnalysis(
         data.data(), data.size(), sampleRate, task.owner, config, frozen.model,
         result.hopSize, result.f0SampleRate, actualBackend, [&task](float progress) {
-            const int percent = juce::jlimit(0, 99, juce::roundToInt(progress * 100.0f));
-            task.owner->analysisProgressPercent.store(percent, std::memory_order_relaxed);
+            task.owner->analysisProgress.setMilestone(juce::roundToInt(progress * 100.0f));
         });
     if (!extraction.ok()) {
         result.errorMessage = extraction.error().fullMessage();

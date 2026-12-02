@@ -1,4 +1,5 @@
 #include "FCPEExtractor.h"
+#include "F0AnalysisProgress.h"
 #include "../DSP/ResamplingManager.h"
 #include "../Utils/AppLogger.h"
 #include <cmath>
@@ -399,6 +400,10 @@ std::vector<float> FCPEExtractor::extractF0(
 
     if (progressCallback) progressCallback(0.6f);
 
+    static F0RunDurationEstimate runDuration;
+    if (analysisProgress_ != nullptr)
+        analysisProgress_->beginRun(runDuration.secondsFor(numFrames));
+
     const auto runWithDiagnostics = [&](const char* attempt) {
         const auto tag = " worker="
             + juce::String::toHexString(reinterpret_cast<uintptr_t>(juce::Thread::getCurrentThreadId()))
@@ -409,7 +414,10 @@ std::vector<float> FCPEExtractor::extractF0(
             AppLogger::logNoThrow("FCPE Session::Run end" + tag
                 + (completed ? " result=returned" : " result=exception"));
         }};
+        const auto start = F0AnalysisProgress::Clock::now();
         auto result = session_->Run(runOptions, inputNames, inputTensors.data(), 1, outputNames, 1);
+        runDuration.recordCompletedRun(numFrames,
+            std::chrono::duration<double>(F0AnalysisProgress::Clock::now() - start).count());
         completed = true;
         return result;
     };
@@ -462,6 +470,8 @@ std::vector<float> FCPEExtractor::extractF0(
 #endif
     }
 
+    if (analysisProgress_ != nullptr)
+        analysisProgress_->finishRun();
     if (progressCallback) progressCallback(0.8f);
 
     float* outputData = outputTensors[0].GetTensorMutableData<float>();
