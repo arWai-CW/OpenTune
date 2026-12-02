@@ -493,6 +493,12 @@ juce::AudioProcessor::BusesProperties OpenTuneAudioProcessor::makeBuses()
 
 OpenTuneAudioProcessor::OpenTuneAudioProcessor()
     : AudioProcessor(makeBuses()) {
+#if JucePlugin_Enable_ARA && !JucePlugin_Build_Standalone
+    reaperHost_.onBackupProject = [this](auto project) {
+        if (auto* controller = getDocumentController())
+            controller->setBackupProject(project);
+    };
+#endif
     // Constructor stays scan-safe: no thread, Timer, file lock, logger, or
     // process runtime attachment. All of that is deferred to
     // initializeRuntimeState(), called from prepareToPlay / createEditor /
@@ -2037,6 +2043,10 @@ void OpenTuneAudioProcessor::didBindToARA() noexcept
     // 先完成 JUCE 基类绑定，再延迟初始化运行时态；初始化失败则直接返回，
     // 保留后续 ARA 文档控制器逻辑（仅在初始化成功后执行）。
     juce::AudioProcessorARAExtension::didBindToARA();
+#if !JucePlugin_Build_Standalone
+    if (auto* controller = getDocumentController())
+        controller->setBackupProject(reaperHost_.backupProject());
+#endif
     if (!initializeRuntimeState()) {
         AppLogger::emergencyError("didBindToARA: runtime initialization failed (processor="
             + juce::String::toHexString(reinterpret_cast<uintptr_t>(this)) + ")");

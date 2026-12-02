@@ -35,6 +35,11 @@ constexpr char kReaperHostApplicationIid[16] = {
 
 void ReaperHostBridge::setIHostApplication(Steinberg::FUnknown* host)
 {
+#if JucePlugin_Enable_ARA
+    backupProject_ = ProjectBackup::findReaperProject(host);
+    if (onBackupProject)
+        onBackupProject(backupProject_);
+#endif
     getCursorPosition_ = nullptr;
     getPlayPosition_ = nullptr;
     getPlayState_ = nullptr;

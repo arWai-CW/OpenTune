@@ -1,18 +1,41 @@
 #include "AraEditBackup.h"
 #include "../ARA/OpenTuneDocumentController.h"
 #include "../Utils/AppLogger.h"
+#include "../Utils/AtomicFileCommit.h"
 
+#include <juce_cryptography/juce_cryptography.h>
 #include <algorithm>
+#include <type_traits>
+#include <unordered_set>
 
 namespace OpenTune {
 
 struct ProjectBackupAccess
 {
+    static juce::File projectFile(OpenTuneDocumentController& controller)
+    {
+        return controller.backupProject_.file();
+    }
+
     static juce::String documentName(OpenTuneDocumentController& controller)
     {
         if (const auto* document = controller.getDocument())
             return juce::String::fromUTF8(document->getName());
         return {};
+    }
+
+    static juce::String documentSuffix(OpenTuneDocumentController& controller, const juce::String& name)
+    {
+        juce::StringArray sourceIds;
+        if (const auto* document = controller.getDocument())
+            for (const auto* source : document->getAudioSources())
+                sourceIds.add(juce::String(source->getPersistentID()));
+        sourceIds.sort(false);
+        juce::MemoryOutputStream identity;
+        identity.writeString(name);
+        for (const auto& id : sourceIds)
+            identity.writeString(id);
+        return juce::SHA256(identity.getData(), identity.getDataSize()).toHexString().substring(0, 16);
     }
 
     static bool write(OpenTuneDocumentController& controller, juce::OutputStream& stream)
@@ -38,13 +61,34 @@ struct ProjectBackupAccess
                                                    result.total, result.restored);
         return result;
     }
+
+    static bool coversDocument(OpenTuneDocumentController& controller, const juce::ARAStoreObjectsFilter& filter)
+    {
+        const auto* document = controller.getDocument();
+        if (document == nullptr || !filter.shouldStoreDocumentData())
+            return false;
+
+        const juce::ARAStoreObjectsFilter wholeDocument(document);
+        const auto covers = [](const auto& actual, const auto& expected) {
+            if (actual.size() != expected.size())
+                return false;
+            if (actual == expected)
+                return true;
+            using Object = typename std::decay_t<decltype(actual)>::value_type;
+            const std::unordered_set<Object> members(actual.begin(), actual.end());
+            return std::all_of(expected.begin(), expected.end(),
+                               [&](const auto* object) { return members.count(object) != 0; });
+        };
+        return covers(filter.getAudioSourcesToStore(), wholeDocument.getAudioSourcesToStore())
+            && covers(filter.getAudioModificationsToStore(), wholeDocument.getAudioModificationsToStore());
+    }
 };
 
 namespace ProjectBackup {
 namespace {
 
 template<typename Write>
-bool writeFile(const juce::File& file, Write write)
+bool writeFile(const juce::File& file, Write write, bool replace = true)
 {
     const juce::TemporaryFile temporary(file);
     {
@@ -55,7 +99,7 @@ bool writeFile(const juce::File& file, Write write)
         if (output.getStatus().failed())
             return false;
     }
-    return temporary.overwriteTargetFileWithTemporary();
+    return commitFileAtomically(temporary.getFile(), file, replace) == FileCommitResult::Done;
 }
 
 void logBackupFailure() noexcept
@@ -85,9 +129,14 @@ juce::String backupName(juce::Time time)
     return time.formatted("%Y%m%d-%H%M%S") + ".otedits";
 }
 
-} // namespace
+juce::File reaperBackupDirectory(OpenTuneDocumentController& controller)
+{
+    if (const auto project = ProjectBackupAccess::projectFile(controller); project != juce::File{})
+        return project.getSiblingFile("OpenTune Backups").getChildFile(project.getFileNameWithoutExtension());
+    return {};
+}
 
-juce::File directoryFor(OpenTuneDocumentController& controller)
+juce::File fallbackBackupRoot()
 {
     auto data = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory).getChildFile("OpenTune");
 #if defined(OPENTUNE_LIFECYCLE_TEST_DATA_DIR)
@@ -95,16 +144,34 @@ juce::File directoryFor(OpenTuneDocumentController& controller)
     if (juce::File::isAbsolutePath(override))
         data = juce::File(override);
 #endif
-    auto name = juce::File::createLegalFileName(ProjectBackupAccess::documentName(controller).trim());
-    if (name.isEmpty() || name == "." || name == "..")
-        name = "Untitled";
-    return data.getChildFile("Backups").getChildFile(name);
+    return data.getChildFile("Backups");
 }
 
-bool exportEdits(OpenTuneDocumentController& controller, const juce::File& file)
+} // namespace
+
+juce::File openDirectoryFor(OpenTuneDocumentController& controller)
+{
+    const auto reaper = reaperBackupDirectory(controller);
+    return reaper != juce::File{} ? reaper : fallbackBackupRoot();
+}
+
+juce::File directoryFor(OpenTuneDocumentController& controller)
+{
+    if (const auto reaper = reaperBackupDirectory(controller); reaper != juce::File{})
+        return reaper;
+
+    const auto documentName = ProjectBackupAccess::documentName(controller).trim();
+    auto name = juce::File::createLegalFileName(documentName);
+    if (name.isEmpty() || name == "." || name == "..")
+        name = "Untitled";
+    return fallbackBackupRoot().getChildFile(
+        name + "-" + ProjectBackupAccess::documentSuffix(controller, documentName));
+}
+
+bool exportEdits(OpenTuneDocumentController& controller, const juce::File& file, bool replace)
 {
     try {
-        return writeFile(file, [&](auto& stream) { return ProjectBackupAccess::write(controller, stream); });
+        return writeFile(file, [&](auto& stream) { return ProjectBackupAccess::write(controller, stream); }, replace);
     } catch (...) {
         return false;
     }
@@ -113,8 +180,9 @@ bool exportEdits(OpenTuneDocumentController& controller, const juce::File& file)
 ImportResult importEdits(OpenTuneDocumentController& controller, const juce::File& file)
 {
     try {
+        constexpr juce::int64 maxImportBytes = 256 * 1024 * 1024;
         juce::FileInputStream input(file);
-        if (input.openedOk())
+        if (input.openedOk() && input.getTotalLength() <= maxImportBytes)
         {
             juce::BufferedInputStream buffered(input, 65536);
             return ProjectBackupAccess::read(controller, buffered);
@@ -154,6 +222,14 @@ bool writeBackup(const juce::File& directory, const juce::MemoryBlock& bytes, ju
     for (int i = 29; i < previous.size(); ++i)
         rotated = previous.getReference(i).deleteFile() && rotated;
     return rotated;
+}
+
+bool ArchiveCapture::coversDocument(OpenTuneDocumentController& controller,
+                                   const juce::ARAStoreObjectsFilter& filter) noexcept
+{
+    try { return ProjectBackupAccess::coversDocument(controller, filter); }
+    catch (...) { logBackupFailure(); }
+    return false;
 }
 
 bool ArchiveCapture::write(const void* data, size_t size)

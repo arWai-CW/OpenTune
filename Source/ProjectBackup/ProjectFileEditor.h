@@ -21,7 +21,7 @@ public:
     void clearRecent();
 
 private:
-    void save(OpenTuneDocumentController&, const juce::File&);
+    void save(OpenTuneDocumentController&, const juce::File&, bool replace);
     void remember(const juce::File&);
 
     juce::Component& parent_;
@@ -30,6 +30,7 @@ private:
     juce::File currentFile_;
     std::vector<juce::File> recent_;
     std::unique_ptr<juce::FileChooser> chooser_;
+    std::shared_ptr<int> lifetime_{std::make_shared<int>(0)};
 };
 
 } // namespace ProjectBackup

@@ -1334,6 +1334,9 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
     auto pasteModProps = modificationProperties;
     pasteModProps.persistentID = pasteModificationId;
 
+    namespace Backup = OpenTune::ProjectBackup;
+    const auto previousDirectory = Backup::directoryFor(controller);
+    const auto fallbackOpenDirectory = Backup::openDirectoryFor(controller);
     documentController.beginEditing();
     const auto archiveSource = documentController.createAudioSource(nullptr, &archiveSourceProps);
     const auto pasteSource = documentController.createAudioSource(nullptr, &pasteSourceProps);
@@ -1342,6 +1345,39 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
     const auto archiveRegion = documentController.createPlaybackRegion(archiveModification, nullptr, &regionProperties);
     const auto pasteRegion = documentController.createPlaybackRegion(pasteModification, nullptr, &regionProperties);
     documentController.endEditing();
+    const auto documentDirectory = Backup::directoryFor(controller);
+    expect(documentDirectory != previousDirectory
+               && documentDirectory == Backup::directoryFor(controller)
+               && documentDirectory.getFileName().startsWith("ARALifecycleContractTests-"),
+           "edit_backup_directory_did_not_use_stable_source_identity");
+    expect(fallbackOpenDirectory == previousDirectory.getParentDirectory()
+               && fallbackOpenDirectory == documentDirectory.getParentDirectory()
+               && fallbackOpenDirectory == Backup::openDirectoryFor(controller),
+           "edit_backup_open_directory_did_not_preserve_older_fallback_folders");
+    static int activeTab = 0, owningTab = 0;
+    static juce::String owningFilename;
+    const auto enumerate = +[](int index, char* fileName, int capacity) -> void* {
+        if (index == 0 || index == -1)
+            return &activeTab;
+        if (index != 1)
+            return nullptr;
+        owningFilename.copyToUTF8(fileName, static_cast<size_t>(capacity));
+        return &owningTab;
+    };
+    controller.setBackupProject({&owningTab, enumerate});
+    expect(Backup::directoryFor(controller) == documentDirectory,
+           "edit_backup_unsaved_reaper_project_did_not_fall_back");
+    const auto mockProject = juce::File::getSpecialLocation(juce::File::tempDirectory).getChildFile("Owning tab.rpp");
+    owningFilename = mockProject.getFullPathName();
+    expect(Backup::directoryFor(controller)
+               == mockProject.getSiblingFile("OpenTune Backups").getChildFile("Owning tab"),
+           "edit_backup_not_beside_owning_reaper_project");
+    expect(Backup::openDirectoryFor(controller) == Backup::directoryFor(controller),
+           "edit_backup_open_directory_not_beside_owning_reaper_project");
+    owningFilename = mockProject.withFileExtension("rpp-bak").getFullPathName();
+    expect(Backup::directoryFor(controller) == documentDirectory,
+           "edit_backup_invalid_reaper_project_path_did_not_fall_back");
+    owningFilename.clear();
     if (!expect(archiveSource != nullptr && pasteSource != nullptr
                     && archiveModification != nullptr && pasteModification != nullptr
                     && archiveRegion != nullptr && pasteRegion != nullptr,
@@ -1400,18 +1436,54 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
                && setupCurve->getErasedRanges().front().endFrameExclusive == 40,
            "restore_stamp_setup_edits_missing");
 
+    ARA::ARAStoreObjectsFilter partial {};
+    partial.structSize = sizeof(partial);
+    partial.documentData = ARA::kARATrue;
+    partial.audioSourceRefsCount = 1;
+    partial.audioSourceRefs = &archiveSource;
+    partial.audioModificationRefsCount = 1;
+    partial.audioModificationRefs = &archiveModification;
+    archive.bytes.reset();
+    expect(documentController.storeObjectsToArchive(
+               reinterpret_cast<ARA::ARAArchiveWriterHostRef>(&archive), &partial),
+           "edit_backup_filtered_host_store_failed");
+    const auto partialBytes = archive.bytes;
+    archive.bytes.reset();
+
     if (!expect(documentController.storeObjectsToArchive(
                     reinterpret_cast<ARA::ARAArchiveWriterHostRef>(&archive), nullptr),
                 "restore_stamp_archive_write_failed"))
         return false;
 
-    namespace Backup = OpenTune::ProjectBackup;
     const juce::TemporaryFile editFile(".otedits");
     const auto file = editFile.getFile();
     juce::MemoryBlock exported;
     if (!expect(Backup::exportEdits(controller, file) && file.loadFileAsData(exported)
                     && exported == archive.bytes, "edit_backup_export_differs_from_host_archive"))
         return false;
+    bool foundFullBackup = false;
+    bool foundPartialBackup = false;
+    const auto deadline = juce::Time::getMillisecondCounterHiRes() + 500;
+    do
+    {
+        for (const auto& backup : documentDirectory.findChildFiles(juce::File::findFiles, false, "*.otedits"))
+        {
+            juce::MemoryBlock saved;
+            if (backup.loadFileAsData(saved))
+            {
+                foundFullBackup = foundFullBackup || saved == exported;
+                foundPartialBackup = foundPartialBackup || saved == partialBytes;
+            }
+        }
+        if (foundFullBackup)
+            break;
+        juce::Thread::sleep(5);
+    } while (juce::Time::getMillisecondCounterHiRes() < deadline);
+    expect(foundFullBackup && !foundPartialBackup, "edit_backup_full_or_filtered_host_archive_regression");
+    juce::MemoryBlock unconfirmed;
+    expect(!Backup::exportEdits(controller, file, false)
+               && file.loadFileAsData(unconfirmed) && unconfirmed == exported,
+           "edit_backup_replaced_existing_file_without_confirmation");
 
     juce::MemoryInputStream records(exported, false);
     const auto magic = records.readInt();
@@ -1434,6 +1506,38 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
                     && file.replaceWithData(withUnmatched.getData(), withUnmatched.getDataSize()),
                 "edit_backup_round_trip_setup_failed"))
         return false;
+
+    juce::MemoryInputStream savedRecords(exported, false);
+    savedRecords.setPosition(recordStart);
+    bool foundMatchingRecord = false;
+    for (int i = 0; i < count; ++i)
+    {
+        const auto id = savedRecords.readString();
+        const auto savedXml = savedRecords.readString();
+        if (id != archiveModificationId)
+            continue;
+        foundMatchingRecord = true;
+        auto mismatched = juce::XmlDocument::parse(savedXml);
+        if (!expect(mismatched != nullptr && mismatched->getChildByName("SourceWindow") != nullptr,
+                    "edit_backup_wrong_source_setup_failed"))
+            return false;
+        mismatched->getChildByName("SourceWindow")->setAttribute("sourcePersistentId", "wrong-audio-source");
+        juce::MemoryOutputStream wrongSource;
+        wrongSource.writeInt(magic);
+        wrongSource.writeInt(version);
+        wrongSource.writeInt(1);
+        wrongSource.writeString(id);
+        wrongSource.writeString(mismatched->toString());
+        const juce::TemporaryFile wrongFile(".otedits");
+        expect(wrongFile.getFile().replaceWithData(wrongSource.getData(), wrongSource.getDataSize()),
+               "edit_backup_wrong_source_file_setup_failed");
+        const auto wrongImport = Backup::importEdits(controller, wrongFile.getFile());
+        expect(wrongImport.ok && wrongImport.total == 1 && wrongImport.restored == 0
+                   && controller.readContentSnapshot(archiveKey)->notes.empty(),
+               "edit_backup_wrong_source_overwrote_matching_modification");
+        break;
+    }
+    expect(foundMatchingRecord, "edit_backup_wrong_source_test_record_missing");
     const auto imported = Backup::importEdits(controller, file);
     const auto importedCurve = controller.readPitchCurve(archiveKey);
     expect(imported.ok && imported.total == count + 1 && imported.restored == count
@@ -1473,7 +1577,7 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
     expect(!Backup::writeBackup(file, exported, start), "edit_backup_non_directory_was_written");
     directory.deleteRecursively();
     if (passed)
-        std::puts("ARA edit backup: exact host bytes, live round-trip, unmatched ID, empty and truncated imports, newest 30, identical backup skipped.");
+        std::puts("ARA edit backup: exact full host bytes, partial store skipped, isolated backup folders, REAPER owning-tab path and fallback, no unconfirmed overwrite, live round-trip, unmatched modification or source skipped, empty and truncated imports, newest 30, identical backup skipped.");
 
     // Same-source restore: the archived stamp matches the live parent, so the
     // Ready F0 is adopted without a new F0 run (the state never leaves Ready).
