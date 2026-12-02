@@ -870,9 +870,14 @@ bool OpenTuneDocumentController::doRestoreObjectsFromStream(juce::ARAInputStream
             *xml, std::move(*sourceWindow), version);
         if (!restored.has_value())
             return reject("modification_content");
+        const auto& content = restored->content;
+        const auto& curve = content.analysis.pitchCurve;
+        const auto correctionCount = curve ? curve->getSnapshot()->getCorrectionSegments().size() : 0;
         AppLogger::log(logPrefix + record + " decode=ok analysis_state="
-            + juce::String(static_cast<int>(restored->content.analysis.originalF0State))
-            + " continuation=" + (restored->analysisContinuationPending ? "true" : "false"));
+            + juce::String(static_cast<int>(content.analysis.originalF0State))
+            + " continuation=" + (restored->analysisContinuationPending ? "true" : "false")
+            + " notes=" + juce::String(static_cast<juce::uint64>(content.notes.size()))
+            + " correction_segments=" + juce::String(static_cast<juce::uint64>(correctionCount)));
         pending.push_back({*target, *source, std::move(*restored)});
     }
 
@@ -956,6 +961,8 @@ bool OpenTuneDocumentController::doStoreObjectsToStream(juce::ARAOutputStream& o
 
     for (const auto* modification : bindings)
     {
+        AppLogger::log(logPrefix + " modification=" + modification->persistentId.quoted()
+            + " notes=" + juce::String(static_cast<juce::uint64>(modification->content->notes.size())));
         ok = output.writeString(modification->persistentId) && ok;
 
         juce::XmlElement el("AudioModificationContent");
@@ -2486,9 +2493,14 @@ bool OpenTuneDocumentController::applyOriginalF0ToModification(const ContentKey&
     if (mod == nullptr || !mod->hasContentState()) return false;
     mod->applyOriginalF0(std::move(curve));
 
-    // 原始 F0 只是分析结果：音高内容变更按 tuningIsAffected 事件同步，不触发整段渲染。
-    initializePendingNoteTopology(*mod);
-    mod->audioModification->notifyContentChanged(juce::ARAContentUpdateScopes::tuningIsAffected(), true);
+    const bool requestRender = getDocumentController()->isHostEditingDocument() || !initializePendingNoteTopology(*mod);
+    auto updateScopes = juce::ARAContentUpdateScopes::tuningIsAffected();
+    if (requestRender)
+    {
+        requestFullModificationRender(key);
+        updateScopes = updateScopes + juce::ARAContentUpdateScopes::samplesAreAffected();
+    }
+    mod->audioModification->notifyContentChanged(updateScopes, true);
     presentationChanges_.sendChangeMessage();
     return true;
 }

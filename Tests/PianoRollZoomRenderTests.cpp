@@ -279,6 +279,63 @@ std::shared_ptr<const EditableContentSnapshot> makeSnapshot()
     return snapshot;
 }
 
+bool verifyNotesWithoutAnalysis(const std::shared_ptr<const EditableContentSnapshot>& snapshot)
+{
+    PlayHeadState playhead;
+    UndoManager undo;
+    PianoRollComponent roll(playhead, undo, {}, false);
+    roll.setSize(1000, 600);
+    auto view = roll.viewportState();
+    view.camera.visibleStartSeconds = 14.0;
+    view.camera.pixelsPerSecond = 100.0;
+    view.pixelsPerSemitone = 12.0f;
+    view.verticalScrollOffset = 300.0f;
+    roll.restoreViewportState(view);
+
+    const TimelineContentPlacement placement{{DomainKind::ARAAudioModification, 1},
+                                              {2.0, 48.0, 0.0, 48.0}, juce::Colours::cyan};
+    PianoRollRenderer renderer;
+    PianoRollRenderer::RenderContext ctx;
+    ctx.width = roll.getWidth();
+    ctx.height = roll.getHeight();
+    ctx.contentStartX = Probe::contentStartX(roll);
+    ctx.pixelsPerSemitone = view.pixelsPerSemitone;
+    ctx.coords = Probe::viewMapper(roll);
+
+    const auto clearedCurve = PitchCurve::fromSnapshot(snapshot->pitchCurve);
+    clearedCurve->replaceOriginalAnalysis({}, {}, 160, 16000.0);
+    auto pending = std::make_shared<EditableContentSnapshot>(*snapshot);
+    pending->pitchCurve = clearedCurve->getSnapshot();
+    pending->originalF0State = OriginalF0State::NotRequested;
+    const auto hasInk = [&](const std::shared_ptr<const EditableContentSnapshot>& content,
+                            const std::vector<Note>& notes, bool highlight) {
+        PianoRollRenderer::ContentRenderItem item;
+        item.committedSnapshot = item.ownerSnapshot = content;
+        item.displayNotes = &notes;
+        item.volumeEnvelope = &content->volumeEnvelope;
+        item.notesPrimaryScheme = true;
+        const auto& curve = *content->pitchCurve;
+        if (curve.size() > 0)
+            item.f0Timeline = {curve.getHopSize(), curve.getSampleRate(), static_cast<int>(curve.size())};
+        juce::Image canvas(juce::Image::ARGB, ctx.width, ctx.height, true);
+        juce::Graphics g(canvas);
+        if (highlight)
+            renderer.drawSelectedNoteHighlights(g, ctx, {placement, item}, {0});
+        else
+            renderer.drawNotes(g, ctx, {placement, item});
+        return Probe::visibleInk(canvas, canvas.getBounds(), 1.0f);
+    };
+    for (bool highlight : {false, true}) {
+        if (hasInk(pending, {}, highlight)
+            || !hasInk(pending, pending->notes, highlight)
+            || !hasInk(snapshot, snapshot->notes, highlight)) {
+            std::fprintf(stderr, "OpenDyne note visibility: empty, missing F0, or ready F0 case failed\n");
+            return false;
+        }
+    }
+    return true;
+}
+
 bool verifyZoom(const std::shared_ptr<const EditableContentSnapshot>& snapshot,
                 AudioEditingScheme::Scheme scheme, float scale)
 {
@@ -974,6 +1031,8 @@ int main()
 {
     juce::ScopedJuceInitialiser_GUI gui;
     const auto snapshot = makeSnapshot();
+    if (!verifyNotesWithoutAnalysis(snapshot))
+        return 1;
     for (auto scheme : {AudioEditingScheme::Scheme::CorrectedF0Primary, AudioEditingScheme::Scheme::NotesPrimary})
         for (float scale : {1.0f, 1.25f})
             if (!verifyZoom(snapshot, scheme, scale))

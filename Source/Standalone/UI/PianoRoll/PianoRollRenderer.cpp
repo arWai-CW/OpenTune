@@ -851,17 +851,12 @@ void PianoRollRenderer::drawNotes(juce::Graphics& g,
         });
 
     // ── OpenDyne waveform blob 模式 ──────────────────────────────
-    if (item.content.notesPrimaryScheme)
+    const auto& pitchSnapshot = item.content.ownerSnapshot->pitchCurve;
+    if (item.content.notesPrimaryScheme && pitchSnapshot && !item.content.f0Timeline.isEmpty()
+        && pitchSnapshot->getClipRefMag() > 0.0f)
     {
-        const auto& pitchSnapshot = item.content.ownerSnapshot->pitchCurve;
-        // blob 是主音符图形：只依赖持久 originalEnergy + F0Timeline，不依赖可选 PCM/mipmap
-        if (!pitchSnapshot || item.content.f0Timeline.isEmpty())
-            return;
-
         // clip 级振幅参考值随能量一起发布在快照内，绘制期不再扫描整段 energy
         const float clipRefMag = pitchSnapshot->getClipRefMag();
-        if (clipRefMag <= 0.0f)
-            return;  // 空能量/全静音 clip，跳过 blob 绘制
         const auto& energy = pitchSnapshot->getOriginalEnergy();
 
         // blob 音量包络由 owner 在构建 item 时决定（含拖拽预览）
@@ -1111,13 +1106,10 @@ void PianoRollRenderer::drawSelectedNoteHighlights(juce::Graphics& g,
     const bool isAurora = themeId == ThemeId::Aurora;
 
     // ── OpenDyne：选中高亮直接叠加在波形 blob 上（blob 几何与 drawNotes 完全一致） ──
-    if (item.content.notesPrimaryScheme)
+    const auto& pitchSnapshot = item.content.ownerSnapshot->pitchCurve;
+    if (item.content.notesPrimaryScheme && pitchSnapshot && !item.content.f0Timeline.isEmpty()
+        && pitchSnapshot->getClipRefMag() > 0.0f)
     {
-        const auto& pitchSnapshot = item.content.ownerSnapshot->pitchCurve;
-        // blob 是主音符图形：只依赖持久 originalEnergy + F0Timeline，不依赖可选 PCM/mipmap
-        if (!pitchSnapshot || item.content.f0Timeline.isEmpty())
-            return;
-
         const auto& energy = pitchSnapshot->getOriginalEnergy();
 
         // blob 音量包络由 owner 在构建 item 时决定（含拖拽预览），与 drawNotes 一致
@@ -1125,8 +1117,6 @@ void PianoRollRenderer::drawSelectedNoteHighlights(juce::Graphics& g,
 
         // clip 级振幅参考值：与 drawNotes 一致，读取快照参考值
         const float clipRefMag = pitchSnapshot->getClipRefMag();
-        if (clipRefMag <= 0.0f)
-            return;  // 空能量/全静音 clip，无 blob 可高亮
 
         constexpr float kBlobHalfKeys = 1.5f;
         const float halfH = ctx.pixelsPerSemitone * kBlobHalfKeys;

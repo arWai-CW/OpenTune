@@ -127,6 +127,18 @@ struct OpenTuneDocumentControllerTestAccess
             contentRenderService, job, controller.documentReception_,
             controller.renderTerminalRelay_);
     }
+
+    static bool completeF0(OpenTuneDocumentController& controller, ContentKey key, const AraF0Result& result)
+    {
+        const auto* modification = controller.findAudioModificationByContentKey(key);
+        if (modification == nullptr || !modification->originalF0InputStamp)
+            return false;
+
+        controller.commitF0Completion(
+            {key, modification->wrapperGeneration, modification->birthRevision,
+             modification->persistentId, *modification->originalF0InputStamp}, result);
+        return true;
+    }
 };
 
 struct AuditionRealtimeTestAccess
@@ -1366,6 +1378,19 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
     if (!expect(controller.applyOriginalF0ToModification(archiveKey, curve),
                 "restore_stamp_f0_apply_failed"))
         return false;
+    OpenTune::Note savedNote;
+    savedNote.startTime = 0.08;
+    savedNote.endTime = 0.16;
+    savedNote.pitch = savedNote.originalPitch = 220.0f;
+    savedNote.pitchOffset = 12.0f;
+    if (!expect(controller.applyNotesToModification(archiveKey, {savedNote}),
+                "restore_stamp_note_topology_setup_failed"))
+        return false;
+    const auto retainsSavedNote = [&](OpenTune::ContentKey key) {
+        const auto snapshot = controller.readContentSnapshot(key);
+        return snapshot && snapshot->noteTopologyInitialized && snapshot->notes.size() == 1
+            && snapshot->notes.front().pitchOffset == savedNote.pitchOffset;
+    };
 
     const auto setupCurve = controller.readPitchCurve(archiveKey);
     expect(setupCurve != nullptr
@@ -1399,6 +1424,7 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
            "same_source_restore_lost_ready_f0");
     expect(controller.readAudioBuffer(archiveKey) != nullptr,
            "same_source_restore_did_not_materialize_pcm");
+    expect(retainsSavedNote(archiveKey), "same_source_restore_lost_saved_note");
     expect(sameSourceCurve != nullptr
                && sameSourceCurve->getOriginalF0().size() == 64
                && sameSourceCurve->getOriginalF0()[0] == 220.0f
@@ -1429,6 +1455,7 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
     const auto pasteCurve = controller.readPitchCurve(pasteKey);
     expect(crossSourceRestored && pasteState == OriginalF0State::Extracting,
            "stamp_mismatch_restore_did_not_request_one_reanalysis");
+    expect(retainsSavedNote(pasteKey), "stamp_mismatch_birth_lost_saved_note");
     expect(pasteCurve != nullptr
                && pasteCurve->getOriginalF0().empty()
                && pasteCurve->getCorrectionSegments().size() == 1
@@ -1473,8 +1500,39 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
                && cloneCurve->getErasedRanges().front().startFrame == 32,
            "clone_non_ready_lost_user_edits");
 
+    using RenderSignal = OpenTune::OpenTuneDocumentController::RenderSignal;
+    int renderRequests = 0;
+    const auto subscription = controller.subscribeRenderTerminalCallback(
+        [&renderRequests, pasteKey](OpenTune::ContentKey key, RenderSignal signal) {
+            if (key == pasteKey && signal == RenderSignal::WorkChanged)
+                ++renderRequests;
+        });
+    const OpenTune::AraF0Result result{160, 16000, std::vector<float>(64, 180.0f), {}, {}};
+    expect(OpenTune::OpenTuneDocumentControllerTestAccess::completeF0(controller, pasteKey, result),
+           "reanalysis_fixture_missing_live_f0_target");
+    expect(controller.readOriginalF0State(pasteKey) == OriginalF0State::Ready,
+           "reanalysis_did_not_complete");
+    expect(retainsSavedNote(pasteKey), "reanalysis_replaced_saved_note");
+    OpenTune::PlaybackReadSource published;
+    expect(controller.getContentRenderService()->getPlaybackReadSource(pasteKey, published)
+               && published.contentSnapshot && published.contentSnapshot->hasUsableOriginalF0()
+               && published.contentSnapshot->pitchCurve->getOriginalF0()[0] == 180.0f
+               && published.contentSnapshot->pitchCurve->getCorrectionSegments().size() == 1,
+           "reanalysis_did_not_republish_corrected_playback_snapshot");
+    expect(renderRequests == 1, "reanalysis_did_not_request_one_render");
+    controller.unsubscribeRenderTerminalCallback(subscription);
+
     documentController.enableAudioSourceSamplesAccess(archiveSource, false);
+    expect(retainsSavedNote(archiveKey), "adopted_f0_samples_disabled_lost_saved_note");
+    documentController.beginEditing();
+    const bool restoredForAbort = documentController.restoreObjectsFromArchive(
+        reinterpret_cast<ARA::ARAArchiveReaderHostRef>(&archive), &crossSourceFilter);
+    documentController.endEditing();
+    expect(restoredForAbort && controller.readOriginalF0State(pasteKey) == OriginalF0State::Extracting,
+           "stamp_mismatch_abort_fixture_did_not_start_reanalysis");
     documentController.enableAudioSourceSamplesAccess(pasteSource, false);
+    expect(controller.readOriginalF0State(pasteKey) == OriginalF0State::NotRequested && retainsSavedNote(pasteKey),
+           "samples_disabled_reanalysis_abort_lost_saved_note");
     documentController.beginEditing();
     documentController.destroyPlaybackRegion(archiveRegion);
     documentController.destroyPlaybackRegion(pasteRegion);
