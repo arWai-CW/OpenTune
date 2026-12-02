@@ -13,6 +13,7 @@
 #include "../Source/Render/RenderChunkPlanner.h"
 #include "../Source/Runtime/ProcessF0Runtime.h"
 #include "../Source/Runtime/ProcessRenderRuntime.h"
+#include "../Source/Standalone/UI/PianoRoll/PianoRollRenderer.h"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -260,6 +261,27 @@ struct HostArchiving final : ARA::Host::ArchivingControllerInterface
     {
         return archiveId;
     }
+};
+
+struct HostModelUpdates final : ARA::Host::ModelUpdateControllerInterface
+{
+    ARA::ARAAudioModificationHostRef target{};
+    bool samplesAffected{false};
+    bool tuningAffected{false};
+
+    void notifyAudioSourceAnalysisProgress(ARA::ARAAudioSourceHostRef, ARA::ARAAnalysisProgressState, float) noexcept override {}
+    void notifyAudioSourceContentChanged(ARA::ARAAudioSourceHostRef, const ARA::ARAContentTimeRange*, ARA::ContentUpdateScopes) noexcept override {}
+    void notifyAudioModificationContentChanged(ARA::ARAAudioModificationHostRef modification,
+                                                const ARA::ARAContentTimeRange*, ARA::ContentUpdateScopes scopes) noexcept override
+    {
+        if (target != nullptr && target == modification)
+        {
+            samplesAffected |= scopes.affectSamples();
+            tuningAffected |= scopes.affectTuning();
+        }
+    }
+    void notifyPlaybackRegionContentChanged(ARA::ARAPlaybackRegionHostRef, const ARA::ARAContentTimeRange*, ARA::ContentUpdateScopes) noexcept override {}
+    void notifyDocumentDataChanged() noexcept override {}
 };
 
 bool check (bool value, const char* name)
@@ -1837,6 +1859,190 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
     return passed;
 }
 
+bool runPreUpstreamArchiveRegression(ARA::Host::DocumentController& host,
+                                    HostArchiving& archive, HostModelUpdates& updates,
+                                    OpenTune::OpenTuneDocumentController& controller,
+                                    ARA::ARARegionSequenceRef sequence)
+{
+    using namespace OpenTune;
+    using ControllerAccess = OpenTuneDocumentControllerTestAccess;
+    using RenderSignal = OpenTuneDocumentController::RenderSignal;
+    juce::MemoryBlock golden;
+    if (!check(juce::File(OPENTUNE_GOLDEN_ARA_ARCHIVE).loadFileAsData(golden), "golden_archive_missing"))
+        return false;
+
+    ARA::ARAPersistentID sourceIds[] = {"restore-source-1", "golden-remapped-source"};
+    ARA::ARAPersistentID modificationIds[] = {"restore-mod-1", "golden-remapped-mod"};
+    ARA::ARAAudioSourceRef sources[2]{};
+    ARA::ARAAudioModificationRef modifications[2]{};
+    ARA::ARAPlaybackRegionRef regions[2]{};
+    int hostModificationTokens[2]{};
+    std::vector<juce::ARAPlaybackRegion*> playbackRegions;
+    host.beginEditing();
+    for (size_t i = 0; i < 2; ++i)
+    {
+        ARA::ARAAudioSourceProperties source{};
+        source.structSize = sizeof(source);
+        source.persistentID = sourceIds[i];
+        source.sampleCount = 9600;
+        source.sampleRate = 48000.0;
+        source.channelCount = 1;
+        sources[i] = host.createAudioSource(nullptr, &source);
+        ARA::ARAAudioModificationProperties modification{};
+        modification.structSize = sizeof(modification);
+        modification.persistentID = modificationIds[i];
+        modifications[i] = host.createAudioModification(sources[i],
+            reinterpret_cast<ARA::ARAAudioModificationHostRef>(&hostModificationTokens[i]), &modification);
+        ARA::ARAPlaybackRegionProperties region{};
+        region.structSize = sizeof(region);
+        region.regionSequenceRef = sequence;
+        region.durationInModificationTime = region.durationInPlaybackTime = 0.2;
+        regions[i] = host.createPlaybackRegion(modifications[i], nullptr, &region);
+        playbackRegions.push_back(ARA::PlugIn::fromRef<juce::ARAPlaybackRegion>(regions[i]));
+    }
+    host.endEditing();
+    const auto projections = controller.getPlaybackRegionProjectionsFor(playbackRegions);
+    if (!check(projections.size() == 2, "golden_graph_setup_failed"))
+        return false;
+    for (const auto source : sources)
+        host.enableAudioSourceSamplesAccess(source, true);
+
+    const auto restore = [&](const juce::MemoryBlock& bytes, size_t target, size_t archived) {
+        ARA::ARARestoreObjectsFilter filter{};
+        filter.structSize = sizeof(filter);
+        filter.audioSourceIDsCount = filter.audioModificationIDsCount = 1;
+        filter.audioSourceArchiveIDs = &sourceIds[archived];
+        filter.audioSourceCurrentIDs = &sourceIds[target];
+        filter.audioModificationArchiveIDs = &modificationIds[archived];
+        filter.audioModificationCurrentIDs = &modificationIds[target];
+        archive.bytes = bytes;
+        host.beginEditing();
+        const bool result = host.restoreObjectsFromArchive(
+            reinterpret_cast<ARA::ARAArchiveReaderHostRef>(&archive), &filter);
+        host.endEditing();
+        return result;
+    };
+    bool passed = true;
+    const auto expect = [&](bool condition, const char* reason) {
+        passed = check(condition, reason) && passed;
+    };
+    const auto hasSavedEdits = [](const std::shared_ptr<const EditableContentSnapshot>& snapshot) {
+        if (!snapshot || !snapshot->noteTopologyInitialized || snapshot->notes.size() != 3 || !snapshot->pitchCurve)
+            return false;
+        const double starts[] = {0.02, 0.08, 0.16};
+        const double ends[] = {0.03, 0.16, 0.19};
+        for (size_t i = 0; i < 3; ++i)
+            if (snapshot->notes[i].startTime != starts[i] || snapshot->notes[i].endTime != ends[i]
+                || snapshot->notes[i].pitch != 220.0f || snapshot->notes[i].pitchOffset != (i == 1 ? 12.0f : 0.0f))
+                return false;
+        const auto& segments = snapshot->pitchCurve->getCorrectionSegments();
+        return segments.size() == 1 && segments.front().startFrame == 8 && segments.front().endFrame == 16
+            && segments.front().f0Data == std::vector<float>(8, 440.0f);
+    };
+
+    const auto adoptedKey = projections[0].contentKey;
+    const auto resumedKey = projections[1].contentKey;
+    expect(restore(golden, 0, 0), "golden_same_source_restore_failed");
+    const auto adopted = controller.readContentSnapshot(adoptedKey);
+    expect(hasSavedEdits(adopted) && adopted->hasUsableOriginalF0()
+               && adopted->pitchCurve->getOriginalF0().front() == 220.0f
+               && ControllerAccess::f0Task(controller, adoptedKey).value == 0,
+           "golden_same_source_did_not_adopt_analysis_and_edits");
+
+    expect(restore(golden, 1, 0), "golden_remapped_restore_failed");
+    const auto pending = controller.readContentSnapshot(resumedKey);
+    const auto firstTask = ControllerAccess::f0Task(controller, resumedKey);
+    expect(hasSavedEdits(pending) && !pending->hasUsableOriginalF0() && firstTask.value != 0,
+           "golden_stamp_mismatch_did_not_keep_edits_and_start_analysis");
+    host.enableAudioSourceSamplesAccess(sources[1], false);
+    expect(controller.readOriginalF0State(resumedKey) == OriginalF0State::NotRequested
+               && ControllerAccess::f0Task(controller, resumedKey).value == 0,
+           "golden_disabled_access_did_not_abort");
+    if (pending && pending->timeGrid)
+    {
+        PianoRollRenderer renderer;
+        PianoRollRenderer::ContentRenderItem item;
+        item.committedSnapshot = item.ownerSnapshot = pending;
+        item.displayNotes = &pending->notes;
+        item.volumeEnvelope = &pending->volumeEnvelope;
+        item.notesPrimaryScheme = true;
+        const TimelineContentPlacement placement{resumedKey, projections[1].contentProjection, juce::Colours::cyan};
+        PianoRollRenderer::RenderContext ctx;
+        ctx.width = 200;
+        ctx.height = 160;
+        ctx.contentStartX = 0;
+        ctx.pixelsPerSemitone = 4.0f;
+        ctx.coords = {0.0, 100.0, 0, ctx.width, ctx.height, 4.0f, 200.0f};
+        juce::Image canvas(juce::Image::ARGB, ctx.width, ctx.height, true);
+        juce::Graphics graphics(canvas);
+        renderer.drawNotes(graphics, ctx, {placement, item});
+        for (const auto& note : pending->notes)
+        {
+            const int x = ctx.coords.timeToX(note.startTime);
+            const int y = juce::roundToInt(ctx.coords.freqToY(note.getAdjustedPitch()));
+            expect(canvas.getBounds().contains(x, y) && canvas.getPixelAt(x, y).getAlpha() > 0,
+                   "golden_saved_note_not_drawn_without_analysis");
+        }
+    }
+
+    host.enableAudioSourceSamplesAccess(sources[1], true);
+    const auto retryTask = ControllerAccess::f0Task(controller, resumedKey);
+    expect(retryTask.value != 0 && !(retryTask == firstTask), "golden_access_reenable_did_not_resume_analysis");
+    if (retryTask.value != 0)
+    {
+        updates.target = reinterpret_cast<ARA::ARAAudioModificationHostRef>(&hostModificationTokens[1]);
+        host.notifyModelUpdates();
+        updates.samplesAffected = updates.tuningAffected = false;
+        int fullRenders = 0;
+        const auto subscription = controller.subscribeRenderTerminalCallback(
+            [&](ContentKey key, RenderSignal signal) {
+                if (key == resumedKey && signal == RenderSignal::WorkChanged)
+                    ++fullRenders;
+            });
+        ControllerAccess::deliverF0(controller, retryTask,
+            {160, 16000, std::vector<float>(64, 180.0f), std::vector<float>(64, 0.5f), {}});
+        controller.unsubscribeRenderTerminalCallback(subscription);
+        host.notifyModelUpdates();
+        expect(fullRenders == 1 && updates.samplesAffected && updates.tuningAffected,
+               "golden_completed_analysis_did_not_request_render_and_invalidate_host_samples");
+        updates.target = nullptr;
+        const auto completed = controller.readContentSnapshot(resumedKey);
+        PlaybackReadSource published;
+        expect(controller.getContentRenderService()->getPlaybackReadSource(resumedKey, published)
+                   && hasSavedEdits(published.contentSnapshot) && published.contentSnapshot->hasUsableOriginalF0()
+                   && published.contentSnapshot->pitchCurve->getOriginalF0().front() == 180.0f,
+               "golden_completed_analysis_did_not_publish_corrected_snapshot");
+        expect(hasSavedEdits(completed), "golden_reanalysis_lost_saved_edits");
+
+        const auto store = [&] {
+            ARA::ARAStoreObjectsFilter filter{};
+            filter.structSize = sizeof(filter);
+            filter.audioModificationRefsCount = 1;
+            filter.audioModificationRefs = &modifications[1];
+            archive.bytes.reset();
+            return host.storeObjectsToArchive(reinterpret_cast<ARA::ARAArchiveWriterHostRef>(&archive), &filter);
+        };
+        expect(store(), "golden_roundtrip_store_failed");
+        const auto stored = archive.bytes;
+        controller.applyNotesToModification(resumedKey, {});
+        expect(restore(stored, 1, 1), "golden_roundtrip_restore_failed");
+        expect(hasSavedEdits(controller.readContentSnapshot(resumedKey)) && store() && archive.bytes == stored,
+               "golden_roundtrip_did_not_restore_identical_archive");
+    }
+
+    host.beginEditing();
+    for (size_t i = 0; i < 2; ++i)
+    {
+        host.destroyPlaybackRegion(regions[i]);
+        host.destroyAudioModification(modifications[i]);
+        host.destroyAudioSource(sources[i]);
+    }
+    host.endEditing();
+    if (passed)
+        std::puts("Pre-merge ARA golden: archived F0 adopted or retried; all notes draw without analysis; corrected snapshot, render, host invalidation and byte-stable round trip verified.");
+    return passed;
+}
+
 struct ContentArchiveRecord
 {
     juce::String archivedId;
@@ -2590,7 +2796,8 @@ bool runDocumentScenario()
     HostAudioAccess audioAccess;
     HostArchiving archiving;
     archiving.archiveId = factory->documentArchiveID;
-    ARA::Host::DocumentControllerHostInstance host(&audioAccess, &archiving);
+    HostModelUpdates hostUpdates;
+    ARA::Host::DocumentControllerHostInstance host(&audioAccess, &archiving, nullptr, &hostUpdates);
     ARA::ARADocumentProperties documentProperties {};
     documentProperties.structSize = sizeof (documentProperties);
     documentProperties.name = "ARALifecycleContractTests";
@@ -2702,6 +2909,8 @@ bool runDocumentScenario()
         documentController, instance->documentControllerRef, archiving, *controller, regionSequence);
     const bool contentArchivePassed = runContentArchiveVersionRegression(
         documentController, archiving, *controller, regionSequence);
+    const bool goldenArchivePassed = runPreUpstreamArchiveRegression(
+        documentController, archiving, hostUpdates, *controller, regionSequence);
     const bool renderWorkSignalPassed = runRenderWorkSignalRegression(*controller);
     documentController.enableAudioSourceSamplesAccess(source, true);
     const bool renderEntryPassed =
@@ -2777,7 +2986,7 @@ bool runDocumentScenario()
 
     juce::Timer::callPendingTimersSynchronously();
     const bool passed = rendererLifecyclePassed && noteTopologyPassed && restoreStampPassed
-        && contentArchivePassed && renderWorkSignalPassed && renderEntryPassed
+        && contentArchivePassed && goldenArchivePassed && renderWorkSignalPassed && renderEntryPassed
         && documentClosePassed;
     if (passed)
         std::fprintf (stdout, "{\"event\":\"ara_lifecycle_contract\",\"result\":\"success\",\"completionGate\":\"pumped\",\"wrapperGeneration\":\"recreated\",\"noteTopology\":\"initialized_once\",\"restoreStamp\":\"adopted_or_reanalyzed\",\"contentArchive\":\"v3_to_v10\"}\n");

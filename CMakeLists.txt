@@ -2654,6 +2654,9 @@ if(OPENTUNE_BUILD_TESTS)
         "${ARA_SDK_PATH}/ARA_Library"
         "${ARA_SDK_PATH}/ARA_API"
     )
+    configure_file(Tests/Fixtures/PreUpstreamAra.bin PreUpstreamAra.bin COPYONLY)
+    target_compile_definitions(ARALifecycleContractTests PRIVATE
+        OPENTUNE_GOLDEN_ARA_ARCHIVE="${CMAKE_CURRENT_BINARY_DIR}/PreUpstreamAra.bin")
     target_link_libraries(ARALifecycleContractTests PRIVATE OpenTuneResources)
 endif()
 
