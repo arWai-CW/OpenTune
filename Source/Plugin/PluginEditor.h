@@ -40,6 +40,10 @@
 #include "Editor/AutoRenderOverlayComponent.h"
 #include "../Editor/RenderBadgeComponent.h"
 
+#if JucePlugin_Enable_ARA
+namespace OpenTune::ProjectBackup { class ProjectFileEditor; }
+#endif
+
 namespace OpenTune::PluginUI {
 
 #if JucePlugin_Enable_ARA
@@ -234,6 +238,7 @@ private:
     ParameterPanel parameterPanel_;
 #if JucePlugin_Enable_ARA
     std::unique_ptr<ReferenceEditor> referenceEditor_;
+    std::unique_ptr<ProjectBackup::ProjectFileEditor> projectFiles_;
 #endif
     TopBarComponent topBar_;
     bool isParameterPanelVisible_ = false;

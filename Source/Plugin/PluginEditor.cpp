@@ -24,6 +24,7 @@
 
 #if JucePlugin_Enable_ARA
 #include "ARA/OpenTuneDocumentController.h"
+#include "ProjectBackup/ProjectFileEditor.h"
 #include "Reference/ReferenceEditor.h"
 #endif
 #include "Content/ContentKey.h"
@@ -184,6 +185,10 @@ OpenTuneAudioProcessorEditor::OpenTuneAudioProcessorEditor(OpenTuneAudioProcesso
     // Menu popup callbacks — MenuBarComponent stays hidden, provides menu content
     // via TransportBar icon buttons (File/Edit/View)
     menuBar_.setVisible(false);
+#if JucePlugin_Enable_ARA
+    projectFiles_ = std::make_unique<ProjectBackup::ProjectFileEditor>(
+        contentRoot_, menuBar_, [this] { return processorRef_.getDocumentController(); });
+#endif
 
     // Accessibility: when a menu closes, Esc included, focus goes back to its button; it used
     // to be lost and NVDA said nothing. A dialog opened from the menu takes focus after this.
@@ -1339,31 +1344,51 @@ void OpenTuneAudioProcessorEditor::exportAudioRequested(MenuBarComponent::Export
 
 void OpenTuneAudioProcessorEditor::openProjectRequested()
 {
+#if JucePlugin_Enable_ARA
+    if (projectFiles_->choose(false))
+        return;
+#endif
     showHostManagedMessage(&contentRoot_, LOC(kOpenProjectDialog),
                            LOC(kProjectFileManagementStandalone));
 }
 
 void OpenTuneAudioProcessorEditor::saveProjectRequested()
 {
+#if JucePlugin_Enable_ARA
+    if (projectFiles_->choose(true))
+        return;
+#endif
     showHostManagedMessage(&contentRoot_, LOC(kSaveProject),
                            LOC(kProjectFileManagementStandalone));
 }
 
 void OpenTuneAudioProcessorEditor::saveProjectAsRequested()
 {
+#if JucePlugin_Enable_ARA
+    if (projectFiles_->choose(true, true))
+        return;
+#endif
     showHostManagedMessage(&contentRoot_, LOC(kSaveProjectAs),
                            LOC(kProjectFileManagementStandalone));
 }
 
-void OpenTuneAudioProcessorEditor::openRecentProjectRequested(const juce::File&)
+void OpenTuneAudioProcessorEditor::openRecentProjectRequested(const juce::File& file)
 {
+#if JucePlugin_Enable_ARA
+    if (projectFiles_->open(file))
+        return;
+#else
+    juce::ignoreUnused(file);
+#endif
     showHostManagedMessage(&contentRoot_, LOC(kOpenRecentProject),
                            LOC(kProjectFileManagementStandalone));
 }
 
 void OpenTuneAudioProcessorEditor::clearRecentProjectsRequested()
 {
-    // No-op in VST3 mode
+#if JucePlugin_Enable_ARA
+    projectFiles_->clearRecent();
+#endif
 }
 
 void OpenTuneAudioProcessorEditor::preferencesRequested()
