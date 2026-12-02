@@ -1,5 +1,6 @@
 #include "FCPEExtractor.h"
 #include "F0AnalysisProgress.h"
+#include "Utils/TimeCoordinate.h"
 #include "../DSP/ResamplingManager.h"
 #include "../Utils/AppLogger.h"
 #include <cmath>
@@ -130,7 +131,7 @@ FCPEExtractor::PreflightResult FCPEExtractor::preflightCheck(size_t audioLength,
         result.errorMessage = "[FCPE] Invalid input";
         return result;
     }
-    result.audioDurationSec = static_cast<double>(audioLength) / sampleRate;
+    result.audioDurationSec = TimeCoordinate::samplesToSeconds(audioLength, sampleRate);
     if (result.audioDurationSec > kMaxAudioDurationSec) {
         result.errorMessage = "[FCPE] Duration gate exceeded";
         return result;

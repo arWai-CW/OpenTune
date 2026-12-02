@@ -31,10 +31,6 @@ void selectNotesForEditedFrameRange(PianoRollToolHandler::Context& ctx,
         return;
     }
 
-    if (ctx.clearLineAnchorSegmentSelection) {
-        ctx.clearLineAnchorSegmentSelection();
-    }
-
     ctx.selectNotesOverlappingFrames(startFrame, endFrameExclusive);
 }
 
@@ -375,7 +371,6 @@ void PianoRollToolHandler::mouseDown(const juce::MouseEvent& e)
             const auto dirtyBefore = ctx_.getLineAnchorPreviewBounds();
             ctx_.getState().drawing.isPlacingAnchors = false;
             ctx_.getState().drawing.pendingAnchors.clear();
-            ctx_.clearLineAnchorSegmentSelection();
             if (ctx_.invalidateInteractionPreview) ctx_.invalidateInteractionPreview(dirtyBefore.getUnion(ctx_.getLineAnchorPreviewBounds()));
             return;
         }
@@ -1881,6 +1876,17 @@ void PianoRollToolHandler::beginEmptySpaceIntent(const juce::MouseEvent& e)
 void PianoRollToolHandler::resetTransientInteraction() noexcept
 {
     ctx_.getState().resetTransient();
+    timelineSeekActive_ = false;
+    timelineSeekTime_ = -1.0;
+    pendingEqPrimaryIndex_ = -1;
+    keyboardRangeAnchor_ = -1;
+    keyboardRangeActive_ = -1;
+    lastDrawFrame_ = -1;
+    lastDrawF0_ = 0.0f;
+    volumeDragBaselineEnvelope_.clear();
+    volumeDragSelectedIndices_.clear();
+    volumeDragExpectedNotesRevision_ = 0;
+    dragStartPos_ = {};
 }
 
 void PianoRollToolHandler::cancelActiveMouseGesture()
@@ -1893,7 +1899,6 @@ void PianoRollToolHandler::cancelActiveMouseGesture()
 
     resetTransientInteraction();
     ctx_.clearNoteDraft();
-    pendingEqPrimaryIndex_ = -1;
     finishMouseParameterTargetChange();
 }
 
@@ -2288,8 +2293,6 @@ void PianoRollToolHandler::handleEraserUp()
         eraser.expectedNotesRevision,
         LOC_RAW("Eraser"));
     if (result.status == EraserStrokeEditStatus::Applied) {
-        if (ctx_.clearLineAnchorSegmentSelection)
-            ctx_.clearLineAnchorSegmentSelection();
         if (ctx_.invalidateLiveNotes)
             ctx_.invalidateLiveNotes(result.beforeNotes, ctx_.getCommittedNotes());
         ctx_.notifyPitchCurveEdited(result.affectedRange.startFrame,
@@ -3284,7 +3287,8 @@ void PianoRollToolHandler::updateScissorsPreview(const juce::MouseEvent& e)
             // 分离线容差：鼠标在音符边界 ±kScissorsSeparatorTolerancePx 像素内
             // 不显示竖虚线，提示用户"此处可双击合并"。
             const auto tPlus = pixelXToSourceTime(e.x + kScissorsSeparatorTolerancePx);
-            const double tolerance = tPlus ? std::abs(*tPlus - *sourceTime) : 1.0 / TimeCoordinate::kRenderSampleRate;
+            const double tolerance =
+            tPlus ? std::abs(*tPlus - *sourceTime) : TimeCoordinate::kSecondsPerRenderSample;
             for (const auto& note : committedNotes(ctx_)) {
                 // 音符内部且远离两端边界 → 显示切割线
                 if (note.startTime + tolerance < *sourceTime
@@ -3347,7 +3351,8 @@ void PianoRollToolHandler::handleScissorsToolUp(const juce::MouseEvent& e)
     // 与 updateScissorsPreview 的竖虚线消失范围一致——此处无竖虚线 = 不切割。
     {
         const auto tPlus = pixelXToSourceTime(e.x + kScissorsSeparatorTolerancePx);
-        const double tol = tPlus ? std::abs(*tPlus - splitTime) : 1.0 / TimeCoordinate::kRenderSampleRate;
+        const double tol =
+            tPlus ? std::abs(*tPlus - splitTime) : TimeCoordinate::kSecondsPerRenderSample;
         for (const auto& note : beforeNotes) {
             if (std::abs(note.endTime - splitTime) < tol
                 || std::abs(note.startTime - splitTime) < tol) {
@@ -3434,7 +3439,8 @@ bool PianoRollToolHandler::handleScissorsToolMerge(const juce::MouseEvent& e)
     // 与 updateScissorsPreview 的视觉反馈容差一致。
     const double splitTime = *sourceTime;
     const auto tPlus = pixelXToSourceTime(e.x + kScissorsSeparatorTolerancePx);
-    const double tolerance = tPlus ? std::abs(*tPlus - splitTime) : 1.0 / TimeCoordinate::kRenderSampleRate;
+    const double tolerance =
+        tPlus ? std::abs(*tPlus - splitTime) : TimeCoordinate::kSecondsPerRenderSample;
 
     // 分离线 = left.endTime ≈ splitTime 且相邻 right.startTime ≈ splitTime。
     // 按序配对（left 取其后第一个未消费的 right），分离线两侧多个音符
@@ -3630,17 +3636,10 @@ void PianoRollToolHandler::handleLineAnchorMouseDown(const juce::MouseEvent& e)
         if (AudioEditingScheme::allowsLineAnchorSegmentSelection(ctx_.getAudioEditingScheme())) {
             int segmentIdx = ctx_.findLineAnchorSegmentNear(e.x, e.y - ctx_.contentOriginY);
             if (segmentIdx >= 0) {
-                if (e.mods.isCtrlDown() || e.mods.isCommandDown()) {
-                    ctx_.toggleLineAnchorSegmentSelection(segmentIdx);
-                } else {
-                    ctx_.selectLineAnchorSegment(segmentIdx);
-                }
                 if (ctx_.invalidateInteractionPreview) ctx_.invalidateInteractionPreview(ctx_.getLineAnchorPreviewBounds());
                 return;
             }
         }
-
-        ctx_.clearLineAnchorSegmentSelection();
 
         ctx_.getState().drawing.isPlacingAnchors = true;
         ctx_.getState().drawing.pendingAnchors.clear();
@@ -3817,9 +3816,7 @@ FrameSelection PianoRollToolHandler::collectSelectedFrameRanges(const EditableCo
     const auto& selectedIndices = ctx_.getState().noteSelection.selectedIndices;
     if (committed != nullptr && !selectedIndices.empty()
         && committed->pitchCurve != nullptr && committed->pitchCurve->size() > 0) {
-        const F0Timeline f0tl{ committed->pitchCurve->getHopSize(),
-                               committed->pitchCurve->getSampleRate(),
-                               static_cast<int>(committed->pitchCurve->size()) };
+        const F0Timeline f0tl = F0Timeline::forCurve(*committed->pitchCurve);
         if (!f0tl.isEmpty()) {
             constexpr int kGapMarginFrames = 10;   // 音符前后间隙上下文（帧）
             const auto& notes = committed->notes;

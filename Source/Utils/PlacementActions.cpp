@@ -522,7 +522,7 @@ double placementContentOutputSeconds(const EditableContentSnapshot& content)
     if (content.timeGrid != nullptr && content.timeGrid->totalDurationSeconds() > 0.0)
         return content.timeGrid->totalDurationSeconds();
     if (content.audioBuffer != nullptr && content.audioSampleRate > 0.0)
-        return static_cast<double>(content.audioBuffer->getNumSamples()) / content.audioSampleRate;
+        return TimeCoordinate::samplesToSeconds(content.audioBuffer->getNumSamples(), content.audioSampleRate);
     return 0.0;
 }
 
@@ -546,7 +546,7 @@ std::optional<PlacementEditPlan> planPlacementTrim(const StandaloneArrangement::
                                                    int trackId, bool trimStart, double targetTimelineSeconds)
 {
     constexpr double minDurationSeconds = 0.01;
-    constexpr double timelineEpsilon = 1.0 / TimeCoordinate::kRenderSampleRate;
+    constexpr double timelineEpsilon = TimeCoordinate::kSecondsPerRenderSample;
     const auto& grid = content.timeGrid;
     const double outputStart = grid != nullptr ? grid->tauForward(placement.clipInSeconds)
                                                 : placement.clipInSeconds;
@@ -682,7 +682,7 @@ PlacementSplitPlan planPlacementSplit(const StandaloneArrangement::Placement& pl
 
     const auto& curve = *content.pitchCurve;
     const int frames = static_cast<int>(curve.getOriginalF0().size());
-    const F0Timeline timeline(curve.getHopSize(), curve.getSampleRate(), frames);
+    const F0Timeline timeline = F0Timeline::forCurve(curve);
     const int boundary = timeline.nearestFrameBoundary(placement.clipInSeconds + offset);
     if (boundary <= 0 || boundary >= frames)
         return {PlacementSplitIssue::OutOfRange, 0.0};
@@ -692,7 +692,8 @@ PlacementSplitPlan planPlacementSplit(const StandaloneArrangement::Placement& pl
         return {PlacementSplitIssue::OutOfRange, 0.0};
 
     const double boundarySourceSeconds = content.sourceWindow.sourceStartSeconds + timeline.timeAtFrame(boundary);
-    const auto boundarySample = PlaybackSampleGeometry::projectToSample(boundarySourceSeconds * content.audioSampleRate);
+    const auto boundarySample =
+        TimeCoordinate::secondsToSamplesNearest(boundarySourceSeconds, content.audioSampleRate);
     const auto leadingSamples = boundarySample - content.firstCanonicalSample;
     if (leadingSamples <= 0 || leadingSamples >= content.audioBuffer->getNumSamples())
         return {PlacementSplitIssue::BoundaryOutsideAudio, 0.0};
@@ -704,7 +705,7 @@ PlacementMergePlan planPlacementMerge(int leadingTrackId, const StandaloneArrang
                                       const StandaloneArrangement::Placement& trailing,
                                       const EditableContentSnapshot& trailingContent)
 {
-    constexpr double timelineEpsilon = 1.0 / TimeCoordinate::kRenderSampleRate;
+    constexpr double timelineEpsilon = TimeCoordinate::kSecondsPerRenderSample;
     constexpr float gainTolerance = 1.0e-6f;
     constexpr float keyConfidenceTolerance = 1.0e-6f;
     PlacementMergePlan plan{PlacementMergeIssue::None, leadingTrackId,

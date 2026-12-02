@@ -315,7 +315,7 @@ void ContentRenderService::removeStretcher(ContentKey key)
 void ContentRenderService::clearAll()
 {
     playbackSources_.clear();
-    renderWorker_.discardAllStage1Queue();
+    renderWorker_.discardStage1Queue(nullptr);
     renderCaches_.clear();
     stretchers_.clear();
     timeStretchCache_.clear();

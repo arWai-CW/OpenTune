@@ -5,7 +5,6 @@
 #include "../DSP/AutoTunePitchShifter.h"
 #include "../Editor/ConfirmDialogContent.h"
 #include "../DSP/MelSpectrogram.h"
-#include "../DSP/HybridAperiodicResidual.h"
 #include "../DSP/NoteEqProcessor.h"
 #include "../Inference/VocoderDomain.h"
 #include "../Render/RenderChunkPlanner.h"
@@ -98,16 +97,6 @@ void ProcessRenderRuntime::notifyApplicationRenderFailure(ContentKey key,
                                  std::move(renderCache), std::move(gate));
 }
 
-void ProcessRenderRuntime::notifyApplicationRenderFailure(ContentKey key,
-                                                           uint64_t contentRevision,
-                                                           uint64_t targetRevision,
-                                                           const juce::String& reason,
-                                                           std::shared_ptr<RenderCache> renderCache)
-{
-    postApplicationRenderFailure(key, contentRevision, targetRevision, reason,
-                                 std::move(renderCache), nullptr);
-}
-
 namespace {
 
 // Tracks whether the current thread is executing a process-runtime delivery.
@@ -139,7 +128,6 @@ struct FrozenRenderBoundaries
 {
     int64_t trueStartSample{0};
     int64_t trueEndSample{0};
-    int64_t synthEndSample{0};
     int64_t publishSampleCount{0};
     int64_t synthSampleCount{0};
     int frameCount{0};
@@ -174,7 +162,6 @@ bool freezeRenderBoundaries(int64_t audioNumSamples,
     out.frameCount = juce::jmax(1, static_cast<int>((out.publishSampleCount + hopSize - 1) / hopSize));
     out.synthSampleCount = isLastChunk ? static_cast<int64_t>(out.frameCount) * hopSize
                                        : out.publishSampleCount;
-    out.synthEndSample = out.trueStartSample + out.synthSampleCount;
     out.hopSize = hopSize;
     return true;
 }
@@ -362,7 +349,7 @@ RenderRouteDecision decideRoute(const EditableContentSnapshot& contentSnap,
         boundaries.trueStartSample, TimeCoordinate::kRenderSampleRate);
     decision.trueEndSeconds = TimeCoordinate::samplesToSeconds(
         boundaries.trueEndSample, TimeCoordinate::kRenderSampleRate);
-    decision.hopDuration = static_cast<double>(boundaries.hopSize) / RenderCache::kSampleRate;
+    decision.hopDuration = TimeCoordinate::samplesToSeconds(boundaries.hopSize, RenderCache::kSampleRate);
 
     if (pitchCurve == nullptr)
     {
@@ -392,8 +379,8 @@ RenderRouteDecision decideRoute(const EditableContentSnapshot& contentSnap,
     }
 
     const int originalF0Size = static_cast<int>(pitchCurve->getOriginalF0().size());
-    const double f0FrameRate = f0SampleRate / static_cast<double>(f0HopSize);
-    const F0Timeline f0Timeline(f0HopSize, f0SampleRate, originalF0Size);
+    const double f0FrameRate = TimeCoordinate::framesPerSecondFor(f0HopSize, f0SampleRate);
+    const F0Timeline f0Timeline = F0Timeline::forCurve(*pitchCurve);
     const double f0TimelineEndSeconds = f0Timeline.timeAtFrame(originalF0Size);
     if (decision.trueEndSeconds <= 0.0 || decision.trueStartSeconds >= f0TimelineEndSeconds)
     {
@@ -433,7 +420,9 @@ RenderRouteDecision decideRoute(const EditableContentSnapshot& contentSnap,
     decision.numF0Frames = numF0Frames;
     decision.f0FrameRate = f0FrameRate;
     decision.firstSampleFramePhase =
-        decision.trueStartSeconds * f0FrameRate - static_cast<double>(f0StartFrame);
+        TimeCoordinate::stepsForSeconds(decision.trueStartSeconds, f0FrameRate,
+                                        f0Timeline.originSeconds())
+        - static_cast<double>(f0StartFrame);
 
     // 轻量路由只在恒等移调且掩码未命中时成立。声码器掩码已涵盖轻量合同的
     // 全部判定：NoteBased 修正帧按 ±75 音分阈值标记，手工段有声帧无条件标记，
@@ -1150,7 +1139,6 @@ bool ProcessRenderRuntime::acquireVocoderConfigForEpoch(uint64_t epoch, VocoderC
     out.fMax = vocoderDomain_->getFMax();
     out.melFilterbank = vocoderDomain_->getMelFilterbankSpec();
     out.melLogEps = vocoderDomain_->getMelLogEps();
-    out.needsHighFrequencyOriginal = vocoderDomain_->needsHighFrequencyOriginal();
     return true;
 }
 
@@ -1816,10 +1804,11 @@ void ProcessRenderRuntime::processChunkRenderJob(std::shared_ptr<ContentRenderSe
         // snapMode 逐帧轨道：默认锁定（DSP 跳过 EMA 直接锁目标），只有
         // retuneSpeed < 1.0 的音符命中其时间区间的帧才切到 EMA。远处慢速
         // 音符不再改变本块 100% 修音音符的音频。
-        const double f0SecondsPerFrame = static_cast<double>(pitchCurve->getHopSize())
-            / pitchCurve->getSampleRate();
+        const double f0SecondsPerFrame = OpenTune::TimeCoordinate::secondsPerFrameFor(
+            pitchCurve->getHopSize(), pitchCurve->getSampleRate());
         const std::unique_ptr<bool[]> snapModeFrames = OpenTune::buildSnapModeTrack(
-            contentSnap->notes, f0SecondsPerFrame, f0StartFrame, safeNumF0Frames);
+            contentSnap->notes, f0SecondsPerFrame, f0StartFrame, safeNumF0Frames,
+            pitchCurve->getOriginSeconds());
 
         clearIdentityCorrections(autoTuneTargetF0, originalF0Full, f0StartFrame);
         const auto lightPlan = planLightRender(
@@ -1940,203 +1929,81 @@ void ProcessRenderRuntime::processChunkRenderJob(std::shared_ptr<ContentRenderSe
         const bool linearSpec = vocoderCfg.conditioningType == VocoderConditioningType::LogLinearSpec;
         std::vector<float> conditioning;
         int actualFrames = 0;
-        std::optional<HybridRenderPayload> hybridPayload;
-        if (vocoderCfg.needsHighFrequencyOriginal)
+        auto conditioningResult = linearSpec
+            ? computeLogLinearSpectrogram(monoAudio.data(),
+                                          static_cast<int>(monoAudio.size()),
+                                          numFrames,
+                                          conditioningConfig)
+            : computeLogMelSpectrogram(monoAudio.data(),
+                                       static_cast<int>(monoAudio.size()),
+                                       numFrames,
+                                       conditioningConfig);
+        if (!conditioningResult.ok())
         {
-            if (linearSpec)
-            {
-                failFrozen("High-frequency original rendering requires a LogMel vocoder");
-                return;
-            }
-
-            // Hybrid model, current-training-config estimate: ~14 mel-frame convolutional
-            // receptive-field radius (conv_pre + five upsampling ResBlock1 stages).
-            constexpr int hybridContextFrames = 15;
-            const auto& originalF0 = pitchCurve->getOriginalF0();
-            auto sourceF0Track = originalF0;
-            OpenTune::fillF0GapsForVocoder(sourceF0Track);
-            auto effectiveTrack = materializeEffectiveF0Range(
-                *contentSnap, 0, static_cast<int>(originalF0.size()));
-            OpenTune::fillF0GapsForVocoder(effectiveTrack, pitchCurve->getErasedRanges());
-
-            const int64_t clipSamples = coreJob.audioBuffer->getNumSamples();
-            const int64_t clipFrames = (clipSamples + RenderChunkPlanner::kRenderHopSize - 1)
-                / RenderChunkPlanner::kRenderHopSize;
-            const int64_t contextStartFrame = std::max<int64_t>(0,
-                boundaries.trueStartSample / RenderChunkPlanner::kRenderHopSize - hybridContextFrames);
-            const int64_t contextEndFrame = std::min<int64_t>(clipFrames,
-                (boundaries.trueEndSample + RenderChunkPlanner::kRenderHopSize - 1)
-                    / RenderChunkPlanner::kRenderHopSize + hybridContextFrames);
-            const int contextFrames = static_cast<int>(contextEndFrame - contextStartFrame);
-            const auto& erasedRanges = pitchCurve->getErasedRanges();
-            const auto isErased = [&erasedRanges](int frame) {
-                return std::any_of(erasedRanges.begin(), erasedRanges.end(),
-                    [frame](const F0FrameRange& range) {
-                        return frame >= range.startFrame && frame < range.endFrameExclusive;
-                    });
-            };
-            const auto interpolateTrack = [](const std::vector<float>& track, double position) {
-                if (position < 0.0)
-                    return 0.0f;
-                const int first = static_cast<int>(position);
-                if (first >= static_cast<int>(track.size()))
-                    return 0.0f;
-                const int second = std::min(first + 1, static_cast<int>(track.size()) - 1);
-                const float value0 = track[static_cast<size_t>(first)];
-                const float value1 = track[static_cast<size_t>(second)];
-                if (value0 > 0.0f && value1 > 0.0f)
-                {
-                    const double fraction = position - first;
-                    return static_cast<float>(std::exp(
-                        std::log(value0) * (1.0 - fraction) + std::log(value1) * fraction));
-                }
-                return value0 > 0.0f ? value0 : value1;
-            };
-
-            const int64_t contextStartSample = contextStartFrame * RenderChunkPlanner::kRenderHopSize;
-
-            std::vector<float> sourceF0(static_cast<size_t>(contextFrames), 0.0f);
-            std::vector<uint8_t> voicedFrames(static_cast<size_t>(contextFrames), 0);
-            vocoderF0.assign(static_cast<size_t>(contextFrames), 0.0f);
-            vocoderUv.assign(static_cast<size_t>(contextFrames), 0.0f);
-            for (int i = 0; i < contextFrames; ++i)
-            {
-                const int64_t globalMelFrame = contextStartFrame + i;
-                const double framePosition = static_cast<double>(globalMelFrame)
-                    * RenderChunkPlanner::kRenderHopSize / RenderCache::kSampleRate * f0FrameRate;
-                if (framePosition < 0.0)
-                    continue;
-                const int first = static_cast<int>(framePosition);
-                if (first >= static_cast<int>(originalF0.size()))
-                    continue;
-                const int second = std::min(first + 1, static_cast<int>(originalF0.size()) - 1);
-                const int nearest = static_cast<int>(std::nearbyint(framePosition));
-                const bool voiced = nearest >= 0 && nearest < static_cast<int>(originalF0.size())
-                    && originalF0[static_cast<size_t>(nearest)] > 0.0f
-                    && !isErased(nearest);
-                voicedFrames[static_cast<size_t>(i)] = voiced ? 1 : 0;
-                vocoderUv[static_cast<size_t>(i)] = voiced ? 1.0f : 0.0f;
-                sourceF0[static_cast<size_t>(i)] = interpolateTrack(sourceF0Track, framePosition);
-                const bool erasedFirst = isErased(first);
-                const bool erasedSecond = isErased(second);
-                if (erasedFirst || erasedSecond)
-                    continue;
-
-                vocoderF0[static_cast<size_t>(i)] = interpolateTrack(effectiveTrack, framePosition);
-            }
-
-            std::vector<float> cleanAudio;
-            hybridPayload.emplace();
-            const float* sourceAudio = coreJob.audioBuffer->getReadPointer(0);
-            auto extracted = extractAperiodicHigh(
-                sourceAudio, static_cast<size_t>(clipSamples), sourceF0, voicedFrames,
-                static_cast<size_t>(contextStartFrame), static_cast<size_t>(clipFrames));
-            cleanAudio.resize(extracted.alignedAudio.size());
-            for (size_t i = 0; i < cleanAudio.size(); ++i)
-                cleanAudio[i] = extracted.alignedAudio[i] - extracted.residual[i];
-            hybridPayload->sourceAudio = std::move(extracted.alignedAudio);
-            hybridPayload->residual = std::move(extracted.residual);
-            auto cleanConditioning = computeLogMelSpectrogram(
-                cleanAudio.data(), static_cast<int>(cleanAudio.size()), contextFrames,
-                conditioningConfig);
-            if (!cleanConditioning.ok())
-            {
-                failFrozen(juce::String(cleanConditioning.error().fullMessage()));
-                return;
-            }
-            conditioning = std::move(cleanConditioning).value();
-            actualFrames = static_cast<int>(conditioning.size() / conditioningConfig.nMels);
-
-            hybridPayload->voicedSamples.resize(hybridPayload->sourceAudio.size(), 0);
-            for (size_t i = 0; i < hybridPayload->voicedSamples.size(); ++i)
-            {
-                const int64_t globalSample = contextStartSample + static_cast<int64_t>(i);
-                const double framePosition = static_cast<double>(globalSample)
-                    / RenderCache::kSampleRate * f0FrameRate;
-                const int nearest = static_cast<int>(std::nearbyint(framePosition));
-                const bool voiced = globalSample < clipSamples
-                    && nearest >= 0 && nearest < static_cast<int>(originalF0.size())
-                    && originalF0[static_cast<size_t>(nearest)] > 0.0f
-                    && !isErased(nearest);
-                hybridPayload->voicedSamples[i] = voiced ? 1 : 0;
-            }
-            hybridPayload->globalSampleOffset = contextStartSample;
-            hybridPayload->synthesisOffsetSamples = static_cast<size_t>(
-                boundaries.trueStartSample - contextStartSample);
-            hybridPayload->publishSampleCount = static_cast<size_t>(boundaries.publishSampleCount);
+            failFrozen(juce::String(conditioningResult.error().fullMessage()));
+            return;
         }
-        else
+
+        conditioning = std::move(conditioningResult).value();
+        actualFrames = static_cast<int>(conditioning.size() / conditioningConfig.nMels);
+
+        // Gap filling remains the ordinary vocoder's complete-timeline conditioning rule.
+        const auto& originalF0 = pitchCurve->getOriginalF0();
+        auto vocoderSourceF0 = materializeEffectiveF0Range(
+            *contentSnap, 0, static_cast<int>(originalF0.size()));
+        const auto preFillF0 = vocoderSourceF0;
+        OpenTune::fillF0GapsForVocoder(vocoderSourceF0, pitchCurve->getErasedRanges());
+
+        vocoderF0.assign(static_cast<size_t>(actualFrames), 0.0f);
+        vocoderUv.assign(static_cast<size_t>(actualFrames), 0.0f);
+        // 帧号由时间线的乘法判据给出，插值小数在同一网格上取：
+        // 连续帧位置在最坏情况会落到 -1 ULP，用它判断越界会把合法帧误丢。
+        const F0Timeline melTimeline = F0Timeline::forCurve(*pitchCurve);
+        const double melTimelineStart = melTimeline.timeAtFrame(0);
+        const double melTimelineEnd = melTimeline.timeAtFrame(melTimeline.endFrameExclusive());
+        for (int i = 0; i < actualFrames; ++i)
         {
-            auto conditioningResult = linearSpec
-                ? computeLogLinearSpectrogram(monoAudio.data(),
-                                              static_cast<int>(monoAudio.size()),
-                                              numFrames,
-                                              conditioningConfig)
-                : computeLogMelSpectrogram(monoAudio.data(),
-                                           static_cast<int>(monoAudio.size()),
-                                           numFrames,
-                                           conditioningConfig);
-            if (!conditioningResult.ok())
-            {
-                failFrozen(juce::String(conditioningResult.error().fullMessage()));
-                return;
-            }
+            const double melTimeSec = TimeCoordinate::stepsToSeconds(i, hopDuration, trueStartSeconds);
+            // 半开覆盖 [timeAtFrame(0), timeAtFrame(end))：覆盖外不插值，按静音条件化。
+            if (melTimeSec < melTimelineStart || melTimeSec >= melTimelineEnd)
+                continue;
+            const int globalIdx0 = melTimeline.frameAtOrBefore(melTimeSec);
+            const int srcIdx0 = globalIdx0 - f0StartFrame;
+            if (srcIdx0 < 0 || srcIdx0 >= numF0Frames)
+                continue;
+            const int srcIdx1 = std::min(srcIdx0 + 1, numF0Frames - 1);
+            const double frac = TimeCoordinate::secondsToStepPosition(
+                melTimeSec - melTimeline.timeAtFrame(globalIdx0), melTimeline.secondsPerFrame());
+            const int globalIdx1 = f0StartFrame + srcIdx1;
+            const auto isErased = [&](int frame) {
+                return std::any_of(pitchCurve->getErasedRanges().begin(), pitchCurve->getErasedRanges().end(),
+                    [frame](const F0FrameRange& range) { return frame >= range.startFrame && frame < range.endFrameExclusive; });
+            };
+            const bool erased0 = isErased(globalIdx0);
+            const bool erased1 = isErased(globalIdx1);
+            const float f0_0 = erased0 ? 0.0f : (globalIdx0 >= 0
+                && globalIdx0 < static_cast<int>(vocoderSourceF0.size())
+                ? vocoderSourceF0[static_cast<size_t>(globalIdx0)] : 0.0f);
+            const float f0_1 = erased1 ? 0.0f : (globalIdx1 >= 0
+                && globalIdx1 < static_cast<int>(vocoderSourceF0.size())
+                ? vocoderSourceF0[static_cast<size_t>(globalIdx1)] : 0.0f);
+            if (erased0 || erased1)
+                vocoderF0[static_cast<size_t>(i)] = 0.0f;
+            else if (f0_0 > 0.0f && f0_1 > 0.0f)
+                vocoderF0[static_cast<size_t>(i)] =
+                    static_cast<float>(std::exp(std::log(f0_0) * (1.0 - frac) + std::log(f0_1) * frac));
+            else if (f0_0 > 0.0f)
+                vocoderF0[static_cast<size_t>(i)] = f0_0;
+            else if (f0_1 > 0.0f)
+                vocoderF0[static_cast<size_t>(i)] = f0_1;
 
-            conditioning = std::move(conditioningResult).value();
-            actualFrames = static_cast<int>(conditioning.size() / conditioningConfig.nMels);
-
-            // Gap filling remains the ordinary vocoder's complete-timeline conditioning rule.
-            const auto& originalF0 = pitchCurve->getOriginalF0();
-            auto vocoderSourceF0 = materializeEffectiveF0Range(
-                *contentSnap, 0, static_cast<int>(originalF0.size()));
-            const auto preFillF0 = vocoderSourceF0;
-            OpenTune::fillF0GapsForVocoder(vocoderSourceF0, pitchCurve->getErasedRanges());
-
-            vocoderF0.assign(static_cast<size_t>(actualFrames), 0.0f);
-            vocoderUv.assign(static_cast<size_t>(actualFrames), 0.0f);
-            for (int i = 0; i < actualFrames; ++i)
-            {
-                const double melTimeSec = trueStartSeconds + i * hopDuration;
-                const double srcPos = melTimeSec * f0FrameRate - static_cast<double>(f0StartFrame);
-                if (srcPos < 0.0)
-                    continue;
-                const int srcIdx0 = static_cast<int>(srcPos);
-                if (srcIdx0 >= numF0Frames)
-                    continue;
-                const int srcIdx1 = std::min(srcIdx0 + 1, numF0Frames - 1);
-                const double frac = srcPos - static_cast<double>(srcIdx0);
-                const int globalIdx0 = f0StartFrame + srcIdx0;
-                const int globalIdx1 = f0StartFrame + srcIdx1;
-                const auto isErased = [&](int frame) {
-                    return std::any_of(pitchCurve->getErasedRanges().begin(), pitchCurve->getErasedRanges().end(),
-                        [frame](const F0FrameRange& range) { return frame >= range.startFrame && frame < range.endFrameExclusive; });
-                };
-                const bool erased0 = isErased(globalIdx0);
-                const bool erased1 = isErased(globalIdx1);
-                const float f0_0 = erased0 ? 0.0f : (globalIdx0 >= 0
-                    && globalIdx0 < static_cast<int>(vocoderSourceF0.size())
-                    ? vocoderSourceF0[static_cast<size_t>(globalIdx0)] : 0.0f);
-                const float f0_1 = erased1 ? 0.0f : (globalIdx1 >= 0
-                    && globalIdx1 < static_cast<int>(vocoderSourceF0.size())
-                    ? vocoderSourceF0[static_cast<size_t>(globalIdx1)] : 0.0f);
-                if (erased0 || erased1)
-                    vocoderF0[static_cast<size_t>(i)] = 0.0f;
-                else if (f0_0 > 0.0f && f0_1 > 0.0f)
-                    vocoderF0[static_cast<size_t>(i)] =
-                        static_cast<float>(std::exp(std::log(f0_0) * (1.0 - frac) + std::log(f0_1) * frac));
-                else if (f0_0 > 0.0f)
-                    vocoderF0[static_cast<size_t>(i)] = f0_0;
-                else if (f0_1 > 0.0f)
-                    vocoderF0[static_cast<size_t>(i)] = f0_1;
-
-                const bool voiced0 = globalIdx0 >= 0
-                    && globalIdx0 < static_cast<int>(preFillF0.size())
-                    && preFillF0[static_cast<size_t>(globalIdx0)] > 0.0f;
-                const bool voiced1 = globalIdx1 >= 0
-                    && globalIdx1 < static_cast<int>(preFillF0.size())
-                    && preFillF0[static_cast<size_t>(globalIdx1)] > 0.0f;
-                vocoderUv[static_cast<size_t>(i)] = (erased0 || erased1) ? 0.0f : ((voiced0 || voiced1) ? 1.0f : 0.0f);
-            }
+            const bool voiced0 = globalIdx0 >= 0
+                && globalIdx0 < static_cast<int>(preFillF0.size())
+                && preFillF0[static_cast<size_t>(globalIdx0)] > 0.0f;
+            const bool voiced1 = globalIdx1 >= 0
+                && globalIdx1 < static_cast<int>(preFillF0.size())
+                && preFillF0[static_cast<size_t>(globalIdx1)] > 0.0f;
+            vocoderUv[static_cast<size_t>(i)] = (erased0 || erased1) ? 0.0f : ((voiced0 || voiced1) ? 1.0f : 0.0f);
         }
 
         // ---- 阶段 A：执行（持执行权；此处不做任何逐样本后处理）----
@@ -2200,23 +2067,11 @@ void ProcessRenderRuntime::processChunkRenderJob(std::shared_ptr<ContentRenderSe
         }
 
         // ---- 阶段 B：混音与裁剪（不持锁）----
-        bool prepared = false;
-        if (hybridPayload.has_value())
-        {
-            publishedAudio = mixHybridRender(synthAudio, *hybridPayload);
-            prepared = publishedAudio.size() == static_cast<size_t>(boundaries.publishSampleCount);
-        }
-        else
-        {
-            prepared = preparePublishedAudioFromSynthesis(boundaries, synthAudio, publishedAudio);
-        }
+        bool prepared = preparePublishedAudioFromSynthesis(boundaries, synthAudio, publishedAudio);
         if (!prepared)
         {
-            failFrozen((hybridPayload.has_value()
-                ? juce::String("Hybrid vocoder synthesis context or crop length mismatch (expectedSamples=")
-                : juce::String("Vocoder synthesis output length mismatch (expected="))
-                + juce::String(hybridPayload.has_value()
-                    ? boundaries.publishSampleCount : boundaries.synthSampleCount)
+            failFrozen("Vocoder synthesis output length mismatch (expected="
+                + juce::String(boundaries.synthSampleCount)
                 + ", actual=" + juce::String(static_cast<juce::int64>(synthAudio.size())) + ")");
             return;
         }

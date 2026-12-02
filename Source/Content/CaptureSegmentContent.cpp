@@ -1,4 +1,5 @@
 #include "CaptureSegmentContent.h"
+#include "Utils/TimeCoordinate.h"
 #include "ContentSnapshotProjection.h"
 #include "../Utils/PlaybackSampleGeometry.h"
 #include <algorithm>
@@ -71,8 +72,9 @@ void CaptureSegmentContent::applyContentState(ContentState state)
 
     // 内容状态携带原率描述时保留；仅有 local PCM 时以该 PCM 建立 native 描述。
     if (content_.nativeSource.buffer == nullptr && content_.audioBuffer != nullptr) {
-        const int64_t firstSourceSample = PlaybackSampleGeometry::projectToSample(
-            content_.sourceWindow.sourceStartSeconds * content_.sampleRate);
+        const int64_t firstSourceSample =
+            TimeCoordinate::secondsToSamplesNearest(content_.sourceWindow.sourceStartSeconds,
+                                                    content_.sampleRate);
         content_.nativeSource = NativePcmSource{
             content_.audioBuffer, content_.sampleRate, firstSourceSample, content_.audioRevision};
     }
@@ -82,12 +84,14 @@ void CaptureSegmentContent::applyContentState(ContentState state)
         content_.sourceWindow.sourceStartSeconds = 0.0;
         content_.sourceWindow.sourceEndSeconds =
             content_.sampleRate > 0.0 && content_.audioBuffer != nullptr
-                ? static_cast<double>(content_.audioBuffer->getNumSamples()) / content_.sampleRate
+                ? TimeCoordinate::samplesToSeconds(content_.audioBuffer->getNumSamples(),
+                                                   content_.sampleRate)
                 : 0.0;
     }
     if (content_.timeGrid == nullptr || content_.timeGrid->empty()) {
         const double durationSeconds = content_.sampleRate > 0.0 && content_.audioBuffer != nullptr
-            ? static_cast<double>(content_.audioBuffer->getNumSamples()) / content_.sampleRate
+            ? TimeCoordinate::samplesToSeconds(content_.audioBuffer->getNumSamples(),
+                                               content_.sampleRate)
             : 0.0;
         if (auto grid = TimeGridSnapshot::makeIdentity(durationSeconds))
             content_.timeGrid = std::move(grid);
@@ -107,7 +111,7 @@ void CaptureSegmentContent::applyAudioBuffer(std::shared_ptr<const juce::AudioBu
     if (buffer == nullptr)
         return;
 
-    const double durationSeconds = static_cast<double>(buffer->getNumSamples()) / sampleRate;
+    const double durationSeconds = TimeCoordinate::samplesToSeconds(buffer->getNumSamples(), sampleRate);
 
     content_.audioBuffer = std::move(buffer);
     content_.sampleRate = sampleRate;

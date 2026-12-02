@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include "Utils/TimeCoordinate.h"
 #include <cmath>
 #include <optional>
 #include <utility>
@@ -48,58 +49,60 @@ class F0Timeline {
 public:
     F0Timeline() = default;
 
-    F0Timeline(int hopSize, double sampleRate, int frameCount) noexcept
-        : secondsPerFrame_(static_cast<double>(hopSize) / sampleRate),
-          endFrameExclusive_(frameCount)
+    F0Timeline(int hopSize, double sampleRate, int frameCount,
+               double originSeconds = 0.0) noexcept
+        : secondsPerFrame_(TimeCoordinate::secondsPerFrameFor(hopSize, sampleRate)),
+          hopSize_(hopSize > 0 ? hopSize : 1),
+          sampleRate_(sampleRate > 0.0 ? sampleRate : 1.0),
+          endFrameExclusive_(frameCount),
+          originSeconds_(originSeconds)
     {}
+
+    /** 时间线的唯一构造入口：hop、采样率、帧数、原点从同一个分析对象取齐。
+     *  PitchCurve 与 PitchCurveSnapshot 都满足这个形状，调用点不再逐个传原点。 */
+    template <typename Curve>
+    static F0Timeline forCurve(const Curve& curve) noexcept
+    {
+        return F0Timeline(curve.getHopSize(), curve.getSampleRate(),
+                          static_cast<int>(curve.size()), curve.getOriginSeconds());
+    }
 
     bool isEmpty() const noexcept { return endFrameExclusive_ <= 0; }
     int endFrameExclusive() const noexcept { return endFrameExclusive_; }
+    double originSeconds() const noexcept { return originSeconds_; }
+    double secondsPerFrame() const noexcept { return secondsPerFrame_; }
 
     double timeAtFrame(int frame) const noexcept {
         assert(!isEmpty());
-        return static_cast<double>(frame) * secondsPerFrame_;
+        return TimeCoordinate::framesToSeconds(frame, hopSize_, sampleRate_, originSeconds_);
     }
 
     // Nearest frame boundary for split/interval partitioning; ties go to the later frame.
     int nearestFrameBoundary(double seconds) const noexcept {
         assert(!isEmpty());
-        if (seconds <= 0.0)
-            return 0;
-        if (seconds >= timeAtFrame(endFrameExclusive_))
-            return endFrameExclusive_;
-        return clamp(static_cast<int>(std::round(seconds / secondsPerFrame_)),
-                     0,
-                     endFrameExclusive_);
+        const int64_t index =
+            TimeCoordinate::stepIndexNearest(seconds, secondsPerFrame_, originSeconds_);
+        return static_cast<int>(
+            std::clamp<int64_t>(index, 0, static_cast<int64_t>(endFrameExclusive_)));
     }
 
-    // 帧号归属由乘法谓词 f * secondsPerFrame 与秒值直接比较确定：
+    // 帧号归属委托 TimeCoordinate 的索引判据（乘法谓词，不是除法取整）：
     // 除法在 0.07 / 0.01 = 7.0000000000000009 这类边界会取整到错误的一侧。
     // 边界外的秒值先夹到时间线端点，越界量不做整数转换。
     int frameAtOrBefore(double seconds) const noexcept {
         assert(!isEmpty());
-        const double ratio = seconds / secondsPerFrame_;
-        if (ratio <= 0.0)
-            return 0;
-        if (ratio >= static_cast<double>(endFrameExclusive_ - 1))
-            return endFrameExclusive_ - 1;
-        int frame = static_cast<int>(std::floor(ratio));
-        while (static_cast<double>(frame + 1) * secondsPerFrame_ <= seconds)
-            ++frame;
-        return frame;
+        const int64_t index =
+            TimeCoordinate::stepIndexAtOrBefore(seconds, secondsPerFrame_, originSeconds_);
+        return static_cast<int>(
+            std::clamp<int64_t>(index, 0, static_cast<int64_t>(endFrameExclusive_ - 1)));
     }
 
     int exclusiveFrameAt(double seconds) const noexcept {
         assert(!isEmpty());
-        const double ratio = seconds / secondsPerFrame_;
-        if (ratio <= 0.0)
-            return 0;
-        if (ratio >= static_cast<double>(endFrameExclusive_))
-            return endFrameExclusive_;
-        int frame = static_cast<int>(std::ceil(ratio));
-        while (frame > 0 && static_cast<double>(frame - 1) * secondsPerFrame_ >= seconds)
-            --frame;
-        return frame;
+        const int64_t index =
+            TimeCoordinate::stepIndexAtOrAfter(seconds, secondsPerFrame_, originSeconds_);
+        return static_cast<int>(
+            std::clamp<int64_t>(index, 0, static_cast<int64_t>(endFrameExclusive_)));
     }
 
     F0FrameRange rangeForTimes(double startSeconds, double endSeconds) const noexcept {
@@ -139,7 +142,10 @@ private:
     }
 
     double secondsPerFrame_ = 1.0;
+    int hopSize_ = 1;
+    double sampleRate_ = 1.0;
     int endFrameExclusive_ = 0;
+    double originSeconds_ = 0.0;
 };
 
 // seconds → frame 区间换算（hop/sampleRate/framcount 直接给定）。
@@ -148,7 +154,8 @@ inline std::optional<F0FrameRange> f0FrameRangeForSeconds(
     double sampleRate,
     int frameCount,
     double startSeconds,
-    double endSeconds)
+    double endSeconds,
+    double originSeconds = 0.0)
 {
     if (endSeconds <= startSeconds
         || hopSize <= 0
@@ -157,12 +164,27 @@ inline std::optional<F0FrameRange> f0FrameRangeForSeconds(
         return std::nullopt;
     }
 
-    const F0Timeline timeline(hopSize, sampleRate, frameCount);
+    const F0Timeline timeline(hopSize, sampleRate, frameCount, originSeconds);
     const double timelineEndSeconds = timeline.timeAtFrame(frameCount);
     if (endSeconds <= 0.0 || startSeconds >= timelineEndSeconds)
         return std::nullopt;
 
     return timeline.rangeForTimes(startSeconds, endSeconds);
+}
+
+/** 分析对象版 seconds → frame 区间换算：hop/采样率/帧数/原点从同一个对象取齐。 */
+template <typename Curve>
+inline std::optional<F0FrameRange> f0FrameRangeForSeconds(
+    const Curve& curve,
+    double startSeconds,
+    double endSeconds)
+{
+    return f0FrameRangeForSeconds(curve.getHopSize(),
+                                  curve.getSampleRate(),
+                                  static_cast<int>(curve.size()),
+                                  startSeconds,
+                                  endSeconds,
+                                  curve.getOriginSeconds());
 }
 
 } // namespace OpenTune

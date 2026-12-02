@@ -9,15 +9,13 @@
 #include "PluginProcessor.h"
 #include "Render/ContentRenderService.h"
 #include "Utils/AppPreferences.h"
+#include "Utils/TimeCoordinate.h"
 #include "Utils/TimeGrid.h"
 
 namespace OpenTune {
 
 namespace {
 
-/** Frame length of the pitch analysis before one exists: the F0 extractor's hop of 160 samples at
-    16 kHz. Reported as derived. */
-constexpr double kAnalysisHopSec = 160.0 / 16000.0;
 /** publishedRevision of a render that is not current: no published render matches desiredRevision. */
 constexpr const char* kUnsettledRenderToken = "unsettled";
 
@@ -47,7 +45,8 @@ bool parseDetailsParams(const JsonValue& params, DetailsParams& out, std::string
 double contentDurationSec(const EditableContentSnapshot& snapshot)
 {
     if (snapshot.audioBuffer != nullptr && snapshot.audioSampleRate > 0.0)
-        return snapshot.audioBuffer->getNumSamples() / snapshot.audioSampleRate;
+        return TimeCoordinate::samplesToSeconds(snapshot.audioBuffer->getNumSamples(),
+                                                snapshot.audioSampleRate);
     return snapshot.timeGrid != nullptr ? snapshot.timeGrid->totalDurationSeconds() : 0.0;
 }
 
@@ -78,10 +77,10 @@ JsonValue analysisJson(const EditableContentSnapshot& snapshot, std::vector<std:
     const bool usable = snapshot.hasUsableOriginalF0();
     if (!usable)
         derived.emplace_back("analysis.hopSec");
-    json.appendMember(
-        "hopSec",
-        controlJsonNumber(
-            usable ? snapshot.pitchCurve->getHopSize() / snapshot.pitchCurve->getSampleRate() : kAnalysisHopSec, 9));
+    const double hopSec = usable
+        ? TimeCoordinate::secondsPerFrameFor(snapshot.pitchCurve->getHopSize(), snapshot.pitchCurve->getSampleRate())
+        : TimeCoordinate::secondsPerFrameFor(kAnalysisDefaultHopSize, kAnalysisDefaultSampleRate);
+    json.appendMember("hopSec", controlJsonNumber(hopSec, 9));
     return json;
 }
 

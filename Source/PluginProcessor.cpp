@@ -156,7 +156,7 @@ double contentDurationSeconds(const EditableContentSnapshot& snap)
     if (snap.audioBuffer != nullptr
         && snap.audioBuffer->getNumSamples() > 0
         && snap.audioSampleRate > 0.0) {
-        return static_cast<double>(snap.audioBuffer->getNumSamples()) / snap.audioSampleRate;
+        return TimeCoordinate::samplesToSeconds(snap.audioBuffer->getNumSamples(), snap.audioSampleRate);
     }
 
     return 0.0;
@@ -266,7 +266,8 @@ std::shared_ptr<PitchCurve> mergePitchCurves(
                                              const std::shared_ptr<const PitchCurveSnapshot>& leadingCurve,
                                              const std::shared_ptr<const PitchCurveSnapshot>& trailingCurve,
                                              OriginalF0State leadingState,
-                                             OriginalF0State trailingState)
+                                             OriginalF0State trailingState,
+                                             double leadingDurationSeconds)
 {
     if (!canMergePlacementPitchCurves(leadingCurve, leadingState, trailingCurve, trailingState)) {
         return nullptr;
@@ -277,6 +278,18 @@ std::shared_ptr<PitchCurve> mergePitchCurves(
 
     const auto& leadingSnapshot = *leadingCurve;
     const auto& trailingSnapshot = *trailingCurve;
+    const int leadingFrameCount = static_cast<int>(leadingSnapshot.getOriginalF0().size());
+
+    // 接缝必须落在同一个帧格上：前片排他末帧时刻 == 前片权威时长 + 后片原点。
+    // 对齐时拼接后的帧网格继承前片原点；对不齐就拒绝，不把两段不同相位的 F0 按个数拼在一起。
+    const F0Timeline leadingTimeline = F0Timeline::forCurve(leadingSnapshot);
+    const double seamFrameSeconds = leadingTimeline.timeAtFrame(leadingFrameCount);
+    const double seamContentSeconds = leadingDurationSeconds + trailingSnapshot.getOriginSeconds();
+    constexpr double kSeamToleranceFrames = 1.0e-6;
+    if (std::abs(seamFrameSeconds - seamContentSeconds)
+        > kSeamToleranceFrames * leadingTimeline.secondsPerFrame()) {
+        return nullptr;
+    }
 
     std::vector<float> mergedOriginalF0 = leadingSnapshot.getOriginalF0();
     const auto& trailingOriginalF0 = trailingSnapshot.getOriginalF0();
@@ -299,7 +312,6 @@ std::shared_ptr<PitchCurve> mergePitchCurves(
     }
 
     std::vector<PitchCorrectionSegment> mergedSegments = leadingSnapshot.getCorrectionSegments();
-    const int leadingFrameCount = static_cast<int>(leadingSnapshot.getOriginalF0().size());
     for (auto segment : trailingSnapshot.getCorrectionSegments()) {
         segment.startFrame += leadingFrameCount;
         segment.endFrame += leadingFrameCount;
@@ -311,6 +323,7 @@ std::shared_ptr<PitchCurve> mergePitchCurves(
     mergedCurve->setSampleRate(leadingSnapshot.getSampleRate());
     mergedCurve->setOriginalF0(mergedOriginalF0);
     mergedCurve->setOriginalEnergy(mergedOriginalEnergy);
+    mergedCurve->setOriginSeconds(leadingSnapshot.getOriginSeconds());
     if (!leadingSnapshot.getErasedRanges().empty())
         mergedCurve->replaceErasedRangesInRange(
             0, leadingFrameCount, leadingSnapshot.getErasedRanges());
@@ -335,67 +348,6 @@ std::shared_ptr<PitchCurve> mergePitchCurves(
 
 #if JucePlugin_Build_Standalone
 namespace {
-
-// copyContentRange 的 TimeGrid 截断：与 audio slicing 使用同一
-// [sourceStartSeconds, sourceStartSeconds + newDurationSeconds] 区间。
-// 端点合同保持不变：ClipStart=(0,0)、ClipEnd=(newDuration,newDuration)；
-// 区间内原 handle 平移 source，output 用区间 tauForward 跨度归一化到新 clip 轴。
-// identity 源直接给新 duration 的 identity；构造失败返回 nullptr，由调用方保留
-// owner bootstrap identity。
-std::shared_ptr<const TimeGridSnapshot> buildCopiedRangeTimeGrid(
-    const TimeGridSnapshot& sourceGrid,
-    double sourceStartSeconds,
-    double newDurationSeconds)
-{
-    if (!std::isfinite(sourceStartSeconds) || !std::isfinite(newDurationSeconds)
-        || newDurationSeconds <= 0.0) {
-        return nullptr;
-    }
-
-    if (sourceGrid.isIdentity())
-        return TimeGridSnapshot::makeIdentity(newDurationSeconds);
-
-    const double outputStart = sourceGrid.tauForward(sourceStartSeconds);
-    const double outputEnd = sourceGrid.tauForward(sourceStartSeconds + newDurationSeconds);
-    if (!(outputEnd > outputStart))
-        return nullptr;
-
-    const double sourceEndSeconds = sourceStartSeconds + newDurationSeconds;
-    const double outputScale = newDurationSeconds / (outputEnd - outputStart);
-
-    std::vector<TimeHandle> newHandles;
-    newHandles.reserve(sourceGrid.handles().size());
-
-    TimeHandle clipStart;
-    clipStart.id = 0;
-    clipStart.source_seconds = 0.0;
-    clipStart.output_seconds = 0.0;
-    clipStart.kind = HandleKind::ClipStart;
-    newHandles.push_back(clipStart);
-
-    for (const auto& handle : sourceGrid.handles()) {
-        if (handle.isEndpoint()
-            || handle.source_seconds <= sourceStartSeconds
-            || handle.source_seconds >= sourceEndSeconds) {
-            continue;
-        }
-
-        TimeHandle internal = handle;
-        internal.source_seconds = handle.source_seconds - sourceStartSeconds;
-        internal.output_seconds =
-            (sourceGrid.tauForward(handle.source_seconds) - outputStart) * outputScale;
-        newHandles.push_back(std::move(internal));
-    }
-
-    TimeHandle clipEnd;
-    clipEnd.id = 0;
-    clipEnd.source_seconds = newDurationSeconds;
-    clipEnd.output_seconds = newDurationSeconds;
-    clipEnd.kind = HandleKind::ClipEnd;
-    newHandles.push_back(clipEnd);
-
-    return TimeGridSnapshot::makeFromHandles(std::move(newHandles));
-}
 
 } // anonymous namespace
 #endif // JucePlugin_Build_Standalone
@@ -442,8 +394,8 @@ ReferenceFeatureSet OpenTuneAudioProcessor::buildStandardAutoReferenceFeatureSet
         params);
     LegacyNoteGenerator::validate(notes);
 
-    const double sourceDurationSeconds = static_cast<double>(originalF0.size())
-        * static_cast<double>(hopSize) / sampleRate;
+    const double sourceDurationSeconds = TimeCoordinate::framesToSeconds(
+        static_cast<int>(originalF0.size()), hopSize, sampleRate);
     return makeReferenceFeatureSetFromNotes(
         ReferenceFeatureProducer::StandardAuto,
         static_cast<int64_t>(snapshot.audioRevision),
@@ -1016,7 +968,7 @@ void OpenTuneAudioProcessor::initializeRuntimeStateOnce()
                 return plan;
 
             const auto& curve = *snapshot.pitchCurve;
-            const F0Timeline timeline{curve.getHopSize(), curve.getSampleRate(), static_cast<int>(curve.size())};
+            const F0Timeline timeline = F0Timeline::forCurve(curve);
             if (timeline.isEmpty()) {
                 plan.status = ContentAutoSnapPlan::Status::EmptyRange;
                 return plan;
@@ -1417,11 +1369,12 @@ void OpenTuneAudioProcessor::initializeRuntimeStateOnce()
             const double canonicalRate = TimeCoordinate::kRenderSampleRate;
             // Owner initialization established the authoritative source window:
             // both canonical boundaries project from its absolute seconds.
-            const int64_t firstCanonicalSample = PlaybackSampleGeometry::projectToSample(
-                snapshot->sourceWindow.sourceStartSeconds * canonicalRate);
+            const int64_t firstCanonicalSample =
+                TimeCoordinate::secondsToSamplesNearest(snapshot->sourceWindow.sourceStartSeconds,
+                                                        canonicalRate);
             const int64_t canonicalEndSample = std::max(firstCanonicalSample + 1,
-                PlaybackSampleGeometry::projectToSample(
-                    snapshot->sourceWindow.sourceEndSeconds * canonicalRate));
+                TimeCoordinate::secondsToSamplesNearest(snapshot->sourceWindow.sourceEndSeconds,
+                                                        canonicalRate));
 
             const int canonicalLength = static_cast<int>(canonicalEndSample - firstCanonicalSample);
             int64_t canonicalFirstSample = firstCanonicalSample;
@@ -1890,6 +1843,16 @@ void OpenTuneAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBloc
 #if !JucePlugin_Build_Standalone
     if (auto* captureSession = getCaptureSession())
         captureSession->prepareToPlay(sampleRate, samplesPerBlock, getMainBusNumInputChannels());
+
+    // 退休收集的唯一周期 owner：capture 实例（采集 tick）与 ARA 绑定实例（ARA 对象模型）
+    // 由同一个 30 Hz tick 驱动；已启动则不重复启动。
+#if JucePlugin_Enable_ARA
+    const bool araBound = isBoundToARA();
+#else
+    const bool araBound = false;
+#endif
+    if ((captureSession_ != nullptr || araBound) && !isTimerRunning())
+        startTimerHz(30);
 #endif
 }
 
@@ -2082,6 +2045,10 @@ void OpenTuneAudioProcessor::didBindToARA() noexcept
 #if !JucePlugin_Build_Standalone
     captureSession_.reset();
     markEditorDiscreteDirty(EditorDiscrete::Capture);
+    // ARA 接管渲染后，退休收集仍由 processor 的 30 Hz tick 驱动；
+    // 绑定晚于 prepareToPlay 时在这里接上（绑定早于 prepareToPlay 时那里会启动）。
+    if (isBoundToARA() && !isTimerRunning())
+        startTimerHz(30);
 #endif
     contentRenderService_.reset();
 
@@ -2264,16 +2231,20 @@ void OpenTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
         if (auto* sharedState = sharedPlayHeadStateForAudio_.load(std::memory_order_acquire))
         {
             const auto updateResult = sharedState->update(hostPosOpt);
-            if (numSamples > 0 && updateResult.timeChanged)
+            if (numSamples > 0)
             {
-                if (const auto timeSec = hostPosOpt->getTimeInSeconds())
+                const double blockDurationSeconds = TimeCoordinate::samplesToSeconds(
+                    numSamples, currentSampleRate_.load(std::memory_order_relaxed));
+                sharedState->blockDurationSeconds.store(blockDurationSeconds, std::memory_order_relaxed);
+                if (updateResult.timeChanged)
                 {
-                    const double blockDuration = static_cast<double>(numSamples)
-                        / currentSampleRate_.load(std::memory_order_relaxed);
-                    const double nowClock = juce::Time::getMillisecondCounterHiRes() * 0.001;
-                    if (sharedState->getCanonicalPositionSeconds() == *timeSec)
-                        sharedState->presentationProjection.tryPublish(
-                            *timeSec, nowClock, *timeSec + blockDuration, updateResult.epoch);
+                    if (const auto timeSec = hostPosOpt->getTimeInSeconds())
+                    {
+                        const double nowClock = TimeCoordinate::monotonicSeconds();
+                        if (sharedState->getCanonicalPositionSeconds() == *timeSec)
+                            sharedState->presentationProjection.tryPublish(
+                                *timeSec, nowClock, *timeSec + blockDurationSeconds, updateResult.epoch);
+                    }
                 }
             }
         }
@@ -2287,10 +2258,11 @@ void OpenTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
     if (!isBoundToARA())
 #endif
     {
-        const double nowClock = juce::Time::getMillisecondCounterHiRes() * 0.001;
+        const double nowClock = TimeCoordinate::monotonicSeconds();
         const double blockDur = (numSamples > 0)
-            ? static_cast<double>(numSamples) / currentSampleRate_.load(std::memory_order_relaxed)
+            ? TimeCoordinate::samplesToSeconds(numSamples, currentSampleRate_.load(std::memory_order_relaxed))
             : 0.0;
+        playHeadState_.blockDurationSeconds.store(blockDur, std::memory_order_relaxed);
         const uint64_t epoch = playHeadState_.presentationEpoch.load(std::memory_order_relaxed);
 
         if (hostPosOpt.hasValue())
@@ -2420,6 +2392,9 @@ void OpenTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
         if (controlSnapshotStable && controlSnapshotHeld(blockControlSequence, blockEpoch)) {
             const double posSec = TimeCoordinate::samplesToSeconds(transportCursor_, deviceSampleRate);
             playHeadState_.timeInSeconds.store(posSec, std::memory_order_relaxed);
+            playHeadState_.blockDurationSeconds.store(
+                TimeCoordinate::samplesToSeconds(numSamples, currentSampleRate_.load(std::memory_order_relaxed)),
+                std::memory_order_relaxed);
             playHeadState_.isPlaying.store(shouldPresentAsPlaying(), std::memory_order_release);
         }
         return;
@@ -2430,7 +2405,8 @@ void OpenTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
     jassert(clipReadScratch_.getNumChannels() >= totalNumOutputChannels);
     jassert(clipReadScratch_.getNumSamples() >= numSamples);
 
-    const double blockDurationSeconds = static_cast<double>(numSamples) / deviceSampleRate;
+    const double blockDurationSeconds =
+        TimeCoordinate::samplesToSeconds(numSamples, deviceSampleRate);
     const double currentPosSeconds = TimeCoordinate::samplesToSeconds(blockStartSample, deviceSampleRate);
     const double blockEndSeconds = currentPosSeconds + blockDurationSeconds;
     const int64_t blockEndSample = blockStartSample + static_cast<int64_t>(numSamples);
@@ -2441,7 +2417,7 @@ void OpenTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
             && !isFadingOut()
             && controlSnapshotHeldAtStart;
         if (publishProjection) {
-            const double nowClock = juce::Time::getMillisecondCounterHiRes() * 0.001;
+            const double nowClock = TimeCoordinate::monotonicSeconds();
             playHeadState_.presentationProjection.publish(currentPosSeconds, nowClock, blockEndSeconds, blockEpoch);
         }
     }
@@ -2500,7 +2476,7 @@ void OpenTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
                 const int64_t samplesToCopy64 = overlap.end - overlap.begin;
                 const int64_t readStartSample = overlap.begin - geometry.offsetSamples;
                 const double outputStartSeconds = placement.outputAnchorSeconds
-                    + static_cast<double>(overlap.begin - geometry.playbackBeginSample) / deviceSampleRate;
+                    + TimeCoordinate::samplesToSeconds(overlap.begin - geometry.playbackBeginSample, deviceSampleRate);
                 const int offsetInBlock = static_cast<int>(overlap.begin - blockStartSample);
                 const int samplesToCopy = static_cast<int>(samplesToCopy64);
 
@@ -2521,9 +2497,8 @@ void OpenTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
 
                     for (int s = 0; s < availableReadSamples; ++s) {
                         // 显式放置锚点 A 加相对样本遍历；每个声道独立求值。
-                        const double fadeSeconds =
-                            static_cast<double>(overlap.begin + s - geometry.playbackBeginSample)
-                            / deviceSampleRate;
+                        const double fadeSeconds = TimeCoordinate::samplesToSeconds(
+                            overlap.begin + s - geometry.playbackBeginSample, deviceSampleRate);
                         const float fade = placementFadeGain(fadeSeconds,
                                                              placement.durationSeconds,
                                                              fadeInSeconds,
@@ -2620,6 +2595,9 @@ void OpenTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
     if (controlSnapshotStable && controlSnapshotHeld(blockControlSequence, blockEpoch)) {
         const double posSec = TimeCoordinate::samplesToSeconds(transportCursor_, deviceSampleRate);
         playHeadState_.timeInSeconds.store(posSec, std::memory_order_relaxed);
+        playHeadState_.blockDurationSeconds.store(
+            TimeCoordinate::samplesToSeconds(numSamples, currentSampleRate_.load(std::memory_order_relaxed)),
+            std::memory_order_relaxed);
         playHeadState_.isPlaying.store(shouldPresentAsPlaying(), std::memory_order_release);
     }
 #endif // host-plugin / Standalone audio path
@@ -3055,7 +3033,7 @@ std::optional<SplitOutcome> OpenTuneAudioProcessor::splitPlacementAtSeconds(int 
 
     const auto& f0Curve = *originalSnapshot->pitchCurve;
     const int f0FrameCount = static_cast<int>(f0Curve.getOriginalF0().size());
-    const F0Timeline f0Timeline(f0Curve.getHopSize(), f0Curve.getSampleRate(), f0FrameCount);
+    const F0Timeline f0Timeline = F0Timeline::forCurve(f0Curve);
 
     // identity grid：content-local source 秒 == output 秒。
     const double requestedSourceSeconds = originalPlacement.clipInSeconds + requestedOffsetSeconds;
@@ -3083,7 +3061,7 @@ std::optional<SplitOutcome> OpenTuneAudioProcessor::splitPlacementAtSeconds(int 
 
     // canonical 裁剪地址来自全局 source 网格，减去父 buffer 的全局起点。
     const int64_t boundaryCanonicalSample =
-        PlaybackSampleGeometry::projectToSample(boundarySourceSeconds * canonicalRate);
+        TimeCoordinate::secondsToSamplesNearest(boundarySourceSeconds, canonicalRate);
     const int64_t leadingCanonicalSamples =
         boundaryCanonicalSample - originalSnapshot->firstCanonicalSample;
     const int64_t totalCanonicalSamples = originalSnapshot->audioBuffer->getNumSamples();
@@ -3098,7 +3076,9 @@ std::optional<SplitOutcome> OpenTuneAudioProcessor::splitPlacementAtSeconds(int 
     leadingPayload.firstCanonicalSample = originalSnapshot->firstCanonicalSample;
     leadingPayload.timeGrid = TimeGridSnapshot::makeIdentity(leadingPayload.sourceWindow.durationSeconds());
     ++leadingPayload.timeGridRevision;
-    leadingPayload.analysis.pitchCurve = slicePitchCurveToFrameRange(originalSnapshot->pitchCurve, 0, frameBoundary);
+    leadingPayload.analysis.pitchCurve = slicePitchCurveToFrameRange(
+        originalSnapshot->pitchCurve, 0, frameBoundary,
+        originalSnapshot->pitchCurve->getOriginSeconds());
     leadingPayload.notes = sliceNotesToLocalRange(originalSnapshot->notes, 0.0, splitSourceSeconds);
     leadingPayload.volumeEnvelope = AutomationLane::sliceToLocalRange(
         originalSnapshot->volumeEnvelope, 0.0, splitSourceSeconds);
@@ -3115,8 +3095,9 @@ std::optional<SplitOutcome> OpenTuneAudioProcessor::splitPlacementAtSeconds(int 
     trailingPayload.firstCanonicalSample = boundaryCanonicalSample;
     trailingPayload.timeGrid = TimeGridSnapshot::makeIdentity(trailingPayload.sourceWindow.durationSeconds());
     ++trailingPayload.timeGridRevision;
+    // 尾片的帧 0 落在子内容零点上（边界就是该帧的时刻），原点为 0。
     trailingPayload.analysis.pitchCurve = slicePitchCurveToFrameRange(
-        originalSnapshot->pitchCurve, frameBoundary, f0FrameCount);
+        originalSnapshot->pitchCurve, frameBoundary, f0FrameCount, 0.0);
     trailingPayload.notes = sliceNotesToLocalRange(originalSnapshot->notes,
                                                    splitSourceSeconds,
                                                    parentDurationSeconds);
@@ -3233,10 +3214,12 @@ std::optional<MergeOutcome> OpenTuneAudioProcessor::mergePlacements(int trackId,
     const double leadingCanonicalRate = leadingSnapshot->audioSampleRate;
     const auto selectionBefore = standaloneArrangement_->getSelectionState();
 
+    const double leadingDurationSeconds = leadingSnapshot->sourceWindow.durationSeconds();
     const auto mergedPitchCurve = mergePitchCurves(leadingSnapshot->pitchCurve,
                                                    trailingSnapshot->pitchCurve,
                                                    leadingSnapshot->originalF0State,
-                                                   trailingSnapshot->originalF0State);
+                                                   trailingSnapshot->originalF0State,
+                                                   leadingDurationSeconds);
     const bool mergedCurveRejected = (leadingSnapshot->pitchCurve != nullptr || trailingSnapshot->pitchCurve != nullptr)
         && mergedPitchCurve == nullptr;
     if (mergedCurveRejected) {
@@ -3247,7 +3230,6 @@ std::optional<MergeOutcome> OpenTuneAudioProcessor::mergePlacements(int trackId,
     const int leadingSamples = leadingSnapshot->audioBuffer->getNumSamples();
     const int trailingSamples = trailingSnapshot->audioBuffer->getNumSamples();
     // notes/envelope 的合并位移使用 leading 权威窗口时长，不从派生 PCM 长度反推。
-    const double leadingDurationSeconds = leadingSnapshot->sourceWindow.durationSeconds();
     auto mergedBuffer = std::make_shared<juce::AudioBuffer<float>>(juce::jmax(leadingSnapshot->audioBuffer->getNumChannels(),
                                                                               trailingSnapshot->audioBuffer->getNumChannels()),
                                                                    leadingSamples + trailingSamples);
@@ -3923,13 +3905,17 @@ void OpenTuneAudioProcessor::onContentLocalMutationCompleted(
 {
     auto snap = getContentSnapshot(key);
     if (!snap || !snap->pitchCurve || affectedRanges.empty()) return;
-    const double secondsPerFrame = static_cast<double>(snap->pitchCurve->getHopSize())
-                                 / snap->pitchCurve->getSampleRate();
+    const int curveHopSize = snap->pitchCurve->getHopSize();
+    const double curveSampleRate = snap->pitchCurve->getSampleRate();
+    const double curveOriginSeconds = snap->pitchCurve->getOriginSeconds();
     std::vector<NoteRangeSeconds> secondsRanges;
     secondsRanges.reserve(affectedRanges.size());
     for (const auto& range : affectedRanges)
-        secondsRanges.push_back({static_cast<double>(range.startFrame) * secondsPerFrame,
-                                 static_cast<double>(range.endFrameExclusive) * secondsPerFrame});
+        secondsRanges.push_back({
+            TimeCoordinate::framesToSeconds(range.startFrame, curveHopSize, curveSampleRate,
+                                            curveOriginSeconds),
+            TimeCoordinate::framesToSeconds(range.endFrameExclusive, curveHopSize, curveSampleRate,
+                                            curveOriginSeconds)});
     onContentLocalMutationCompletedSeconds(key, secondsRanges, std::move(snap));
 }
 
@@ -4394,7 +4380,7 @@ bool OpenTuneAudioProcessor::prepareImport(juce::AudioBuffer<float>&& inBuffer,
 
     // 权威来源时长只由原始媒体帧数/率取得一次；之后所有派生 buffer 长度只作存储边界。
     const double sourceDurationSeconds =
-        static_cast<double>(inBuffer.getNumSamples()) / inSampleRate;
+        TimeCoordinate::samplesToSeconds(inBuffer.getNumSamples(), inSampleRate);
     auto nativeBuffer = std::make_shared<const juce::AudioBuffer<float>>(std::move(inBuffer));
 
     out.displayName = displayName;
@@ -4413,7 +4399,7 @@ bool OpenTuneAudioProcessor::prepareImport(juce::AudioBuffer<float>&& inBuffer,
         const int numChannels = nativeBuffer->getNumChannels();
         const int canonicalLength = static_cast<int>(juce::jmax<int64_t>(
             1,
-            PlaybackSampleGeometry::projectToSample(sourceDurationSeconds * canonicalRate)));
+            TimeCoordinate::secondsToSamplesNearest(sourceDurationSeconds, canonicalRate)));
         auto canonicalBuffer = std::make_shared<juce::AudioBuffer<float>>(numChannels, canonicalLength);
         for (int ch = 0; ch < numChannels; ++ch) {
             const auto resampled = resampler.resampleRange(
@@ -5766,9 +5752,7 @@ EraserStrokeEditResult OpenTuneAudioProcessor::editEraserStroke(
         return result;
 
     const F0Timeline timeline = snapshot->pitchCurve != nullptr
-        ? F0Timeline{ snapshot->pitchCurve->getHopSize(),
-                      snapshot->pitchCurve->getSampleRate(),
-                      static_cast<int>(snapshot->pitchCurve->size()) }
+        ? F0Timeline::forCurve(*snapshot->pitchCurve)
         : F0Timeline{};
     auto plan = planEraserStrokeEdit(
         *snapshot, timeline, brushRange, noteIndices, expectedNotesRevision);
@@ -5971,8 +5955,7 @@ ContentCommitSnapshot OpenTuneAudioProcessor::commitContentNotesAndSegmentsInter
     std::vector<NoteRangeSeconds> invalidationRanges = noteRanges;
     if (writeCurve) {
         const auto& curve = *snap->pitchCurve;
-        const F0Timeline timeline{curve.getHopSize(), curve.getSampleRate(),
-                                  static_cast<int>(curve.size())};
+        const F0Timeline timeline = F0Timeline::forCurve(curve);
         invalidationRanges.reserve(noteRanges.size() + writes.size());
         for (const auto& write : writes)
             invalidationRanges.push_back({timeline.timeAtFrame(write.startFrame),
@@ -6752,10 +6735,10 @@ ContentKey OpenTuneAudioProcessor::copyContentRange(ContentKey sourceContentKey,
 
     // canonical 裁剪地址来自全局 source 网格与父 buffer 全局起点的差。
     const int64_t cropBeginSample =
-        PlaybackSampleGeometry::projectToSample(requestedWindow.sourceStartSeconds * canonicalRate)
+        TimeCoordinate::secondsToSamplesNearest(requestedWindow.sourceStartSeconds, canonicalRate)
         - sourceSnap->firstCanonicalSample;
     const int64_t cropEndSample =
-        PlaybackSampleGeometry::projectToSample(requestedWindow.sourceEndSeconds * canonicalRate)
+        TimeCoordinate::secondsToSamplesNearest(requestedWindow.sourceEndSeconds, canonicalRate)
         - sourceSnap->firstCanonicalSample;
     if (cropBeginSample < 0 || cropEndSample <= cropBeginSample
         || cropEndSample > totalCanonicalSamples) {
@@ -6771,10 +6754,10 @@ ContentKey OpenTuneAudioProcessor::copyContentRange(ContentKey sourceContentKey,
     payload.audioBuffer = sliceAudioBuffer(sourceSnap->audioBuffer, cropBeginSample, cropEndSample);
     payload.sampleRate = canonicalRate;
     payload.firstCanonicalSample =
-        PlaybackSampleGeometry::projectToSample(requestedWindow.sourceStartSeconds * canonicalRate);
-    payload.analysis.pitchCurve = slicePitchCurveToLocalRange(sourceSnap->pitchCurve,
-                                                     localStartSeconds,
-                                                     localEndSeconds);
+        TimeCoordinate::secondsToSamplesNearest(requestedWindow.sourceStartSeconds, canonicalRate);
+    payload.analysis.pitchCurve = slicePitchCurveToLocalRange(
+        sourceSnap->pitchCurve, localStartSeconds, localEndSeconds,
+        sourceSnap->pitchCurve != nullptr ? sourceSnap->pitchCurve->getOriginSeconds() : 0.0);
     payload.analysis.setOriginalF0State(sourceSnap->originalF0State);
     payload.analysis.detectedKey = sourceSnap->detectedKey;
     payload.notes = sliceNotesToLocalRange(sourceSnap->notes, localStartSeconds, localEndSeconds);
@@ -6785,12 +6768,7 @@ ContentKey OpenTuneAudioProcessor::copyContentRange(ContentKey sourceContentKey,
         sourceSnap->volumeEnvelope, localStartSeconds, localEndSeconds);
 
     // 截断失败时按权威 local duration 建立 identity；owner 不再补造 grid。
-    payload.timeGrid = buildCopiedRangeTimeGrid(*sourceSnap->timeGrid,
-                                                localStartSeconds,
-                                                durationSeconds);
-    if (payload.timeGrid == nullptr) {
-        payload.timeGrid = TimeGridSnapshot::makeIdentity(durationSeconds);
-    }
+    payload.timeGrid = sourceSnap->timeGrid->sliceToLocalRange(localStartSeconds, localEndSeconds);
     ++payload.timeGridRevision;
 
     const ContentKey newKey = createStandaloneClipOwner(*standaloneContentRepository_,

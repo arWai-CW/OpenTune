@@ -129,7 +129,7 @@ struct PianoRollComponentTestProbe
     static void endGesture(PianoRollComponent& roll)
     {
         roll.zoomDeadlineTicks_ = 0;
-        roll.probeReportWindowStart_ = juce::Time::getMillisecondCounterHiRes();
+        roll.probeReportWindowStart_ = OpenTune::TimeCoordinate::monotonicMilliseconds();
     }
 
     static juce::Image capture(PianoRollComponent& roll, float scale)

@@ -21,10 +21,10 @@ inline std::vector<float> computeFrameEnergy(
     if (f0SampleRate <= 0 || hopSize <= 0 || sourceSampleRate <= 0 || numSamples <= 0)
         return energy;
 
-    const int halfRmsWindowSamples = juce::jmax(1,
-        static_cast<int>(std::round(static_cast<double>(sourceSampleRate) * 0.010)));
-    const double f0SecondsPerFrame = static_cast<double>(hopSize)
-        / static_cast<double>(juce::jmax(1, f0SampleRate));
+    const int halfRmsWindowSamples = juce::jmax(
+        1, static_cast<int>(TimeCoordinate::secondsToSamplesNearest(
+               0.010, static_cast<double>(sourceSampleRate))));
+    const int clampedF0SampleRate = juce::jmax(1, f0SampleRate);
 
     for (size_t i = 0; i < f0.size(); ++i) {
         if (!std::isfinite(f0[i]) || f0[i] <= 0.0f)
@@ -33,7 +33,8 @@ inline std::vector<float> computeFrameEnergy(
         const int centerSample = juce::jlimit(
             0, numSamples - 1,
             static_cast<int>(TimeCoordinate::secondsToSamplesNearest(
-                static_cast<double>(i) * f0SecondsPerFrame,
+                TimeCoordinate::framesToSeconds(static_cast<int>(i), hopSize,
+                                                static_cast<double>(clampedF0SampleRate)),
                 static_cast<double>(sourceSampleRate))));
         const int startSample = juce::jmax(0, centerSample - halfRmsWindowSamples);
         const int endSampleExclusive = juce::jmin(numSamples, centerSample + halfRmsWindowSamples);
@@ -71,7 +72,7 @@ inline bool extractOriginalF0ForImportedClip(F0InferenceService& f0Service,
     }
 
     constexpr double internalSampleRate = TimeCoordinate::kRenderSampleRate;
-    out.audioDurationSeconds = static_cast<double>(numSamples) / internalSampleRate;
+    out.audioDurationSeconds = TimeCoordinate::samplesToSeconds(numSamples, internalSampleRate);
 
     {
         int firstAudibleSample = -1;
@@ -83,7 +84,7 @@ inline bool extractOriginalF0ForImportedClip(F0InferenceService& f0Service,
             }
         }
         out.firstAudibleTimeSeconds = (firstAudibleSample >= 0)
-            ? static_cast<double>(firstAudibleSample) / internalSampleRate
+            ? TimeCoordinate::samplesToSeconds(firstAudibleSample, internalSampleRate)
             : -1.0;
     }
 
@@ -124,9 +125,8 @@ inline bool extractOriginalF0ForImportedClip(F0InferenceService& f0Service,
         for (size_t i = 0; i < out.f0.size(); ++i) {
             if (std::isfinite(out.f0[i]) && out.f0[i] > 0.0f) {
                 out.firstVoicedFrame = static_cast<int>(i);
-                const double secondsPerFrame = static_cast<double>(hopSize)
-                    / static_cast<double>(juce::jmax(1, f0SampleRate));
-                out.firstVoicedTimeSeconds = static_cast<double>(i) * secondsPerFrame;
+                out.firstVoicedTimeSeconds = OpenTune::TimeCoordinate::framesToSeconds(
+                    static_cast<int>(i), hopSize, static_cast<double>(juce::jmax(1, f0SampleRate)));
                 break;
             }
         }

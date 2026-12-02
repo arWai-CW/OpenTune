@@ -100,6 +100,10 @@ struct CaptureSegment
      *  tick() ends the take and finalize publishes the content written so far. */
     std::atomic<bool> windowExhausted { false };
 
+    /** Latched by the audio thread when the host block rate differs from the take's
+     *  frozen capture rate. tick() ends the take; no sample of another grid is written. */
+    std::atomic<bool> captureRateMismatch { false };
+
     /** Authoritative absolute host sample range. Set at finalize (message thread).
      *  Audio thread reads for playback replacement. */
     std::atomic<int64_t> hostStartSample { 0 };
@@ -109,6 +113,9 @@ struct CaptureSegment
      *  at finalize time (message thread). NOT used by audio thread for positioning. */
     std::atomic<double> T_start { 0.0 };
     double durationSeconds = 0.0;
+
+    /** 归属 take 的首个绝对宿主样本。子段继承父段，用于把来源窗口还原到 take 本地坐标。 */
+    int64_t takeOriginHostSample = 0;
 
     /** Lifecycle state + writer-active flag packed into one atomic word.
      *  bits 0-3 = SegmentState, bit 4 = writerActive. Audio thread reads,

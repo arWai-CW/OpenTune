@@ -1,4 +1,5 @@
 #include "PitchCurve.h"
+#include "Utils/TimeCoordinate.h"
 #include "Content/ContentPatchGeometry.h"
 #include "PitchUtils.h"
 #include <algorithm>
@@ -39,7 +40,7 @@ void PitchCurve::replaceOriginalAnalysis(std::vector<float> f0, std::vector<floa
     auto next = std::make_shared<const PitchCurveSnapshot>(
         std::move(f0), std::make_shared<const OriginalEnergy>(std::move(energy)),
         previous->getCorrectionSegments(),
-        hopSize, sampleRate, incrementGeneration(), erasedRanges);
+        hopSize, sampleRate, incrementGeneration(), erasedRanges, previous->getOriginSeconds());
     std::atomic_store(&snapshot_, std::move(next));
 }
 
@@ -215,7 +216,8 @@ double noteTransitionFrameAt(const Note& leftNote,
                              const Note& rightNote,
                              double secondsPerFrame) noexcept
 {
-    return 0.5 * (leftNote.endTime + rightNote.startTime) / secondsPerFrame;
+    return TimeCoordinate::secondsToStepPosition(
+        0.5 * (leftNote.endTime + rightNote.startTime), secondsPerFrame);
 }
 
 struct NoteTransitionSpan
@@ -341,8 +343,8 @@ std::shared_ptr<const PitchCurveSnapshot> PitchCurve::applyCorrectionToRange(
     const float slopeAngleMaxDeg = 30.0f;
     const float slopeAt45DegSemitonesPerSecond = 7.0f;
 
-    const F0Timeline f0tl(hopSize, sampleRate, maxFrame);
-    const double secondsPerFrame = static_cast<double>(hopSize) / sampleRate;
+    const F0Timeline f0tl = F0Timeline::forCurve(*this);
+    const double secondsPerFrame = f0tl.secondsPerFrame();
     std::vector<size_t> relevantNoteIndices;
     for (size_t noteIndex = 0; noteIndex < notes.size(); ++noteIndex) {
         const auto& note = notes[noteIndex];
@@ -431,8 +433,8 @@ std::shared_ptr<const PitchCurveSnapshot> PitchCurve::applyCorrectionToRange(
 
         const size_t leftIndex = relevantNoteIndices[position];
         const size_t rightIndex = relevantNoteIndices[position + 1];
-        const double gapFrames =
-            (notes[rightIndex].startTime - notes[leftIndex].endTime) / secondsPerFrame;
+        const double gapFrames = TimeCoordinate::secondsToStepPosition(
+            notes[rightIndex].startTime - notes[leftIndex].endTime, secondsPerFrame);
         // 最大可能 span 需要的间隙（两侧都取 default 时的总宽度）
         const double maxLeftHalf = defaultHalfWidthFrames * (1.0 - noteInfos[leftIndex].retuneSpeed);
         const double maxRightHalf = defaultHalfWidthFrames * (1.0 - noteInfos[rightIndex].retuneSpeed);
@@ -449,9 +451,9 @@ std::shared_ptr<const PitchCurveSnapshot> PitchCurve::applyCorrectionToRange(
         if (position > 0) {
             const size_t previousLeftIndex = relevantNoteIndices[position - 1];
             const size_t previousRightIndex = relevantNoteIndices[position];
-            const double previousGapFrames =
-                (notes[previousRightIndex].startTime - notes[previousLeftIndex].endTime)
-                / secondsPerFrame;
+            const double previousGapFrames = TimeCoordinate::secondsToStepPosition(
+                notes[previousRightIndex].startTime - notes[previousLeftIndex].endTime,
+                secondsPerFrame);
             const double prevMaxLeftHalf = defaultHalfWidthFrames
                 * (1.0 - noteInfos[previousLeftIndex].retuneSpeed);
             const double prevMaxRightHalf = defaultHalfWidthFrames
@@ -468,9 +470,9 @@ std::shared_ptr<const PitchCurveSnapshot> PitchCurve::applyCorrectionToRange(
         if (position + 2 < relevantNoteIndices.size()) {
             const size_t nextLeftIndex = relevantNoteIndices[position + 1];
             const size_t nextRightIndex = relevantNoteIndices[position + 2];
-            const double nextGapFrames =
-                (notes[nextRightIndex].startTime - notes[nextLeftIndex].endTime)
-                / secondsPerFrame;
+            const double nextGapFrames = TimeCoordinate::secondsToStepPosition(
+                notes[nextRightIndex].startTime - notes[nextLeftIndex].endTime,
+                secondsPerFrame);
             const double nextMaxLeftHalf = defaultHalfWidthFrames
                 * (1.0 - noteInfos[nextLeftIndex].retuneSpeed);
             const double nextMaxRightHalf = defaultHalfWidthFrames
@@ -500,7 +502,10 @@ std::shared_ptr<const PitchCurveSnapshot> PitchCurve::applyCorrectionToRange(
     
     // 窗口大小：约500ms（~43帧@86Hz帧率），汉宁窗-3dB点约0.44/fs
     // 500ms窗口截止频率约2Hz，确保vibrato(>5Hz)不泄漏
-    const int driftWindowFrames = std::max(5, static_cast<int>(std::lround(0.5 * sampleRate / hopSize)));
+    const int driftWindowFrames = std::max(
+        5, static_cast<int>(std::lround(
+               TimeCoordinate::stepsForSeconds(
+                   0.5, TimeCoordinate::framesPerSecondFor(hopSize, sampleRate)))));
     
     for (size_t ni = 0; ni < notes.size(); ++ni) {
         const auto& note = notes[ni];
@@ -757,7 +762,7 @@ std::shared_ptr<const PitchCurveSnapshot> PitchCurve::applyCorrectionToRange(
         std::move(correctionSegments),
         hopSize,
         sampleRate,
-        newGen, oldSnapshot->getErasedRanges()
+        newGen, oldSnapshot->getErasedRanges(), oldSnapshot->getOriginSeconds()
     );
     std::atomic_store(&snapshot_, newSnapshot);
     return newSnapshot;
@@ -782,7 +787,7 @@ void PitchCurve::retainVoicedCorrectionSegments()
         oldSnapshot->getHopSize(),
         oldSnapshot->getSampleRate(),
         newGen,
-        oldSnapshot->getErasedRanges());
+        oldSnapshot->getErasedRanges(), oldSnapshot->getOriginSeconds());
     std::atomic_store(&snapshot_, newSnapshot);
 }
 
@@ -812,7 +817,7 @@ std::shared_ptr<const PitchCurveSnapshot> PitchCurve::setManualCorrectionRange(
         std::move(correctionSegments),
         oldSnapshot->getHopSize(),
         oldSnapshot->getSampleRate(),
-        newGen, oldSnapshot->getErasedRanges()
+        newGen, oldSnapshot->getErasedRanges(), oldSnapshot->getOriginSeconds()
     );
     std::atomic_store(&snapshot_, newSnapshot);
     return newSnapshot;
@@ -835,7 +840,7 @@ std::shared_ptr<const PitchCurveSnapshot> PitchCurve::clearCorrectionRange(int s
         std::move(correctionSegments),
         oldSnapshot->getHopSize(),
         oldSnapshot->getSampleRate(),
-        newGen, oldSnapshot->getErasedRanges()
+        newGen, oldSnapshot->getErasedRanges(), oldSnapshot->getOriginSeconds()
     );
     std::atomic_store(&snapshot_, newSnapshot);
     return newSnapshot;
