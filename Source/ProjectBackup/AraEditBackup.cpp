@@ -113,8 +113,9 @@ bool exportEdits(OpenTuneDocumentController& controller, const juce::File& file)
 ImportResult importEdits(OpenTuneDocumentController& controller, const juce::File& file)
 {
     try {
+        constexpr juce::int64 maxImportBytes = 256 * 1024 * 1024;
         juce::FileInputStream input(file);
-        if (input.openedOk())
+        if (input.openedOk() && input.getTotalLength() <= maxImportBytes)
         {
             juce::BufferedInputStream buffered(input, 65536);
             return ProjectBackupAccess::read(controller, buffered);
