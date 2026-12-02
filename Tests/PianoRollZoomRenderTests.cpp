@@ -407,10 +407,38 @@ bool verifyZoom(const std::shared_ptr<const EditableContentSnapshot>& snapshot,
     const int staticRasters = Probe::staticRasters(live);
     const int contentRasters = Probe::contentRasters(live);
     const auto settled = Probe::capture(live, scale);
-    return check(sawGlobal, "zoom trajectory never exposed the entire clip")
+    if (!(check(sawGlobal, "zoom trajectory never exposed the entire clip")
         && check(samePixels(last, settled), "first settled frame differs from the last gesture frame")
         && check(Probe::staticRasters(live) == staticRasters && Probe::contentRasters(live) == contentRasters,
-                 "ending a presented gesture rebuilt retained surfaces");
+                 "ending a presented gesture rebuilt retained surfaces")))
+        return false;
+
+    auto detail = initial;
+    const double markerTime = PianoRollTimeMap(placement, *snapshot->timeGrid,
+                                               Probe::viewMapper(live)).sourceToTimeline(32.0);
+    detail.camera.visibleStartSeconds = markerTime - x / detail.camera.pixelsPerSecond;
+    live.restoreViewportState(detail);
+    Probe::capture(live, scale);
+    Probe::zoom(live, x, 100.0);
+    const auto deep = live.timelineCamera();
+    if (!check(deep.pixelsPerSecond == 10000.0, "zoom gesture did not reach the deep limit")
+        || !check(std::abs(deep.visibleStartSeconds + x / deep.pixelsPerSecond - markerTime) < 1.0e-9,
+                  "deep zoom moved the anchor"))
+        return false;
+    const auto deepFrame = Probe::capture(live, scale);
+    reference.restoreViewportState(live.viewportState());
+    if (!check(Probe::markersVisible(live, *snapshot, scale, notesPrimary),
+               "deep zoom lost the notes, F0 or waveform")
+        || !check(samePixels(deepFrame, Probe::capture(reference, scale)),
+                  "deep zoom differs from a fresh current-camera render"))
+        return false;
+
+    detail = live.viewportState();
+    detail.camera.visibleStartSeconds += 8.0 / deep.pixelsPerSecond;
+    live.restoreViewportState(detail);
+    reference.restoreViewportState(detail);
+    return check(samePixels(Probe::capture(live, scale), Probe::capture(reference, scale)),
+                 "deep zoom pan differs from a fresh current-camera render");
 }
 
 // ── F0 中心线几何期望（独立前向投影：帧 → source 时间 → 时间轴 → 屏幕 X；频率 → 纵向 Y） ──

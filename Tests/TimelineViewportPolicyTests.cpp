@@ -46,11 +46,19 @@ static void testZoomKeepsTargetAtAnchor()
     check(nearEquals(anchorAfter, request.anchorViewportX, 1e-9),
           "targetTime remains at anchorViewportX after zoom");
 
-    // PPS normalisation for PianoRoll: 5000 is clamped to the max of 500.
     request.pixelsPerSecond = 5000.0;
+    check(nearEquals(TimelineViewportPolicy::resolve(request).pixelsPerSecond, 5000.0, 1e-9),
+          "PianoRoll accepts deep zoom");
+    request.pixelsPerSecond = 20000.0;
     const TimelineViewportCamera clamped = TimelineViewportPolicy::resolve(request);
-    check(nearEquals(clamped.pixelsPerSecond, 500.0, 1e-9),
+    check(nearEquals(clamped.pixelsPerSecond, 10000.0, 1e-9),
           "resulting PPS equals the requested normalised PPS");
+    check(nearEquals((request.targetTime - clamped.visibleStartSeconds) * clamped.pixelsPerSecond,
+                     request.anchorViewportX, 1e-9),
+          "deep zoom preserves the cursor anchor");
+    request.viewKind = TimelineViewportRequest::ViewKind::Arrangement;
+    check(nearEquals(TimelineViewportPolicy::resolve(request).pixelsPerSecond, 1000.0, 1e-9),
+          "Arrangement retains its original limit");
 }
 
 // Playhead presentation: playing without continuousMode is an
