@@ -460,6 +460,9 @@ void PianoRollRenderer::drawPianoKeys(juce::Graphics& g, const RenderContext& ct
     const int w = ctx.pianoKeyWidth;
     const float blackKeyWidthRatio = 0.6f;
     const float blackKeyW = w * blackKeyWidthRatio;
+    const auto keyIntersectsViewport = [&](float y) {
+        return y + ctx.pixelsPerSemitone >= -50.0f && y <= height + 50.0f;
+    };
     static constexpr int kScaleTypeChromatic = 3;
 
     const bool isBlueBreeze = UIColors::currentThemeId() == ThemeId::BlueBreeze;
@@ -536,7 +539,7 @@ void PianoRollRenderer::drawPianoKeys(juce::Graphics& g, const RenderContext& ct
         for (int midi = static_cast<int>(ctx.minMidi); midi <= static_cast<int>(ctx.maxMidi); ++midi)
         {
             const float y = ctx.coords.midiToY(static_cast<float>(midi));
-            if (y < -50.0f || y > height + 50.0f)
+            if (!keyIntersectsViewport(y))
                 continue;
             const bool isBlackKey = isPhysicalBlackKey(midi);
             drawNoteLabel(midi, y, ctx.pixelsPerSemitone, isBlackKey);
@@ -561,7 +564,7 @@ void PianoRollRenderer::drawPianoKeys(juce::Graphics& g, const RenderContext& ct
         float y = ctx.coords.midiToY(static_cast<float>(drawMidi));
         float h = ctx.pixelsPerSemitone;
 
-        if (y < -50.0f || y > height + 50.0f) continue;
+        if (!keyIntersectsViewport(y)) continue;
 
         const bool isBlackKey = isPhysicalBlackKey(drawMidi);
 
@@ -623,7 +626,7 @@ void PianoRollRenderer::drawPianoKeys(juce::Graphics& g, const RenderContext& ct
         int drawMidi = midi;
         float y = ctx.coords.midiToY(static_cast<float>(drawMidi));
         float h = ctx.pixelsPerSemitone;
-        if (y < -50.0f || y > height + 50.0f) continue;
+        if (!keyIntersectsViewport(y)) continue;
 
         int noteInOctave = drawMidi % 12;
         if (noteInOctave == 5 || noteInOctave == 0)
@@ -639,7 +642,7 @@ void PianoRollRenderer::drawPianoKeys(juce::Graphics& g, const RenderContext& ct
         float y = ctx.coords.midiToY(static_cast<float>(drawMidi));
         float h = ctx.pixelsPerSemitone;
 
-        if (y < -50.0f || y > height + 50.0f) continue;
+        if (!keyIntersectsViewport(y)) continue;
 
         const int noteInOctave = ((drawMidi % 12) + 12) % 12;
         const bool isBlackKey = isPhysicalBlackKey(drawMidi);
