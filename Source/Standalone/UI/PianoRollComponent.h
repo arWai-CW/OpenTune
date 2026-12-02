@@ -880,6 +880,7 @@ private:
 
     // per-note EQ 预览弹窗：PianoRollComponent 唯一持有，不经过任何中间转发层
     std::unique_ptr<EqPopupComponent> eqPopup_;
+    juce::Point<int> eqEditorSize_;
     std::vector<int> eqEditTargetIndices_; // EQ 弹窗绑定的目标音符索引快照
     uint64_t eqEditRevision_ = 0;
 

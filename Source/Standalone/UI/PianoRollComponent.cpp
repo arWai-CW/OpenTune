@@ -1450,7 +1450,6 @@ void PianoRollComponent::openEqPopupForSelection(int primaryIndex, bool fromKeyb
     addAndMakeVisible(*eqPopup_);
     // 主音符 eq 有值显示它，无值显示 EqSettings 默认；打开弹窗不提交
     eqPopup_->setEqSettings(primary.eq.value_or(EqSettings{}));
-    eqPopup_->setPreviewMode(true);
     if (appPreferences_ != nullptr)
         eqPopup_->setRemoveConfirmationSuppressed(appPreferences_->getState().shared.suppressEqRemoveConfirmation);
     eqPopup_->onCommitSettings = [this](const EqSettings& settings) { applyEqSettingsToSelection(settings); };
@@ -1491,6 +1490,8 @@ void PianoRollComponent::openEqPopupForSelection(int primaryIndex, bool fromKeyb
     if (anchor.isEmpty())
         anchor = getNoteBounds(primary);
     eqPopup_->setBounds(placeEqPopupBounds(anchor));
+    eqPopup_->onEditorResized = [this](juce::Point<int> size) { eqEditorSize_ = size; };
+    eqPopup_->openEditor(eqEditorSize_);
     eqPopup_->toFront(false);
     // Accessibility: from the keyboard the window opens full size with focus on it;
     // NVDA reads its title ("EQ, Band 1 of 3, Type, Low shelf").
@@ -1527,6 +1528,7 @@ void PianoRollComponent::invalidateEqPopup()
     eqPopup_->onClose = {};
     eqPopup_->onRemoveConfirmationSuppressed = {};
     eqPopup_->onReadSpectrum = {};
+    eqPopup_->onEditorResized = {};
     eqPopup_->stopTimer();
     // Accessibility: hiding the window would drop the keyboard focus into nowhere.
     const bool hadFocus = eqPopup_->hasKeyboardFocus(true);

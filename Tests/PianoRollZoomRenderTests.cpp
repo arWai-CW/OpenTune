@@ -1,4 +1,5 @@
 #include "Standalone/UI/PianoRollComponent.h"
+#include "Standalone/UI/PianoRoll/EqPopupComponent.h"
 #include "Standalone/UI/PianoRoll/PianoRollTimeMap.h"
 #include "Standalone/UI/PianoRoll/WaveformPreheatPlanner.h"
 #include "Utils/PlayHeadState.h"
@@ -1053,11 +1054,88 @@ bool verifyWaveformPreheatColumnEndpoints()
     return true;
 }
 
+bool verifyEqPopupLayout()
+{
+    juce::Component parent;
+    parent.setSize(1000, 600);
+    EqPopupComponent popup;
+    parent.addAndMakeVisible(popup);
+    EqSettings empty;
+    empty.filters.clear();
+    popup.setEqSettings(empty);
+    popup.setBounds(30, 40, 180, 135);
+    popup.openEditor({});
+    auto* corner = popup.getComponentAt(popup.getWidth() - 4, popup.getHeight() - 4);
+    if (popup.isPreviewMode() || popup.getWidth() != 837 || popup.getHeight() != 502
+        || !parent.getLocalBounds().contains(popup.getBounds())
+        || dynamic_cast<juce::ResizableCornerComponent*>(corner) == nullptr)
+    {
+        std::fputs("EQ popup: default editor bounds or resize handle are wrong\n", stderr);
+        return false;
+    }
+
+    const auto event = [](juce::Component& target, juce::Point<float> position,
+                          juce::Point<float> start, int clicks, bool dragged) {
+        const auto now = juce::Time::getCurrentTime();
+        return juce::MouseEvent(juce::Desktop::getInstance().getMainMouseSource(), position,
+                                juce::ModifierKeys::leftButtonModifier, 0, 0, 0, 0, 0,
+                                &target, &target, now, start, now, clicks, dragged);
+    };
+    const juce::Point<float> start {14.0f, 14.0f};
+    juce::Point<int> saved;
+    popup.onEditorResized = [&](juce::Point<int> size) { saved = size; };
+    corner->mouseDown(event(*corner, start, start, 1, false));
+    corner->mouseDrag(event(*corner, start + juce::Point<float>{1000, 1000}, start, 1, true));
+    corner->mouseUp(event(*corner, start, start, 1, true));
+    if (popup.getRight() != parent.getWidth() || popup.getBottom() != parent.getHeight()
+        || saved != juce::Point<int>{popup.getWidth(), popup.getHeight()})
+    {
+        std::fputs("EQ popup: resize exceeded parent or failed to save the size\n", stderr);
+        return false;
+    }
+
+    popup.toggleMaximize();
+    if (!popup.isPreviewMode() || popup.getBounds() != juce::Rectangle<int>(30, 40, 180, 135))
+        return false;
+    popup.toggleMaximize();
+    if (popup.isPreviewMode() || popup.getWidth() != saved.x || popup.getHeight() != saved.y)
+        return false;
+
+    int filters = 0;
+    popup.onCommitSettings = [&](const EqSettings& settings) {
+        filters = static_cast<int>(settings.filters.size());
+    };
+    const juce::Point<float> bandPosition{static_cast<float>(popup.getWidth() - 100), 150.0f};
+    popup.mouseDoubleClick(event(popup, bandPosition, bandPosition, 2, false));
+    if (filters != 1)
+    {
+        std::fputs("EQ popup: cannot add a band in the enlarged graph\n", stderr);
+        return false;
+    }
+
+    corner->mouseDown(event(*corner, start, start, 1, false));
+    corner->mouseDrag(event(*corner, start - juce::Point<float>{1000, 1000}, start, 1, true));
+    corner->mouseUp(event(*corner, start, start, 1, true));
+    if (popup.getWidth() != 320 || popup.getHeight() != 240)
+        return false;
+
+    parent.setSize(210, 150);
+    if (popup.getBounds() != parent.getLocalBounds())
+        return false;
+    parent.setSize(0, 0);
+    if (!popup.getBounds().isEmpty())
+        return false;
+    std::puts("EQ popup: larger default, bounded drag and parent shrink, remembered size, and enlarged graph editing.");
+    return true;
+}
+
 } // namespace
 
 int main()
 {
     juce::ScopedJuceInitialiser_GUI gui;
+    if (!verifyEqPopupLayout())
+        return 1;
     const auto snapshot = makeSnapshot();
     if (!verifyNotesWithoutAnalysis(snapshot))
         return 1;
