@@ -1334,6 +1334,8 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
     auto pasteModProps = modificationProperties;
     pasteModProps.persistentID = pasteModificationId;
 
+    namespace Backup = OpenTune::ProjectBackup;
+    const auto previousDirectory = Backup::directoryFor(controller);
     documentController.beginEditing();
     const auto archiveSource = documentController.createAudioSource(nullptr, &archiveSourceProps);
     const auto pasteSource = documentController.createAudioSource(nullptr, &pasteSourceProps);
@@ -1342,6 +1344,11 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
     const auto archiveRegion = documentController.createPlaybackRegion(archiveModification, nullptr, &regionProperties);
     const auto pasteRegion = documentController.createPlaybackRegion(pasteModification, nullptr, &regionProperties);
     documentController.endEditing();
+    const auto documentDirectory = Backup::directoryFor(controller);
+    expect(documentDirectory != previousDirectory
+               && documentDirectory == Backup::directoryFor(controller)
+               && documentDirectory.getFileName().startsWith("ARALifecycleContractTests-"),
+           "edit_backup_directory_did_not_use_stable_source_identity");
     if (!expect(archiveSource != nullptr && pasteSource != nullptr
                     && archiveModification != nullptr && pasteModification != nullptr
                     && archiveRegion != nullptr && pasteRegion != nullptr,
@@ -1405,7 +1412,6 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
                 "restore_stamp_archive_write_failed"))
         return false;
 
-    namespace Backup = OpenTune::ProjectBackup;
     const juce::TemporaryFile editFile(".otedits");
     const auto file = editFile.getFile();
     juce::MemoryBlock exported;

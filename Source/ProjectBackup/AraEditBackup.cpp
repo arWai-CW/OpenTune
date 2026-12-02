@@ -3,6 +3,7 @@
 #include "../Utils/AppLogger.h"
 #include "../Utils/AtomicFileCommit.h"
 
+#include <juce_cryptography/juce_cryptography.h>
 #include <algorithm>
 
 namespace OpenTune {
@@ -14,6 +15,20 @@ struct ProjectBackupAccess
         if (const auto* document = controller.getDocument())
             return juce::String::fromUTF8(document->getName());
         return {};
+    }
+
+    static juce::String documentSuffix(OpenTuneDocumentController& controller, const juce::String& name)
+    {
+        juce::StringArray sourceIds;
+        if (const auto* document = controller.getDocument())
+            for (const auto* source : document->getAudioSources())
+                sourceIds.add(juce::String::fromUTF8(source->getPersistentID()));
+        sourceIds.sort(false);
+        juce::MemoryOutputStream identity;
+        identity.writeString(name);
+        for (const auto& id : sourceIds)
+            identity.writeString(id);
+        return juce::SHA256(identity.getData(), identity.getDataSize()).toHexString().substring(0, 16);
     }
 
     static bool write(OpenTuneDocumentController& controller, juce::OutputStream& stream)
@@ -96,10 +111,12 @@ juce::File directoryFor(OpenTuneDocumentController& controller)
     if (juce::File::isAbsolutePath(override))
         data = juce::File(override);
 #endif
-    auto name = juce::File::createLegalFileName(ProjectBackupAccess::documentName(controller).trim());
+    const auto documentName = ProjectBackupAccess::documentName(controller).trim();
+    auto name = juce::File::createLegalFileName(documentName);
     if (name.isEmpty() || name == "." || name == "..")
         name = "Untitled";
-    return data.getChildFile("Backups").getChildFile(name);
+    return data.getChildFile("Backups").getChildFile(
+        name + "-" + ProjectBackupAccess::documentSuffix(controller, documentName));
 }
 
 bool exportEdits(OpenTuneDocumentController& controller, const juce::File& file, bool replace)
