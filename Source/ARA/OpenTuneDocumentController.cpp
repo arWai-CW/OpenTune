@@ -869,6 +869,13 @@ bool OpenTuneDocumentController::restoreArchive(juce::InputStream& input,
         auto sourceWindow = readSourceWindowFromArchive(*xml, *parent, hostFilter, version);
         if (!sourceWindow.has_value())
             return reject("source_window_or_parent_mapping");
+        if (filter == nullptr
+            && xml->getChildByName("SourceWindow")->getStringAttribute("sourcePersistentId")
+                   != sourceWindow->sourcePersistentId)
+        {
+            AppLogger::log(logPrefix + record + " decode=skipped_source_mismatch");
+            continue;
+        }
 
         const auto& shape = source->getShape();
         const auto sourceDuration = shape.durationSeconds();

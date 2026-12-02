@@ -1477,6 +1477,38 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
                     && file.replaceWithData(withUnmatched.getData(), withUnmatched.getDataSize()),
                 "edit_backup_round_trip_setup_failed"))
         return false;
+
+    juce::MemoryInputStream savedRecords(exported, false);
+    savedRecords.setPosition(recordStart);
+    bool foundMatchingRecord = false;
+    for (int i = 0; i < count; ++i)
+    {
+        const auto id = savedRecords.readString();
+        const auto savedXml = savedRecords.readString();
+        if (id != archiveModificationId)
+            continue;
+        foundMatchingRecord = true;
+        auto mismatched = juce::XmlDocument::parse(savedXml);
+        if (!expect(mismatched != nullptr && mismatched->getChildByName("SourceWindow") != nullptr,
+                    "edit_backup_wrong_source_setup_failed"))
+            return false;
+        mismatched->getChildByName("SourceWindow")->setAttribute("sourcePersistentId", "wrong-audio-source");
+        juce::MemoryOutputStream wrongSource;
+        wrongSource.writeInt(magic);
+        wrongSource.writeInt(version);
+        wrongSource.writeInt(1);
+        wrongSource.writeString(id);
+        wrongSource.writeString(mismatched->toString());
+        const juce::TemporaryFile wrongFile(".otedits");
+        expect(wrongFile.getFile().replaceWithData(wrongSource.getData(), wrongSource.getDataSize()),
+               "edit_backup_wrong_source_file_setup_failed");
+        const auto wrongImport = Backup::importEdits(controller, wrongFile.getFile());
+        expect(wrongImport.ok && wrongImport.total == 1 && wrongImport.restored == 0
+                   && controller.readContentSnapshot(archiveKey)->notes.empty(),
+               "edit_backup_wrong_source_overwrote_matching_modification");
+        break;
+    }
+    expect(foundMatchingRecord, "edit_backup_wrong_source_test_record_missing");
     const auto imported = Backup::importEdits(controller, file);
     const auto importedCurve = controller.readPitchCurve(archiveKey);
     expect(imported.ok && imported.total == count + 1 && imported.restored == count
@@ -1516,7 +1548,7 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
     expect(!Backup::writeBackup(file, exported, start), "edit_backup_non_directory_was_written");
     directory.deleteRecursively();
     if (passed)
-        std::puts("ARA edit backup: exact host bytes, live round-trip, unmatched ID, empty and truncated imports, newest 30, identical backup skipped.");
+        std::puts("ARA edit backup: exact full host bytes, partial store skipped, isolated backup folders, no unconfirmed overwrite, live round-trip, unmatched modification or source skipped, empty and truncated imports, newest 30, identical backup skipped.");
 
     // Same-source restore: the archived stamp matches the live parent, so the
     // Ready F0 is adopted without a new F0 run (the state never leaves Ready).
