@@ -5,6 +5,7 @@
 
 #include <juce_cryptography/juce_cryptography.h>
 #include <algorithm>
+#include <unordered_set>
 
 namespace OpenTune {
 
@@ -53,6 +54,26 @@ struct ProjectBackupAccess
             result.ok = controller.restoreArchive(stream, nullptr, nullptr, "ARA-BACKUP: import",
                                                    result.total, result.restored);
         return result;
+    }
+
+    static bool coversDocument(OpenTuneDocumentController& controller, const juce::ARAStoreObjectsFilter& filter)
+    {
+        const auto* document = controller.getDocument();
+        if (document == nullptr || !filter.shouldStoreDocumentData())
+            return false;
+
+        const juce::ARAStoreObjectsFilter wholeDocument(document);
+        const auto covers = [](const auto& actual, const auto& expected) {
+            if (actual.size() != expected.size())
+                return false;
+            if (actual == expected)
+                return true;
+            const std::unordered_set members(actual.begin(), actual.end());
+            return std::all_of(expected.begin(), expected.end(),
+                               [&](const auto* object) { return members.count(object) != 0; });
+        };
+        return covers(filter.getAudioSourcesToStore(), wholeDocument.getAudioSourcesToStore())
+            && covers(filter.getAudioModificationsToStore(), wholeDocument.getAudioModificationsToStore());
     }
 };
 
@@ -173,6 +194,14 @@ bool writeBackup(const juce::File& directory, const juce::MemoryBlock& bytes, ju
     for (int i = 29; i < previous.size(); ++i)
         rotated = previous.getReference(i).deleteFile() && rotated;
     return rotated;
+}
+
+bool ArchiveCapture::coversDocument(OpenTuneDocumentController& controller,
+                                   const juce::ARAStoreObjectsFilter& filter) noexcept
+{
+    try { return ProjectBackupAccess::coversDocument(controller, filter); }
+    catch (...) { logBackupFailure(); }
+    return false;
 }
 
 bool ArchiveCapture::write(const void* data, size_t size)

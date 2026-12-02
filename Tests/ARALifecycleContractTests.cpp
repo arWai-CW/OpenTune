@@ -1407,6 +1407,20 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
                && setupCurve->getErasedRanges().front().endFrameExclusive == 40,
            "restore_stamp_setup_edits_missing");
 
+    ARA::ARAStoreObjectsFilter partial {};
+    partial.structSize = sizeof(partial);
+    partial.documentData = ARA::kARATrue;
+    partial.audioSourceRefsCount = 1;
+    partial.audioSourceRefs = &archiveSource;
+    partial.audioModificationRefsCount = 1;
+    partial.audioModificationRefs = &archiveModification;
+    archive.bytes.reset();
+    expect(documentController.storeObjectsToArchive(
+               reinterpret_cast<ARA::ARAArchiveWriterHostRef>(&archive), &partial),
+           "edit_backup_filtered_host_store_failed");
+    const auto partialBytes = archive.bytes;
+    archive.bytes.reset();
+
     if (!expect(documentController.storeObjectsToArchive(
                     reinterpret_cast<ARA::ARAArchiveWriterHostRef>(&archive), nullptr),
                 "restore_stamp_archive_write_failed"))
@@ -1418,6 +1432,25 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
     if (!expect(Backup::exportEdits(controller, file) && file.loadFileAsData(exported)
                     && exported == archive.bytes, "edit_backup_export_differs_from_host_archive"))
         return false;
+    bool foundFullBackup = false;
+    bool foundPartialBackup = false;
+    const auto deadline = juce::Time::getMillisecondCounterHiRes() + 500;
+    do
+    {
+        for (const auto& backup : documentDirectory.findChildFiles(juce::File::findFiles, false, "*.otedits"))
+        {
+            juce::MemoryBlock saved;
+            if (backup.loadFileAsData(saved))
+            {
+                foundFullBackup = foundFullBackup || saved == exported;
+                foundPartialBackup = foundPartialBackup || saved == partialBytes;
+            }
+        }
+        if (foundFullBackup)
+            break;
+        juce::Thread::sleep(5);
+    } while (juce::Time::getMillisecondCounterHiRes() < deadline);
+    expect(foundFullBackup && !foundPartialBackup, "edit_backup_full_or_filtered_host_archive_regression");
     juce::MemoryBlock unconfirmed;
     expect(!Backup::exportEdits(controller, file, false)
                && file.loadFileAsData(unconfirmed) && unconfirmed == exported,

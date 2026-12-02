@@ -3,6 +3,8 @@
 #include <juce_core/juce_core.h>
 #include <optional>
 
+namespace ARA::PlugIn { class StoreObjectsFilter; }
+
 namespace OpenTune {
 
 class OpenTuneDocumentController;
@@ -25,6 +27,7 @@ class ArchiveCapture final : public juce::OutputStream
 {
 public:
     explicit ArchiveCapture(juce::OutputStream& destination) : destination_(destination) {}
+    static bool coversDocument(OpenTuneDocumentController&, const ARA::PlugIn::StoreObjectsFilter&) noexcept;
     bool write(const void*, size_t) override;
     void flush() override { destination_.flush(); }
     juce::int64 getPosition() override { return destination_.getPosition(); }

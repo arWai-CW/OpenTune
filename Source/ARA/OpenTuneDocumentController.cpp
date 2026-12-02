@@ -991,6 +991,8 @@ bool OpenTuneDocumentController::doStoreObjectsToStream(juce::ARAOutputStream& o
         + modificationIds.joinIntoString(", ") + "] records="
         + juce::String(static_cast<juce::uint64>(bindings.size())));
 
+    if (!ProjectBackup::ArchiveCapture::coversDocument(*this, *filter))
+        return writeArchive(output, bindings, logPrefix);
     ProjectBackup::ArchiveCapture capture(output);
     if (!writeArchive(capture, bindings, logPrefix))
         return false;
