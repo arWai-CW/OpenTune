@@ -2414,6 +2414,18 @@ if(OPENTUNE_BUILD_TESTS)
     endif()
     add_test(NAME CaptureSessionSpanBudgetTests COMMAND OpenTuneCaptureSessionSpanBudgetTests)
 
+    add_executable(OpenTuneProjectPersistenceTests
+        Tests/ProjectPersistenceTests.cpp
+        Source/Utils/ProjectPersistence.cpp
+    )
+    target_include_directories(OpenTuneProjectPersistenceTests PRIVATE Source)
+    target_link_libraries(OpenTuneProjectPersistenceTests PRIVATE
+        OpenTune juce::juce_data_structures juce::juce_graphics)
+    if(MSVC)
+        target_compile_options(OpenTuneProjectPersistenceTests PRIVATE /utf-8 /EHsc)
+    endif()
+    add_test(NAME ProjectPersistenceTests COMMAND OpenTuneProjectPersistenceTests)
+
     add_executable(OpenTuneContentSnapshotProjectionTests
         Tests/ContentSnapshotProjectionTests.cpp
         Source/Content/StandaloneClipContent.cpp

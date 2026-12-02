@@ -137,6 +137,7 @@ ProjectSnapshot ProjectSession::captureSnapshot(SaveTask::Mode mode) const
         // Extract corrected segments from pitch curve
         if (content.analysis.pitchCurve) {
             auto pcSnap = content.analysis.pitchCurve->getSnapshot();
+            entry.f0OriginSeconds = pcSnap->getOriginSeconds();
             const auto& segments = pcSnap->getCorrectionSegments();
             for (const auto& seg : segments) {
                 ProjectContentEntry::SegmentEntry segEntry;
@@ -532,6 +533,7 @@ Result<ProjectSession::OpenedProjectFacts> ProjectSession::commitPreparedOpen(Pr
 
         // 恢复 pitch curve 和corrected segments
         auto pitchCurve = std::make_shared<PitchCurve>();
+        pitchCurve->setOriginSeconds(contentEntry.f0OriginSeconds);
         for (const auto& seg : contentEntry.correctionSegments) {
             if (!seg.f0Data.empty()) {
                 // 此时原始音高尚未重新提取。修音段先按保存的 f0 保留，

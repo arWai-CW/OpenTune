@@ -116,6 +116,7 @@ struct ProjectContentEntry {
     };
     std::vector<SegmentEntry> correctionSegments;
     std::vector<F0FrameRange> erasedRanges;
+    double f0OriginSeconds = 0.0;
 
     // TimeGrid (v7 vocal-time-stretch)
     struct TimeGridEntry {

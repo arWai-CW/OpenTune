@@ -4656,6 +4656,8 @@ bool OpenTuneAudioProcessor::requestContentRefresh(const OpenTuneAudioProcessor:
             auto pitchCurve = std::make_shared<PitchCurve>();
             pitchCurve->setHopSize(result.hopSize);
             pitchCurve->setSampleRate(static_cast<double>(result.f0SampleRate));
+            if (currentSnap->pitchCurve != nullptr)
+                pitchCurve->setOriginSeconds(currentSnap->pitchCurve->getOriginSeconds());
             pitchCurve->setOriginalF0(result.f0);
             if (!result.energy.empty()) {
                 pitchCurve->setOriginalEnergy(result.energy);
@@ -4683,7 +4685,8 @@ bool OpenTuneAudioProcessor::requestContentRefresh(const OpenTuneAudioProcessor:
                                 static_cast<double>(result.f0SampleRate),
                                 maxFrame,
                                 capturedRequest.changedStartSeconds,
-                                capturedRequest.changedEndSeconds)) {
+                                capturedRequest.changedEndSeconds,
+                                pitchCurve->getOriginSeconds())) {
                             const int changedStartFrame = changedRange->startFrame;
                             const int changedEndFrame = changedRange->endFrameExclusive;
 
