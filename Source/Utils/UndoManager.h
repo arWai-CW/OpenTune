@@ -124,6 +124,8 @@ public:
     bool retainsRetiredPlacement(uint64_t trackIdentity, uint64_t placementId) const;
     bool retainsRetiredContent(ContentKey key) const;
     int settleStructure(const UndoReplayState& currentState);
+    void expandDependentContents(std::vector<ContentKey>& affected,
+                                 std::vector<ContentKey>& remaining) const;
     int pruneActionsDependingOnContents(const std::vector<ContentKey>& contents);
     // Product commands inspect the settled history before applying an undo or redo.
     UndoAction* peekUndo() const { return canUndo() ? actions_[static_cast<std::size_t>(cursor_ - 1)].action.get() : nullptr; }

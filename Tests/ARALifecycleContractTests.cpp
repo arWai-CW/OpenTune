@@ -7,6 +7,7 @@
 #include "../Source/ARA/OpenTunePlaybackRenderer.h"
 #include "../Source/ProjectBackup/AraEditBackup.h"
 #include "../Source/Reference/TimingAlignment.h"
+#include "../Source/Utils/PitchShiftEditAction.h"
 #include "../Source/Utils/TimeGridEditAction.h"
 #include "../Source/Render/ContentRenderService.h"
 #include "../Source/Render/RenderChunkPlanner.h"
@@ -1291,6 +1292,7 @@ bool runNoteTopologyRegression(OpenTune::OpenTuneDocumentController& controller,
 }
 
 bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentController,
+                                      ARA::ARADocumentControllerRef documentControllerRef,
                                       HostArchiving& archive,
                                       OpenTune::OpenTuneDocumentController& controller,
                                       ARA::ARARegionSequenceRef regionSequence)
@@ -1305,7 +1307,7 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
 
     ARA::ARAAudioSourceProperties sourceProperties {};
     sourceProperties.structSize = sizeof (sourceProperties);
-    sourceProperties.sampleCount = 9600;
+    sourceProperties.sampleCount = 19200;
     sourceProperties.sampleRate = 48000.0;
     sourceProperties.channelCount = 1;
 
@@ -1316,9 +1318,9 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
     regionProperties.structSize = sizeof (regionProperties);
     regionProperties.regionSequenceRef = regionSequence;
     regionProperties.startInModificationTime = 0.0;
-    regionProperties.durationInModificationTime = 0.2;
+    regionProperties.durationInModificationTime = 0.4;
     regionProperties.startInPlaybackTime = 0.0;
-    regionProperties.durationInPlaybackTime = 0.2;
+    regionProperties.durationInPlaybackTime = 0.4;
 
     ARA::ARAPersistentID archiveSourceId = "restore-source-1";
     ARA::ARAPersistentID archiveModificationId = "restore-mod-1";
@@ -1501,7 +1503,23 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
     withUnmatched.writeString("missing-edit-backup-modification");
     withUnmatched.writeString(xml);
 
-    if (!expect(controller.applyNotesToModification(archiveKey, {})
+    OpenTune::OpenTuneAudioProcessor undoProcessor, redoProcessor;
+    const auto editorViewRole = static_cast<ARA::ARAPlugInInstanceRoleFlags>(ARA::kARAEditorViewRole);
+    const auto allRoles = static_cast<ARA::ARAPlugInInstanceRoleFlags>(
+        ARA::kARAPlaybackRendererRole | ARA::kARAEditorRendererRole | ARA::kARAEditorViewRole);
+    if (!expect(undoProcessor.bindToARA(documentControllerRef, allRoles, editorViewRole) != nullptr
+                    && redoProcessor.bindToARA(documentControllerRef, allRoles, editorViewRole) != nullptr,
+                "edit_backup_undo_processors_not_bound"))
+        return false;
+
+    auto& undoHistory = undoProcessor.getUndoManager();
+    auto& redoHistory = redoProcessor.getUndoManager();
+    const auto* undoEdit = undoProcessor.commitPitchShiftEdit(archiveKey, {1, 0});
+    const auto* redoEdit = redoProcessor.commitPitchShiftEdit(archiveKey, {2, 0});
+    if (!expect(undoEdit != nullptr && redoEdit != nullptr && redoHistory.undo() == redoEdit
+                    && undoHistory.peekUndo() == undoEdit && redoHistory.peekRedo() == redoEdit
+                    && controller.readContentSnapshot(archiveKey)->pitchShiftSettings.getTotalCents() == 100
+                    && controller.applyNotesToModification(archiveKey, {})
                     && controller.applyPitchCurveToModification(archiveKey, std::make_shared<OpenTune::PitchCurve>())
                     && file.replaceWithData(withUnmatched.getData(), withUnmatched.getDataSize()),
                 "edit_backup_round_trip_setup_failed"))
@@ -1533,6 +1551,7 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
                "edit_backup_wrong_source_file_setup_failed");
         const auto wrongImport = Backup::importEdits(controller, wrongFile.getFile());
         expect(wrongImport.ok && wrongImport.total == 1 && wrongImport.restored == 0
+                   && undoHistory.peekUndo() == undoEdit && redoHistory.peekRedo() == redoEdit
                    && controller.readContentSnapshot(archiveKey)->notes.empty(),
                "edit_backup_wrong_source_overwrote_matching_modification");
         break;
@@ -1546,8 +1565,17 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
                && importedCurve->getCorrectionSegments().front().f0Data == segment.f0Data,
            "edit_backup_round_trip_or_unmatched_id_failed");
 
+    expect(undoHistory.undo() == nullptr && redoHistory.redo() == nullptr
+               && !undoHistory.canUndo() && !redoHistory.canRedo()
+               && retainsSavedNote(archiveKey)
+               && controller.readContentSnapshot(archiveKey)->pitchShiftSettings.isIdentity(),
+           "edit_backup_import_kept_replaced_content_history");
+
+    const auto* laterEdit = undoProcessor.commitPitchShiftEdit(archiveKey, {1, 0});
+    expect(laterEdit != nullptr, "edit_backup_post_import_edit_failed");
     expect(file.replaceWithData(withUnmatched.getData(), withUnmatched.getDataSize() - 1)
-               && !Backup::importEdits(controller, file).ok && retainsSavedNote(archiveKey),
+               && !Backup::importEdits(controller, file).ok && retainsSavedNote(archiveKey)
+               && undoHistory.peekUndo() == laterEdit,
            "edit_backup_truncated_file_was_applied");
     juce::MemoryOutputStream empty;
     empty.writeInt(magic);
@@ -1555,7 +1583,8 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
     empty.writeInt(0);
     expect(file.replaceWithData(empty.getData(), empty.getDataSize()), "edit_backup_empty_file_setup_failed");
     const auto emptyImport = Backup::importEdits(controller, file);
-    expect(emptyImport.ok && emptyImport.total == 0 && emptyImport.restored == 0 && retainsSavedNote(archiveKey),
+    expect(emptyImport.ok && emptyImport.total == 0 && emptyImport.restored == 0 && retainsSavedNote(archiveKey)
+               && undoHistory.peekUndo() == laterEdit,
            "edit_backup_empty_import_changed_document");
 
     const juce::TemporaryFile backupFiles(".backups");
@@ -1597,6 +1626,7 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
     const auto sameSourceCurve = controller.readPitchCurve(archiveKey);
     expect(sameSourceRestored && sameSourceState == OriginalF0State::Ready,
            "same_source_restore_lost_ready_f0");
+    expect(undoHistory.peekUndo() == laterEdit, "host_restore_pruned_edit_history");
     expect(controller.readAudioBuffer(archiveKey) != nullptr,
            "same_source_restore_did_not_materialize_pcm");
     expect(retainsSavedNote(archiveKey), "same_source_restore_lost_saved_note");
@@ -1708,6 +1738,50 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
     documentController.enableAudioSourceSamplesAccess(pasteSource, false);
     expect(controller.readOriginalF0State(pasteKey) == OriginalF0State::NotRequested && retainsSavedNote(pasteKey),
            "samples_disabled_reanalysis_abort_lost_saved_note");
+
+    const auto* unrelatedEdit = undoProcessor.commitPitchShiftEdit(pasteKey, {2, 0});
+    expect(unrelatedEdit != nullptr
+               && file.replaceWithData(partialBytes.getData(), partialBytes.getSize()),
+           "edit_backup_selective_history_setup_failed");
+    const auto partialImport = Backup::importEdits(controller, file);
+    expect(partialImport.ok && partialImport.restored == 1
+               && undoHistory.undo() == unrelatedEdit && !undoHistory.canUndo()
+               && controller.readContentSnapshot(pasteKey)->pitchShiftSettings.isIdentity()
+               && retainsSavedNote(archiveKey),
+           "edit_backup_partial_import_did_not_prune_only_replaced_content_history");
+
+    using OpenTune::HandleKind;
+    using OpenTune::TimeGridSnapshot;
+    const auto firstWarp = TimeGridSnapshot::makeFromHandles({
+        {1, 0.0, 0.0, HandleKind::ClipStart},
+        {2, 0.2, 0.22, HandleKind::UserAdded},
+        {3, 0.4, 0.4, HandleKind::ClipEnd}
+    });
+    const auto batchWarp = TimeGridSnapshot::makeFromHandles({
+        {1, 0.0, 0.0, HandleKind::ClipStart},
+        {2, 0.2, 0.24, HandleKind::UserAdded},
+        {3, 0.4, 0.4, HandleKind::ClipEnd}
+    });
+    const auto archiveGrid = controller.readContentSnapshot(archiveKey)->timeGrid;
+    const auto pasteGrid = controller.readContentSnapshot(pasteKey)->timeGrid;
+    const auto* priorTimingEdit = redoProcessor.commitTimeGridEdits(
+        {{pasteKey, pasteGrid, firstWarp}}, "Individual timing");
+    const auto* batchEdit = undoProcessor.commitTimeGridEdits(
+        {{archiveKey, archiveGrid, batchWarp}, {pasteKey, firstWarp, batchWarp}}, "Batch timing");
+    expect(priorTimingEdit && batchEdit && redoHistory.peekUndo() == priorTimingEdit
+               && undoHistory.peekUndo() == batchEdit
+               && controller.readContentSnapshot(pasteKey)->timeGrid == batchWarp,
+           "edit_backup_batch_history_setup_failed");
+    const auto batchImport = Backup::importEdits(controller, file);
+    expect(batchImport.ok && batchImport.restored == 1 && !undoHistory.canUndo()
+               && controller.readContentSnapshot(pasteKey)->timeGrid == batchWarp,
+           "edit_backup_import_changed_unreplaced_batch_clip");
+    expect(redoHistory.undo() == nullptr && !redoHistory.canUndo(),
+           "edit_backup_undo_stuck_on_earlier_timing_edit_after_batch_pruned");
+
+    if (passed)
+        std::puts("ARA edit backup: import clears linked batch history and stale Undo/Redo across instances; independent clips, skipped, empty and failed imports, and host restore preserve history.");
+
     documentController.beginEditing();
     documentController.destroyPlaybackRegion(archiveRegion);
     documentController.destroyPlaybackRegion(pasteRegion);
@@ -2583,7 +2657,7 @@ bool runDocumentScenario()
     documentController.endEditing();
     const bool noteTopologyPassed = runNoteTopologyRegression(*controller, documentController, archiving, topologyProjections);
     const bool restoreStampPassed = runArchiveRestoreStampRegression(
-        documentController, archiving, *controller, regionSequence);
+        documentController, instance->documentControllerRef, archiving, *controller, regionSequence);
     const bool contentArchivePassed = runContentArchiveVersionRegression(
         documentController, archiving, *controller, regionSequence);
     const bool renderWorkSignalPassed = runRenderWorkSignalRegression(*controller);
