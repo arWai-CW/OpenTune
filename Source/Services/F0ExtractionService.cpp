@@ -359,7 +359,7 @@ void F0ExtractionService::abortTasks(const std::set<F0TaskId>& taskIds, AraF0Abo
     }
 
     // The closed state rejects a late lease. A registered lease is terminated outside the queue lock.
-    static constexpr const char* reasons[] = {"SamplesDisabled", "SourceUndo", "SamplesChanged", "Orphaned"};
+    static constexpr const char* reasons[] = {"SourceUndo", "SamplesChanged", "Orphaned"};
     for (const auto& origin : revoked) {
         if (auto* inference = origin.inference)
             inference->terminateActiveRun(origin.task->owner);
