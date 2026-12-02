@@ -978,6 +978,23 @@ bool OpenTuneDocumentController::restoreArchive(juce::InputStream& input,
     applied = static_cast<int>(pending.size());
     if (filter == nullptr && applied != 0)
     {
+        if (!undoHistories_.empty())
+        {
+            std::vector<ContentKey> remaining;
+            for (const auto& modification : audioModifications_)
+                if (std::find(replacedKeys.begin(), replacedKeys.end(), modification.contentKey()) == replacedKeys.end())
+                    remaining.push_back(modification.contentKey());
+
+            // A discarded batch leaves its other clips without a replay step.
+            // Histories are per processor, with no shared ordering.
+            size_t previousSize;
+            do
+            {
+                previousSize = replacedKeys.size();
+                for (const auto* history : undoHistories_)
+                    history->expandDependentContents(replacedKeys, remaining);
+            } while (!remaining.empty() && replacedKeys.size() != previousSize);
+        }
         for (auto* history : undoHistories_)
             history->pruneActionsDependingOnContents(replacedKeys);
         readRestoredAudio(nullptr);

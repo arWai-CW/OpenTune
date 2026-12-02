@@ -1307,7 +1307,7 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
 
     ARA::ARAAudioSourceProperties sourceProperties {};
     sourceProperties.structSize = sizeof (sourceProperties);
-    sourceProperties.sampleCount = 9600;
+    sourceProperties.sampleCount = 19200;
     sourceProperties.sampleRate = 48000.0;
     sourceProperties.channelCount = 1;
 
@@ -1318,9 +1318,9 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
     regionProperties.structSize = sizeof (regionProperties);
     regionProperties.regionSequenceRef = regionSequence;
     regionProperties.startInModificationTime = 0.0;
-    regionProperties.durationInModificationTime = 0.2;
+    regionProperties.durationInModificationTime = 0.4;
     regionProperties.startInPlaybackTime = 0.0;
-    regionProperties.durationInPlaybackTime = 0.2;
+    regionProperties.durationInPlaybackTime = 0.4;
 
     ARA::ARAPersistentID archiveSourceId = "restore-source-1";
     ARA::ARAPersistentID archiveModificationId = "restore-mod-1";
@@ -1749,8 +1749,38 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
                && controller.readContentSnapshot(pasteKey)->pitchShiftSettings.isIdentity()
                && retainsSavedNote(archiveKey),
            "edit_backup_partial_import_did_not_prune_only_replaced_content_history");
+
+    using OpenTune::HandleKind;
+    using OpenTune::TimeGridSnapshot;
+    const auto firstWarp = TimeGridSnapshot::makeFromHandles({
+        {1, 0.0, 0.0, HandleKind::ClipStart},
+        {2, 0.2, 0.22, HandleKind::UserAdded},
+        {3, 0.4, 0.4, HandleKind::ClipEnd}
+    });
+    const auto batchWarp = TimeGridSnapshot::makeFromHandles({
+        {1, 0.0, 0.0, HandleKind::ClipStart},
+        {2, 0.2, 0.24, HandleKind::UserAdded},
+        {3, 0.4, 0.4, HandleKind::ClipEnd}
+    });
+    const auto archiveGrid = controller.readContentSnapshot(archiveKey)->timeGrid;
+    const auto pasteGrid = controller.readContentSnapshot(pasteKey)->timeGrid;
+    const auto* priorTimingEdit = redoProcessor.commitTimeGridEdits(
+        {{pasteKey, pasteGrid, firstWarp}}, "Individual timing");
+    const auto* batchEdit = undoProcessor.commitTimeGridEdits(
+        {{archiveKey, archiveGrid, batchWarp}, {pasteKey, firstWarp, batchWarp}}, "Batch timing");
+    expect(priorTimingEdit && batchEdit && redoHistory.peekUndo() == priorTimingEdit
+               && undoHistory.peekUndo() == batchEdit
+               && controller.readContentSnapshot(pasteKey)->timeGrid == batchWarp,
+           "edit_backup_batch_history_setup_failed");
+    const auto batchImport = Backup::importEdits(controller, file);
+    expect(batchImport.ok && batchImport.restored == 1 && !undoHistory.canUndo()
+               && controller.readContentSnapshot(pasteKey)->timeGrid == batchWarp,
+           "edit_backup_import_changed_unreplaced_batch_clip");
+    expect(redoHistory.undo() == nullptr && !redoHistory.canUndo(),
+           "edit_backup_undo_stuck_on_earlier_timing_edit_after_batch_pruned");
+
     if (passed)
-        std::puts("ARA edit backup: import clears stale Undo and Redo across instances; unaffected clips, skipped, empty and failed imports, and host restore preserve history.");
+        std::puts("ARA edit backup: import clears linked batch history and stale Undo/Redo across instances; independent clips, skipped, empty and failed imports, and host restore preserve history.");
 
     documentController.beginEditing();
     documentController.destroyPlaybackRegion(archiveRegion);
