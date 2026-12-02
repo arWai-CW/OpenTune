@@ -2,6 +2,7 @@
 
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_events/juce_events.h>
+#include "../ProjectBackup/ReaperProject.h"
 
 #include <atomic>
 #include <cstdint>
@@ -83,6 +84,11 @@ public:
     // NOT VST3 processor state. Legacy getContentSnapshot/restoreContentPayloadInto removed.
 
     AppPreferences& getAppPreferences() noexcept { return appPreferences_; }
+    void setBackupProject(ProjectBackup::ReaperProject project) noexcept
+    {
+        if (project.project != nullptr && project.enumerate != nullptr)
+            backupProject_ = project;
+    }
     juce::ChangeBroadcaster& presentationChanges() noexcept { return presentationChanges_; }
     bool generateNotesOnly(ContentKey key, const NoteGeneratorParams& params);
 
@@ -302,6 +308,7 @@ public:
 
 private:
     friend struct ProjectBackupAccess;
+    ProjectBackup::ReaperProject backupProject_;
     bool writeArchive(juce::OutputStream&, const std::vector<const AudioModification*>&,
                       const juce::String& logPrefix) const;
     bool restoreArchive(juce::InputStream&, const juce::ARARestoreObjectsFilter*,

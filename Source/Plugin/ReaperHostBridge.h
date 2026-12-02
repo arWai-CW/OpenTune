@@ -2,6 +2,9 @@
 
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <optional>
+#if JucePlugin_Enable_ARA
+#include "../ProjectBackup/ReaperProject.h"
+#endif
 
 namespace OpenTune {
 
@@ -25,8 +28,15 @@ public:
 
     // Empty in other hosts.
     std::optional<Transport> getTransport() const;
+#if JucePlugin_Enable_ARA
+    ProjectBackup::ReaperProject backupProject() const noexcept { return backupProject_; }
+    std::function<void(ProjectBackup::ReaperProject)> onBackupProject;
+#endif
 
 private:
+#if JucePlugin_Enable_ARA
+    ProjectBackup::ReaperProject backupProject_;
+#endif
     double (*getCursorPosition_)() = nullptr;
     double (*getPlayPosition_)() = nullptr;
     int (*getPlayState_)() = nullptr;

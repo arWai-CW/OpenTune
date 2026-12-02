@@ -1349,6 +1349,28 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
                && documentDirectory == Backup::directoryFor(controller)
                && documentDirectory.getFileName().startsWith("ARALifecycleContractTests-"),
            "edit_backup_directory_did_not_use_stable_source_identity");
+    static int activeTab = 0, owningTab = 0;
+    static juce::String owningFilename;
+    const auto enumerate = +[](int index, char* fileName, int capacity) -> void* {
+        if (index == 0 || index == -1)
+            return &activeTab;
+        if (index != 1)
+            return nullptr;
+        owningFilename.copyToUTF8(fileName, static_cast<size_t>(capacity));
+        return &owningTab;
+    };
+    controller.setBackupProject({&owningTab, enumerate});
+    expect(Backup::directoryFor(controller) == documentDirectory,
+           "edit_backup_unsaved_reaper_project_did_not_fall_back");
+    const auto mockProject = juce::File::getSpecialLocation(juce::File::tempDirectory).getChildFile("Owning tab.rpp");
+    owningFilename = mockProject.getFullPathName();
+    expect(Backup::directoryFor(controller)
+               == mockProject.getSiblingFile("OpenTune Backups").getChildFile("Owning tab"),
+           "edit_backup_not_beside_owning_reaper_project");
+    owningFilename = mockProject.withFileExtension("rpp-bak").getFullPathName();
+    expect(Backup::directoryFor(controller) == documentDirectory,
+           "edit_backup_invalid_reaper_project_path_did_not_fall_back");
+    owningFilename.clear();
     if (!expect(archiveSource != nullptr && pasteSource != nullptr
                     && archiveModification != nullptr && pasteModification != nullptr
                     && archiveRegion != nullptr && pasteRegion != nullptr,
@@ -1548,7 +1570,7 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
     expect(!Backup::writeBackup(file, exported, start), "edit_backup_non_directory_was_written");
     directory.deleteRecursively();
     if (passed)
-        std::puts("ARA edit backup: exact full host bytes, partial store skipped, isolated backup folders, no unconfirmed overwrite, live round-trip, unmatched modification or source skipped, empty and truncated imports, newest 30, identical backup skipped.");
+        std::puts("ARA edit backup: exact full host bytes, partial store skipped, isolated backup folders, REAPER owning-tab path and fallback, no unconfirmed overwrite, live round-trip, unmatched modification or source skipped, empty and truncated imports, newest 30, identical backup skipped.");
 
     // Same-source restore: the archived stamp matches the live parent, so the
     // Ready F0 is adopted without a new F0 run (the state never leaves Ready).

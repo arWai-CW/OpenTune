@@ -11,6 +11,11 @@ namespace OpenTune {
 
 struct ProjectBackupAccess
 {
+    static juce::File projectFile(OpenTuneDocumentController& controller)
+    {
+        return controller.backupProject_.file();
+    }
+
     static juce::String documentName(OpenTuneDocumentController& controller)
     {
         if (const auto* document = controller.getDocument())
@@ -126,6 +131,9 @@ juce::String backupName(juce::Time time)
 
 juce::File directoryFor(OpenTuneDocumentController& controller)
 {
+    if (const auto project = ProjectBackupAccess::projectFile(controller); project != juce::File{})
+        return project.getSiblingFile("OpenTune Backups").getChildFile(project.getFileNameWithoutExtension());
+
     auto data = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory).getChildFile("OpenTune");
 #if defined(OPENTUNE_LIFECYCLE_TEST_DATA_DIR)
     const auto override = juce::SystemStats::getEnvironmentVariable("OPENTUNE_DATA_DIR", {});

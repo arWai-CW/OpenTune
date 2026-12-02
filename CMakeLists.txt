@@ -1157,6 +1157,8 @@ set(OPENTUNE_ARA_SOURCES
     Source/ProjectBackup/AraEditBackup.h
     Source/ProjectBackup/ProjectFileEditor.cpp
     Source/ProjectBackup/ProjectFileEditor.h
+    Source/ProjectBackup/ReaperProject.cpp
+    Source/ProjectBackup/ReaperProject.h
 )
 if(NOT OPENTUNE_IOS)
     target_sources(OpenTune PRIVATE ${OPENTUNE_ARA_SOURCES})
