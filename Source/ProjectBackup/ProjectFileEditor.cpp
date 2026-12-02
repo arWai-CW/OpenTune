@@ -24,7 +24,7 @@ bool ProjectFileEditor::choose(bool saving, bool saveAs)
     chooser_ = std::make_unique<juce::FileChooser>(
         saving ? (saveAs ? LOC(kSaveProjectAs) : LOC(kSaveProject)) : LOC(kOpenProjectDialog),
                                                    start, "*.otedits", true, false, &parent_);
-    const auto flags = saving ? juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::warnAboutOverwriting
+    const auto flags = saving ? juce::FileBrowserComponent::saveMode
                               : juce::FileBrowserComponent::openMode;
     chooser_->launchAsync(flags | juce::FileBrowserComponent::canSelectFiles,
         [this, controller, saving](const juce::FileChooser& chooser) {
@@ -33,7 +33,22 @@ bool ProjectFileEditor::choose(bool saving, bool saveAs)
             if (file == juce::File{} || controller_() != controller)
                 return;
             if (saving)
-                save(*controller, file.hasFileExtension("otedits") ? file : file.withFileExtension("otedits"));
+            {
+                const auto destination = file.hasFileExtension("otedits") ? file : file.withFileExtension("otedits");
+                if (destination.existsAsFile())
+                {
+                    ConfirmDialogContent::launch(new ConfirmDialogContent(
+                        LOC(kOverwriteExistingProject),
+                        LOC(kOverwriteExistingProjectMessage) + "\n\n" + destination.getFullPathName(),
+                        { {LOC(kCancel), nullptr, true},
+                          {LOC_RAW("Overwrite"), [this, controller, destination, lifetime = std::weak_ptr<int>(lifetime_)] {
+                               if (!lifetime.expired() && controller_() == controller)
+                                   save(*controller, destination, true);
+                           }} }), &parent_);
+                }
+                else
+                    save(*controller, destination, false);
+            }
             else
                 open(file);
         });
@@ -59,9 +74,9 @@ bool ProjectFileEditor::open(const juce::File& file)
     return true;
 }
 
-void ProjectFileEditor::save(OpenTuneDocumentController& controller, const juce::File& file)
+void ProjectFileEditor::save(OpenTuneDocumentController& controller, const juce::File& file, bool replace)
 {
-    if (!exportEdits(controller, file))
+    if (!exportEdits(controller, file, replace))
     {
         ConfirmDialogContent::showMessage(&parent_, LOC(kSaveProject), LOC(kAraEditsSaveFailed));
         return;

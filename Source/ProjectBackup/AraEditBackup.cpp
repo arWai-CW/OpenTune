@@ -1,6 +1,7 @@
 #include "AraEditBackup.h"
 #include "../ARA/OpenTuneDocumentController.h"
 #include "../Utils/AppLogger.h"
+#include "../Utils/AtomicFileCommit.h"
 
 #include <algorithm>
 
@@ -44,7 +45,7 @@ namespace ProjectBackup {
 namespace {
 
 template<typename Write>
-bool writeFile(const juce::File& file, Write write)
+bool writeFile(const juce::File& file, Write write, bool replace = true)
 {
     const juce::TemporaryFile temporary(file);
     {
@@ -55,7 +56,7 @@ bool writeFile(const juce::File& file, Write write)
         if (output.getStatus().failed())
             return false;
     }
-    return temporary.overwriteTargetFileWithTemporary();
+    return commitFileAtomically(temporary.getFile(), file, replace) == FileCommitResult::Done;
 }
 
 void logBackupFailure() noexcept
@@ -101,10 +102,10 @@ juce::File directoryFor(OpenTuneDocumentController& controller)
     return data.getChildFile("Backups").getChildFile(name);
 }
 
-bool exportEdits(OpenTuneDocumentController& controller, const juce::File& file)
+bool exportEdits(OpenTuneDocumentController& controller, const juce::File& file, bool replace)
 {
     try {
-        return writeFile(file, [&](auto& stream) { return ProjectBackupAccess::write(controller, stream); });
+        return writeFile(file, [&](auto& stream) { return ProjectBackupAccess::write(controller, stream); }, replace);
     } catch (...) {
         return false;
     }

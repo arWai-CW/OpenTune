@@ -17,7 +17,7 @@ struct ImportResult
 };
 
 juce::File directoryFor(OpenTuneDocumentController&);
-bool exportEdits(OpenTuneDocumentController&, const juce::File&);
+bool exportEdits(OpenTuneDocumentController&, const juce::File&, bool replace = true);
 ImportResult importEdits(OpenTuneDocumentController&, const juce::File&);
 bool writeBackup(const juce::File& directory, const juce::MemoryBlock&, juce::Time now);
 

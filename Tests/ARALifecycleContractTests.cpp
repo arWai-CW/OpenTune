@@ -1412,6 +1412,10 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
     if (!expect(Backup::exportEdits(controller, file) && file.loadFileAsData(exported)
                     && exported == archive.bytes, "edit_backup_export_differs_from_host_archive"))
         return false;
+    juce::MemoryBlock unconfirmed;
+    expect(!Backup::exportEdits(controller, file, false)
+               && file.loadFileAsData(unconfirmed) && unconfirmed == exported,
+           "edit_backup_replaced_existing_file_without_confirmation");
 
     juce::MemoryInputStream records(exported, false);
     const auto magic = records.readInt();
