@@ -675,8 +675,8 @@ void OpenTuneDocumentController::willEnableAudioSourceSamplesAccess(juce::ARAAud
     if (enable)
         return;
 
-    abortSourceF0(source, AraF0Abort::SamplesDisabled);
-    source.incrementSampleContentGeneration();
+    // Birth reads on this thread before submitting F0 with owned PCM.
+    // Revoking the reader does not invalidate samples already copied.
     source.clearReaderLease();
 }
 
@@ -1749,21 +1749,8 @@ void OpenTuneDocumentController::abortSourceF0(const AudioSource& source, AraF0A
 {
     jassert(juce::MessageManager::getInstance()->isThisTheMessageThread());
     for (auto& modification : audioModifications_)
-    {
         if (modification.audioModification->getAudioSource() == source.getAraAudioSource())
-        {
-            const bool resumeOnSampleAccess = reason == AraF0Abort::SamplesDisabled
-                && (modification.analysisContinuationPending
-                    || (modification.hasContentState()
-                        && modification.content->analysis.originalF0State == OriginalF0State::Extracting));
             modification.revokeAnalysisReception();
-            if (resumeOnSampleAccess)
-            {
-                modification.analysisContinuationPending = true;
-                modification.birthState = AudioModificationBirthState::WaitingForSource;
-            }
-        }
-    }
 
     // Look up tasks by source object identity; the host may have rebound the
     // source's persistentId while its flights were in flight.
@@ -1891,7 +1878,7 @@ void OpenTuneDocumentController::commitF0Completion(const AraF0Target& target, c
     auto* hostModification = mod->audioModification;
     auto* parent = hostModification->getAudioSource();
     const auto* source = findAudioSource(parent);
-    if (source == nullptr || !source->canReadSamples()
+    if (source == nullptr
         || parent->isDeactivatedForUndoHistory() || hostModification->isDeactivatedForUndoHistory()
         || makeF0InputStamp(*source, *mod) != target.stamp)
     {

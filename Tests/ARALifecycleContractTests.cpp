@@ -1746,40 +1746,51 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
                && OpenTune::OpenTuneDocumentControllerTestAccess::f0Task(controller, archiveKey).value == 0,
            "sample_access_reenable_reanalyzed_adopted_f0");
 
+    using ControllerAccess = OpenTune::OpenTuneDocumentControllerTestAccess;
+    documentController.enableAudioSourceSamplesAccess(pasteSource, false);
     documentController.beginEditing();
-    const bool restoredForAbort = documentController.restoreObjectsFromArchive(
+    const bool restoredWithoutAccess = documentController.restoreObjectsFromArchive(
         reinterpret_cast<ARA::ARAArchiveReaderHostRef>(&archive), &crossSourceFilter);
     documentController.endEditing();
-    expect(restoredForAbort && controller.readOriginalF0State(pasteKey) == OriginalF0State::Extracting,
-           "stamp_mismatch_abort_fixture_did_not_start_reanalysis");
-    using ControllerAccess = OpenTune::OpenTuneDocumentControllerTestAccess;
-    const auto abortedTask = ControllerAccess::f0Task(controller, pasteKey);
-    expect(abortedTask.value != 0, "stamp_mismatch_abort_fixture_missing_task");
-    documentController.enableAudioSourceSamplesAccess(pasteSource, false);
-    expect(controller.readOriginalF0State(pasteKey) == OriginalF0State::NotRequested && retainsSavedNote(pasteKey),
-           "samples_disabled_reanalysis_abort_lost_saved_note");
-    expect(ControllerAccess::f0Task(controller, pasteKey).value == 0,
-           "samples_disabled_did_not_revoke_task");
+    expect(restoredWithoutAccess && retainsSavedNote(pasteKey)
+               && controller.readOriginalF0State(pasteKey) == OriginalF0State::NotRequested
+               && ControllerAccess::f0Task(controller, pasteKey).value == 0,
+           "stamp_mismatch_did_not_wait_for_initial_sample_access");
 
     documentController.enableAudioSourceSamplesAccess(pasteSource, true);
-    const auto resumedTask = ControllerAccess::f0Task(controller, pasteKey);
-    expect(resumedTask.value != 0 && !(resumedTask == abortedTask)
+    const auto bufferedTask = ControllerAccess::f0Task(controller, pasteKey);
+    expect(bufferedTask.value != 0
                && controller.readOriginalF0State(pasteKey) == OriginalF0State::Extracting,
-           "sample_access_reenable_did_not_resubmit_reanalysis");
-    ControllerAccess::deliverF0(controller, abortedTask, result);
-    expect(controller.readOriginalF0State(pasteKey) == OriginalF0State::Extracting,
-           "sample_access_reenable_accepted_aborted_completion");
-    if (resumedTask.value != 0)
-        ControllerAccess::deliverF0(controller, resumedTask, result);
-    const auto resumedCurve = controller.readPitchCurve(pasteKey);
+           "sample_access_enable_did_not_start_pending_reanalysis");
+    for (int cycle = 0; cycle < 3; ++cycle)
+    {
+        documentController.enableAudioSourceSamplesAccess(pasteSource, false);
+        expect(ControllerAccess::f0Task(controller, pasteKey) == bufferedTask
+                   && controller.readOriginalF0State(pasteKey) == OriginalF0State::Extracting,
+               "sample_access_disable_cancelled_buffered_analysis");
+        documentController.enableAudioSourceSamplesAccess(pasteSource, true);
+        expect(ControllerAccess::f0Task(controller, pasteKey) == bufferedTask,
+               "sample_access_enable_resubmitted_buffered_analysis");
+    }
+
+    documentController.enableAudioSourceSamplesAccess(pasteSource, false);
+    if (bufferedTask.value != 0)
+        ControllerAccess::deliverF0(controller, bufferedTask, result);
+    const auto bufferedCurve = controller.readPitchCurve(pasteKey);
     expect(controller.readOriginalF0State(pasteKey) == OriginalF0State::Ready && retainsSavedNote(pasteKey)
-               && resumedCurve != nullptr && resumedCurve->getOriginalF0().size() == 64
-               && resumedCurve->getOriginalF0()[0] == 180.0f && resumedCurve->getOriginalF0()[34] == 0.0f
-               && resumedCurve->getCorrectionSegments().size() == 1
-               && resumedCurve->getCorrectionSegments().front().f0Data == segment.f0Data,
-           "resumed_reanalysis_did_not_complete_with_saved_edits");
+               && bufferedCurve != nullptr && bufferedCurve->getOriginalF0().size() == 64
+               && bufferedCurve->getOriginalF0()[0] == 180.0f && bufferedCurve->getOriginalF0()[34] == 0.0f
+               && bufferedCurve->getCorrectionSegments().size() == 1
+               && bufferedCurve->getCorrectionSegments().front().f0Data == segment.f0Data,
+           "buffered_reanalysis_did_not_complete_without_access_with_saved_edits");
+    documentController.enableAudioSourceSamplesAccess(pasteSource, true);
+    if (bufferedTask.value != 0)
+        ControllerAccess::deliverF0(controller, bufferedTask, result);
+    expect(ControllerAccess::f0Task(controller, pasteKey).value == 0
+               && controller.readPitchCurve(pasteKey) == bufferedCurve,
+           "buffered_analysis_completed_more_than_once_or_restarted");
     if (passed)
-        std::puts("ARA sample access: re-enabled access resubmits aborted F0, ignores stale completion, and preserves saved notes and corrections; adopted F0 is not resubmitted.");
+        std::puts("ARA sample access: pending work starts on grant; buffered F0 survives repeated permission changes and commits once without access, keeping saved notes and corrections.");
 
     const auto* unrelatedEdit = undoProcessor.commitPitchShiftEdit(pasteKey, {2, 0});
     expect(unrelatedEdit != nullptr
@@ -2690,6 +2701,7 @@ bool runDocumentScenario()
     std::vector<juce::ARAPlaybackRegion*> topologyProjections{
         ARA::PlugIn::fromRef<juce::ARAPlaybackRegion>(region)};
     documentController.beginEditing();
+    documentController.updateAudioSourceContent(source, nullptr, ARA::ContentUpdateScopes::samplesAreAffected());
     for (std::size_t i = 0; i < 3; ++i)
     {
         const auto extraRegion = documentController.createPlaybackRegion(extraModifications[i], nullptr, &regionProperties);
