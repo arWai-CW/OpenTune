@@ -46,6 +46,35 @@ struct F0ExtractionServiceTestAccess
     {
         return std::unique_ptr<F0ExtractionService>(new F0ExtractionService(maxQueueSize));
     }
+
+    static bool checkAraProgress()
+    {
+        F0ExtractionService service(1, 4, {});
+        const F0TaskId owner{1};
+        const F0TaskId follower{2};
+        const auto ownerState = std::make_shared<F0RunOwnerState>();
+        {
+            std::lock_guard lock(service.state_->entriesMutex_);
+            auto& state = *service.state_;
+            const auto group = state.araGroups_.emplace(juce::String{}, F0ExtractionService::AraGroup{
+                {}, owner, {owner, follower}, nullptr, {}, {}, F0ExtractionService::AraGroupPhase::Running});
+            state.araEntries_.emplace(owner, F0ExtractionService::AraEntry{
+                std::make_shared<const F0ExtractionService::AraTask>(
+                    F0ExtractionService::AraTask{owner, {}, {}, ownerState}), {}, group});
+            state.araEntries_.emplace(follower, F0ExtractionService::AraEntry{
+                std::make_shared<const F0ExtractionService::AraTask>(
+                    F0ExtractionService::AraTask{follower, {}, {}, std::make_shared<F0RunOwnerState>()}), {}, group});
+        }
+
+        const bool startsAtZero = service.araProgress(owner).percent == 0
+            && service.araProgress(follower).percent == 0 && service.araProgress({}).percent == 0;
+        ownerState->analysisProgress.setMilestone(60);
+        const bool sharesProgress = service.araProgress(owner).percent == 60
+            && service.araProgress(follower).percent == 60;
+        service.abortTasks({owner, follower}, AraF0Abort::SamplesChanged);
+        return startsAtZero && sharesProgress && service.araProgress(owner).percent == 0
+            && service.araProgress(follower).percent == 0;
+    }
 };
 
 struct OpenTunePlaybackRendererTestAccess
@@ -3023,6 +3052,43 @@ bool runShutdownScenario()
     juce::ScopedJuceInitialiser_GUI juceInitialiser;
     auto& f0Runtime = OpenTune::ProcessF0Runtime::getInstance();
     auto& renderRuntime = OpenTune::ProcessRenderRuntime::getInstance();
+    if (!check(OpenTune::F0ExtractionServiceTestAccess::checkAraProgress(),
+               "ara_analysis_progress_did_not_follow_batch_or_clear_on_abort"))
+        return false;
+    std::puts("ARA progress: missing work starts at zero, batch receivers share milestones, and abort clears progress.");
+    {
+        using namespace std::chrono_literals;
+        OpenTune::F0RunDurationEstimate estimate;
+        const auto firstEstimate = estimate.secondsFor(2000);
+        estimate.recordCompletedRun(1000, 4.0);
+        estimate.recordCompletedRun(0, 3.0);
+        const auto learnedEstimate = estimate.secondsFor(2000);
+        OpenTune::F0AnalysisProgress progress;
+        const OpenTune::F0AnalysisProgress::Clock::time_point start{};
+        const auto idle = progress.read(start);
+        progress.beginRun(learnedEstimate, start);
+        const auto beginning = progress.read(start);
+        const auto halfway = progress.read(start + 4s);
+        const auto due = progress.read(start + 8s);
+        const auto overdue = progress.read(start + 16s);
+        const auto veryLate = progress.read(start + 1h);
+        progress.finishRun();
+        progress.setMilestone(80);
+        const auto finishing = progress.read(start + 1h);
+        progress.setMilestone(100);
+        const auto finished = progress.read(start + 1h);
+        if (!check(firstEstimate == 10.0 && learnedEstimate == 8.0
+                       && idle.percent == 0 && !idle.secondsLeft
+                       && beginning.percent == 60 && beginning.secondsLeft == 8
+                       && halfway.percent == 77 && halfway.secondsLeft == 4
+                       && due.percent == 95 && !due.secondsLeft
+                       && overdue.percent > due.percent && veryLate.percent >= overdue.percent
+                       && veryLate.percent < 98 && !veryLate.secondsLeft
+                       && finishing.percent == 98 && !finishing.secondsLeft && finished.percent == 99,
+                   "fcpe_progress_eta_or_interpolation_incorrect"))
+            return false;
+    }
+    std::puts("FCPE progress: learns the prior run rate, shows estimated seconds, and creeps monotonically below 100%.");
     f0Runtime.shutdownAraAnalysisAndJoin();
 
     // Pump-shutdown convergence: a delivery queued without a running dispatch

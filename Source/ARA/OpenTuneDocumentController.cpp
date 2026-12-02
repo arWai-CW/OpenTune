@@ -2471,6 +2471,19 @@ OriginalF0State OpenTuneDocumentController::readOriginalF0State(ContentKey key) 
     return mod->content->analysis.originalF0State;
 }
 
+F0AnalysisProgressSnapshot OpenTuneDocumentController::readOriginalF0Progress(ContentKey key) const
+{
+    jassert(juce::MessageManager::getInstance()->isThisTheMessageThread());
+    const auto* mod = findAudioModificationByContentKey(key);
+    if (mod == nullptr)
+        return {};
+    const auto task = f0Flights_.taskForReceiver(mod->wrapperGeneration);
+    if (task.value == 0)
+        return {};
+    const auto* queue = ProcessF0Runtime::getInstance().araAnalysisQueue();
+    return queue != nullptr ? queue->araProgress(task) : F0AnalysisProgressSnapshot{};
+}
+
 
 DetectedKey OpenTuneDocumentController::readDetectedKey(ContentKey key) const
 {

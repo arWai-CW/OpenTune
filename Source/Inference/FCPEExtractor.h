@@ -12,6 +12,7 @@
 namespace OpenTune {
 
 class ResamplingManager;
+class F0AnalysisProgress;
 
 class FCPEExtractor : public IF0Extractor {
 public:
@@ -60,6 +61,7 @@ public:
     void setCpuRetryAuthorize(RetryAuthorize authorize) {
         cpuRetryAuthorize_ = std::move(authorize);
     }
+    void setAnalysisProgress(F0AnalysisProgress* progress) noexcept { analysisProgress_ = progress; }
 
     // 授权回调拒绝重试（owner 已 terminate）时抛出，service 据此映射为
     // OperationCancelled。
@@ -119,6 +121,7 @@ private:
     bool dmlRunFailed_ = false; // a DML Run() failed at least once
     // 锁内重试授权回调（runMutex_ 下检查 lease 有效性），见上方注释。
     RetryAuthorize cpuRetryAuthorize_;
+    F0AnalysisProgress* analysisProgress_{nullptr};
 
     void initMelFilterbank();
     void initHannWindow();

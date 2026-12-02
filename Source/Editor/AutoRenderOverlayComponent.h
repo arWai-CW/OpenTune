@@ -121,6 +121,8 @@ public:
 
     void setMessageText(const juce::String& text)
     {
+        if (messageText_ == text)
+            return;
         messageText_ = text;
         repaint();
     }

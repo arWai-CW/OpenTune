@@ -216,6 +216,8 @@ public:
                     // 线性化顺序。terminate 赢得锁时回调返回 false，DML
                     // 失败以取消语义抛出（RetryCancelled），不再建立 CPU session。
                     if (auto* fcpe = dynamic_cast<FCPEExtractor*>(extractor.get())) {
+                        if (requestedConfig != nullptr)
+                            fcpe->setAnalysisProgress(&lease->ownerState->analysisProgress);
                         auto selfLease = lease;
                         fcpe->setCpuRetryAuthorize([this, selfLease]() -> bool {
                             std::lock_guard<std::mutex> lk(runMutex_);
@@ -397,9 +399,10 @@ Result<std::vector<float>> F0InferenceService::extractF0ForAnalysis(
     const F0ModelVersion& model,
     int& actualHopSize,
     int& actualSampleRate,
-    std::string& actualBackend)
+    std::string& actualBackend,
+    std::function<void(float)> progressCallback)
 {
-    return pImpl_->extractF0(audio, length, sampleRate, std::move(ownerState), {}, {},
+    return pImpl_->extractF0(audio, length, sampleRate, std::move(ownerState), std::move(progressCallback), {},
                              &config, &model, &actualHopSize, &actualSampleRate, &actualBackend);
 }
 

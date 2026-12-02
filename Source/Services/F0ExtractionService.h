@@ -161,6 +161,7 @@ public:
     static AraF0ConfigTag snapshotAraConfig(double sourceSampleRate);
     AraF0Submission submit(AraF0DocumentFlights&, const AraF0LocalKey&, AraF0Pcm, AraF0Receiver);
     bool isActive(F0TaskId taskId) const;
+    F0AnalysisProgressSnapshot araProgress(F0TaskId taskId) const;
     void abortTask(F0TaskId taskId, AraF0Abort reason);
     void abortTasks(const std::set<F0TaskId>& taskIds, AraF0Abort reason);
     void revokeReceiver(AraF0DocumentFlights&, uint64_t wrapperGeneration);

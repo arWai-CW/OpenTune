@@ -732,6 +732,10 @@ void OpenTuneAudioProcessorEditor::timerCallback()
                                       lastPianoRollSampleRate_);
     }
 
+#if JucePlugin_Enable_ARA
+    if (autoRenderOverlay_.isVisible())
+        updateOriginalF0OverlayProgress();
+#endif
     // 离散：渲染徽标（活动内容 chunk stats）与无障碍播报。
     if (hasDirty(EditorDiscrete::RenderWork) || hasDirty(EditorDiscrete::ActiveContent))
         updateRenderBadgeFromDiscreteState();
@@ -1054,6 +1058,22 @@ void OpenTuneAudioProcessorEditor::refreshAraPresentation()
     syncOriginalF0Overlay();
 }
 
+void OpenTuneAudioProcessorEditor::updateOriginalF0OverlayProgress()
+{
+    if (!originalF0OverlayTargetContentKey_.isValid())
+        return;
+
+    const auto* dc = processorRef_.getDocumentController();
+    const auto progress = dc != nullptr
+        ? dc->readOriginalF0Progress(originalF0OverlayTargetContentKey_) : F0AnalysisProgressSnapshot{};
+    originalF0OverlayPercent_ = std::max(originalF0OverlayPercent_, progress.percent);
+    auto message = LOC_RAW("Processing audio") + " " + juce::String(originalF0OverlayPercent_) + "%";
+    if (progress.secondsLeft)
+        message += juce::String::fromUTF8(" · ")
+            + Loc::format(LOC_RAW("About {0} s left"), juce::String(*progress.secondsLeft));
+    autoRenderOverlay_.setMessageText(message);
+}
+
 void OpenTuneAudioProcessorEditor::syncOriginalF0Overlay()
 {
     if (!originalF0OverlayTargetContentKey_.isValid())
@@ -1063,7 +1083,7 @@ void OpenTuneAudioProcessorEditor::syncOriginalF0Overlay()
     if (snapshot != nullptr) {
         if (snapshot->originalF0State != OriginalF0State::Ready
             && snapshot->originalF0State != OriginalF0State::Failed) {
-            autoRenderOverlay_.setMessageText(LOC_RAW("Processing audio"));
+            updateOriginalF0OverlayProgress();
             autoRenderOverlay_.setVisible(true);
             return;
         }
@@ -1073,6 +1093,7 @@ void OpenTuneAudioProcessorEditor::syncOriginalF0Overlay()
             a11y::SpeechQueue::keepAll);
     }
     originalF0OverlayTargetContentKey_ = {};
+    originalF0OverlayPercent_ = 0;
     autoRenderOverlay_.setVisible(false);
 }
 #endif
@@ -1099,6 +1120,8 @@ void OpenTuneAudioProcessorEditor::readScopeAudio()
 
     AppLogger::log("ReadAudio: refreshed " + juce::String(refreshed)
         + " AudioModification(s) for scoped playback region");
+    if (originalF0OverlayTargetContentKey_ != target.contentKey)
+        originalF0OverlayPercent_ = 0;
     originalF0OverlayTargetContentKey_ = target.contentKey;
 #endif
 }
@@ -1742,6 +1765,8 @@ void OpenTuneAudioProcessorEditor::recordRequested()
 
     AppLogger::log("ReadAudio: refreshed " + juce::String(refreshed)
         + " AudioModification(s) for scoped playback region");
+    if (originalF0OverlayTargetContentKey_ != target.contentKey)
+        originalF0OverlayPercent_ = 0;
     originalF0OverlayTargetContentKey_ = target.contentKey;
     a11y::announce(pianoRoll_, LOC_RAW("Processing audio"), a11y::SpeechQueue::keepAll);
 #endif

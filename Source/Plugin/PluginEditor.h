@@ -196,6 +196,7 @@ private:
     void changeListenerCallback(juce::ChangeBroadcaster*) override;
     void refreshAraPresentation();
     void syncOriginalF0Overlay();
+    void updateOriginalF0OverlayProgress();
     PianoRollContentSync araPresentation_;
     std::vector<double> araOverviewSampleRates_;
     bool araPresentationAttached_ = false;
@@ -263,6 +264,7 @@ private:
     bool showingSingleNoteParams_{false};
     // Content whose analysis is shown in the Read progress overlay.
     ContentKey originalF0OverlayTargetContentKey_;
+    int originalF0OverlayPercent_{0};
     // Accessibility: "Rendering done" is spoken only for renders at least this long.
     static constexpr juce::uint32 kRenderDoneSpeechMinMs = 1000;
     bool renderBadgeWasShown_ = false;

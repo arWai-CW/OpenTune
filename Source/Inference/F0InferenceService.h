@@ -9,6 +9,7 @@
 #include <mutex>
 #include <atomic>
 #include "IF0Extractor.h"
+#include "F0AnalysisProgress.h"
 #include "../Utils/Error.h"
 #include "../Utils/AccelerationDetector.h"
 
@@ -20,6 +21,7 @@ namespace OpenTune {
 // closing it also rejects a late admission after cold initialization.
 struct F0RunOwnerState {
     std::atomic<bool> closed{false};
+    F0AnalysisProgress analysisProgress;
 };
 
 struct F0ModelVersion
@@ -113,7 +115,8 @@ public:
         const F0ModelVersion& model,
         int& actualHopSize,
         int& actualSampleRate,
-        std::string& actualBackend);
+        std::string& actualBackend,
+        std::function<void(float)> progressCallback);
 
     /**
      * Permanently close the given owner: set state->closed, flag all pending

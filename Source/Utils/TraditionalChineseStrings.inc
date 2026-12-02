@@ -387,6 +387,7 @@
     { "Total audio length is zero or invalid", "音訊總長度為零或無效" },
     { Keys::kOriginalF0NotReady, "原始音高尚未就緒。" },
     { "Processing audio", "正在處理音訊" },
+    { "About {0} s left", "約 {0} 秒" },
     { "Playback uses the original pitch until rendering finishes.", "音高將變為原始音高，渲染結束後恢復。" },
     { "Demo project", "演示專案" },
     { "This demo song is now on the track. Double-tap the audio clip to open the piano roll and edit its pitch.", "演示歌曲已加載到軌道上。雙擊音訊片段，進入鋼琴捲簾編輯音高。" },
