@@ -5,6 +5,7 @@
 #include "../Source/ARA/AraContentArchive.h"
 #include "../Source/ARA/OpenTuneDocumentController.h"
 #include "../Source/ARA/OpenTunePlaybackRenderer.h"
+#include "../Source/ProjectBackup/AraEditBackup.h"
 #include "../Source/Reference/TimingAlignment.h"
 #include "../Source/Utils/TimeGridEditAction.h"
 #include "../Source/Render/ContentRenderService.h"
@@ -1403,6 +1404,76 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
                     reinterpret_cast<ARA::ARAArchiveWriterHostRef>(&archive), nullptr),
                 "restore_stamp_archive_write_failed"))
         return false;
+
+    namespace Backup = OpenTune::ProjectBackup;
+    const juce::TemporaryFile editFile(".otedits");
+    const auto file = editFile.getFile();
+    juce::MemoryBlock exported;
+    if (!expect(Backup::exportEdits(controller, file) && file.loadFileAsData(exported)
+                    && exported == archive.bytes, "edit_backup_export_differs_from_host_archive"))
+        return false;
+
+    juce::MemoryInputStream records(exported, false);
+    const auto magic = records.readInt();
+    const auto version = records.readInt();
+    const auto count = records.readInt();
+    const auto recordStart = records.getPosition();
+    records.readString();
+    const auto xml = records.readString();
+    juce::MemoryOutputStream withUnmatched;
+    withUnmatched.writeInt(magic);
+    withUnmatched.writeInt(version);
+    withUnmatched.writeInt(count + 1);
+    withUnmatched.write(static_cast<const char*>(exported.getData()) + recordStart,
+                        exported.getSize() - static_cast<size_t>(recordStart));
+    withUnmatched.writeString("missing-edit-backup-modification");
+    withUnmatched.writeString(xml);
+
+    if (!expect(controller.applyNotesToModification(archiveKey, {})
+                    && controller.applyPitchCurveToModification(archiveKey, std::make_shared<OpenTune::PitchCurve>())
+                    && file.replaceWithData(withUnmatched.getData(), withUnmatched.getDataSize()),
+                "edit_backup_round_trip_setup_failed"))
+        return false;
+    const auto imported = Backup::importEdits(controller, file);
+    const auto importedCurve = controller.readPitchCurve(archiveKey);
+    expect(imported.ok && imported.total == count + 1 && imported.restored == count
+               && retainsSavedNote(archiveKey) && importedCurve
+               && importedCurve->getCorrectionSegments().size() == 1
+               && importedCurve->getCorrectionSegments().front().f0Data == segment.f0Data,
+           "edit_backup_round_trip_or_unmatched_id_failed");
+
+    expect(file.replaceWithData(withUnmatched.getData(), withUnmatched.getDataSize() - 1)
+               && !Backup::importEdits(controller, file).ok && retainsSavedNote(archiveKey),
+           "edit_backup_truncated_file_was_applied");
+    juce::MemoryOutputStream empty;
+    empty.writeInt(magic);
+    empty.writeInt(version);
+    empty.writeInt(0);
+    expect(file.replaceWithData(empty.getData(), empty.getDataSize()), "edit_backup_empty_file_setup_failed");
+    const auto emptyImport = Backup::importEdits(controller, file);
+    expect(emptyImport.ok && emptyImport.total == 0 && emptyImport.restored == 0 && retainsSavedNote(archiveKey),
+           "edit_backup_empty_import_changed_document");
+
+    const juce::TemporaryFile backupFiles(".backups");
+    const auto directory = backupFiles.getFile();
+    const juce::Time start(2026, 0, 1, 12, 0);
+    bool wroteBackups = true;
+    for (char n = 0; n < 35; ++n)
+        wroteBackups = Backup::writeBackup(directory, juce::MemoryBlock(&n, 1),
+                                         start + juce::RelativeTime::seconds(n)) && wroteBackups;
+    const char last = 34;
+    auto backups = directory.findChildFiles(juce::File::findFiles, false, "*.otedits");
+    expect(wroteBackups && Backup::writeBackup(directory, juce::MemoryBlock(&last, 1),
+                                             start + juce::RelativeTime::seconds(35))
+               && backups.size() == 30
+               && directory.findChildFiles(juce::File::findFiles, false, "*.otedits") == backups
+               && directory.getChildFile("20260101-120005.otedits").existsAsFile()
+               && !directory.getChildFile("20260101-120004.otedits").exists(),
+           "edit_backup_rotation_or_duplicate_skip_failed");
+    expect(!Backup::writeBackup(file, exported, start), "edit_backup_non_directory_was_written");
+    directory.deleteRecursively();
+    if (passed)
+        std::puts("ARA edit backup: exact host bytes, live round-trip, unmatched ID, empty and truncated imports, newest 30, identical backup skipped.");
 
     // Same-source restore: the archived stamp matches the live parent, so the
     // Ready F0 is adopted without a new F0 run (the state never leaves Ready).

@@ -301,6 +301,13 @@ public:
     bool applyOriginalF0FailureReasonToModification(const ContentKey& key, std::string reason);
 
 private:
+    friend struct ProjectBackupAccess;
+    bool writeArchive(juce::OutputStream&, const std::vector<const AudioModification*>&,
+                      const juce::String& logPrefix) const;
+    bool restoreArchive(juce::InputStream&, const juce::ARARestoreObjectsFilter*,
+                        const ARA::ARARestoreObjectsFilter*, const juce::String& logPrefix,
+                        int& total, int& applied);
+
     PlaybackRegion* findPlaybackRegion(juce::ARAPlaybackRegion* playbackRegion);
     const PlaybackRegion* findPlaybackRegion(juce::ARAPlaybackRegion* playbackRegion) const;
     PlaybackRegion& ensurePlaybackRegion(juce::ARAPlaybackRegion* playbackRegion);

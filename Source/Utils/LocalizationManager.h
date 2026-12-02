@@ -440,6 +440,9 @@ constexpr const char* kVst3ImportAudio = "Please import audio from your DAW in V
 constexpr const char* kVst3ExportAudio = "Please render/export from your DAW in VST3 mode.";
 constexpr const char* kProjectFileManagementStandalone = "Project file management is handled in the Standalone version.";
 constexpr const char* kOpenRecentProject = "Open Recent Project";
+constexpr const char* kAraEditsRestored = "Restored {0} of {1} clips.";
+constexpr const char* kAraEditsOpenFailed = "Could not open the OpenTune edits file.";
+constexpr const char* kAraEditsSaveFailed = "Could not save the OpenTune edits file.";
 constexpr const char* kHelpDialog = "Help";
 constexpr const char* kVst3Help = "Open the host DAW plugin help/manual entry for VST3 usage guidance.";
 constexpr const char* kVst3ReadAudioNotReady = "This VST3 instance is not ready for audio capture or ARA reading.";
@@ -804,6 +807,9 @@ inline juce::String get(Language lang, const char* key)
         { Keys::kVst3ExportAudio, "Please render/export from your DAW in VST3 mode.", "在 VST3 模式下，请从 DAW 渲染/导出。", "VST3モードではDAWからレンダー/エクスポートしてください。", "В режиме VST3 выполняйте рендеринг/экспорт из DAW.", "Renderiza/exporta desde tu DAW en modo VST3." },
         { Keys::kProjectFileManagementStandalone, "Project file management is handled in the Standalone version.", "工程文件管理由 Standalone 版本处理。", "プロジェクトファイルの管理はスタンドアロン版で行います。", "Управление файлами проектов выполняется в версии Standalone.", "La gestión de archivos de proyecto se realiza en la versión Standalone." },
         { Keys::kOpenRecentProject, "Open Recent Project", "打开最近工程", "最近のプロジェクトを開く", "Открыть недавний проект", "Abrir proyecto reciente" },
+        { Keys::kAraEditsRestored, "Restored {0} of {1} clips.", "已恢复 {1} 个片段中的 {0} 个。", "{1} 個のクリップのうち {0} 個を復元しました。", "Восстановлено клипов: {0} из {1}.", "Se restauraron {0} de {1} clips." },
+        { Keys::kAraEditsOpenFailed, "Could not open the OpenTune edits file.", "无法打开 OpenTune 编辑文件。", "OpenTune の編集ファイルを開けませんでした。", "Не удалось открыть файл правок OpenTune.", "No se pudo abrir el archivo de ediciones de OpenTune." },
+        { Keys::kAraEditsSaveFailed, "Could not save the OpenTune edits file.", "无法保存 OpenTune 编辑文件。", "OpenTune の編集ファイルを保存できませんでした。", "Не удалось сохранить файл правок OpenTune.", "No se pudo guardar el archivo de ediciones de OpenTune." },
         { Keys::kHelpDialog, "Help", "帮助", "ヘルプ", "Справка", "Ayuda" },
         { Keys::kVst3Help, "Open the host DAW plugin help/manual entry for VST3 usage guidance.", "请打开宿主 DAW 的插件帮助/手册条目，查看 VST3 使用指南。", "VST3の使用方法については、ホストDAWのプラグインヘルプ/マニュアルを開いてください。", "Откройте справку/руководство плагина в DAW, чтобы узнать об использовании VST3.", "Abre la ayuda o el manual del plugin en tu DAW para consultar las instrucciones de uso de VST3." },
         { Keys::kVst3ReadAudioNotReady, "This VST3 instance is not ready for audio capture or ARA reading.", "此 VST3 实例尚未准备好进行音频捕获或 ARA 读取。", "このVST3インスタンスはオーディオキャプチャまたはARA読み込みの準備ができていません。", "Этот экземпляр VST3 не готов к захвату аудио или чтению ARA.", "Esta instancia VST3 no está lista para capturar audio ni leer ARA." },

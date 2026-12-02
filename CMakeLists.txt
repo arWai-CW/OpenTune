@@ -1153,6 +1153,10 @@ set(OPENTUNE_ARA_SOURCES
     Source/ARA/OpenTuneDocumentController.h
     Source/ARA/OpenTunePlaybackRenderer.cpp
     Source/ARA/OpenTunePlaybackRenderer.h
+    Source/ProjectBackup/AraEditBackup.cpp
+    Source/ProjectBackup/AraEditBackup.h
+    Source/ProjectBackup/ProjectFileEditor.cpp
+    Source/ProjectBackup/ProjectFileEditor.h
 )
 if(NOT OPENTUNE_IOS)
     target_sources(OpenTune PRIVATE ${OPENTUNE_ARA_SOURCES})

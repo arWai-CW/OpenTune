@@ -2,6 +2,7 @@
 
 #include "AraContentArchive.h"
 #include "OpenTunePlaybackRenderer.h"
+#include "../ProjectBackup/AraEditBackup.h"
 
 #include "../Audio/NotePitchAudition.h"
 #include "../Utils/NoteAudition.h"
@@ -789,10 +790,22 @@ bool OpenTuneDocumentController::doRestoreObjectsFromStream(juce::ARAInputStream
         }
     }
 
-    const auto finish = [&](bool ok, size_t applied, const juce::String& detail) {
+    int total = 0, applied = 0;
+    return restoreArchive(input, filter, hostFilter, logPrefix, total, applied);
+}
+
+bool OpenTuneDocumentController::restoreArchive(juce::InputStream& input,
+    const juce::ARARestoreObjectsFilter* filter, const ARA::ARARestoreObjectsFilter* hostFilter,
+    const juce::String& logPrefix, int& total, int& applied)
+{
+    const auto failed = [&] {
+        const auto* araInput = dynamic_cast<const juce::ARAInputStream*>(&input);
+        return araInput != nullptr && araInput->failed();
+    };
+    const auto finish = [&](bool ok, size_t appliedCount, const juce::String& detail) {
         AppLogger::log(logPrefix + " end result=" + (ok ? "true" : "false")
-            + " applied=" + juce::String(static_cast<juce::uint64>(applied)) + detail);
-        if (ok && applied == 0)
+            + " applied=" + juce::String(static_cast<juce::uint64>(appliedCount)) + detail);
+        if (ok && appliedCount == 0)
             AppLogger::log(logPrefix + " restore_true_zero_applied");
         return ok;
     };
@@ -800,7 +813,7 @@ bool OpenTuneDocumentController::doRestoreObjectsFromStream(juce::ARAInputStream
     const int magic = input.readInt();
     const int version = input.readInt();
     const int bindingCount = input.readInt();
-    if (input.failed() || input.getPosition() != 3 * sizeof(int32_t))
+    if (failed() || input.getPosition() != 3 * sizeof(int32_t))
         return finish(false, 0, " reason=archive_header_read");
     if (magic != kContentPayloadArchiveMagic)
         return finish(false, 0, " reason=archive_magic");
@@ -808,6 +821,7 @@ bool OpenTuneDocumentController::doRestoreObjectsFromStream(juce::ARAInputStream
         return finish(false, 0, " reason=archive_version version=" + juce::String(version));
     if (bindingCount < 0 || bindingCount > kMaxContentPayloadRecords)
         return finish(false, 0, " reason=archive_record_count records=" + juce::String(bindingCount));
+    total = bindingCount;
     AppLogger::log(logPrefix + " version=" + juce::String(version) + " records=" + juce::String(bindingCount));
 
     struct PendingRestore
@@ -827,13 +841,17 @@ bool OpenTuneDocumentController::doRestoreObjectsFromStream(juce::ARAInputStream
         const auto reject = [&](const char* reason) {
             return finish(false, 0, record + " decode=failed reason=" + reason);
         };
-        if (input.failed()
+        if (failed()
             || input.getPosition() - start != static_cast<juce::int64>(archivedId.getNumBytesAsUTF8() + xmlString.getNumBytesAsUTF8() + 2))
             return reject("archive_record_read");
 
-        auto* araTarget = filter->getAudioModificationToRestoreStateWithID<juce::ARAAudioModification>(archivedId.toRawUTF8());
-        auto* target = araTarget != nullptr ? findAudioModification(araTarget) : nullptr;
-        if (target == nullptr)
+        auto* araTarget = filter != nullptr
+            ? filter->getAudioModificationToRestoreStateWithID<juce::ARAAudioModification>(archivedId.toRawUTF8())
+            : nullptr;
+        auto* target = filter != nullptr
+            ? (araTarget != nullptr ? findAudioModification(araTarget) : nullptr)
+            : findAudioModification(archivedId);
+        if (target == nullptr || (filter == nullptr && target->audioModification->isDeactivatedForUndoHistory()))
         {
             AppLogger::log(logPrefix + record + " decode=skipped_no_target");
             continue;
@@ -881,6 +899,9 @@ bool OpenTuneDocumentController::doRestoreObjectsFromStream(juce::ARAInputStream
         pending.push_back({*target, *source, std::move(*restored)});
     }
 
+    if (filter == nullptr && !input.isExhausted())
+        return finish(false, 0, " reason=archive_trailing_data");
+
     const bool notesPrimary = AudioEditingScheme::usesNotesPrimaryScheme(appPreferences_.getAudioEditingScheme());
     for (auto& entry : pending)
     {
@@ -889,6 +910,14 @@ bool OpenTuneDocumentController::doRestoreObjectsFromStream(juce::ARAInputStream
             + "revoke_reception reason=RestoreReplacement");
         revokeF0Reception(target);
         removeCRSArtifactsForModification(target);
+        if (filter == nullptr && target.content)
+        {
+            auto& restored = entry.restored.content;
+            restored.notesRevision = target.content->notesRevision + 1;
+            restored.pitchRevision = target.content->pitchRevision + 1;
+            restored.timeGridRevision = target.content->timeGridRevision + 1;
+            restored.contentRevision = target.content->contentRevision + 1;
+        }
         target.content = std::move(entry.restored.content);
         target.birthState = AudioModificationBirthState::WaitingForSource;
         target.analysisContinuationPending = entry.restored.analysisContinuationPending;
@@ -919,7 +948,17 @@ bool OpenTuneDocumentController::doRestoreObjectsFromStream(juce::ARAInputStream
         }
     }
 
-    // The host initiated the restore. Publish the completed batch to internal views only.
+    applied = static_cast<int>(pending.size());
+    if (filter == nullptr && applied != 0)
+    {
+        readRestoredAudio(nullptr);
+        for (const auto& entry : pending)
+            entry.target.audioModification->notifyContentChanged(
+                juce::ARAContentUpdateScopes::samplesAreAffected()
+                    + juce::ARAContentUpdateScopes::notesAreAffected()
+                    + juce::ARAContentUpdateScopes::tuningIsAffected(), true);
+        getDocumentController()->notifyDocumentDataChanged();
+    }
     if (!pending.empty())
         publishDocumentChanges();
     return finish(true, pending.size(), {});
@@ -952,6 +991,16 @@ bool OpenTuneDocumentController::doStoreObjectsToStream(juce::ARAOutputStream& o
         + modificationIds.joinIntoString(", ") + "] records="
         + juce::String(static_cast<juce::uint64>(bindings.size())));
 
+    ProjectBackup::ArchiveCapture capture(output);
+    if (!writeArchive(capture, bindings, logPrefix))
+        return false;
+    capture.queueBackup(*this);
+    return true;
+}
+
+bool OpenTuneDocumentController::writeArchive(juce::OutputStream& output,
+    const std::vector<const AudioModification*>& bindings, const juce::String& logPrefix) const
+{
     if (bindings.size() > static_cast<size_t>(kMaxContentPayloadRecords))
         return false;
 
