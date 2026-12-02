@@ -2643,6 +2643,7 @@ if(OPENTUNE_BUILD_TESTS)
         "${ARA_SDK_PATH}/ARA_Library/Utilities/ARAChannelFormat.cpp"
     )
     target_include_directories(ARALifecycleContractTests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/Source/Standalone"
         "${ARA_SDK_PATH}/ARA_Library"
         "${ARA_SDK_PATH}/ARA_API"
     )
