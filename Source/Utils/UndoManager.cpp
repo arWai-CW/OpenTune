@@ -253,6 +253,24 @@ int UndoManager::settleStructure(const UndoReplayState& currentState)
     return removed;
 }
 
+void UndoManager::expandDependentContents(std::vector<ContentKey>& affected,
+                                         std::vector<ContentKey>& remaining) const
+{
+    for (const auto& entry : actions_) {
+        if (remaining.empty())
+            return;
+        const auto dependsOn = [&entry](ContentKey key) { return entry.action->dependsOnContent(key); };
+        if (std::none_of(affected.begin(), affected.end(), dependsOn))
+            continue;
+        remaining.erase(std::remove_if(remaining.begin(), remaining.end(), [&](ContentKey key) {
+            if (!dependsOn(key))
+                return false;
+            affected.push_back(key);
+            return true;
+        }), remaining.end());
+    }
+}
+
 int UndoManager::pruneActionsDependingOnContents(const std::vector<ContentKey>& contents)
 {
     jassert(juce::MessageManager::existsAndIsCurrentThread());
