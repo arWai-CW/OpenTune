@@ -555,17 +555,6 @@ bool verifyToolSelectionBar()
     if (popup() != nullptr || Probe::selectedTool(roll) != ToolId::PitchModulation)
         return fail("left-click did not select modulation after the quick right-click");
 
-    Probe::toolbarMouseDown(roll, event(roll, start, start, right));
-    auto* transition = popup() != nullptr ? buttonAt(*popup(), 4) : nullptr;
-    if (!Probe::hasMenuTool(roll, ToolId::PitchTransition) || transition == nullptr
-        || transition->getTooltip() != "Pitch transition")
-        return fail("Pitch Transition is missing from the shared tool menu");
-    position = pointOver(*transition);
-    Probe::toolbarMouseDrag(roll, event(roll, position, start, right));
-    Probe::toolbarMouseUp(roll, event(roll, position, start, right));
-    if (popup() != nullptr || Probe::selectedTool(roll) != ToolId::PitchTransition)
-        return fail("right release did not select Pitch Transition");
-
     const juce::Point<int> outside{100, 140};
     Probe::toolbarMouseDown(roll, event(roll, start, start, right));
     Probe::toolbarMouseDrag(roll, event(roll, outside, start, right));
@@ -580,6 +569,17 @@ bool verifyToolSelectionBar()
     Probe::toolbarMouseUp(roll, outsideClick);
     if (popup() != nullptr)
         return fail("clicking outside did not dismiss");
+
+    Probe::toolbarMouseDown(roll, event(roll, start, start, right));
+    auto* transition = popup() != nullptr ? buttonAt(*popup(), 4) : nullptr;
+    if (!Probe::hasMenuTool(roll, ToolId::PitchTransition) || transition == nullptr
+        || transition->getTooltip() != "Pitch transition")
+        return fail("Pitch Transition is missing from the shared tool menu");
+    position = pointOver(*transition);
+    Probe::toolbarMouseDrag(roll, event(roll, position, start, right));
+    Probe::toolbarMouseUp(roll, event(roll, position, start, right));
+    if (popup() != nullptr || Probe::selectedTool(roll) != ToolId::PitchTransition)
+        return fail("right release did not select Pitch Transition");
     std::puts("Tool selection bar: flat OpenDyne order, right-drag highlight and release, left-click, Escape and outside dismissal.");
     return true;
 }
