@@ -224,17 +224,17 @@ std::shared_ptr<const TimeGridSnapshot> planTimeGridReset(
 }
 
 std::shared_ptr<const TimeGridSnapshot> planNoteBoundaryReset(
-    const std::shared_ptr<const TimeGridSnapshot>& original, const std::vector<double>& noteEdges)
+    const std::shared_ptr<const TimeGridSnapshot>& original, const std::vector<double>& noteEdges,
+    const std::vector<double>& retainedEdges)
 {
     if (original == nullptr || noteEdges.empty())
         return nullptr;
 
     auto handles = original->handles();
     const auto removed = std::remove_if(handles.begin(), handles.end(), [&](const auto& handle) {
-        return handle.kind == HandleKind::NoteBoundary
-            && std::any_of(noteEdges.begin(), noteEdges.end(), [&](double edge) {
-                return std::abs(handle.source_seconds - edge) <= 1e-9;
-            });
+        const auto atEdge = [&](double edge) { return std::abs(handle.source_seconds - edge) <= 1e-9; };
+        return handle.kind == HandleKind::NoteBoundary && std::any_of(noteEdges.begin(), noteEdges.end(), atEdge)
+            && std::none_of(retainedEdges.begin(), retainedEdges.end(), atEdge);
     });
     if (removed == handles.end())
         return nullptr;

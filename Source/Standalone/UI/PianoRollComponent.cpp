@@ -946,7 +946,16 @@ void PianoRollComponent::resetNotes(const NoteResetTarget& target, const NoteRes
         }
     }
 
-    const auto nextGrid = planNoteBoundaryReset(snapshot->timeGrid, edges);
+    std::vector<double> retainedEdges;
+    if (!edges.empty()) {
+        for (std::size_t i = 0; i < snapshot->notes.size(); ++i) {
+            if (std::find(target.positions.begin(), target.positions.end(), i) != target.positions.end())
+                continue;
+            retainedEdges.push_back(snapshot->notes[i].startTime);
+            retainedEdges.push_back(snapshot->notes[i].endTime);
+        }
+    }
+    const auto nextGrid = planNoteBoundaryReset(snapshot->timeGrid, edges, retainedEdges);
     const auto plan = contentCommands_->planNoteValueEdit(snapshot->notes, request);
     if (plan.changedPositions.empty()) {
         if (nextGrid)

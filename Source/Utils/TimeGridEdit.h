@@ -32,7 +32,8 @@ std::shared_ptr<const TimeGridSnapshot> planTimeGridReset(
     std::optional<juce::Range<double>> clipRange = std::nullopt);
 
 std::shared_ptr<const TimeGridSnapshot> planNoteBoundaryReset(
-    const std::shared_ptr<const TimeGridSnapshot>& original, const std::vector<double>& noteEdges);
+    const std::shared_ptr<const TimeGridSnapshot>& original, const std::vector<double>& noteEdges,
+    const std::vector<double>& retainedEdges);
 
 enum class TimeGridInsertStatus {
     Inserted,

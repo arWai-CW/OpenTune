@@ -367,7 +367,7 @@ bool verifyNoteResetMenu(OpenTune::OpenTuneAudioProcessor& processor,
     edited.pitchDriftScale = 0.3f;
     edited.vibratoDepth = 42.0f;
     Note other = edited;
-    other.startTime = 0.6;
+    other.startTime = edited.endTime;
     other.endTime = 0.75;
     other.pitch = other.originalPitch = 330.0f;
     auto curve = std::make_shared<PitchCurve>();
@@ -375,7 +375,7 @@ bool verifyNoteResetMenu(OpenTune::OpenTuneAudioProcessor& processor,
     const auto grid = TimeGridSnapshot::makeFromHandles({
         {1, 0.0, 0.0, HandleKind::ClipStart},
         {2, 0.2, 0.24, HandleKind::NoteBoundary},
-        {3, 0.35, 0.35, HandleKind::NoteBoundary},
+        {3, 0.35, 0.39, HandleKind::NoteBoundary},
         {4, 0.5, 0.53, HandleKind::UserAdded},
         {5, 0.6, 0.63, HandleKind::NoteBoundary},
         {6, 1.0, 1.0, HandleKind::ClipEnd}
@@ -446,8 +446,10 @@ bool verifyNoteResetMenu(OpenTune::OpenTuneAudioProcessor& processor,
             if (i != 3 && i != 4)
                 return snapshot->timeGrid == grid;
             const auto& handles = snapshot->timeGrid->handles();
-            return handles.size() == 4 && handles[1].id == 4 && handles[1].output_seconds == 0.53
-                && handles[2].id == 5 && handles[2].output_seconds == 0.63;
+            return handles.size() == 5 && handles[1].id == 3 && handles[1].output_seconds == 0.39
+                && handles[2].id == 4 && handles[2].output_seconds == 0.53
+                && handles[3].id == 5 && handles[3].output_seconds == 0.63
+                && snapshot->timeGrid->tauForward(other.startTime) == grid->tauForward(other.startTime);
         };
         if (!check(actual && actual->notes.size() == 2 && matches(actual->notes[0], expected)
                        && matches(actual->notes[1], other) && gridMatches(actual)
