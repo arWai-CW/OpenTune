@@ -136,7 +136,8 @@ public:
         // Uses the revision captured by beginNoteDraft for note-based correction edits.
         std::function<bool(uint64_t, const std::vector<Note>&, const std::vector<F0FrameRange>&)> commitNoteCorrectionDraft;
         std::function<bool(uint64_t, int, NoteResizeEdge, double, double,
-                           const std::vector<PitchCorrectionSegment>&, F0FrameRange, juce::String)>
+                           const std::vector<PitchCorrectionSegment>&, const std::vector<F0FrameRange>&,
+                           const std::vector<int>&, juce::String)>
             commitNoteResize;
         // === OpenDyne（NotesPrimary）提交与配置回调 ===
         // Volume Envelope 事务：Processor 消息线程读 snapshot → planner 校验
@@ -273,11 +274,13 @@ public:
         // repaintTimeGridHandles: visual-only repaint for hover/select/drag
         // (handles are in the transparent overlay, not in the retained cache).
         std::function<void()> repaintTimeGridHandles;
+        std::function<void()> redrawPitchTransitionPreview;
     };
 
     explicit PianoRollToolHandler(Context context);
 
     void setTool(ToolId tool);
+    void clearPitchTransitionHover();
     void setPitchGridMode(PitchGridMode mode) { pitchGridMode_ = mode; }
     void mouseMove(const juce::MouseEvent& e);
     void mouseDown(const juce::MouseEvent& e);
@@ -446,6 +449,9 @@ private:
     // invalid projection 意味着没有 edit target，返回 nullopt。
     std::optional<double> pixelXToSourceTime(int pixelX) const;
     int sourceTimeToScreenX(double sourceSeconds) const;
+    std::pair<int, juce::Point<float>> hitPitchTransition(const juce::MouseEvent& e) const;
+    void beginPitchTransition(const juce::MouseEvent& e, bool reset);
+    void updatePitchTransition(const juce::MouseEvent& e, bool commit, bool reset = false);
     SourceEditRange sourceEditRange(double minDurationSeconds = 0.0) const;
 
     Context ctx_;

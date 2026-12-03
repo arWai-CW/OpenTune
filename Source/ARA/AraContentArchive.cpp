@@ -75,6 +75,8 @@ void serializeAudioModificationContent(const ContentState& content,
         n->setAttribute("originalPitch", note.originalPitch);
         n->setAttribute("pitchOffset", note.pitchOffset);
         n->setAttribute("retuneSpeed", note.retuneSpeed);
+        if (std::isfinite(note.outgoingTransitionSeconds) && note.outgoingTransitionSeconds >= 0.0)
+            n->setAttribute("outgoingTransitionSeconds", note.outgoingTransitionSeconds);
         n->setAttribute("pitchDriftScale", note.pitchDriftScale);
         n->setAttribute("vibratoDepth", note.vibratoDepth);
         n->setAttribute("vibratoRate", note.vibratoRate);
@@ -295,6 +297,9 @@ std::optional<RestoredModificationContent> restoreAudioModificationContent(
             note.originalPitch = static_cast<float>(n->getDoubleAttribute("originalPitch"));
             note.pitchOffset = static_cast<float>(n->getDoubleAttribute("pitchOffset"));
             note.retuneSpeed = static_cast<float>(n->getDoubleAttribute("retuneSpeed"));
+            const double transition = n->getDoubleAttribute("outgoingTransitionSeconds", -1.0);
+            if (std::isfinite(transition) && transition >= 0.0)
+                note.outgoingTransitionSeconds = transition;
             note.pitchDriftScale = static_cast<float>(n->getDoubleAttribute("pitchDriftScale", 1.0));
             note.vibratoDepth = static_cast<float>(n->getDoubleAttribute(
                 "vibratoDepth", PitchControlConfig::kDefaultVibratoDepth));

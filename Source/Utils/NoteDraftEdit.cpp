@@ -17,6 +17,7 @@ void forEachChangedNoteRange(const std::vector<Note>& baselineNotes,
             && left.pitch == right.pitch
             && left.pitchOffset == right.pitchOffset
             && left.retuneSpeed == right.retuneSpeed
+            && left.outgoingTransitionSeconds == right.outgoingTransitionSeconds
             && left.pitchDriftScale == right.pitchDriftScale
             && left.vibratoDepth == right.vibratoDepth
             && left.vibratoRate == right.vibratoRate

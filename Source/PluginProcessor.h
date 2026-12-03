@@ -955,7 +955,8 @@ public:
         double minDuration,
         uint64_t expectedNotesRevision,
         const std::vector<PitchCorrectionSegment>& segments,
-        F0FrameRange affectedRange,
+        const std::vector<F0FrameRange>& ranges,
+        const std::vector<int>& joinAt,
         juce::String undoDescription);
     // Message-thread transaction for Scissors split/merge. The UI resolves the
     // split time and tolerance (pixel-faithful) and computes the pure planner plan;

@@ -71,6 +71,7 @@ ScissorsSplitPlan planScissorsSplit(const std::vector<Note>& beforeNotes,
         Note left = original;
         Note right = original;
         left.endTime = splitTime;
+        left.outgoingTransitionSeconds = -1.0;
         left.dirty = true;
         right.startTime = splitTime;
         right.dirty = true;
@@ -128,6 +129,7 @@ ScissorsMergePlan planScissorsMerge(const std::vector<Note>& beforeNotes,
         const Note& right = beforeNotes[rightIdx];
         Note merged = left;
         merged.endTime = right.endTime;
+        merged.outgoingTransitionSeconds = right.outgoingTransitionSeconds;
         merged.dirty = true;
         if (hasF0)
             applyAvgPitch(merged, avgEffectiveF0InRange(f0tl, effectiveF0, left.startTime, right.endTime));

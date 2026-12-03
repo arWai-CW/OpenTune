@@ -213,6 +213,7 @@ void InteractionState::resetTransient() noexcept
     selection.selectionEndMidi = 0.0f;
     noteDraft.clear();
     noteDrag.clear();
+    pitchTransitionHover.reset();
     noteResize.clear();
     drawing.isDrawingF0 = false;
     drawing.handDrawBuffer.clear();

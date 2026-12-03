@@ -550,6 +550,14 @@ ParameterPanel::ParameterPanel()
     pitchDriftToolButton_->onClick = [this] { onToolClicked(10); };
     toolStrip_.addChildComponent(*pitchDriftToolButton_);
 
+    const int transitionId = static_cast<int>(ToolId::PitchTransition);
+    pitchTransitionToolButton_ = std::make_unique<ToolIconButton>(transitionId, "PitchTransition",
+                                                                 LOC_RAW("Pitch transition"));
+    pitchTransitionToolButton_->setRadioGroupId(1001);
+    pitchTransitionToolButton_->setIcon(ToolbarIcons::getPitchTransitionToolIcon());
+    pitchTransitionToolButton_->onClick = [this, transitionId] { onToolClicked(transitionId); };
+    toolStrip_.addChildComponent(*pitchTransitionToolButton_);
+
     // EQ tool button (visible in both OpenTune and OpenDyne modes)
     eqToolButton_ = std::make_unique<ToolIconButton>(11, "EQ", LOC_RAW("EQ frequency equalizer"));
     eqToolButton_->setRadioGroupId(1001);
@@ -614,6 +622,7 @@ void ParameterPanel::applyAccessibilityTitles()
     titleButton(pitchToolButton_, LOC(kToolODPitch));
     titleButton(pitchModulationToolButton_, LOC(kToolODPitchModulation));
     titleButton(pitchDriftToolButton_, LOC(kToolODPitchDrift));
+    titleButton(pitchTransitionToolButton_, LOC_RAW("Pitch transition"));
     titleButton(volumeEnvelopeToolButton_, LOC(kToolODVolumeEnvelope));
     titleButton(scissorsToolButton_, LOC(kToolODScissors));
 
@@ -874,6 +883,7 @@ void ParameterPanel::ToolStrip::resized()
         owner_.pitchToolButton_.get(),
         owner_.pitchModulationToolButton_.get(),
         owner_.pitchDriftToolButton_.get(),
+        owner_.pitchTransitionToolButton_.get(),
         owner_.volumeEnvelopeToolButton_.get(),
         owner_.openDyneMode_ ? owner_.timeToolButton_.get() : nullptr,
         owner_.scissorsToolButton_.get(),
@@ -978,6 +988,8 @@ void ParameterPanel::refreshLocalizedText()
         pitchModulationToolButton_->setTooltip(LOC(kToolODPitchModulation));
     if (pitchDriftToolButton_)
         pitchDriftToolButton_->setTooltip(LOC(kToolODPitchDrift));
+    if (pitchTransitionToolButton_)
+        pitchTransitionToolButton_->setTooltip(LOC_RAW("Pitch transition"));
 
 #if JUCE_IOS
     refreshTouchToolTexts();
@@ -1013,6 +1025,8 @@ void ParameterPanel::refreshTouchToolTexts()
             "Drag a note up or down to scale its vibrato.");
     setText(pitchDriftToolButton_.get(), LOC(kToolODPitchDrift),
             "Drag a note up or down to scale its slow pitch drift.");
+    setText(pitchTransitionToolButton_.get(), LOC_RAW("Pitch transition"),
+            "Drag a note boundary up to lengthen or down to shorten the pitch transition. Double-click for Auto.");
     setText(volumeEnvelopeToolButton_.get(), LOC(kToolODVolumeEnvelope),
             "Drag a note up or down to change its volume.");
     setText(scissorsToolButton_.get(), LOC(kToolODScissors), "Tap inside a note to split it there.");
@@ -1089,6 +1103,9 @@ void ParameterPanel::setActiveTool(int toolId)
     if (scissorsToolButton_) scissorsToolButton_->setToggleState(toolId == 8, juce::dontSendNotification);
     if (pitchModulationToolButton_) pitchModulationToolButton_->setToggleState(toolId == 9, juce::dontSendNotification);
     if (pitchDriftToolButton_) pitchDriftToolButton_->setToggleState(toolId == 10, juce::dontSendNotification);
+    if (pitchTransitionToolButton_)
+        pitchTransitionToolButton_->setToggleState(toolId == static_cast<int>(ToolId::PitchTransition),
+                                                  juce::dontSendNotification);
     if (eqToolButton_) eqToolButton_->setToggleState(toolId == 11, juce::dontSendNotification);
 }
 
@@ -1127,6 +1144,7 @@ void ParameterPanel::setOpenDyneMode(bool enabled, bool mixEnabled)
     if (pitchToolButton_)                pitchToolButton_->setVisible(enabled);
     if (pitchModulationToolButton_)      pitchModulationToolButton_->setVisible(enabled);
     if (pitchDriftToolButton_)           pitchDriftToolButton_->setVisible(enabled);
+    if (pitchTransitionToolButton_)      pitchTransitionToolButton_->setVisible(enabled);
     if (volumeEnvelopeToolButton_)       volumeEnvelopeToolButton_->setVisible(enabled);
     if (scissorsToolButton_)             scissorsToolButton_->setVisible(enabled);
     pitchGridSelector_.setVisible(enabled);
@@ -1217,6 +1235,7 @@ juce::Component* ParameterPanel::getToolComponent(ToolId tool)
         case ToolId::Scissors: return scissorsToolButton_.get();
         case ToolId::PitchModulation: return pitchModulationToolButton_.get();
         case ToolId::PitchDrift: return pitchDriftToolButton_.get();
+        case ToolId::PitchTransition: return pitchTransitionToolButton_.get();
         case ToolId::Eq: return eqToolButton_.get();
     }
     return nullptr;
