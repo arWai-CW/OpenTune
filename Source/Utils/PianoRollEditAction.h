@@ -37,6 +37,12 @@ public:
 
     void undo() override;
     void redo() override;
+    bool tryReplay(bool isUndo) override;
+    void setTimeGridPatch(std::shared_ptr<const TimeGridSnapshot> before,
+                          std::shared_ptr<const TimeGridSnapshot> after)
+    {
+        timeGridPatch_.emplace(std::move(before), std::move(after));
+    }
     void setErasedRangePatch() noexcept { hasErasedRangePatch_ = true; }
     void setVolumeEnvelopePatch(AutomationLane before, AutomationLane after)
     {
@@ -58,6 +64,8 @@ private:
     bool hasErasedRangePatch_ = false;
     std::vector<ContentEditRangeFrames> writes_;
     std::optional<std::pair<AutomationLane, AutomationLane>> volumeEnvelopePatch_;
+    std::optional<std::pair<std::shared_ptr<const TimeGridSnapshot>,
+                            std::shared_ptr<const TimeGridSnapshot>>> timeGridPatch_;
 };
 
 } // namespace OpenTune

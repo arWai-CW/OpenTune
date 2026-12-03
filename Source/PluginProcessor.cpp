@@ -5547,11 +5547,8 @@ OpenTuneAudioProcessor::NoteDraftCommitResult OpenTuneAudioProcessor::commitNote
             contentCommands_->replaceTimeGridIfCurrent(key, resetTimeGrid, originalGrid);
             return result;
         }
-        std::vector<std::unique_ptr<UndoAction>> actions;
-        actions.push_back(std::make_unique<TimeGridEditAction>(
-            contentCommands_, undoDescription, std::vector<TimeGridChange>{{key, originalGrid, resetTimeGrid}}));
-        actions.push_back(std::move(noteAction));
-        undoManager_.addActions(std::move(actions));
+        noteAction->setTimeGridPatch(originalGrid, resetTimeGrid);
+        undoManager_.addAction(std::move(noteAction));
         notifyContentEditCompleted(key);
         result.contentSnapshot = std::move(committed);
         result.status = NoteDraftCommitStatus::Applied;

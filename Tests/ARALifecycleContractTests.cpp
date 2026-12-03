@@ -455,6 +455,21 @@ bool verifyNoteResetMenu(OpenTune::OpenTuneAudioProcessor& processor,
             std::fprintf(stderr, "Incorrect %s result\n", labels[i]);
             return false;
         }
+        if (i == 4) {
+            const auto conflicting = TimeGridSnapshot::makeIdentity(1.0);
+            const auto* pending = history.peekUndo();
+            if (!check(controller.applyTimeGridToModification(key, conflicting), "reset_undo_conflict_setup_failed"))
+                return false;
+            const auto* rejected = history.undo();
+            const auto unchanged = processor.getContentSnapshot(key);
+            if (!check(rejected == nullptr && history.peekUndo() == pending && history.cursor() == cursor + 1
+                           && unchanged && unchanged->timeGrid == conflicting && unchanged->notes.size() == 2
+                           && matches(unchanged->notes[0], expected),
+                       "reset_all_undo_partially_applied_despite_timing_conflict"))
+                return false;
+            if (!check(controller.applyTimeGridToModification(key, actual->timeGrid), "reset_undo_retry_setup_failed"))
+                return false;
+        }
         const auto* action = history.undo();
         const auto undone = processor.getContentSnapshot(key);
         if (!check(action != nullptr && history.cursor() == cursor && undone && undone->notes.size() == 2
