@@ -926,7 +926,8 @@ public:
         const std::vector<F0FrameRange>& ranges,
         NoteGeneratorParams params,
         juce::String undoDescription,
-        bool preserveManualOutsideEdits = false);
+        bool preserveManualOutsideEdits = false,
+        std::shared_ptr<const TimeGridSnapshot> resetTimeGrid = nullptr);
     DrawNoteCommitResult drawNote(
         ContentKey key,
         const DrawNoteEditInput& input,

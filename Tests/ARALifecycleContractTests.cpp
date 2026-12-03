@@ -14,7 +14,9 @@
 #include "../Source/Runtime/ProcessF0Runtime.h"
 #include "../Source/Runtime/ProcessRenderRuntime.h"
 #include "../Source/Standalone/UI/PianoRoll/PianoRollRenderer.h"
+#include "../Source/Standalone/UI/PianoRollComponent.h"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -25,6 +27,25 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
+
+namespace OpenTune {
+struct PianoRollComponentTestProbe
+{
+    static juce::Point<int> noteCentre(const PianoRollComponent& roll, int index)
+    {
+        const auto& notes = roll.getCommittedNotes();
+        return static_cast<std::size_t>(index) < notes.size()
+            ? roll.getNoteBounds(notes[static_cast<std::size_t>(index)]).getCentre() : juce::Point<int>{};
+    }
+
+    static void select(PianoRollComponent& roll, int index)
+    {
+        roll.interactionState_.noteSelection.setSingle(index, static_cast<int>(roll.getCommittedNotes().size()));
+    }
+
+    static void refresh(PianoRollComponent& roll) { roll.refreshEditedContentNotes(); }
+};
+}
 #include "LifecycleTestTrace.h"
 #include "LifecycleWatchdog.h"
 
@@ -327,6 +348,128 @@ void pumpMessageQueue()
     juce::MessageManager::getInstance()->runDispatchLoop();
 }
 
+bool verifyNoteResetMenu(OpenTune::OpenTuneAudioProcessor& processor,
+                         OpenTune::OpenTuneDocumentController& controller,
+                         OpenTune::ContentKey key,
+                         const OpenTune::ContentTimelineProjection& projection)
+{
+    using namespace OpenTune;
+    const auto previous = processor.getContentSnapshot(key);
+    if (!previous || !previous->timeGrid)
+        return false;
+    Note edited;
+    edited.startTime = 0.2;
+    edited.endTime = 0.35;
+    edited.pitch = 220.0f;
+    edited.originalPitch = 220.0f;
+    edited.pitchOffset = 3.0f;
+    edited.retuneSpeed = 0.85f;
+    edited.pitchDriftScale = 0.3f;
+    edited.vibratoDepth = 42.0f;
+    Note other = edited;
+    other.startTime = 0.6;
+    other.endTime = 0.75;
+    other.pitch = other.originalPitch = 330.0f;
+    auto curve = std::make_shared<PitchCurve>();
+    curve->replaceOriginalAnalysis(std::vector<float>(100, 220.0f), {}, 160, 16000.0);
+    const auto grid = TimeGridSnapshot::makeFromHandles({
+        {1, 0.0, 0.0, HandleKind::ClipStart},
+        {2, 0.2, 0.24, HandleKind::NoteBoundary},
+        {3, 0.35, 0.35, HandleKind::NoteBoundary},
+        {4, 0.5, 0.53, HandleKind::UserAdded},
+        {5, 0.6, 0.63, HandleKind::NoteBoundary},
+        {6, 1.0, 1.0, HandleKind::ClipEnd}
+    });
+    if (!grid || !controller.applyNotesToModification(key, {edited, other})
+        || !controller.applyOriginalF0ToModification(key, curve)
+        || !controller.applyTimeGridToModification(key, grid))
+        return false;
+    const auto before = processor.getContentSnapshot(key);
+    if (!before || !before->pitchCurve)
+        return false;
+    auto& history = processor.getUndoManager();
+    PianoRollComponent roll(processor.getPlayHeadState(), history, {}, false);
+    roll.setSize(1000, 600);
+    roll.setAudioEditingScheme(AudioEditingScheme::Scheme::NotesPrimary);
+    roll.setProcessor(&processor);
+    roll.setContentCommands(processor.getContentCommands());
+    roll.setReadContentSnapshot([&processor](ContentKey content) { return processor.getContentSnapshot(content); });
+    roll.setEditedContentAndProjection(key, before->pitchCurve, before->audioBuffer,
+                                       before->audioSampleRate, projection);
+    roll.fitToAllNotes();
+    const auto event = [](juce::Component& component, juce::Point<int> position, juce::Point<int> press) {
+        const auto now = juce::Time::getCurrentTime();
+        return juce::MouseEvent(juce::Desktop::getInstance().getMainMouseSource(), position.toFloat(),
+            juce::ModifierKeys(juce::ModifierKeys::rightButtonModifier), 0, 0, 0, 0, 0, &component,
+            &component, now, press.toFloat(), now, 1, position != press);
+    };
+    const auto matches = [](const Note& actual, const Note& expected) {
+        return actual.startTime == expected.startTime && actual.endTime == expected.endTime
+            && actual.pitch == expected.pitch && actual.originalPitch == expected.originalPitch
+            && actual.pitchOffset == expected.pitchOffset && actual.retuneSpeed == expected.retuneSpeed
+            && actual.pitchDriftScale == expected.pitchDriftScale && actual.vibratoDepth == expected.vibratoDepth
+            && actual.vibratoRate == expected.vibratoRate && actual.eq == expected.eq;
+    };
+    const Note defaults;
+    const std::array<const char*, 5> labels{"Reset Pitch", "Reset Modulation", "Reset Drift", "Reset Timing", "Reset All"};
+    const auto cursor = history.cursor();
+    juce::Component& component = roll;
+    for (std::size_t i = 0; i < labels.size(); ++i) {
+        PianoRollComponentTestProbe::refresh(roll);
+        if (i != 0)
+            PianoRollComponentTestProbe::select(roll, 0);
+        const auto press = PianoRollComponentTestProbe::noteCentre(roll, i == 0 ? 0 : 1);
+        component.mouseDown(event(component, press, press));
+        auto* popup = roll.findChildWithID("pianoRollToolSelectionBar");
+        juce::Button* reset = nullptr;
+        if (popup) {
+            for (auto* child : popup->getChildren())
+                if (child->getName() == labels[i])
+                    reset = dynamic_cast<juce::Button*>(child);
+        }
+        if (!check(reset != nullptr, "note_reset_button_missing")) {
+            std::fprintf(stderr, "Missing %s at (%d, %d)\n", labels[i], press.x, press.y);
+            return false;
+        }
+        const auto release = roll.getLocalPoint(reset, reset->getLocalBounds().getCentre());
+        component.mouseDrag(event(component, release, press));
+        component.mouseUp(event(component, release, press));
+        const auto actual = processor.getContentSnapshot(key);
+        auto expected = edited;
+        if (i == 0 || i == 4)
+            expected.pitchOffset = 0.0f;
+        if (i == 1 || i == 4)
+            expected.retuneSpeed = defaults.retuneSpeed;
+        if (i == 2 || i == 4)
+            expected.pitchDriftScale = defaults.pitchDriftScale;
+        const auto gridMatches = [&](const auto& snapshot) {
+            if (i != 3 && i != 4)
+                return snapshot->timeGrid == grid;
+            const auto& handles = snapshot->timeGrid->handles();
+            return handles.size() == 4 && handles[1].id == 4 && handles[1].output_seconds == 0.53
+                && handles[2].id == 5 && handles[2].output_seconds == 0.63;
+        };
+        if (!check(actual && actual->notes.size() == 2 && matches(actual->notes[0], expected)
+                       && matches(actual->notes[1], other) && gridMatches(actual)
+                       && history.cursor() == cursor + 1, "note_reset_scope_or_history_incorrect")) {
+            std::fprintf(stderr, "Incorrect %s result\n", labels[i]);
+            return false;
+        }
+        const auto* action = history.undo();
+        const auto undone = processor.getContentSnapshot(key);
+        if (!check(action != nullptr && history.cursor() == cursor && undone && undone->notes.size() == 2
+                       && matches(undone->notes[0], edited) && matches(undone->notes[1], other)
+                       && undone->timeGrid == grid, "note_reset_undo_failed"))
+            return false;
+    }
+    history.clearRedo();
+    roll.setProcessor(nullptr);
+    if (!controller.applyTimeGridToModification(key, previous->timeGrid))
+        return false;
+    std::puts("Note reset menu: pitch, modulation, drift, timing and all isolate their scope and undo in one step.");
+    return true;
+}
+
 bool runPlaybackRendererLifecycleRegression(ARA::ARADocumentControllerRef documentControllerRef,
                                             ARA::Host::DocumentController& hostDocumentController,
                                             ARA::ARAAudioSourceRef audioSource,
@@ -561,6 +704,9 @@ bool runPlaybackRendererLifecycleRegression(ARA::ARADocumentControllerRef docume
                     "second_timing_target_not_ready"))
             return false;
         const auto secondKey = secondRegions.front().contentKey;
+        if (!expect(verifyNoteResetMenu(*firstProcessor, *controller, secondKey,
+                                      secondRegions.front().contentProjection), "note_reset_menu_failed"))
+            return false;
         const auto secondBefore = controller->readContentSnapshot(secondKey);
         if (!expect(secondKey != key && secondBefore && secondBefore->timeGrid,
                     "second_timing_grid_missing"))

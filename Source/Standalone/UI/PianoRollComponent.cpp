@@ -874,6 +874,105 @@ juce::String PianoRollComponent::toolMenuShortcut(const ToolMenuEntry& entry) co
         : KeyShortcutConfig::getShortcutBinding(shortcutSettings_, entry.shortcut).getDisplayNames();
 }
 
+std::vector<PianoRollComponent::NoteResetEntry> PianoRollComponent::noteResetEntries()
+{
+    using Reset = NoteReset;
+    return {
+        { Reset::Pitch, LOC_RAW("Reset Pitch") },
+        { Reset::Modulation, LOC_RAW("Reset Modulation") },
+        { Reset::Drift, LOC_RAW("Reset Drift") },
+        { Reset::Timing, LOC_RAW("Reset Timing") },
+        { Reset::All, LOC_RAW("Reset All") }
+    };
+}
+
+PianoRollComponent::NoteResetTarget PianoRollComponent::noteResetTarget(
+    std::optional<juce::Point<int>> position) const
+{
+    NoteResetTarget target{editedContentKey_, lastKnownNotesRevision_, {}};
+    if (processor_ == nullptr || contentCommands_ == nullptr || !editedContentKey_.isValid())
+        return target;
+    const auto& notes = getCommittedNotes();
+    for (const int index : interactionState_.noteSelection.selectedIndices)
+        if (index >= 0 && static_cast<std::size_t>(index) < notes.size())
+            target.positions.push_back(static_cast<std::size_t>(index));
+    if (target.positions.empty() && position && position->x >= getTimelineContentStartX()
+        && position->y >= rulerHeight_) {
+        for (std::size_t i = 0; i < notes.size(); ++i) {
+            if (getNoteBounds(notes[i]).contains(*position)) {
+                target.positions.push_back(i);
+                break;
+            }
+        }
+    }
+    return target;
+}
+
+void PianoRollComponent::resetNotes(const NoteResetTarget& target, const NoteResetEntry& entry)
+{
+    if (target.positions.empty() || target.key != editedContentKey_)
+        return;
+    const auto snapshot = readEditedSnapshot();
+    if (processor_ == nullptr || contentCommands_ == nullptr || snapshot == nullptr
+        || snapshot->notesRevision != target.notesRevision)
+        return;
+
+    const auto applies = [&entry](NoteReset action) {
+        return entry.action == action || entry.action == NoteReset::All;
+    };
+    ContentNoteValueEditRequest request;
+    std::vector<double> edges;
+    const Note defaults;
+    for (const auto index : target.positions) {
+        if (index >= snapshot->notes.size())
+            return;
+        const auto& note = snapshot->notes[index];
+        if (applies(NoteReset::Pitch) && note.originalPitch > 0.0f && note.pitch > 0.0f) {
+            ContentNoteValueEdit edit{ContentNoteValueEdit::Kind::SetPitchOffset, index};
+            edit.pitchOffset = PitchUtils::freqToMidi(note.originalPitch) - PitchUtils::freqToMidi(note.pitch);
+            request.edits.push_back(edit);
+        }
+        if (applies(NoteReset::Modulation) || applies(NoteReset::Drift)) {
+            ContentNoteValueEdit edit{ContentNoteValueEdit::Kind::Parameters, index};
+            if (applies(NoteReset::Modulation))
+                edit.retuneSpeed = defaults.retuneSpeed;
+            if (applies(NoteReset::Drift))
+                edit.pitchDriftScale = defaults.pitchDriftScale;
+            request.edits.push_back(edit);
+        }
+        if (applies(NoteReset::Timing)) {
+            edges.push_back(note.startTime);
+            edges.push_back(note.endTime);
+        }
+    }
+
+    const auto nextGrid = planNoteBoundaryReset(snapshot->timeGrid, edges);
+    const auto plan = contentCommands_->planNoteValueEdit(snapshot->notes, request);
+    if (plan.changedPositions.empty()) {
+        if (nextGrid)
+            commitTimeGrid(nextGrid, snapshot->timeGrid, entry.label);
+        return;
+    }
+
+    const auto ranges = snapshot->pitchCurve != nullptr
+        ? ContentEditCommands::noteFrameRanges(*snapshot->pitchCurve, plan.notes, plan.changedPositions)
+        : std::vector<F0FrameRange>{};
+    const auto result = ranges.empty() && !nextGrid
+        ? processor_->commitNoteDraft(target.key, target.notesRevision, plan.notes, entry.label)
+        : processor_->commitNoteBasedCorrectionDraft(
+            target.key, target.notesRevision, plan.notes, ranges, getCurrentAutoTuneParams(),
+            entry.label, openDyneMixEnabled_, nextGrid);
+    if (result.status == OpenTuneAudioProcessor::NoteDraftCommitStatus::Applied) {
+        cachedNotes_ = result.contentSnapshot->notes;
+        lastKnownNotesRevision_ = result.contentSnapshot->notesRevision;
+        lastKnownPitchRevision_ = result.contentSnapshot->pitchRevision;
+        lastKnownTimeGridRevision_ = result.contentSnapshot->timeGridRevision;
+        applyEditedContentCurve(result.contentSnapshot->pitchCurve);
+        requestContentRedraw();
+        parameterTargetDidChange();
+    }
+}
+
 void PianoRollComponent::showToolMenuFromKeyboard()
 {
     dismissToolPopup();
@@ -885,6 +984,18 @@ void PianoRollComponent::showToolMenuFromKeyboard()
         item.isTicked = currentTool_ == entry.tool;
         item.shortcutKeyDescription = toolMenuShortcut(entry);
         menu.addItem(std::move(item));
+    }
+
+    const auto target = noteResetTarget();
+    if (!target.positions.empty()) {
+        menu.addSeparator();
+        for (const auto& entry : noteResetEntries()) {
+            const juce::Component::SafePointer<PianoRollComponent> safeThis(this);
+            menu.addItem(entry.label, [safeThis, target, entry] {
+                if (safeThis != nullptr)
+                    safeThis->resetNotes(target, entry);
+            });
+        }
     }
 
     // Open on the current tool, highlighted, so Enter works at once (without a highlight JUCE
@@ -914,7 +1025,8 @@ void PianoRollComponent::showToolMenuFromKeyboard()
 
 class PianoRollComponent::ToolSelectionBar final : public juce::Component {
 public:
-    ToolSelectionBar(PianoRollComponent& owner, const std::vector<ToolMenuEntry>& entries)
+    ToolSelectionBar(PianoRollComponent& owner, const std::vector<ToolMenuEntry>& entries,
+                     const NoteResetTarget& target)
         : owner_(owner)
     {
         setComponentID("pianoRollToolSelectionBar");
@@ -934,7 +1046,32 @@ public:
             buttons_.push_back(std::move(button));
         }
         const int rows = (static_cast<int>(entries.size()) + columns - 1) / columns;
-        setSize(2 * pad + columns * (size + gap) - gap, 2 * pad + rows * (size + gap) - gap);
+        int width = 2 * pad + columns * (size + gap) - gap;
+        int height = 2 * pad + rows * (size + gap) - gap;
+        if (!target.positions.empty()) {
+            constexpr int resetWidth = 112;
+            const auto resets = noteResetEntries();
+            const int resetColumns = std::clamp((owner.getWidth() - 2 * pad + gap) / (resetWidth + gap),
+                                                1, static_cast<int>(resets.size()));
+            for (int i = 0; i < static_cast<int>(resets.size()); ++i) {
+                const auto& entry = resets[static_cast<std::size_t>(i)];
+                auto button = std::make_unique<juce::TextButton>(entry.label);
+                button->setBounds(pad + (i % resetColumns) * (resetWidth + gap),
+                                  height + (i / resetColumns) * (size + gap), resetWidth, size);
+                button->onClick = [this, target, entry] {
+                    auto& owner = owner_;
+                    auto resetTarget = target;
+                    auto resetEntry = entry;
+                    owner.dismissToolPopup();
+                    owner.resetNotes(resetTarget, resetEntry);
+                };
+                addAndMakeVisible(*button);
+                buttons_.push_back(std::move(button));
+            }
+            width = std::max(width, 2 * pad + resetColumns * (resetWidth + gap) - gap);
+            height += pad + ((static_cast<int>(resets.size()) + resetColumns - 1) / resetColumns) * (size + gap) - gap;
+        }
+        setSize(width, height);
         juce::Desktop::getInstance().addGlobalMouseListener(this);
     }
 
@@ -959,8 +1096,10 @@ public:
 
     void release(juce::Point<int> position, bool moved)
     {
-        if (auto* button = moved_ || moved ? buttonAt(position) : nullptr)
-            choose(button->tool());
+        if (auto* button = moved_ || moved ? buttonAt(position) : nullptr) {
+            const auto action = button->onClick;
+            action();
+        }
         else
             highlight(position);
     }
@@ -994,8 +1133,6 @@ private:
             setTooltip(tooltip);
             setClickingTogglesState(false);
         }
-
-        ToolId tool() const { return tool_; }
 
         void paintButton(juce::Graphics& g, bool highlighted, bool) override
         {
@@ -1035,7 +1172,7 @@ private:
         juce::Path icon_;
     };
 
-    IconButton* buttonAt(juce::Point<int> position) const
+    juce::Button* buttonAt(juce::Point<int> position) const
     {
         for (const auto& button : buttons_)
             if (button->getBounds().contains(position))
@@ -1061,15 +1198,15 @@ private:
     static constexpr int gap = 4;
     static constexpr int pad = 6;
     PianoRollComponent& owner_;
-    std::vector<std::unique_ptr<IconButton>> buttons_;
+    std::vector<std::unique_ptr<juce::Button>> buttons_;
     bool moved_ = false;
 };
 
 void PianoRollComponent::showToolSelectionBar(const juce::MouseEvent& e)
 {
     dismissToolPopup();
-    auto popup = std::make_unique<ToolSelectionBar>(*this, toolMenuEntries());
     const auto position = e.getEventRelativeTo(this).getPosition();
+    auto popup = std::make_unique<ToolSelectionBar>(*this, toolMenuEntries(), noteResetTarget(position));
     popup->setTopLeftPosition(juce::jlimit(0, std::max(0, getWidth() - popup->getWidth()), position.x),
                               juce::jlimit(0, std::max(0, getHeight() - popup->getHeight()), position.y));
     addAndMakeVisible(*popup);

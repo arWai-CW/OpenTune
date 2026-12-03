@@ -223,6 +223,25 @@ std::shared_ptr<const TimeGridSnapshot> planTimeGridReset(
     return TimeGridSnapshot::makeFromHandles(std::move(handles));
 }
 
+std::shared_ptr<const TimeGridSnapshot> planNoteBoundaryReset(
+    const std::shared_ptr<const TimeGridSnapshot>& original, const std::vector<double>& noteEdges)
+{
+    if (original == nullptr || noteEdges.empty())
+        return nullptr;
+
+    auto handles = original->handles();
+    const auto removed = std::remove_if(handles.begin(), handles.end(), [&](const auto& handle) {
+        return handle.kind == HandleKind::NoteBoundary
+            && std::any_of(noteEdges.begin(), noteEdges.end(), [&](double edge) {
+                return std::abs(handle.source_seconds - edge) <= 1e-9;
+            });
+    });
+    if (removed == handles.end())
+        return nullptr;
+    handles.erase(removed, handles.end());
+    return TimeGridSnapshot::makeFromHandles(std::move(handles));
+}
+
 TimeGridInsertResult planTimeGridInsert(
     const std::shared_ptr<const TimeGridSnapshot>& original,
     double clickedOutputSeconds)

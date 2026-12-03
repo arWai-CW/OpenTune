@@ -5491,7 +5491,8 @@ OpenTuneAudioProcessor::NoteDraftCommitResult OpenTuneAudioProcessor::commitNote
     const std::vector<F0FrameRange>& ranges,
     NoteGeneratorParams params,
     juce::String undoDescription,
-    bool preserveManualOutsideEdits)
+    bool preserveManualOutsideEdits,
+    std::shared_ptr<const TimeGridSnapshot> resetTimeGrid)
 {
     NoteDraftCommitResult result;
     auto* messageManager = juce::MessageManager::getInstanceWithoutCreating();
@@ -5517,13 +5518,46 @@ OpenTuneAudioProcessor::NoteDraftCommitResult OpenTuneAudioProcessor::commitNote
     // N = 真正变动记录（旧 ∪ 新）的各条秒区：未改动的间隙不进入 N。
     const auto correction = ContentEditCommands::planNoteCorrectionInRanges(
         *snapshot, workingNotes, ranges, draftPlan.changedNoteRanges, params, preserveManualOutsideEdits);
-    if (!correction)
+    if (!correction && (resetTimeGrid == nullptr || !ranges.empty()))
         return result;
 
     std::vector<ContentEditRangeFrames> writes;
-    writes.reserve(correction->writes.size());
-    for (const auto& range : correction->writes)
-        writes.push_back(ContentEditRangeFrames{range.startFrame, range.endFrameExclusive});
+    if (correction) {
+        writes.reserve(correction->writes.size());
+        for (const auto& range : correction->writes)
+            writes.push_back(ContentEditRangeFrames{range.startFrame, range.endFrameExclusive});
+    }
+
+    if (resetTimeGrid != nullptr) {
+        const auto originalGrid = snapshot->timeGrid;
+        if (originalGrid == nullptr
+            || contentCommands_->replaceTimeGridIfCurrent(key, originalGrid, resetTimeGrid)
+                != TimeGridReplayResult::Applied)
+            return result;
+
+        const auto& noteRanges = correction ? correction->noteRanges : draftPlan.changedNoteRanges;
+        auto committed = commitContentNotesAndSegmentsInRanges(
+            key, workingNotes, correction ? correction->segments : std::vector<PitchCorrectionSegment>{},
+            writes, noteRanges, correction ? correction->joinAt : std::vector<int>{});
+        auto noteAction = contentCommands_->createPianoRollEditAction(
+            key, snapshot->notes,
+            snapshot->pitchCurve ? snapshot->pitchCurve->getCorrectionSegments() : std::vector<PitchCorrectionSegment>{},
+            committed, writes, noteRanges, undoDescription);
+        if (noteAction == nullptr) {
+            contentCommands_->replaceTimeGridIfCurrent(key, resetTimeGrid, originalGrid);
+            return result;
+        }
+        std::vector<std::unique_ptr<UndoAction>> actions;
+        actions.push_back(std::make_unique<TimeGridEditAction>(
+            contentCommands_, undoDescription, std::vector<TimeGridChange>{{key, originalGrid, resetTimeGrid}}));
+        actions.push_back(std::move(noteAction));
+        undoManager_.addActions(std::move(actions));
+        notifyContentEditCompleted(key);
+        result.contentSnapshot = std::move(committed);
+        result.status = NoteDraftCommitStatus::Applied;
+        return result;
+    }
+
     const auto edit = contentCommands_->commitNotesAndSegmentsUndoableInRanges(
         key, workingNotes, correction->segments, writes, correction->noteRanges,
         undoDescription, correction->joinAt);
