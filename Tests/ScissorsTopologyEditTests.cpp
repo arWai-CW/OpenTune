@@ -211,17 +211,27 @@ bool checkSplitThenMergeRestoresBoundary()
 {
     const auto f0tl = makeTimeline();
     const auto f0 = makeF0();
-    const std::vector<Note> original = { makeNote(0.0, 1.0, 220.0f) };
+    std::vector<Note> original = { makeNote(0.0, 1.0, 220.0f) };
+    original.front().outgoingTransitionSeconds = 0.25;
     const auto split = planScissorsSplit(original, 0.5, f0, f0tl);
     if (split.cutCount != 1)
         return false;
     // 对切割点（边界 0.5）做 merge → 恢复原时间边界 [0, 1.0)
     // 容差与旧 UI 一致为正（像素容差换算），此处取 0.01s。
-    const auto merge = planScissorsMerge(split.afterNotes, 0.5, 0.01, f0, f0tl);
+    auto pieces = split.afterNotes;
+    const bool splitKeepsOutgoing = pieces[0].outgoingTransitionSeconds == -1.0
+        && pieces[1].outgoingTransitionSeconds == 0.25;
+    if (!splitKeepsOutgoing)
+        std::cerr << "Split copied the outgoing transition to the new boundary\n";
+    pieces[0].outgoingTransitionSeconds = 0.1;
+    const auto merge = planScissorsMerge(pieces, 0.5, 0.01, f0, f0tl);
     if (merge.mergeCount != 1 || merge.afterNotes.size() != 1)
         return false;
     const auto& restored = merge.afterNotes[0];
-    return restored.startTime == 0.0 && restored.endTime == 1.0 && restored.dirty;
+    if (restored.outgoingTransitionSeconds != 0.25)
+        std::cerr << "Merge kept the removed boundary's transition\n";
+    return splitKeepsOutgoing && restored.outgoingTransitionSeconds == 0.25
+        && restored.startTime == 0.0 && restored.endTime == 1.0 && restored.dirty;
 }
 
 // ── ScissorsUndoAction：undo/redo 固定 ContentKey ──

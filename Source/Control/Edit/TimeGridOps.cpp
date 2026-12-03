@@ -100,11 +100,6 @@ TimeGridOps::Plan TimeGridOps::planShift(
         return makePlan(grid, nullptr, requests);
 
     const std::size_t lead = deltaSec > 0.0 ? section.back() : section.front();
-    const double lower = handles[lead - 1].output_seconds + kMinSpacingSec;
-    const double upper = handles[lead + 1].output_seconds - kMinSpacingSec;
-    if (lower > upper)
-        return makePlan(grid, nullptr, requests);
-
     std::vector<std::uint64_t> together;
     for (const auto index : section)
         if (index != lead)

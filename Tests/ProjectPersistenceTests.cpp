@@ -1,4 +1,5 @@
 #include "Utils/ProjectPersistence.h"
+#include "Utils/TimeGrid.h"
 
 #include <cstdio>
 #include <limits>
@@ -13,6 +14,11 @@ int main()
     correction.startFrame = 3;
     correction.endFrame = 5;
     correction.f0Data = {220.0f, 221.0f};
+    entry.notes.resize(2);
+    entry.notes[0].pitch = entry.notes[1].pitch = 220.0f;
+    entry.notes[0].endTime = entry.notes[1].startTime = 0.2;
+    entry.notes[1].endTime = 0.4;
+    entry.notes[0].outgoingTransitionSeconds = 0.0;
 
     auto tree = persistence.toValueTree(snapshot);
     auto content = tree.getChildWithName("Contents").getChild(0);
@@ -40,7 +46,15 @@ int main()
         return 1;
 
     juce::TemporaryFile file(".otproj");
-    if (!persistence.writeProjectFile(loaded.value(), file.getFile()))
+    auto withAnchors = loaded.value();
+    using OpenTune::HandleKind;
+    withAnchors.contents.front().timeGrid.handles = {
+        {1, static_cast<uint8_t>(HandleKind::ClipStart), 0.0, 0.0},
+        {2, static_cast<uint8_t>(HandleKind::NoteBoundary), 0.04, 0.045},
+        {3, static_cast<uint8_t>(HandleKind::NoteBoundary), 0.08, 0.08},
+        {4, static_cast<uint8_t>(HandleKind::ClipEnd), 0.2, 0.2}
+    };
+    if (!persistence.writeProjectFile(withAnchors, file.getFile()))
         return 1;
     const auto reopened = persistence.readProjectFile(file.getFile());
     if (!reopened || reopened.value().contents.size() != 1)
@@ -48,6 +62,14 @@ int main()
     const auto savedContent = persistence.toValueTree(reopened.value())
         .getChildWithName("Contents").getChild(0);
     const auto& corrections = reopened.value().contents.front().correctionSegments;
+    const auto& notes = reopened.value().contents.front().notes;
+    if (notes.size() != 2 || notes[0].outgoingTransitionSeconds != 0.0
+        || notes[1].outgoingTransitionSeconds != -1.0
+        || savedContent.getChildWithName("Notes").getChild(1).hasProperty("outgoingTransitionSeconds")) {
+        std::fputs("FAIL: standalone transition override or Auto did not round trip\n", stderr);
+        return 1;
+    }
+    std::puts("ProjectPersistence: explicit zero and implicit Auto transition round-trip.");
     if (!savedContent.hasProperty("f0OriginSeconds")
         || reopened.value().contents.front().f0OriginSeconds != origin
         || static_cast<double>(savedContent.getProperty("f0OriginSeconds")) != origin
@@ -57,5 +79,23 @@ int main()
         std::fputs("FAIL: project reopen lost the copied clip's F0 origin or correction frames\n", stderr);
         return 1;
     }
+    const auto& anchors = reopened.value().contents.front().timeGrid.handles;
+    const auto& expected = withAnchors.contents.front().timeGrid.handles;
+    if (anchors.size() != expected.size()) {
+        std::fputs("FAIL: project reopen lost note anchors\n", stderr);
+        return 1;
+    }
+    std::vector<OpenTune::TimeHandle> handles;
+    for (size_t i = 0; i < anchors.size(); ++i) {
+        const auto& a = anchors[i];
+        const auto& e = expected[i];
+        if (a.id != e.id || a.kind != e.kind || a.sourceSeconds != e.sourceSeconds
+            || a.outputSeconds != e.outputSeconds)
+            return 1;
+        handles.push_back({a.id, a.sourceSeconds, a.outputSeconds, static_cast<HandleKind>(a.kind)});
+    }
+    if (!OpenTune::TimeGridSnapshot::makeFromHandles(std::move(handles)))
+        return 1;
+    std::puts("ProjectPersistence: warped note anchors survive save/reopen.");
     std::puts("ProjectPersistence: copied F0 origin and correction frames survive reopen; legacy projects load.");
 }

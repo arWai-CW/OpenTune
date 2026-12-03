@@ -112,6 +112,38 @@ bool testTrimmedCaptureOrigins()
     return passed;
 }
 
+bool testTransitionPersistence()
+{
+    const ContentKey key{DomainKind::RegularVST3Capture, 5, 0};
+    CaptureSession source({});
+    source.testInjectEditedSegment(0.0, 1.0, key.objectId, makeAudio(16000), 16000.0);
+    auto* segment = source.findSegmentByContentKey(key);
+    auto curve = std::make_shared<OpenTune::PitchCurve>();
+    curve->replaceOriginalAnalysis(std::vector<float>(100, 220.0f), {}, 160, 16000.0);
+    segment->content->applyPitchCurve(curve);
+    std::vector<OpenTune::Note> notes(2);
+    notes[0].endTime = notes[1].startTime = 0.2;
+    notes[1].endTime = 0.4;
+    notes[0].pitch = notes[1].pitch = 220.0f;
+    segment->content->applyNotes(notes);
+    const auto legacy = source.serialize();
+    notes[0].outgoingTransitionSeconds = 0.25;
+    segment->content->applyNotes(notes);
+    CaptureSession restored({});
+    const auto check = [&](const auto& archive, double expected) {
+        if (!restored.deserialize(archive))
+            return false;
+        const auto* restoredSegment = restored.findSegmentByContentKey(key);
+        if (!restoredSegment)
+            return false;
+        const auto snapshot = restoredSegment->content->snapshotContent();
+        return snapshot->notes.size() == 2
+            && snapshot->notes[0].outgoingTransitionSeconds == expected
+            && snapshot->notes[1].outgoingTransitionSeconds == -1.0;
+    };
+    return check(legacy, -1.0) && check(source.serialize(), 0.25);
+}
+
 } // namespace
 
 int main()
@@ -130,6 +162,11 @@ int main()
 
     if (!testTrimmedCaptureOrigins())
         return 1;
+    if (!testTransitionPersistence()) {
+        std::fputs("FAIL: Capture transition override or Auto did not round trip\n", stderr);
+        return 1;
+    }
+    std::puts("Capture: explicit transition and legacy Auto round-trip.");
     std::puts("CapturePersistence tests passed.");
     return 0;
 }

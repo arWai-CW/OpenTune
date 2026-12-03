@@ -1,6 +1,7 @@
 #include "Standalone/UI/PianoRollComponent.h"
 #include "Standalone/UI/PianoRoll/EqPopupComponent.h"
 #include "Standalone/UI/PianoRoll/PianoRollTimeMap.h"
+#include "Standalone/UI/PianoRoll/PianoRollToolHandler.h"
 #include "Standalone/UI/PianoRoll/WaveformPreheatPlanner.h"
 #include "Utils/PlayHeadState.h"
 #include "Utils/TimeCoordinate.h"
@@ -99,6 +100,11 @@ struct PianoRollComponentTestProbe
     static void toolbarMouseUp(PianoRollComponent& roll, const juce::MouseEvent& event) { roll.mouseUp(event); }
     static bool toolbarEscape(PianoRollComponent& roll) { return roll.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)); }
     static ToolId selectedTool(const PianoRollComponent& roll) { return roll.currentTool_; }
+
+    static PianoRollToolHandler::Context toolContext(PianoRollComponent& roll)
+    {
+        return roll.buildToolHandlerContext();
+    }
 
     static double displayPlayhead(PianoRollComponent& roll, double seconds, bool playing,
                                   bool fromPendingSeek = false)
@@ -506,15 +512,17 @@ bool verifyToolSelectionBar()
     const juce::Point<int> start{200, 200};
     Probe::toolbarMouseDown(roll, event(roll, start, start, right));
     auto* bar = popup();
-    if (bar == nullptr || bar->getPosition() != start || bar->getNumChildComponents() != 12)
+    if (bar == nullptr || bar->getPosition() != start || bar->getNumChildComponents() != 13)
         return fail("right press did not open a flat OpenDyne tool row at the cursor");
     const auto buttonAt = [](juce::Component& bar, int index) {
         return dynamic_cast<juce::Button*>(bar.getChildComponent(index));
     };
     auto* modulation = buttonAt(*bar, 2);
     auto* drift = buttonAt(*bar, 3);
-    if (modulation == nullptr || drift == nullptr)
-        return fail("modulation and drift are not top-level buttons");
+    auto* transition = buttonAt(*bar, 4);
+    if (modulation == nullptr || drift == nullptr || transition == nullptr
+        || transition->getTooltip() != "Pitch transition")
+        return fail("modulation, drift and transition are not top-level buttons");
     const auto pointOver = [&](juce::Button& button) {
         return roll.getLocalPoint(&button, button.getLocalBounds().getCentre());
     };
@@ -559,6 +567,159 @@ bool verifyToolSelectionBar()
     if (popup() != nullptr)
         return fail("clicking outside did not dismiss");
     std::puts("Tool selection bar: flat OpenDyne order, right-drag highlight and release, left-click, Escape and outside dismissal.");
+    return true;
+}
+
+bool verifyPitchTransitionGesture(const std::shared_ptr<const EditableContentSnapshot>& snapshot)
+{
+    const auto failed = [](const char* reason) {
+        std::fprintf(stderr, "Pitch Transition: %s\n", reason);
+        return false;
+    };
+    PlayHeadState playhead;
+    UndoManager undo;
+    PianoRollComponent roll(playhead, undo, {}, false);
+    roll.setSize(1000, 600);
+    roll.setAudioEditingScheme(AudioEditingScheme::Scheme::NotesPrimary);
+    auto state = InteractionState{};
+    auto ctx = Probe::toolContext(roll);
+    auto notes = snapshot->notes;
+    notes.resize(3, notes.front());
+    for (size_t i = 0; i < notes.size(); ++i) {
+        notes[i].startTime = 14.0 + i;
+        notes[i].endTime = 15.0 + i;
+        notes[i].pitch = 440.0f;
+    }
+    const auto mapper = [&] {
+        auto view = Probe::viewMapper(roll);
+        return view;
+    };
+    const ContentTimelineProjection placement{0.0, 48.0, 0.0, 48.0};
+    const auto timeline = F0Timeline::forCurve(*snapshot->pitchCurve);
+    ctx.getState = [&]() -> InteractionState& { return state; };
+    ctx.getNoteDraft = [&]() -> NoteInteractionDraft& { return state.noteDraft; };
+    ctx.getCommittedNotes = [&]() -> const std::vector<Note>& { return notes; };
+    ctx.getEditableContentSnapshot = [&] { return snapshot; };
+    ctx.getActiveContentTimeGrid = [&] { return snapshot->timeGrid; };
+    ctx.getContentProjection = [&] { return placement; };
+    ctx.getF0Timeline = [&] { return timeline; };
+    ctx.beginNoteDraft = [&] {
+        state.noteDraft.active = true;
+        state.noteDraft.baselineNotes = state.noteDraft.workingNotes = notes;
+    };
+    ctx.clearNoteDraft = [&] { state.noteDraft.clear(); };
+    int commits = 0;
+    ctx.commitNoteCorrectionDraft = [&](uint64_t, const auto& changed, const auto& ranges) {
+        if (ranges.empty())
+            return false;
+        ++commits;
+        notes = changed;
+        return true;
+    };
+    auto view = roll.viewportState();
+    view.camera.visibleStartSeconds = 13.0;
+    view.camera.pixelsPerSecond = 250.0;
+    view.verticalScrollOffset = mapper().freqToY(440.0f) - 320.0f;
+    roll.restoreViewportState(view);
+    const auto adjustedMapper = mapper();
+    const PianoRollTimeMap adjustedMap(placement, *snapshot->timeGrid, adjustedMapper);
+    const juce::Point<float> center{static_cast<float>(adjustedMap.sourceToX(15.0)),
+        ctx.contentOriginY + mapper().freqToY(440.0f)};
+    const auto event = [&](juce::Point<float> position, int clicks, bool dragged) {
+        const auto now = juce::Time::getCurrentTime();
+        return juce::MouseEvent(juce::Desktop::getInstance().getMainMouseSource(), position,
+            juce::ModifierKeys::leftButtonModifier, 0, 0, 0, 0, 0, &roll, &roll,
+            now, center, now, clicks, dragged);
+    };
+    PianoRollToolHandler handler(std::move(ctx));
+    handler.setTool(ToolId::PitchTransition);
+    state.noteSelection.selectRange(0, 1, notes);
+    handler.mouseMove(event(center, 1, false));
+    if (!state.pitchTransitionHover)
+        return failed("hovering at the boundary did not highlight it");
+    handler.mouseDown(event(center, 1, false));
+    handler.mouseUp(event(center, 1, false));
+    if (commits != 0)
+        return failed("a click committed");
+    const auto above = center.translated(0, -40);
+    handler.mouseDown(event(center, 1, false));
+    handler.mouseDrag(event(above, 1, true));
+    if (commits != 0 || !state.noteDraft.active)
+        return failed("preview committed before mouse-up");
+    handler.mouseUp(event(above, 1, true));
+    if (commits != 1 || notes[0].outgoingTransitionSeconds <= 0.136
+        || std::abs(notes[0].outgoingTransitionSeconds - notes[1].outgoingTransitionSeconds) > 1e-12
+        || notes[2].outgoingTransitionSeconds != -1.0)
+        return failed("vertical multi-select drag did not commit once");
+    handler.mouseDown(event(center, 1, false));
+    const auto below = center.translated(0, 150);
+    handler.mouseDrag(event(below, 1, true));
+    handler.mouseUp(event(below, 1, true));
+    if (commits != 2 || notes[0].outgoingTransitionSeconds != 0.0)
+        return failed("downward drag did not reach zero");
+    handler.mouseDoubleClick(event(center, 2, false));
+    if (commits != 3 || notes[0].outgoingTransitionSeconds != -1.0)
+        return failed("double-click did not restore Auto");
+    std::puts("Pitch Transition: hover, vertical multi-select, one commit on release, zero, and Auto.");
+    return true;
+}
+
+bool verifyResizeWithDisjointTransition()
+{
+    PlayHeadState playhead;
+    UndoManager undo;
+    PianoRollComponent roll(playhead, undo, {}, false);
+    auto ctx = Probe::toolContext(roll);
+    auto snapshot = std::make_shared<EditableContentSnapshot>();
+    PitchCurve curve;
+    curve.replaceOriginalAnalysis(std::vector<float>(100, 220.0f), {}, 1, 100.0);
+    snapshot->pitchCurve = curve.getSnapshot();
+    const auto timeline = F0Timeline::forCurve(*snapshot->pitchCurve);
+    snapshot->notes.resize(3);
+    auto& left = snapshot->notes[0];
+    auto& right = snapshot->notes[1];
+    left.endTime = 0.1;
+    left.pitch = left.originalPitch = 220.0f;
+    left.outgoingTransitionSeconds = 0.49;
+    right.startTime = 0.5;
+    right.endTime = 0.55;
+    right.pitch = 330.0f;
+    right.originalPitch = 220.0f;
+    right.outgoingTransitionSeconds = 0.0;
+    snapshot->notes[2].startTime = 0.55;
+    snapshot->notes[2].endTime = 0.95;
+    InteractionState state;
+    state.noteSelection.setSingle(1, 3);
+    const ContentTimelineProjection placement{0.0, 1.0, 0.0, 1.0};
+    const auto grid = TimeGridSnapshot::makeIdentity(1.0);
+    ctx.getState = [&]() -> InteractionState& { return state; };
+    ctx.getCommittedNotes = [&]() -> const std::vector<Note>& { return snapshot->notes; };
+    ctx.getEditableContentSnapshot = [&] { return snapshot; };
+    ctx.getContentProjection = [&] { return placement; };
+    ctx.getActiveContentTimeGrid = [&] { return grid; };
+    ctx.getF0Timeline = [&] { return timeline; };
+    ctx.accessibilityModeEnabled = [] { return true; };
+    bool plannedDisjoint = false;
+    ctx.planNoteCorrection = [&](const auto& notes, const auto& ranges, auto seconds) {
+        auto plan = ContentEditCommands::planNoteCorrectionInRanges(
+            *snapshot, notes, ranges, std::move(seconds), NoteGeneratorParams{}, false);
+        plannedDisjoint = plan && plan->writes.size() == 2;
+        return plan;
+    };
+    int commits = 0;
+    ctx.commitNoteResize = [&](uint64_t, int, NoteResizeEdge, double, double,
+                               const auto&, const auto& writes, const auto&, juce::String) {
+        if (writes.size() == 2)
+            ++commits;
+        return writes.size() == 2;
+    };
+    PianoRollToolHandler handler(std::move(ctx));
+    handler.keyPressed({juce::KeyPress::leftKey, juce::ModifierKeys::ctrlModifier, 0}, nullptr);
+    if (!plannedDisjoint || commits != 1) {
+        std::fputs("Resize note rejected disjoint correction writes\n", stderr);
+        return false;
+    }
+    std::puts("Resize note commits disjoint correction writes together.");
     return true;
 }
 
@@ -1224,6 +1385,90 @@ bool verifyWaveformPreheatColumnEndpoints()
     return true;
 }
 
+bool verifyTimeToolNoteEdgeDrag()
+{
+    InteractionState state;
+    ViewMapper mapper;
+    mapper.pixelsPerSecond = 1000.0;
+    mapper.pixelsPerSemitone = 10.0f;
+    mapper.maxMidi = 72.0f;
+    const auto original = TimeGridSnapshot::makeIdentity(1.0);
+    auto active = original;
+    std::vector<Note> notes(2);
+    notes[0].startTime = 0.2;
+    notes[0].endTime = 0.25;
+    notes[1].startTime = 0.25;
+    notes[1].endTime = 0.32;
+    for (auto& note : notes) {
+        note.pitch = 220.0f;
+        note.originalPitch = 220.0f;
+    }
+    const ContentTimelineProjection projection{0.0, 1.0, 0.0, 1.0};
+    int commits = 0;
+    bool usesOriginal = false;
+    auto cursor = juce::MouseCursor(juce::MouseCursor::NormalCursor);
+    PianoRollToolHandler::Context ctx{};
+    ctx.getState = [&]() -> InteractionState& { return state; };
+    ctx.getViewMapper = [&] { return mapper; };
+    ctx.getPianoKeyWidth = [] { return 0; };
+    ctx.getContentProjection = [&] { return projection; };
+    ctx.getCommittedNotes = [&]() -> const std::vector<Note>& { return notes; };
+    ctx.getActiveContentTimeGrid = [&] { return active; };
+    ctx.grabKeyboardFocus = [] {};
+    ctx.clearNoteDraft = [] {};
+    ctx.setMouseCursor = [&](const juce::MouseCursor& next) { cursor = next; };
+    ctx.commitTimeGrid = [&](auto next, auto previous, juce::String) {
+        ++commits;
+        usesOriginal = previous == active;
+        active = std::move(next);
+        return true;
+    };
+    PianoRollToolHandler tool(std::move(ctx));
+    tool.setTool(ToolId::TimeTool);
+    juce::Component target;
+    const float y = mapper.freqToY(notes[0].getAdjustedPitch());
+    const auto event = [&](float x, bool dragged = false) {
+        const auto now = juce::Time::getCurrentTime();
+        return juce::MouseEvent(juce::Desktop::getInstance().getMainMouseSource(), {x, y},
+                                juce::ModifierKeys::leftButtonModifier, 0, 0, 0, 0, 0,
+                                &target, &target, now, {250.0f, y}, now, 1, dragged);
+    };
+    tool.mouseMove(event(250.0f));
+    tool.mouseDown(event(250.0f));
+    tool.mouseDrag(event(256.0f, true));
+    tool.mouseUp(event(256.0f));
+    if (cursor != juce::MouseCursor(juce::MouseCursor::LeftRightResizeCursor)
+        || commits != 0 || active != original || state.timeTool.dragNoteBoundarySnapshot) {
+        std::fputs("Time tool: hover or sub-threshold gesture failed.\n", stderr);
+        return false;
+    }
+    tool.mouseDown(event(250.0f));
+    tool.mouseDrag(event(265.0f, true));
+    if (commits != 0 || !state.timeTool.isDraggingHandle)
+        return false;
+    tool.mouseUp(event(265.0f));
+    if (commits != 1 || !usesOriginal || active->handles().size() != 5
+        || std::abs(active->tauForward(0.25) - 0.265) > 1e-12
+        || active->tauForward(0.2) != 0.2 || active->tauForward(0.32) != 0.32) {
+        std::fputs("Time tool: edge drag did not commit one local warp with its pins.\n", stderr);
+        return false;
+    }
+
+    active = TimeGridSnapshot::makeFromHandles({
+        {1, 0.0, 0.0, HandleKind::ClipStart},
+        {2, 0.246, 0.246, HandleKind::UserAdded},
+        {3, 1.0, 1.0, HandleKind::ClipEnd}
+    });
+    tool.mouseDown(event(250.0f));
+    if (state.timeTool.draggedHandleId != 2 || state.timeTool.dragNoteBoundarySnapshot) {
+        std::fputs("Time tool: nearby existing handle did not take priority.\n", stderr);
+        return false;
+    }
+    tool.mouseUp(event(250.0f));
+    std::puts("Time tool: note-edge hover, click without pins, single local commit, and existing handle priority.");
+    return true;
+}
+
 bool verifyEqPopupLayout()
 {
     juce::Component parent;
@@ -1369,6 +1614,8 @@ bool verifyPlayheadSeekDisplay()
 int main()
 {
     juce::ScopedJuceInitialiser_GUI gui;
+    if (!verifyTimeToolNoteEdgeDrag())
+        return 1;
     if (!verifyPlayheadSeekDisplay())
         return 1;
     if (!verifyEqPopupLayout())
@@ -1376,6 +1623,10 @@ int main()
     if (!verifyToolSelectionBar())
         return 1;
     const auto snapshot = makeSnapshot();
+    if (!verifyResizeWithDisjointTransition())
+        return 1;
+    if (!verifyPitchTransitionGesture(snapshot))
+        return 1;
     if (!verifyNotesWithoutAnalysis(snapshot))
         return 1;
     if (!verifyVerticalZoom(snapshot))

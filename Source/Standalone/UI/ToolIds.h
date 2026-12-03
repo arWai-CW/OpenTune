@@ -20,7 +20,8 @@ enum class ToolId : int
     PitchModulation = 9,
     PitchDrift = 10,
     Eq = 11,
-    Eraser = 12
+    Eraser = 12,
+    PitchTransition = 13
 };
 
 inline ToolId toolWithTuneDrawingAvailability(ToolId tool, bool tuneDrawingAvailable) noexcept

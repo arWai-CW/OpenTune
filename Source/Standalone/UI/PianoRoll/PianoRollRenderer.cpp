@@ -1260,6 +1260,7 @@ void PianoRollRenderer::drawTimeGridHandles(juce::Graphics& g, const RenderConte
             case HandleKind::OnsetSilence:  return juce::Colours::dimgrey;
             case HandleKind::InternalOnset: return juce::Colour::fromRGB(180, 140, 220);
             case HandleKind::UserAdded:     return juce::Colours::white;
+            case HandleKind::NoteBoundary:  return juce::Colours::white;
         }
         return juce::Colours::white;
     };

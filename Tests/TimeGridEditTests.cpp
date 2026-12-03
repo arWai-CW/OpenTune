@@ -6,7 +6,9 @@
 #include "Utils/LegacyNoteGenerator.h"
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <memory>
+#include <random>
 #include <utility>
 #include <vector>
 
@@ -88,6 +90,240 @@ bool checkTransitionUsesNoteOwnershipGrid()
                 return false;
     }
     return true;
+}
+
+bool checkOutgoingTransitionOverride()
+{
+    PitchCurve curve;
+    curve.replaceOriginalAnalysis(std::vector<float>(100, 220.0f), {}, 1, 100.0);
+    const auto timeline = F0Timeline::forCurve(curve);
+    std::vector<Note> notes(3);
+    for (size_t i = 0; i < notes.size(); ++i) {
+        notes[i].startTime = i * 0.3;
+        notes[i].endTime = (i + 1) * 0.3;
+        notes[i].originalPitch = 220.0f;
+        notes[i].pitch = 220.0f + i * 110.0f;
+    }
+    auto longer = notes;
+    longer[0].outgoingTransitionSeconds = 0.4;
+    auto sharp = notes;
+    sharp[0].outgoingTransitionSeconds = 0.0;
+    const auto sample = [&](const std::vector<Note>& n, int frame) {
+        float result = 0;
+        curve.applyCorrectionToRange(n, 0, 100, 1.0f, 0.15f)->forEachEffectiveF0Span(
+            frame, frame + 1, 1.0f, [&](int, const float* values, int, float ratio) {
+                result = *values * ratio;
+            });
+        return result;
+    };
+    const auto ranges = PitchCurve::outgoingTransitionEditRanges(longer, sharp, timeline, 0.15f);
+    return sample(longer, 20) > sample(notes, 20)
+        && sample(notes, 29) > sample(sharp, 29)
+        && ranges.size() == 2 && ranges.front().startFrame == 10
+        && ranges.back().startFrame < 60 && ranges.back().endFrameExclusive > 60
+        && PitchCurve::outgoingTransitionEditRanges(notes, notes, timeline, 0.15f).empty()
+        && PitchCurve::outgoingTransitionEditRanges({}, notes, timeline, 0.15f).empty();
+}
+
+bool checkOrdinaryEditRewritesExtendedTransition()
+{
+    PitchCurve curve;
+    curve.replaceOriginalAnalysis(std::vector<float>(100, 220.0f), {}, 1, 100.0);
+    std::vector<Note> notes(2);
+    notes[0].endTime = notes[1].startTime = 0.4;
+    notes[1].endTime = 1.0;
+    notes[0].pitch = notes[0].originalPitch = notes[1].originalPitch = 220.0f;
+    notes[1].pitch = 330.0f;
+    notes[0].outgoingTransitionSeconds = 0.4;
+    EditableContentSnapshot before;
+    before.notes = notes;
+    before.pitchCurve = curve.applyCorrectionToRange(notes, 0, 100, 1.0f, 0.15f);
+    notes[0].pitch = 275.0f;
+    const auto plan = ContentEditCommands::planNoteCorrectionInRanges(
+        before, notes, {{0, 40}}, {{0.0, 0.4}}, NoteGeneratorParams{}, false);
+    if (!plan)
+        return false;
+    const auto sample = [](const auto& snapshot) {
+        float result = 0;
+        snapshot->forEachEffectiveF0Span(48, 49, 1.0f,
+            [&](int, const float* values, int, float ratio) { result = *values * ratio; });
+        return result;
+    };
+    const auto full = curve.applyCorrectionToRange(notes, 0, 100, 1.0f, 0.15f);
+    return std::abs(sample(plan->curve) - sample(full)) < 1e-4f
+        && std::abs(sample(full) - sample(before.pitchCurve)) > 0.1f;
+}
+
+bool checkZeroTransitionBlocksPreviousBlend()
+{
+    PitchCurve curve;
+    curve.replaceOriginalAnalysis(std::vector<float>(100, 220.0f), {}, 1, 100.0);
+    std::vector<Note> notes(3);
+    notes[0].endTime = notes[1].startTime = 0.4;
+    notes[1].endTime = notes[2].startTime = 0.45;
+    notes[2].endTime = 1.0;
+    notes[0].pitch = 220.0f;
+    notes[1].pitch = 330.0f;
+    notes[2].pitch = 440.0f;
+    for (auto& note : notes)
+        note.originalPitch = 220.0f;
+    notes[0].outgoingTransitionSeconds = 0.4;
+    notes[1].outgoingTransitionSeconds = 0.0;
+    float frame = 0;
+    curve.applyCorrectionToRange(notes, 0, 100, 1.0f, 0.15f)->forEachEffectiveF0Span(
+        45, 46, 1.0f, [&](int, const float* values, int, float ratio) { frame = *values * ratio; });
+    return std::abs(frame - 440.0f) < 0.01f;
+}
+
+bool checkResizeUpdatesSlideClippedByZeroTransition()
+{
+    PitchCurve curve;
+    curve.replaceOriginalAnalysis(std::vector<float>(100, 220.0f), {}, 1, 100.0);
+    std::vector<Note> notes(3);
+    notes[0].endTime = notes[1].startTime = 0.4;
+    notes[1].endTime = notes[2].startTime = 0.45;
+    notes[2].endTime = 0.8;
+    notes[0].pitch = 220.0f;
+    notes[1].pitch = 330.0f;
+    notes[2].pitch = 440.0f;
+    for (auto& note : notes)
+        note.originalPitch = 220.0f;
+    notes[0].outgoingTransitionSeconds = 0.4;
+    notes[1].outgoingTransitionSeconds = 0.0;
+    NoteGeneratorParams params;
+    EditableContentSnapshot before;
+    before.notes = notes;
+    before.pitchCurve = curve.applyCorrectionToRange(notes, 0, 100, 1.0f, params.retuneSpeed);
+    notes[2].startTime = 0.57;
+    const auto plan = ContentEditCommands::planNoteCorrectionInRanges(
+        before, notes, {{45, 80}}, {{0.45, 0.8}}, params, false);
+    const auto sample = [](const auto& snapshot) {
+        float result = 0;
+        snapshot->forEachEffectiveF0Span(42, 43, 1.0f,
+            [&](int, const float* values, int, float ratio) { result = *values * ratio; });
+        return result;
+    };
+    const auto full = curve.applyCorrectionToRange(notes, 0, 100, 1.0f, params.retuneSpeed);
+    return plan && std::abs(sample(plan->curve) - sample(full)) < 1e-4f
+        && std::abs(sample(full) - sample(before.pitchCurve)) > 0.1f;
+}
+
+std::vector<float> renderedFrames(const std::shared_ptr<const PitchCurveSnapshot>& snapshot)
+{
+    std::vector<float> frames(snapshot->size());
+    snapshot->forEachEffectiveF0Span(0, static_cast<int>(frames.size()), 1.0f,
+        [&](int start, const float* samples, int count, float ratio) {
+            for (int i = 0; i < count; ++i)
+                frames[static_cast<size_t>(start + i)] = samples[i] * ratio;
+        });
+    return frames;
+}
+
+bool checkRemoteZeroBoundaryInLocalRender()
+{
+    PitchCurve curve;
+    curve.replaceOriginalAnalysis(std::vector<float>(220, 220.0f), {}, 1, 100.0);
+    std::vector<Note> notes(3);
+    notes[0].endTime = notes[1].startTime = 1.0;
+    notes[1].endTime = 1.05;
+    notes[2].startTime = 1.75;
+    notes[2].endTime = 2.2;
+    notes[0].pitch = 220.0f;
+    notes[1].pitch = 330.0f;
+    notes[2].pitch = 440.0f;
+    for (auto& note : notes)
+        note.originalPitch = 220.0f;
+    notes[0].outgoingTransitionSeconds = 0.5;
+    notes[1].outgoingTransitionSeconds = 0.0;
+    const auto local = renderedFrames(curve.applyCorrectionToRange(notes, 100, 101, 1.0f, 0.15f));
+    const auto full = renderedFrames(curve.applyCorrectionToRange(notes, 0, 220, 1.0f, 0.15f));
+    return local[100] == full[100];
+}
+
+bool checkLocalCorrectionMatchesFullClip()
+{
+    constexpr int frameCount = 400;
+    PitchCurve curve;
+    std::vector<float> f0(frameCount, 220.0f);
+    for (int i = 0; i < frameCount; ++i)
+        f0[static_cast<size_t>(i)] = i % 17 == 0 ? 0.0f : 220.0f + static_cast<float>(i % 9);
+    curve.replaceOriginalAnalysis(f0, {}, 1, 100.0);
+    std::vector<Note> notes(20);
+    for (size_t i = 0; i < notes.size(); ++i) {
+        notes[i].startTime = i * 0.2;
+        notes[i].endTime = (i + 1) * 0.2;
+        notes[i].pitch = 220.0f + static_cast<float>(i) * 8.0f;
+        notes[i].originalPitch = 220.0f;
+        notes[i].outgoingTransitionSeconds = 0.45;
+    }
+    const auto timeline = F0Timeline::forCurve(curve);
+    const NoteGeneratorParams params;
+    const auto renderFull = [&] {
+        return curve.applyCorrectionToRange(notes, 0, frameCount, 1.0f, params.retuneSpeed,
+                                           params.vibratoDepth, params.vibratoRate);
+    };
+    EditableContentSnapshot before;
+    before.notes = notes;
+    before.pitchCurve = renderFull();
+    std::mt19937 rng(12345);
+    for (int iteration = 0; iteration < 120; ++iteration) {
+        const size_t index = 1 + rng() % (notes.size() - 3);
+        std::vector<F0FrameRange> ranges;
+        if (iteration % 4 == 0) {
+            notes[index].pitch = 225.0f + static_cast<float>(rng() % 150);
+            const auto distant = index < notes.size() / 2 ? notes.size() - 1 : size_t{0};
+            notes[distant].pitch = 230.0f + static_cast<float>(rng() % 150);
+            ranges = ContentEditCommands::noteFrameRanges(*before.pitchCurve, notes, {index, distant});
+        } else if (iteration % 4 == 1) {
+            const auto boundary = timeline.exclusiveFrameAt(notes[index].endTime);
+            const auto moved = std::clamp(boundary + static_cast<int>(rng() % 9) - 4,
+                timeline.exclusiveFrameAt(notes[index].startTime) + 2,
+                timeline.exclusiveFrameAt(notes[index + 1].endTime) - 2);
+            notes[index].endTime = notes[index + 1].startTime = timeline.timeAtFrame(moved);
+            ranges = ContentEditCommands::noteFrameRanges(*before.pitchCurve, notes, {index, index + 1});
+        } else {
+            notes[index].outgoingTransitionSeconds = iteration % 4 == 2
+                ? 0.05 + 0.01 * (rng() % 46) : 0.0;
+            ranges = PitchCurve::outgoingTransitionEditRanges(before.notes, notes, timeline, params.retuneSpeed);
+        }
+        if (ranges.empty())
+            continue;
+        const auto plan = ContentEditCommands::planNoteCorrectionInRanges(before, notes, ranges, {}, params, false);
+        if (!plan)
+            return false;
+        const auto local = renderedFrames(plan->curve);
+        const auto full = renderedFrames(renderFull());
+        const auto mismatch = std::mismatch(local.begin(), local.end(), full.begin());
+        if (mismatch.first != local.end()) {
+            std::cerr << "Local/full correction differs at edit " << iteration << ", frame "
+                      << (mismatch.first - local.begin()) << '\n';
+            return false;
+        }
+        before.notes = notes;
+        before.pitchCurve = plan->curve;
+    }
+    return true;
+}
+
+bool checkDisjointRecomputeKeepsSlideTail()
+{
+    PitchCurve curve;
+    curve.replaceOriginalAnalysis(std::vector<float>(220, 220.0f), {}, 1, 100.0);
+    std::vector<Note> notes(2);
+    notes[0].endTime = notes[1].startTime = 1.0;
+    notes[1].endTime = 2.2;
+    notes[0].pitch = notes[0].originalPitch = notes[1].originalPitch = 220.0f;
+    notes[1].pitch = 330.0f;
+    notes[0].outgoingTransitionSeconds = 0.5;
+    const NoteGeneratorParams params;
+    EditableContentSnapshot before;
+    before.notes = notes;
+    before.pitchCurve = curve.applyCorrectionToRange(notes, 0, 220, 1.0f, params.retuneSpeed);
+    notes[1].pitch = 440.0f;
+    const auto plan = ContentEditCommands::planNoteCorrectionInRanges(
+        before, notes, {{110, 120}, {161, 162}}, {}, params, false);
+    const auto full = renderedFrames(curve.applyCorrectionToRange(notes, 0, 220, 1.0f, params.retuneSpeed));
+    return plan && plan->writes.size() == 2 && renderedFrames(plan->curve)[115] == full[115];
 }
 
 TimeHandle handle(uint64_t id, double source, double output, HandleKind kind = HandleKind::UserAdded)
@@ -194,6 +430,36 @@ bool checkSelectedGroupTwoPassClamp()
         && result->handles()[4].output_seconds == 1.2;
 }
 
+bool checkShortNoteAnchorDragKeepsUnselectedHandlesFixed()
+{
+    const auto original = grid({
+        handle(10, 0.0, 0.0, HandleKind::ClipStart),
+        handle(11, 0.2, 0.2, HandleKind::NoteBoundary),
+        handle(12, 0.4, 0.4, HandleKind::NoteBoundary),
+        handle(13, 0.415, 0.415, HandleKind::NoteBoundary),
+        handle(14, 0.6, 0.6, HandleKind::NoteBoundary),
+        handle(15, 1.0, 1.0, HandleKind::ClipEnd)
+    });
+    bool rejected = false;
+    const auto result = planTimeGridDrag(original, 11, 0.2, 0.23, 11, {14}, false, rejected);
+    if (!result || rejected
+        || std::abs(result->handles()[1].output_seconds - 0.23) >= 1e-12
+        || result->handles()[2].output_seconds != 0.4
+        || result->handles()[3].output_seconds != 0.415
+        || std::abs(result->handles()[4].output_seconds - 0.63) >= 1e-12)
+        return false;
+
+    const auto together = planTimeGridDrag(original, 12, 0.4, 0.49, 12, {13}, false, rejected);
+    const auto single = planTimeGridMoves(original, {{12, 0.41}});
+    return together && !rejected && single
+        && std::abs(together->handles()[2].output_seconds - 0.49) < 1e-12
+        && std::abs(together->handles()[3].output_seconds - 0.505) < 1e-12
+        && together->handles()[1].output_seconds == 0.2
+        && together->handles()[4].output_seconds == 0.6
+        && std::abs(single->handles()[2].output_seconds - 0.4075) < 1e-12
+        && single->handles()[3].output_seconds == 0.415;
+}
+
 bool checkTightGroupRegionAborts()
 {
     const auto original = grid({
@@ -243,6 +509,42 @@ bool checkInsertOutputAndSourceGapRejections()
         && outputGap.snapshot == nullptr
         && sourceGap.status == TimeGridInsertStatus::SourceSpacing
         && sourceGap.snapshot == nullptr;
+}
+
+bool checkNoteBoundaryDrag()
+{
+    const auto original = insertGrid();
+    const auto plan = planNoteBoundaryDrag(original, 0.60, 0.56, 0.64);
+    if (!plan.grid || plan.grid->handles().size() != 7 || original->handles().size() != 4
+        || std::abs(plan.outputSeconds - 0.55) > 1e-12)
+        return false;
+
+    for (const auto& h : plan.grid->handles())
+        if (h.kind == HandleKind::NoteBoundary
+            && std::abs(h.output_seconds - original->tauForward(h.source_seconds)) > 1e-12)
+            return false;
+
+    bool rejected = false;
+    const auto edited = planTimeGridDrag(plan.grid, plan.handleId, plan.outputSeconds,
+                                         0.56, 0, {}, false, rejected);
+    if (!edited || rejected || std::abs(edited->tauForward(0.60) - 0.56) > 1e-12)
+        return false;
+    for (double source : {0.0, 0.5, 0.56, 0.64, 0.7, 1.2})
+        if (std::abs(edited->tauForward(source) - original->tauForward(source)) > 1e-12)
+            return false;
+
+    const auto reuse = planNoteBoundaryDrag(edited, 0.60, 0.56, 0.64);
+    return reuse.grid && reuse.handleId == plan.handleId && reuse.grid->handles().size() == 7
+        && !planNoteBoundaryDrag(nullptr, 0.6, 0.56, 0.64).grid
+        && !planNoteBoundaryDrag(original, 0.6, 0.595, 0.64).grid
+        && !planNoteBoundaryDrag(original, 0.6, 0.6, 0.64).grid
+        && !grid({
+            handle(1, 0.0, 0.0, HandleKind::ClipStart),
+            handle(2, 0.2, 0.2, HandleKind::OnsetVoiced),
+            handle(3, 0.25, 0.25, HandleKind::NoteBoundary),
+            handle(4, 0.3, 0.3, HandleKind::UserAdded),
+            handle(5, 0.6, 0.6, HandleKind::ClipEnd)
+        });
 }
 
 bool checkInsertBoundariesRejected()
@@ -359,6 +661,129 @@ bool checkResetClampsBoundaryStretchAndResetsInterior()
 
 int main()
 {
+    const bool remoteBoundary = checkRemoteZeroBoundaryInLocalRender();
+    const bool fullClip = checkLocalCorrectionMatchesFullClip();
+    const bool disjoint = checkDisjointRecomputeKeepsSlideTail();
+    if (!remoteBoundary)
+        std::cerr << "Local rendering ignored a distant zero-width clipping boundary\n";
+    if (!disjoint)
+        std::cerr << "A later disjoint correction range flattened the earlier slide tail\n";
+    if (!remoteBoundary || !fullClip || !disjoint)
+        return 1;
+    std::cout << "Local correction matches a full render frame for frame across 120 seeded edits.\n";
+    if (!checkResizeUpdatesSlideClippedByZeroTransition()) {
+        std::cerr << "Resizing next to a zero-width transition left the previous slide stale\n";
+        return 1;
+    }
+    std::cout << "Resize updates the preceding slide at a moved zero-width boundary.\n";
+    const bool edit = checkOrdinaryEditRewritesExtendedTransition();
+    const bool zero = checkZeroTransitionBlocksPreviousBlend();
+    if (!edit)
+        std::cerr << "Ordinary pitch edit left stale transition on neighbouring note\n";
+    if (!zero)
+        std::cerr << "Previous blend leaked across a zero-width boundary\n";
+    if (!edit || !zero)
+        return 1;
+    std::cout << "Ordinary pitch edits rewrite extended transitions; zero-width boundaries stop neighbouring blends.\n";
+    if (!checkOutgoingTransitionOverride()) {
+        std::cerr << "Pitch transition override, Auto, off, or neighbouring write ranges failed\n";
+        return 1;
+    }
+    std::cout << "Pitch transition: Auto, longer and zero-width spans and neighbouring writes.\n";
+    const auto roundTrip = grid({
+        handle(1, 0.0, 0.0, HandleKind::ClipStart),
+        handle(2, 0.16, 0.17, HandleKind::NoteBoundary),
+        handle(3, 0.18, 0.18, HandleKind::NoteBoundary),
+        handle(4, 1.0, 1.0, HandleKind::ClipEnd)
+    });
+    if (!roundTrip || planTimeGridMoves(roundTrip, {{2, 0.17}})
+        || !planTimeGridMoves(roundTrip, {{2, 0.16999}})) {
+        std::cerr << "TimeGrid batch did not distinguish rounding from an actual edit\n";
+        return 1;
+    }
+    std::cout << "TimeGrid batch treats round-off as a no-op but preserves real moves.\n";
+    const auto altPlaced = grid({
+        handle(1, 0.0, 0.0, HandleKind::ClipStart),
+        handle(2, 0.2, 0.2, HandleKind::UserAdded),
+        handle(3, 0.4, 0.21, HandleKind::UserAdded),
+        handle(4, 0.6, 0.22, HandleKind::UserAdded),
+        handle(5, 0.8, 0.8, HandleKind::UserAdded),
+        handle(6, 1.0, 1.0, HandleKind::ClipEnd)
+    });
+    const auto partial = planTimeGridMoves(altPlaced, {{3, 0.211}, {5, 0.81}});
+    if (!partial || partial->handles()[2].output_seconds != 0.21
+        || partial->handles()[1].output_seconds != 0.2 || partial->handles()[3].output_seconds != 0.22
+        || std::abs(partial->handles()[4].output_seconds - 0.81) > 1e-12
+        || planTimeGridMoves(altPlaced, {{3, 0.211}})) {
+        std::cerr << "TimeGrid batch dropped an independent move beside an infeasible Alt-spaced run\n";
+        return 1;
+    }
+    std::cout << "TimeGrid batch preserves an infeasible Alt-spaced run and moves independent anchors.\n";
+    const auto shortAnchors = grid({
+        handle(1, 0.0, 0.0, HandleKind::ClipStart),
+        handle(2, 0.20, 0.20, HandleKind::NoteBoundary),
+        handle(3, 0.22, 0.22, HandleKind::NoteBoundary),
+        handle(4, 0.24, 0.24, HandleKind::NoteBoundary),
+        handle(5, 1.0, 1.0, HandleKind::ClipEnd)
+    });
+    const auto batch = planTimeGridMoves(shortAnchors, {{2, 0.202}, {4, 0.242}});
+    if (!batch || batch->handles()[1].output_seconds != 0.202
+        || batch->handles()[2].output_seconds != 0.22 || batch->handles()[3].output_seconds != 0.242) {
+        std::cerr << "TimeGrid batch rejected valid short-spaced moves or changed a fixed anchor\n";
+        return 1;
+    }
+    std::cout << "TimeGrid batch accepts short-spaced note moves and preserves fixed anchors.\n";
+    const auto balanced = planTimeGridMoves(shortAnchors, {{2, 0.225}, {3, 0.221}});
+    if (!balanced || std::abs(balanced->handles()[1].output_seconds - 0.218) > 1e-12
+        || std::abs(balanced->handles()[2].output_seconds - 0.228) > 1e-12) {
+        std::cerr << "TimeGrid batch failed to share a spacing collision optimally\n";
+        return 1;
+    }
+    const auto adjacent = planTimeGridMoves(shortAnchors, {{2, 0.10}, {3, 0.50}});
+    if (!adjacent || std::abs(adjacent->handles()[1].output_seconds - 0.19) > 1e-12
+        || std::abs(adjacent->handles()[2].output_seconds - 0.23) > 1e-12
+        || adjacent->handles()[3].output_seconds != 0.24) {
+        std::cerr << "TimeGrid batch dropped a feasible adjacent run before its neighbours settled\n";
+        return 1;
+    }
+    std::cout << "TimeGrid batch settles a contiguous run against its fixed neighbours.\n";
+    std::mt19937 random(522);
+    std::uniform_real_distribution<double> target(0.08, 0.35);
+    for (int trial = 0; trial < 500; ++trial) {
+        const double first = target(random);
+        const double second = target(random);
+        const double previousFirst = std::clamp(first, 0.16, 0.22);
+        const double previousSecond = std::clamp(second, std::max(previousFirst + 0.01, 0.20),
+                                                std::min(previousFirst + 0.04, 0.23));
+        const auto fit = planTimeGridMoves(shortAnchors, {{3, second}, {2, first}});
+        const auto& handles = (fit ? fit : shortAnchors)->handles();
+        const double a = handles[1].output_seconds;
+        const double b = handles[2].output_seconds;
+        const auto loss = [&](double x, double y) { return std::hypot(x - first, y - second); };
+        if (handles.front().output_seconds != 0.0 || handles[3].output_seconds != 0.24
+            || handles.back().output_seconds != 1.0 || a < 0.10 - 1e-12 || a > 0.40 + 1e-12
+            || b < 0.20 - 1e-12 || b > 0.23 + 1e-12 || b - a < 0.01 - 1e-12 || b - a > 0.04 + 1e-12
+            || loss(a, b) > loss(previousFirst, previousSecond) + 1e-12) {
+            std::cerr << "TimeGrid exact fit was illegal or worse than the old clamp\n";
+            return 1;
+        }
+    }
+    std::cout << "TimeGrid exact batch fit is legal and no worse than the old clamp across 500 seeded moves.\n";
+    if (planTimeGridMoves(shortAnchors, {})
+        || planTimeGridMoves(shortAnchors, {{2, std::numeric_limits<double>::quiet_NaN()}, {3, 0.23}})) {
+        std::cerr << "TimeGrid batch accepted empty or invalid requests\n";
+        return 1;
+    }
+    if (!checkShortNoteAnchorDragKeepsUnselectedHandlesFixed()) {
+        std::cerr << "TimeGrid group drag changed an unselected short-spaced note anchor\n";
+        return 1;
+    }
+    std::cout << "TimeGrid group drag keeps short-spaced unselected note anchors fixed.\n";
+    if (!checkNoteBoundaryDrag()) {
+        std::cerr << "TimeGrid note-anchor locality, spacing or reuse failed\n";
+        return 1;
+    }
+    std::cout << "TimeGrid note anchors preserve warped mapping, localize drags, and retain regular spacing.\n";
     if (!checkFreshImportedF0Origin()) {
         std::cerr << "Fresh imported F0 inherited the saved clip origin\n";
         return 1;
