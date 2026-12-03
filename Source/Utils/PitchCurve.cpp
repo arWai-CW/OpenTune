@@ -694,6 +694,7 @@ std::shared_ptr<const PitchCurveSnapshot> PitchCurve::applyCorrectionToRanges(
             float targetMidi = 0.0f;
             float anchorMidi = 0.0f;
             float transitionRetuneSpeed = 0.0f;
+            float transitionProgress = 0.0f;
             float transitionWeight = 0.0f;
             bool hasTransitionContext = false;
             if (transitionSpan != nullptr) {
@@ -707,6 +708,7 @@ std::shared_ptr<const PitchCurveSnapshot> PitchCurve::applyCorrectionToRanges(
                         (frameCenter - (transitionSpan->boundaryFrame - transitionSpan->leftHalfWidthFrames))
                         / totalWidth);
                     const float w = smootherstep(t);
+                    transitionProgress = t;
                     transitionWeight = w;
                     targetMidi = leftInfo.targetMidi + (rightInfo.targetMidi - leftInfo.targetMidi) * w;
                     anchorMidi = leftInfo.anchorMidi + (rightInfo.anchorMidi - leftInfo.anchorMidi) * w;
@@ -750,6 +752,19 @@ std::shared_ptr<const PitchCurveSnapshot> PitchCurve::applyCorrectionToRanges(
                 const auto& right = notes[transitionSpan->rightNoteIndex];
                 humanizeReduction = juce::jmap(transitionWeight, humanizeAtFrame(left), humanizeAtFrame(right));
                 flexBypass = juce::jmap(transitionWeight, flexAtFrame(left), flexAtFrame(right));
+                if (humanizeReduction > 0.0f || flexBypass > 0.0f) {
+                    const double leftEnd = TimeCoordinate::secondsToStepPosition(
+                        left.endTime, f0tl.secondsPerFrame(), f0tl.originSeconds());
+                    const double rightStart = TimeCoordinate::secondsToStepPosition(
+                        right.startTime, f0tl.secondsPerFrame(), f0tl.originSeconds());
+                    float gapWeight = 1.0f;
+                    if (transitionSpan->boundaryFrame - transitionSpan->leftHalfWidthFrames > leftEnd)
+                        gapWeight *= smootherstep(transitionProgress * 2.0f);
+                    if (transitionSpan->boundaryFrame + transitionSpan->rightHalfWidthFrames < rightStart)
+                        gapWeight *= smootherstep((1.0f - transitionProgress) * 2.0f);
+                    humanizeReduction *= gapWeight;
+                    flexBypass *= gapWeight;
+                }
             } else if (activeNote) {
                 humanizeReduction = humanizeAtFrame(*activeNote);
                 flexBypass = flexAtFrame(*activeNote);

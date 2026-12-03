@@ -352,6 +352,24 @@ bool checkAutoTransitionDependency()
     return false;
 }
 
+bool checkVoicedGapTransitionEntry()
+{
+    PitchCurve curve;
+    curve.replaceOriginalAnalysis(std::vector<float>(100, 240.0f), {}, 1, 100.0);
+    std::vector<Note> notes(2);
+    notes[0].endTime = 0.4;
+    notes[1].startTime = 0.48;
+    notes[1].endTime = 1.0;
+    for (auto& note : notes)
+        note.pitch = note.originalPitch = 220.0f;
+    notes[0].retuneSpeed = 0.75f;
+    notes[1].retuneSpeed = 0.0f;
+    notes[0].flexTuneCents = 40.0f;
+    const auto frames = renderedFrames(curve.applyCorrectionToRange(notes, 0, 100, 1.0f, 0.15f));
+    std::cout << "Voiced Auto gap entry: " << frames[41] << " Hz -> " << frames[42] << " Hz\n";
+    return std::abs(frames[42] - frames[41]) < 1.0f && frames[45] > 235.0f;
+}
+
 bool checkLocalCorrectionMatchesFullClip()
 {
     constexpr int frameCount = 400;
@@ -790,6 +808,8 @@ int main()
     if (!checkAutoTransitionDependency())
         return 1;
     std::cout << "Third-note retune refreshes the preceding Auto transition.\n";
+    if (!checkVoicedGapTransitionEntry())
+        return 1;
     if (!checkPitchControlsAcrossTransition())
         return 1;
     if (!checkNotePitchControls()) {
