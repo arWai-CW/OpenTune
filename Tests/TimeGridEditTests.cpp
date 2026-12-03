@@ -321,6 +321,37 @@ bool checkPitchControlsAcrossTransition()
     return true;
 }
 
+bool checkAutoTransitionDependency()
+{
+    PitchCurve curve;
+    curve.replaceOriginalAnalysis(std::vector<float>(100, 240.0f), {}, 1, 100.0);
+    EditableContentSnapshot before;
+    before.notes.resize(3);
+    auto& notes = before.notes;
+    notes[0].endTime = notes[1].startTime = 0.4;
+    notes[1].endTime = 0.43;
+    notes[2].startTime = 0.51;
+    notes[2].endTime = 1.0;
+    for (auto& note : notes)
+        note.pitch = note.originalPitch = 220.0f;
+    notes[0].flexTuneCents = 40.0f;
+    before.pitchCurve = curve.applyCorrectionToRange(notes, 0, 100, 1.0f, 0.15f);
+    auto after = notes;
+    after[2].retuneSpeed = 1.0f;
+    const auto ranges = ContentEditCommands::noteFrameRanges(*before.pitchCurve, after, {2});
+    const auto plan = ContentEditCommands::planNoteCorrectionInRanges(before, after, ranges, {}, {}, false);
+    const auto full = renderedFrames(curve.applyCorrectionToRange(after, 0, 100, 1.0f, 0.15f));
+    if (!plan)
+        return false;
+    const auto local = renderedFrames(plan->curve);
+    const auto mismatch = std::mismatch(local.begin(), local.end(), full.begin());
+    if (mismatch.first == local.end())
+        return true;
+    std::cerr << "Third-note retune leaves Auto transition stale at frame "
+              << (mismatch.first - local.begin()) << ": " << *mismatch.first << " vs " << *mismatch.second << " Hz\n";
+    return false;
+}
+
 bool checkLocalCorrectionMatchesFullClip()
 {
     constexpr int frameCount = 400;
@@ -347,10 +378,10 @@ bool checkLocalCorrectionMatchesFullClip()
     before.notes = notes;
     before.pitchCurve = renderFull();
     std::mt19937 rng(12345);
-    for (int iteration = 0; iteration < 240; ++iteration) {
+    for (int iteration = 0; iteration < 360; ++iteration) {
         const size_t index = 1 + rng() % (notes.size() - 3);
         std::vector<F0FrameRange> ranges;
-        const int kind = iteration < 120 ? iteration % 4 : iteration % 6;
+        const int kind = iteration < 120 ? iteration % 4 : iteration < 240 ? iteration % 6 : iteration % 8;
         if (kind == 0) {
             notes[index].pitch = 225.0f + static_cast<float>(rng() % 150);
             const auto distant = index < notes.size() / 2 ? notes.size() - 1 : size_t{0};
@@ -370,9 +401,16 @@ bool checkLocalCorrectionMatchesFullClip()
         } else {
             if (kind == 4)
                 notes[index].flexTuneCents = static_cast<float>(rng() % 181);
-            else
+            else if (kind == 5)
                 notes[index].humanize = static_cast<float>(rng() % 101) / 100.0f;
-            ranges = ContentEditCommands::noteFrameRanges(*before.pitchCurve, notes, {index});
+            else if (kind == 6)
+                notes[index].retuneSpeed = static_cast<float>(rng() % 101) / 100.0f;
+            else {
+                notes[index].outgoingTransitionSeconds = -1.0;
+                ranges = PitchCurve::outgoingTransitionEditRanges(before.notes, notes, timeline, params.retuneSpeed);
+            }
+            if (kind != 7)
+                ranges = ContentEditCommands::noteFrameRanges(*before.pitchCurve, notes, {index});
         }
         if (ranges.empty())
             continue;
@@ -749,6 +787,9 @@ bool checkResetClampsBoundaryStretchAndResetsInterior()
 
 int main()
 {
+    if (!checkAutoTransitionDependency())
+        return 1;
+    std::cout << "Third-note retune refreshes the preceding Auto transition.\n";
     if (!checkPitchControlsAcrossTransition())
         return 1;
     if (!checkNotePitchControls()) {
@@ -765,7 +806,7 @@ int main()
         std::cerr << "A later disjoint correction range flattened the earlier slide tail\n";
     if (!remoteBoundary || !fullClip || !disjoint)
         return 1;
-    std::cout << "Local correction matches a full render frame for frame across 240 seeded edits.\n";
+    std::cout << "Local correction matches a full render frame for frame across 360 seeded edits.\n";
     if (!checkResizeUpdatesSlideClippedByZeroTransition()) {
         std::cerr << "Resizing next to a zero-width transition left the previous slide stale\n";
         return 1;

@@ -358,13 +358,13 @@ std::vector<F0FrameRange> PitchCurve::extendedTransitionRangesForNoteEdits(
     const std::vector<Note>& notes, const std::vector<F0FrameRange>& edits,
     const F0Timeline& timeline, float retuneSpeed)
 {
-    const auto hasPitchControls = [](const Note& note) {
+    const bool hasPitchControls = std::any_of(notes.begin(), notes.end(), [](const Note& note) {
         return note.flexTuneCents > 0.0f || note.humanize > 0.0f;
-    };
+    });
     if (timeline.isEmpty() || edits.empty()
-        || std::none_of(notes.begin(), notes.end(), [&](const Note& note) {
-            return note.outgoingTransitionSeconds > 0.0 || hasPitchControls(note);
-        }))
+        || (!hasPitchControls && std::none_of(notes.begin(), notes.end(), [](const Note& note) {
+            return note.outgoingTransitionSeconds > 0.0;
+        })))
         return {};
 
     const auto ordered = chronologicalNoteIndices(notes);
@@ -380,13 +380,14 @@ std::vector<F0FrameRange> PitchCurve::extendedTransitionRangesForNoteEdits(
     std::vector<F0FrameRange> ranges;
     for (size_t i = 0; i + 1 < ordered.size(); ++i) {
         const auto& left = notes[ordered[i]];
-        if (!(left.outgoingTransitionSeconds > 0.0)
-            && !hasPitchControls(left) && !hasPitchControls(notes[ordered[i + 1]]))
+        if (!(left.outgoingTransitionSeconds > 0.0) && !hasPitchControls)
             continue;
         const bool touchesPreviousBoundary = i > 0
-            && notes[ordered[i - 1]].outgoingTransitionSeconds == 0.0 && touchesNote(i - 1);
+            && (hasPitchControls || notes[ordered[i - 1]].outgoingTransitionSeconds == 0.0)
+            && touchesNote(i - 1);
         const bool touchesNextBoundary = i + 2 < ordered.size()
-            && notes[ordered[i + 1]].outgoingTransitionSeconds == 0.0 && touchesNote(i + 2);
+            && (hasPitchControls || notes[ordered[i + 1]].outgoingTransitionSeconds == 0.0)
+            && touchesNote(i + 2);
         if (!touchesNote(i) && !touchesNote(i + 1) && !touchesPreviousBoundary && !touchesNextBoundary)
             continue;
         if (const auto span = transitionSpan(notes, ordered, i, timeline, retuneSpeed)) {
