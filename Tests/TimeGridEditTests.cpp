@@ -374,7 +374,32 @@ bool checkVoicedGapTransitionEntry()
     notes[1].startTime = 0.446;
     const auto subFrame = renderedFrames(curve.applyCorrectionToRange(notes, 0, 100, 1.0f, 0.15f));
     std::cout << "Sub-frame Auto gap entry: " << subFrame[39] << " Hz -> " << subFrame[40] << " Hz\n";
-    return std::abs(subFrame[40] - subFrame[39]) < 1.0f && subFrame[40] > 239.0f;
+    if (std::abs(subFrame[40] - subFrame[39]) >= 1.0f || subFrame[40] <= 239.0f)
+        return false;
+
+    for (const double gap : {0.0, 0.044, 0.080}) {
+        for (int offset = 0; offset < 20; ++offset) {
+            for (const bool mirror : {false, true}) {
+                notes[0].endTime = 0.4 + 0.0005 * offset;
+                notes[1].startTime = notes[0].endTime + gap;
+                notes[0].retuneSpeed = mirror ? 0.0f : 0.75f;
+                notes[1].retuneSpeed = mirror ? 0.75f : 0.0f;
+                notes[0].flexTuneCents = notes[1].flexTuneCents = 40.0f;
+                notes[0].humanize = notes[1].humanize = 1.0f;
+                const auto sweep = renderedFrames(curve.applyCorrectionToRange(notes, 0, 100, 1.0f, 0.15f));
+                for (int i = 32; i <= 60; ++i) {
+                    if (std::abs(sweep[i] - sweep[i - 1]) > 0.5f) {
+                        std::cerr << "Voiced sweep: gap " << gap << ", offset " << offset
+                                  << ", mirror " << mirror << ", frame " << i << ": "
+                                  << sweep[i - 1] << " Hz -> " << sweep[i] << " Hz\n";
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    std::cout << "Voiced Auto gap and adjacent-note boundaries stay smooth across 120 sub-frame cases.\n";
+    return true;
 }
 
 bool checkLocalCorrectionMatchesFullClip()
