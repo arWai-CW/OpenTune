@@ -336,6 +336,11 @@ std::vector<F0FrameRange> PitchCurve::outgoingTransitionEditRanges(
             continue;
         const auto oldSpan = transitionSpan(before, ordered, i, timeline, retuneSpeed);
         const auto newSpan = transitionSpan(after, ordered, i, timeline, retuneSpeed);
+        if (!changed && ((!oldSpan && !newSpan)
+            || (oldSpan && newSpan
+                && oldSpan->leftHalfWidthFrames == newSpan->leftHalfWidthFrames
+                && oldSpan->rightHalfWidthFrames == newSpan->rightHalfWidthFrames)))
+            continue;
         const double center = noteTransitionFrameAt(before[ordered[i]], before[ordered[i + 1]], timeline);
         double start = center;
         double end = center;

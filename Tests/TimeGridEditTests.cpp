@@ -119,8 +119,7 @@ bool checkOutgoingTransitionOverride()
     const auto ranges = PitchCurve::outgoingTransitionEditRanges(longer, sharp, timeline, 0.15f);
     return sample(longer, 20) > sample(notes, 20)
         && sample(notes, 29) > sample(sharp, 29)
-        && ranges.size() == 2 && ranges.front().startFrame == 10
-        && ranges.back().startFrame < 60 && ranges.back().endFrameExclusive > 60
+        && ranges.size() == 1 && ranges.front().startFrame == 10
         && PitchCurve::outgoingTransitionEditRanges(notes, notes, timeline, 0.15f).empty()
         && PitchCurve::outgoingTransitionEditRanges({}, notes, timeline, 0.15f).empty();
 }

@@ -516,6 +516,38 @@ bool verifyNoteResetMenu(OpenTune::OpenTuneAudioProcessor& processor,
         return false;
     std::puts("Right-click at a shared pixel targets the later note.");
 
+    auto third = other;
+    third.startTime = other.endTime;
+    third.endTime = 0.95;
+    const PitchCorrectionSegment manual(73, 77, std::vector<float>(4, 280.0f),
+                                        PitchCorrectionSegment::Source::HandDraw);
+    curve->replaceCorrectionSegments({manual});
+    if (!controller.applyNotesToModification(key, {edited, other, third})
+        || !controller.applyOriginalF0ToModification(key, curve))
+        return false;
+    roll.setProcessor(nullptr);
+    roll.setAudioEditingScheme(AudioEditingScheme::Scheme::NotesPrimary, true);
+    roll.setProcessor(&processor);
+    PianoRollComponentTestProbe::refresh(roll);
+    PianoRollComponentTestProbe::select(roll, 0);
+    if (!chooseReset("Reset Transition", PianoRollComponentTestProbe::noteCentre(roll, 0)))
+        return false;
+    const auto resetTransition = processor.getContentSnapshot(key);
+    if (!check(resetTransition && resetTransition->pitchCurve
+                   && resetTransition->notes[0].outgoingTransitionSeconds == defaults.outgoingTransitionSeconds
+                   && std::any_of(resetTransition->pitchCurve->getCorrectionSegments().begin(),
+                                  resetTransition->pitchCurve->getCorrectionSegments().end(),
+                                  [&](const auto& piece) {
+                                      return piece.source == manual.source && piece.startFrame == manual.startFrame
+                                          && piece.endFrame == manual.endFrame && piece.f0Data == manual.f0Data;
+                                  }),
+               "reset_transition_overwrote_neighbor_hand_draw"))
+        return false;
+    std::puts("Reset Transition preserves hand-drawn correction on the unchanged neighboring transition.");
+    history.undo();
+    if (!controller.applyNotesToModification(key, {edited, adjacent}))
+        return false;
+    PianoRollComponentTestProbe::refresh(roll);
     auto shortCurve = std::make_shared<PitchCurve>();
     shortCurve->replaceOriginalAnalysis(std::vector<float>(5, 220.0f), {}, 160, 16000.0);
     if (!controller.applyOriginalF0ToModification(key, shortCurve))
