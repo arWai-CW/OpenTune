@@ -1,9 +1,13 @@
+#include "ContentEditCommandsStub.h"
+#include "Content/EditableContentSnapshot.h"
+#include "Standalone/UI/ParameterPanel.h"
 #include "Standalone/UI/PianoRollComponent.h"
 #include "Standalone/UI/PianoRoll/EqPopupComponent.h"
 #include "Standalone/UI/PianoRoll/PianoRollTimeMap.h"
 #include "Standalone/UI/PianoRoll/PianoRollToolHandler.h"
 #include "Standalone/UI/PianoRoll/WaveformPreheatPlanner.h"
 #include "Utils/PlayHeadState.h"
+#include "Utils/SelectedNoteParameterEdit.h"
 #include "Utils/TimeCoordinate.h"
 #include "Utils/UndoManager.h"
 
@@ -1522,9 +1526,90 @@ bool verifyPlayheadSeekDisplay()
 
 } // namespace
 
+namespace {
+
+bool verifyMixedPitchControlReset()
+{
+    using namespace OpenTune;
+    using a11y::AccessibleKnob;
+    using ParameterId = AudioEditingScheme::ParameterId;
+    struct Listener final : ParameterPanel::Listener {
+        EditableContentSnapshot snapshot;
+        int changes = 0;
+        void retuneSpeedChanged(float) override {}
+        void vibratoDepthChanged(float) override {}
+        void vibratoRateChanged(float) override {}
+        void noteSplitChanged(float) override {}
+        void toolSelected(int) override {}
+        void flexTuneChanged(float value) override { apply(ParameterId::FlexTune, value); }
+        void humanizeChanged(float value) override { apply(ParameterId::Humanize, value); }
+        void apply(ParameterId id, float value)
+        {
+            const TestSupport::ContentEditCommandsStub commands;
+            const auto patch = planSelectedNoteParameterEdit(
+                commands, {DomainKind::StandaloneClip, 1}, snapshot, {0, 1}, snapshot.notesRevision,
+                id, value, 0.15f, 0.0f, 5.0f);
+            if (patch && patch->changed) {
+                snapshot.notes = patch->afterNotes;
+                ++changes;
+            }
+        }
+    } listener;
+    listener.snapshot.notes.resize(2);
+    auto& notes = listener.snapshot.notes;
+    notes[0].endTime = notes[1].startTime = 0.4;
+    notes[1].endTime = 0.8;
+    notes[1].flexTuneCents = 75.0f;
+    notes[1].humanize = 0.5f;
+    PitchCurve curve;
+    curve.replaceOriginalAnalysis(std::vector<float>(100, 220.0f), {}, 1, 100.0);
+    listener.snapshot.pitchCurve = curve.getSnapshot();
+
+    ParameterPanel panel;
+    panel.addListener(&listener);
+    panel.setNotePitchControls(true, notes[0].flexTuneCents, notes[0].humanize);
+    const auto findKnob = [](const auto& self, juce::Component& parent, const juce::String& title) -> AccessibleKnob* {
+        if (parent.getTitle() == title)
+            if (auto* knob = dynamic_cast<AccessibleKnob*>(&parent))
+                return knob;
+        for (auto* child : parent.getChildren())
+            if (auto* knob = self(self, *child, title))
+                return knob;
+        return nullptr;
+    };
+    auto* flex = findKnob(findKnob, panel, "Flex-Tune");
+    auto* humanize = findKnob(findKnob, panel, "Humanize");
+    if (flex == nullptr || humanize == nullptr || flex->getValue() != 0.0 || humanize->getValue() != 0.0)
+        return false;
+    const juce::KeyPress reset(juce::KeyPress::backspaceKey);
+    flex->keyPressed(reset);
+    humanize->keyPressed(reset);
+    flex->keyPressed(reset);
+    humanize->keyPressed(reset);
+    if (notes[1].flexTuneCents != 0.0f || notes[1].humanize != 0.0f || listener.changes != 2) {
+        std::fprintf(stderr, "Mixed reset left note 2 at %.0f cents / %.2f Humanize (%d edits)\n",
+                     notes[1].flexTuneCents, notes[1].humanize, listener.changes);
+        return false;
+    }
+    notes[1].flexTuneCents = 75.0f;
+    const auto now = juce::Time::getCurrentTime();
+    flex->mouseDoubleClick(juce::MouseEvent(juce::Desktop::getInstance().getMainMouseSource(), {},
+        juce::ModifierKeys::leftButtonModifier, 0, 0, 0, 0, 0, flex, flex, now, {}, now, 2, false));
+    if (notes[1].flexTuneCents != 0.0f || listener.changes != 3) {
+        std::fputs("Mixed reset ignored a double-click on an already-zero knob\n", stderr);
+        return false;
+    }
+    std::puts("Mixed-selection Backspace and double-click clear pitch controls even when the displayed value is zero.");
+    return true;
+}
+
+} // namespace
+
 int main()
 {
     juce::ScopedJuceInitialiser_GUI gui;
+    if (!verifyMixedPitchControlReset())
+        return 1;
     if (!verifyTimeToolNoteEdgeDrag())
         return 1;
     if (!verifyPlayheadSeekDisplay())

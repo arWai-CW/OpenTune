@@ -36,6 +36,7 @@ public:
 
     // Backspace value when the slider has no double-click return value.
     void setResetValue(double value) { resetValue_ = value; }
+    void setCommitUnchangedReset(bool enabled) { commitUnchangedReset_ = enabled; }
 
     std::function<void()> onCommit;
 
@@ -126,6 +127,15 @@ public:
         juce::Slider::mouseDown(event);
     }
 
+    void mouseDoubleClick(const juce::MouseEvent& event) override
+    {
+        if (isEnabled() && isDoubleClickReturnEnabled()
+            && getValue() == getDoubleClickReturnValue() && commitUnchangedReset()) {
+            return;
+        }
+        juce::Slider::mouseDoubleClick(event);
+    }
+
     void focusLost(FocusChangeType cause) override
     {
         commitPending();
@@ -198,8 +208,19 @@ private:
             return false;
 
         const double value = juce::jlimit(getMinimum(), getMaximum(), *target);
+        if (getValue() == value && commitUnchangedReset())
+            return true;
         setValue(value, juce::sendNotificationSync);
         commitPending();
+        return true;
+    }
+
+    bool commitUnchangedReset()
+    {
+        if (!commitUnchangedReset_ || !onCommit)
+            return false;
+        pending_ = false;
+        onCommit();
         return true;
     }
 
@@ -220,6 +241,7 @@ private:
     double fineStep_ = 0.1;
     double bigStep_ = 10.0;
     std::optional<double> resetValue_;
+    bool commitUnchangedReset_ = false;
     bool keyboardChange_ = false;
     bool pending_ = false;
     bool editorJustClosed_ = false;

@@ -431,6 +431,7 @@ ParameterPanel::ParameterPanel()
     for (auto* slider : {&flexTuneSlider_, &humanizeSlider_}) {
         slider->getProperties().set("minimalKnob", true);
         slider->setChangeNotificationOnlyOnRelease(true);
+        slider->setCommitUnchangedReset(true);
         slider->setKeySteps(1.0, 0.1, 10.0);
         slider->setEnabled(false);
         contentComponent_.addAndMakeVisible(*slider);
