@@ -215,7 +215,7 @@ std::shared_ptr<const TimeGridSnapshot> planTimeGridMoves(
 
         const auto positions = fitMoveRun(handles, targets, first, i);
         if (!positions)
-            return nullptr;
+            continue;
         for (auto j = first; j < i; ++j) {
             const double output = (*positions)[j - first];
             next[j].output_seconds = output;

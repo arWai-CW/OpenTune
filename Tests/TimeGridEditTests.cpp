@@ -439,6 +439,23 @@ int main()
         return 1;
     }
     std::cout << "TimeGrid batch treats round-off as a no-op but preserves real moves.\n";
+    const auto altPlaced = grid({
+        handle(1, 0.0, 0.0, HandleKind::ClipStart),
+        handle(2, 0.2, 0.2, HandleKind::UserAdded),
+        handle(3, 0.4, 0.21, HandleKind::UserAdded),
+        handle(4, 0.6, 0.22, HandleKind::UserAdded),
+        handle(5, 0.8, 0.8, HandleKind::UserAdded),
+        handle(6, 1.0, 1.0, HandleKind::ClipEnd)
+    });
+    const auto partial = planTimeGridMoves(altPlaced, {{3, 0.211}, {5, 0.81}});
+    if (!partial || partial->handles()[2].output_seconds != 0.21
+        || partial->handles()[1].output_seconds != 0.2 || partial->handles()[3].output_seconds != 0.22
+        || std::abs(partial->handles()[4].output_seconds - 0.81) > 1e-12
+        || planTimeGridMoves(altPlaced, {{3, 0.211}})) {
+        std::cerr << "TimeGrid batch dropped an independent move beside an infeasible Alt-spaced run\n";
+        return 1;
+    }
+    std::cout << "TimeGrid batch preserves an infeasible Alt-spaced run and moves independent anchors.\n";
     const auto shortAnchors = grid({
         handle(1, 0.0, 0.0, HandleKind::ClipStart),
         handle(2, 0.20, 0.20, HandleKind::NoteBoundary),
