@@ -245,6 +245,42 @@ bool checkInsertOutputAndSourceGapRejections()
         && sourceGap.snapshot == nullptr;
 }
 
+bool checkNoteBoundaryDrag()
+{
+    const auto original = insertGrid();
+    const auto plan = planNoteBoundaryDrag(original, 0.60, 0.56, 0.64);
+    if (!plan.grid || plan.grid->handles().size() != 7 || original->handles().size() != 4
+        || std::abs(plan.outputSeconds - 0.55) > 1e-12)
+        return false;
+
+    for (const auto& h : plan.grid->handles())
+        if (h.kind == HandleKind::NoteBoundary
+            && std::abs(h.output_seconds - original->tauForward(h.source_seconds)) > 1e-12)
+            return false;
+
+    bool rejected = false;
+    const auto edited = planTimeGridDrag(plan.grid, plan.handleId, plan.outputSeconds,
+                                         0.56, 0, {}, false, rejected);
+    if (!edited || rejected || std::abs(edited->tauForward(0.60) - 0.56) > 1e-12)
+        return false;
+    for (double source : {0.0, 0.5, 0.56, 0.64, 0.7, 1.2})
+        if (std::abs(edited->tauForward(source) - original->tauForward(source)) > 1e-12)
+            return false;
+
+    const auto reuse = planNoteBoundaryDrag(edited, 0.60, 0.56, 0.64);
+    return reuse.grid && reuse.handleId == plan.handleId && reuse.grid->handles().size() == 7
+        && !planNoteBoundaryDrag(nullptr, 0.6, 0.56, 0.64).grid
+        && !planNoteBoundaryDrag(original, 0.6, 0.595, 0.64).grid
+        && !planNoteBoundaryDrag(original, 0.6, 0.6, 0.64).grid
+        && !grid({
+            handle(1, 0.0, 0.0, HandleKind::ClipStart),
+            handle(2, 0.2, 0.2, HandleKind::OnsetVoiced),
+            handle(3, 0.25, 0.25, HandleKind::NoteBoundary),
+            handle(4, 0.3, 0.3, HandleKind::UserAdded),
+            handle(5, 0.6, 0.6, HandleKind::ClipEnd)
+        });
+}
+
 bool checkInsertBoundariesRejected()
 {
     const auto atStart = planTimeGridInsert(insertGrid(), 0.0);
@@ -359,6 +395,11 @@ bool checkResetClampsBoundaryStretchAndResetsInterior()
 
 int main()
 {
+    if (!checkNoteBoundaryDrag()) {
+        std::cerr << "TimeGrid note-anchor locality, spacing or reuse failed\n";
+        return 1;
+    }
+    std::cout << "TimeGrid note anchors preserve warped mapping, localize drags, and retain regular spacing.\n";
     if (!checkFreshImportedF0Origin()) {
         std::cerr << "Fresh imported F0 inherited the saved clip origin\n";
         return 1;

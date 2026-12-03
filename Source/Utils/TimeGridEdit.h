@@ -51,6 +51,16 @@ TimeGridInsertResult planTimeGridInsert(
     const std::shared_ptr<const TimeGridSnapshot>& original,
     double clickedOutputSeconds);
 
+struct NoteBoundaryDragPlan {
+    std::shared_ptr<const TimeGridSnapshot> grid;
+    uint64_t handleId = 0;
+    double outputSeconds = 0.0;
+};
+
+NoteBoundaryDragPlan planNoteBoundaryDrag(
+    const std::shared_ptr<const TimeGridSnapshot>& original,
+    double edgeSourceSeconds, double leftPinSourceSeconds, double rightPinSourceSeconds);
+
 enum class TimeGridDeleteStatus {
     Deleted,
     NotFound,
