@@ -265,7 +265,7 @@ bool checkLocalCorrectionMatchesFullClip()
     before.notes = notes;
     before.pitchCurve = renderFull();
     std::mt19937 rng(12345);
-    for (int iteration = 0; iteration < 120; ++iteration) {
+    for (int iteration = 0; iteration < 180; ++iteration) {
         const size_t index = 1 + rng() % (notes.size() - 3);
         std::vector<F0FrameRange> ranges;
         if (iteration % 4 == 0) {
@@ -284,6 +284,21 @@ bool checkLocalCorrectionMatchesFullClip()
             notes[index].outgoingTransitionSeconds = iteration % 4 == 2
                 ? 0.05 + 0.01 * (rng() % 46) : 0.0;
             ranges = PitchCurve::outgoingTransitionEditRanges(before.notes, notes, timeline, params.retuneSpeed);
+        }
+        if (iteration >= 120) {
+            const auto target = 1 + rng() % (notes.size() - 3);
+            notes = before.notes;
+            notes[target - 1].outgoingTransitionSeconds = -1.0;
+            notes[target - 1].retuneSpeed = notes[target].retuneSpeed = 0.15f;
+            notes[target].outgoingTransitionSeconds = 0.10 + 0.001 * (rng() % 61);
+            notes[target].pitchOffset = 2.0f + 0.1f * (rng() % 40);
+            before.notes = notes;
+            before.pitchCurve = renderFull();
+            notes[target].pitchOffset = 0.0f;
+            notes[target].outgoingTransitionSeconds = -1.0;
+            ranges = PitchCurve::outgoingTransitionEditRanges(before.notes, notes, timeline, params.retuneSpeed);
+            const auto body = ContentEditCommands::noteFrameRanges(*before.pitchCurve, notes, {target});
+            ranges.insert(ranges.end(), body.begin(), body.end());
         }
         if (ranges.empty())
             continue;
@@ -669,7 +684,7 @@ int main()
         std::cerr << "A later disjoint correction range flattened the earlier slide tail\n";
     if (!remoteBoundary || !fullClip || !disjoint)
         return 1;
-    std::cout << "Local correction matches a full render frame for frame across 120 seeded edits.\n";
+    std::cout << "Local correction matches a full render frame for frame across 120 seeded edits and 60 combined pitch/transition resets.\n";
     if (!checkResizeUpdatesSlideClippedByZeroTransition()) {
         std::cerr << "Resizing next to a zero-width transition left the previous slide stale\n";
         return 1;
