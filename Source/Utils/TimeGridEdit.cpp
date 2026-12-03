@@ -24,6 +24,91 @@ DragGap dragGap(const TimeHandle& left, const TimeHandle& right, bool snapDisabl
             std::numeric_limits<double>::infinity()};
 }
 
+struct CostSlope {
+    double start;
+    double end;
+    double value;
+    double rate;
+};
+
+double minimumCostPosition(const std::vector<CostSlope>& slopes)
+{
+    for (const auto& slope : slopes) {
+        const double zero = slope.start - slope.value / slope.rate;
+        if (zero <= slope.end)
+            return std::max(slope.start, zero);
+    }
+    return slopes.back().end;
+}
+
+std::optional<std::vector<double>> fitMoveRun(
+    const std::vector<TimeHandle>& handles,
+    const std::vector<std::optional<double>>& targets,
+    std::size_t first,
+    std::size_t end)
+{
+    const auto gapAt = [&](std::size_t right) {
+        return dragGap(handles[right - 1], handles[right], false);
+    };
+    const double left = handles[first - 1].output_seconds;
+    const auto firstGap = gapAt(first);
+    std::vector<CostSlope> slopes{
+        {left + firstGap.minimum, left + firstGap.maximum, left + firstGap.minimum - *targets[first], 1.0}};
+    std::vector<double> minima{minimumCostPosition(slopes)};
+    std::vector<double> lowerBounds{slopes.front().start};
+    std::vector<double> upperBounds{slopes.back().end};
+    for (auto j = first + 1; j < end; ++j) {
+        const auto gap = gapAt(j);
+        const double minimum = minima.back();
+        std::vector<CostSlope> next;
+        next.reserve(slopes.size() + 2);
+        // A prefix can use its own optimum in the middle interval; outside it the
+        // optimum is pinned to the corresponding minimum or maximum gap.
+        for (const auto& slope : slopes) {
+            if (slope.start >= minimum)
+                break;
+            const double start = slope.start + gap.minimum;
+            next.push_back({start, std::min(minimum, slope.end) + gap.minimum,
+                            slope.value + (start - *targets[j]), slope.rate + 1.0});
+        }
+        const double middleStart = minimum + gap.minimum;
+        next.push_back({middleStart, minimum + gap.maximum, middleStart - *targets[j], 1.0});
+        if (std::isfinite(gap.maximum)) {
+            for (const auto& slope : slopes) {
+                if (slope.end <= minimum)
+                    continue;
+                const double clippedStart = std::max(minimum, slope.start);
+                const double start = clippedStart + gap.maximum;
+                next.push_back({start, slope.end + gap.maximum,
+                                slope.value + (clippedStart - slope.start) * slope.rate
+                                    + (start - *targets[j]),
+                                slope.rate + 1.0});
+            }
+        }
+        slopes = std::move(next);
+        minima.push_back(minimumCostPosition(slopes));
+        lowerBounds.push_back(slopes.front().start);
+        upperBounds.push_back(slopes.back().end);
+    }
+    std::vector<double> positions(end - first);
+    const auto lastGap = gapAt(end);
+    const double right = handles[end].output_seconds;
+    double lower = std::max(lowerBounds.back(), right - lastGap.maximum);
+    double upper = std::min(upperBounds.back(), right - lastGap.minimum);
+    if (lower > upper + 1e-9)
+        return std::nullopt;
+    positions.back() = std::clamp(minima.back(), std::min(lower, upper), upper);
+    for (auto j = end - first - 1; j > 0; --j) {
+        const auto gap = gapAt(first + j);
+        lower = std::max(lowerBounds[j - 1], positions[j] - gap.maximum);
+        upper = std::min(upperBounds[j - 1], positions[j] - gap.minimum);
+        if (lower > upper + 1e-9)
+            return std::nullopt;
+        positions[j - 1] = std::clamp(minima[j - 1], std::min(lower, upper), upper);
+    }
+    return positions;
+}
+
 }
 
 std::shared_ptr<const TimeGridSnapshot> planTimeGridDrag(
@@ -117,9 +202,6 @@ std::shared_ptr<const TimeGridSnapshot> planTimeGridMoves(
                 break;
             }
 
-    const auto gapAt = [&](std::size_t right) {
-        return dragGap(handles[right - 1], handles[right], false);
-    };
     auto next = handles;
     bool changed = false;
     for (std::size_t i = 1; i + 1 < handles.size();) {
@@ -131,36 +213,13 @@ std::shared_ptr<const TimeGridSnapshot> planTimeGridMoves(
         while (targets[i])
             ++i;
 
-        double remainingMin = 0.0;
-        double remainingMax = 0.0;
-        std::size_t unboundedGaps = 0;
+        const auto positions = fitMoveRun(handles, targets, first, i);
+        if (!positions)
+            return nullptr;
         for (auto j = first; j < i; ++j) {
-            const auto gap = gapAt(j + 1);
-            remainingMin += gap.minimum;
-            if (std::isinf(gap.maximum))
-                ++unboundedGaps;
-            else
-                remainingMax += gap.maximum;
-        }
-        const double right = handles[i].output_seconds;
-        for (auto j = first; j < i; ++j) {
-            const auto leftGap = gapAt(j);
-            const double left = next[j - 1].output_seconds;
-            const double lower = unboundedGaps ? left + leftGap.minimum
-                : std::max(left + leftGap.minimum, right - remainingMax);
-            const double upper = std::min(left + leftGap.maximum, right - remainingMin);
-            if (lower > upper + 1e-9)
-                return nullptr;
-            const double output = std::clamp(*targets[j], std::min(lower, upper), upper);
+            const double output = (*positions)[j - first];
             next[j].output_seconds = output;
             changed |= output != handles[j].output_seconds;
-
-            const auto rightGap = gapAt(j + 1);
-            remainingMin -= rightGap.minimum;
-            if (std::isinf(rightGap.maximum))
-                --unboundedGaps;
-            else
-                remainingMax -= rightGap.maximum;
         }
     }
     return changed ? TimeGridSnapshot::makeFromHandles(std::move(next)) : nullptr;
