@@ -758,9 +758,13 @@ std::shared_ptr<const PitchCurveSnapshot> PitchCurve::applyCorrectionToRanges(
                     const double rightStart = TimeCoordinate::secondsToStepPosition(
                         right.startTime, f0tl.secondsPerFrame(), f0tl.originSeconds());
                     float gapWeight = 1.0f;
-                    if (transitionSpan->boundaryFrame - transitionSpan->leftHalfWidthFrames > leftEnd)
+                    const double spanStartAtFrameTime =
+                        transitionSpan->boundaryFrame - transitionSpan->leftHalfWidthFrames - 0.5;
+                    const double spanEndAtFrameTime =
+                        transitionSpan->boundaryFrame + transitionSpan->rightHalfWidthFrames - 0.5;
+                    if (spanStartAtFrameTime >= leftEnd)
                         gapWeight *= smootherstep(transitionProgress * 2.0f);
-                    if (transitionSpan->boundaryFrame + transitionSpan->rightHalfWidthFrames < rightStart)
+                    if (spanEndAtFrameTime < rightStart)
                         gapWeight *= smootherstep((1.0f - transitionProgress) * 2.0f);
                     humanizeReduction *= gapWeight;
                     flexBypass *= gapWeight;

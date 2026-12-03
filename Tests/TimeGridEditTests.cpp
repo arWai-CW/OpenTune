@@ -367,7 +367,14 @@ bool checkVoicedGapTransitionEntry()
     notes[0].flexTuneCents = 40.0f;
     const auto frames = renderedFrames(curve.applyCorrectionToRange(notes, 0, 100, 1.0f, 0.15f));
     std::cout << "Voiced Auto gap entry: " << frames[41] << " Hz -> " << frames[42] << " Hz\n";
-    return std::abs(frames[42] - frames[41]) < 1.0f && frames[45] > 235.0f;
+    if (std::abs(frames[42] - frames[41]) >= 1.0f || frames[45] <= 235.0f)
+        return false;
+
+    notes[0].endTime = 0.402;
+    notes[1].startTime = 0.446;
+    const auto subFrame = renderedFrames(curve.applyCorrectionToRange(notes, 0, 100, 1.0f, 0.15f));
+    std::cout << "Sub-frame Auto gap entry: " << subFrame[39] << " Hz -> " << subFrame[40] << " Hz\n";
+    return std::abs(subFrame[40] - subFrame[39]) < 1.0f && subFrame[40] > 239.0f;
 }
 
 bool checkLocalCorrectionMatchesFullClip()
