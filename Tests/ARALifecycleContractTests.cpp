@@ -825,16 +825,41 @@ bool runPlaybackRendererLifecycleRegression(ARA::ARADocumentControllerRef docume
         if (!expect(beforeDelete && earlier && hasGrid(key, laterWarp) && hasGrid(secondKey, warp),
                     "delete_fixture_alignment_failed"))
             return false;
+        const auto beforeReset = firstProcessor->getContentSnapshot(secondKey);
+        if (!expect(beforeReset && !beforeReset->notes.empty() && beforeReset->pitchCurve,
+                    "delete_fixture_reset_all_missing_content"))
+            return false;
+        auto resetNotes = beforeReset->notes;
+        resetNotes.front().retuneSpeed *= 0.5f;
+        const auto resetRanges = ContentEditCommands::noteFrameRanges(*beforeReset->pitchCurve, resetNotes, {0});
+        const auto reset = firstProcessor->commitNoteBasedCorrectionDraft(
+            secondKey, beforeReset->notesRevision, resetNotes, resetRanges, {}, "Reset All", false,
+            secondBefore->timeGrid);
+        if (!expect(reset.status == OpenTuneAudioProcessor::NoteDraftCommitStatus::Applied,
+                    "delete_fixture_reset_all_failed"))
+            return false;
+        const auto* deletedReset = history.peekUndo();
         hostDocumentController.beginEditing();
         hostDocumentController.destroyPlaybackRegion(secondTargetRef);
         secondTargetRef = nullptr;
         hostDocumentController.destroyAudioModification(secondModificationRef);
         secondModificationRef = nullptr;
         hostDocumentController.endEditing();
+        if (!expect(!controller->readContentSnapshot(secondKey) && history.undo() == deletedReset,
+                    "deleted_target_reset_all_blocked_undo"))
+            return false;
         expect(!controller->readContentSnapshot(secondKey)
                    && history.undo() == beforeDelete && hasGrid(key, warp)
                    && history.undo() == earlier && hasGrid(key, before->timeGrid),
                "deleted_target_blocked_remaining_timing_history");
+        if (!expect(history.redo() == earlier && history.redo() == beforeDelete
+                       && history.redo() == deletedReset && hasGrid(key, laterWarp),
+                   "deleted_target_reset_all_blocked_redo"))
+            return false;
+        history.undo();
+        history.undo();
+        history.undo();
+        std::puts("Deleted ARA Reset All target does not block earlier undo or later redo.");
     }
 
     auto* route = controller->getAuditionRoute();

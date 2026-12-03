@@ -62,8 +62,11 @@ bool PianoRollEditAction::tryReplay(bool isUndo)
         const auto& [before, after] = *timeGridPatch_;
         return commands_->replaceTimeGridIfCurrent(contentKey_, undo ? after : before, undo ? before : after);
     };
-    if (timeGridPatch_ && replaceGrid(isUndo) != TimeGridReplayResult::Applied)
-        return false;
+    if (timeGridPatch_) {
+        const auto result = replaceGrid(isUndo);
+        if (result != TimeGridReplayResult::Applied)
+            return result == TimeGridReplayResult::Missing;
+    }
 
     const auto& notes = isUndo ? beforeNotes_ : afterNotes_;
     const auto& segments = isUndo ? beforeSegments_ : afterSegments_;
