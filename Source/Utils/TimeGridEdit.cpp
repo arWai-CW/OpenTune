@@ -3,8 +3,28 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <limits>
 
 namespace OpenTune {
+
+namespace {
+
+struct DragGap {
+    double minimum;
+    double maximum;
+};
+
+DragGap dragGap(const TimeHandle& left, const TimeHandle& right, bool snapDisabled)
+{
+    if (left.kind == HandleKind::NoteBoundary || right.kind == HandleKind::NoteBoundary) {
+        const double span = right.source_seconds - left.source_seconds;
+        return {span * TimeGridSnapshot::kMinStretchRatio, span * TimeGridSnapshot::kMaxStretchRatio};
+    }
+    return {snapDisabled ? 0.0 : TimeGridSnapshot::kMinOutputSpacingSeconds,
+            std::numeric_limits<double>::infinity()};
+}
+
+}
 
 std::shared_ptr<const TimeGridSnapshot> planTimeGridDrag(
     const std::shared_ptr<const TimeGridSnapshot>& original,
@@ -38,58 +58,41 @@ std::shared_ptr<const TimeGridSnapshot> planTimeGridDrag(
     };
     const bool draggedHandleSelected = isSelected(draggedHandleId);
     const bool isGroupDrag = !additionalSelectedIds.empty() && draggedHandleSelected;
-    const double minSpacing = snapDisabled
-        ? 0.000
-        : TimeGridSnapshot::kMinOutputSpacingSeconds;
-    const auto& left = originalHandles[static_cast<size_t>(draggedIndex - 1)];
-    const auto& dragged = originalHandles[static_cast<size_t>(draggedIndex)];
-    const auto& right = originalHandles[static_cast<size_t>(draggedIndex + 1)];
-    double minOutput = left.output_seconds + minSpacing;
-    double maxOutput = right.output_seconds - minSpacing;
-    const bool noteBoundary = left.kind == HandleKind::NoteBoundary
-        || dragged.kind == HandleKind::NoteBoundary || right.kind == HandleKind::NoteBoundary;
-    if (noteBoundary && !isGroupDrag) {
-        const double leftSourceSpan = dragged.source_seconds - left.source_seconds;
-        const double rightSourceSpan = right.source_seconds - dragged.source_seconds;
-        const double spacing = snapDisabled ? 0.0 : TimeGridSnapshot::kMinNoteBoundarySpacingSeconds
-            * TimeGridSnapshot::kMinStretchRatio;
-        const double leftSpacing = std::min(spacing, dragged.output_seconds - left.output_seconds);
-        const double rightSpacing = std::min(spacing, right.output_seconds - dragged.output_seconds);
-        minOutput = std::max(left.output_seconds + std::max(leftSpacing, leftSourceSpan * TimeGridSnapshot::kMinStretchRatio),
-                             right.output_seconds - rightSourceSpan * TimeGridSnapshot::kMaxStretchRatio);
-        maxOutput = std::min(left.output_seconds + leftSourceSpan * TimeGridSnapshot::kMaxStretchRatio,
-                             right.output_seconds - std::max(rightSpacing, rightSourceSpan * TimeGridSnapshot::kMinStretchRatio));
-    }
-    if (minOutput > maxOutput)
-        return nullptr;
-    const double clampedOutput = juce::jlimit(minOutput, maxOutput, newOutputSeconds);
-    const double uniformDelta = clampedOutput - dragStartOutputSeconds;
-
-    std::vector<TimeHandle> newHandles(originalHandles.begin(), originalHandles.end());
-    if (isGroupDrag) {
-        std::vector<double> tentative(newHandles.size());
-        for (size_t i = 0; i < newHandles.size(); ++i)
-            tentative[i] = newHandles[i].output_seconds;
-
-        for (size_t i = 1; i < newHandles.size() - 1; ++i) {
-            if (newHandles[i].isEndpoint())
-                continue;
-            if (isSelected(newHandles[i].id))
-                tentative[i] = newHandles[i].output_seconds + uniformDelta;
+    const auto moves = [&](size_t index) {
+        return !originalHandles[index].isEndpoint()
+            && (isGroupDrag ? isSelected(originalHandles[index].id)
+                            : index == static_cast<size_t>(draggedIndex));
+    };
+    const auto gapAt = [&](size_t right) {
+        return dragGap(originalHandles[right - 1], originalHandles[right], snapDisabled);
+    };
+    auto newHandles = originalHandles;
+    for (size_t i = 1; i + 1 < originalHandles.size();) {
+        if (!moves(i)) {
+            ++i;
+            continue;
         }
-
-        for (size_t i = 1; i < tentative.size() - 1; ++i) {
-            const double localMin = tentative[i - 1] + minSpacing;
-            const double localMax = tentative[i + 1] - minSpacing;
-            if (localMin > localMax)
+        const size_t first = i++;
+        while (i + 1 < originalHandles.size() && moves(i)) {
+            const auto gap = gapAt(i);
+            const double existing = originalHandles[i].output_seconds - originalHandles[i - 1].output_seconds;
+            if (existing < gap.minimum - 1e-9 || existing > gap.maximum + 1e-9)
                 return nullptr;
-            tentative[i] = juce::jlimit(localMin, localMax, tentative[i]);
+            ++i;
         }
-
-        for (size_t i = 0; i < newHandles.size(); ++i)
-            newHandles[i].output_seconds = tentative[i];
-    } else {
-        newHandles[static_cast<size_t>(draggedIndex)].output_seconds = clampedOutput;
+        const auto leftGap = gapAt(first);
+        const auto rightGap = gapAt(i);
+        const double left = originalHandles[first - 1].output_seconds;
+        const double right = originalHandles[i].output_seconds;
+        const double start = originalHandles[first].output_seconds;
+        const double end = originalHandles[i - 1].output_seconds;
+        const double lower = std::max(left + leftGap.minimum - start, right - rightGap.maximum - end);
+        const double upper = std::min(left + leftGap.maximum - start, right - rightGap.minimum - end);
+        if (lower > upper)
+            return nullptr;
+        const double delta = juce::jlimit(lower, upper, newOutputSeconds - dragStartOutputSeconds);
+        for (size_t j = first; j < i; ++j)
+            newHandles[j].output_seconds += delta;
     }
 
     auto snapshot = TimeGridSnapshot::makeFromHandles(std::move(newHandles));
@@ -121,10 +124,6 @@ std::shared_ptr<const TimeGridSnapshot> planTimeGridMoves(
 
     if (requested.size() == 1) {
         const auto [index, output] = requested.front();
-        const double lower = outputs[index - 1] + TimeGridSnapshot::kMinOutputSpacingSeconds;
-        const double upper = outputs[index + 1] - TimeGridSnapshot::kMinOutputSpacingSeconds;
-        if (lower > upper)
-            return nullptr;
         bool validationRejected = false;
         const auto moved = planTimeGridDrag(
             original, handles[index].id, handles[index].output_seconds, output,

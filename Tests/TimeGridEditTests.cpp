@@ -194,6 +194,36 @@ bool checkSelectedGroupTwoPassClamp()
         && result->handles()[4].output_seconds == 1.2;
 }
 
+bool checkShortNoteAnchorDragKeepsUnselectedHandlesFixed()
+{
+    const auto original = grid({
+        handle(10, 0.0, 0.0, HandleKind::ClipStart),
+        handle(11, 0.2, 0.2, HandleKind::NoteBoundary),
+        handle(12, 0.4, 0.4, HandleKind::NoteBoundary),
+        handle(13, 0.415, 0.415, HandleKind::NoteBoundary),
+        handle(14, 0.6, 0.6, HandleKind::NoteBoundary),
+        handle(15, 1.0, 1.0, HandleKind::ClipEnd)
+    });
+    bool rejected = false;
+    const auto result = planTimeGridDrag(original, 11, 0.2, 0.23, 11, {14}, false, rejected);
+    if (!result || rejected
+        || std::abs(result->handles()[1].output_seconds - 0.23) >= 1e-12
+        || result->handles()[2].output_seconds != 0.4
+        || result->handles()[3].output_seconds != 0.415
+        || std::abs(result->handles()[4].output_seconds - 0.63) >= 1e-12)
+        return false;
+
+    const auto together = planTimeGridDrag(original, 12, 0.4, 0.49, 12, {13}, false, rejected);
+    const auto single = planTimeGridMoves(original, {{12, 0.41}});
+    return together && !rejected && single
+        && std::abs(together->handles()[2].output_seconds - 0.49) < 1e-12
+        && std::abs(together->handles()[3].output_seconds - 0.505) < 1e-12
+        && together->handles()[1].output_seconds == 0.2
+        && together->handles()[4].output_seconds == 0.6
+        && std::abs(single->handles()[2].output_seconds - 0.4075) < 1e-12
+        && single->handles()[3].output_seconds == 0.415;
+}
+
 bool checkTightGroupRegionAborts()
 {
     const auto original = grid({
@@ -395,6 +425,11 @@ bool checkResetClampsBoundaryStretchAndResetsInterior()
 
 int main()
 {
+    if (!checkShortNoteAnchorDragKeepsUnselectedHandlesFixed()) {
+        std::cerr << "TimeGrid group drag changed an unselected short-spaced note anchor\n";
+        return 1;
+    }
+    std::cout << "TimeGrid group drag keeps short-spaced unselected note anchors fixed.\n";
     if (!checkNoteBoundaryDrag()) {
         std::cerr << "TimeGrid note-anchor locality, spacing or reuse failed\n";
         return 1;
