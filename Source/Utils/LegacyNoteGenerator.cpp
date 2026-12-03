@@ -132,7 +132,8 @@ std::vector<Note> LegacyNoteGenerator::generate(
     int                        endFrameExclusive,
     int                        hopSize,
     double                     f0SampleRate,
-    const NoteGeneratorParams& params)
+    const NoteGeneratorParams& params,
+    double                     originSeconds)
 {
     std::vector<Note> out;
 
@@ -145,6 +146,9 @@ std::vector<Note> LegacyNoteGenerator::generate(
     const float tuningHz = TuningConfig::currentTuningHz();  // 一次生成固定同一 tuning
 
     const double secondsPerFrame = TimeCoordinate::secondsPerFrameFor(hopSize, f0SampleRate);
+    const auto frameTime = [=](int frame) {
+        return TimeCoordinate::framesToSeconds(frame, hopSize, f0SampleRate, originSeconds);
+    };
 
     const float effectiveMinDurationMs = std::max(0.0f, params.policy.minDurationMs);
     const double minNoteDuration =
@@ -175,7 +179,7 @@ std::vector<Note> LegacyNoteGenerator::generate(
         if (voiced) {
             if (!inNote) {
                 current             = Note{};
-                current.startTime   = TimeCoordinate::framesToSeconds(i, hopSize, f0SampleRate);
+                current.startTime   = frameTime(i);
                 current.isVoiced    = true;
                 current.retuneSpeed = params.retuneSpeed;
                 current.vibratoDepth = params.vibratoDepth;
@@ -200,11 +204,11 @@ std::vector<Note> LegacyNoteGenerator::generate(
                 {
                     commitNote(out, current, pitches, energyBuf,
                                static_cast<float>(secondsPerFrame),
-                               TimeCoordinate::framesToSeconds(i, hopSize, f0SampleRate),
+                               frameTime(i),
                                minNoteDuration, tailExtendDuration, tuningHz);
 
                     current             = Note{};
-                    current.startTime   = TimeCoordinate::framesToSeconds(i, hopSize, f0SampleRate);
+                    current.startTime   = frameTime(i);
                     current.isVoiced    = true;
                     current.retuneSpeed = params.retuneSpeed;
                     current.vibratoDepth = params.vibratoDepth;
@@ -227,7 +231,7 @@ std::vector<Note> LegacyNoteGenerator::generate(
                 if (trailingUnvoiced > gapBridgeFrames) {
                     commitNote(out, current, pitches, energyBuf,
                                static_cast<float>(secondsPerFrame),
-                               TimeCoordinate::framesToSeconds(lastVoicedFrame + 1, hopSize, f0SampleRate),
+                               frameTime(lastVoicedFrame + 1),
                                minNoteDuration, tailExtendDuration, tuningHz);
                     inNote           = false;
                     trailingUnvoiced = 0;
@@ -242,7 +246,7 @@ std::vector<Note> LegacyNoteGenerator::generate(
     if (inNote && !pitches.empty() && lastVoicedFrame >= 0) {
         commitNote(out, current, pitches, energyBuf,
                    static_cast<float>(secondsPerFrame),
-                   TimeCoordinate::framesToSeconds(lastVoicedFrame + 1, hopSize, f0SampleRate),
+                   frameTime(lastVoicedFrame + 1),
                    minNoteDuration, tailExtendDuration, tuningHz);
     }
 

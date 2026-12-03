@@ -1,4 +1,9 @@
+#include "Content/ContentEditCommands.h"
+#include "Content/EditableContentSnapshot.h"
+#include "Services/ImportedClipF0Extraction.h"
+#include "Utils/F0Timeline.h"
 #include "Utils/TimeGridEdit.h"
+#include "Utils/LegacyNoteGenerator.h"
 #include <cmath>
 #include <iostream>
 #include <memory>
@@ -8,6 +13,82 @@
 namespace {
 
 using namespace OpenTune;
+
+bool checkFreshImportedF0Origin()
+{
+    constexpr double savedOrigin = -0.003;
+    PitchCurve savedCurve;
+    savedCurve.setOriginSeconds(savedOrigin);
+
+    F0ExtractionService::Result extracted;
+    extracted.hopSize = 1;
+    extracted.f0SampleRate = 100;
+    extracted.f0 = {220.0f, 221.0f};
+    extracted.energy = {0.5f, 0.7f};
+    const auto fresh = makeImportedClipF0Curve(extracted);
+    const auto snapshot = fresh->getSnapshot();
+    const auto timeline = F0Timeline::forCurve(*snapshot);
+    return timeline.timeAtFrame(0) == 0.0 && timeline.timeAtFrame(1) == 0.01
+        && snapshot->getOriginalF0() == extracted.f0
+        && snapshot->getOriginalEnergy() == extracted.energy
+        && savedCurve.getOriginSeconds() == savedOrigin;
+}
+
+bool checkRegeneratedNoteOrigins()
+{
+    constexpr double origin = 0.003;
+    auto curve = std::make_shared<PitchCurve>();
+    curve->setHopSize(1);
+    curve->setSampleRate(100.0);
+    curve->setOriginSeconds(origin);
+    curve->setOriginalF0(std::vector<float>(30, 220.0f));
+    EditableContentSnapshot snapshot;
+    snapshot.pitchCurve = curve->getSnapshot();
+    snapshot.originalF0State = OriginalF0State::Ready;
+    NoteGeneratorParams params;
+    params.policy.minDurationMs = 0.0f;
+    params.policy.tailExtendMs = 0.0f;
+    const auto patch = ContentEditCommands::planGenerateNotesOnly(snapshot, params);
+    return patch && patch->afterNotesInRange.size() == 1
+        && std::abs(patch->afterNotesInRange.front().startTime - origin) < 1e-12
+        && std::abs(patch->afterNotesInRange.front().endTime - 0.303) < 1e-12;
+}
+
+bool checkTransitionUsesNoteOwnershipGrid()
+{
+    const auto correctedAtOrigin = [](double origin) {
+        PitchCurve curve;
+        curve.setHopSize(1);
+        curve.setSampleRate(100.0);
+        curve.setOriginSeconds(origin);
+        curve.setOriginalF0(std::vector<float>(30, 220.0f));
+
+        std::vector<Note> notes(3);
+        for (int i = 0; i < 3; ++i) {
+            notes[i].startTime = TimeCoordinate::framesToSeconds(i * 10, 1, 100.0, origin);
+            notes[i].endTime = TimeCoordinate::framesToSeconds((i + 1) * 10, 1, 100.0, origin);
+            notes[i].originalPitch = 220.0f;
+            notes[i].pitch = 220.0f + 55.0f * i;
+        }
+        return curve.applyCorrectionToRange(notes, 0, 30, 1.0f, 0.0f)->getCorrectionSegments();
+    };
+
+    const auto baseline = correctedAtOrigin(0.0);
+    const auto sliced = correctedAtOrigin(-0.006);
+    if (baseline.empty() || sliced.size() != baseline.size())
+        return false;
+    for (size_t segment = 0; segment < baseline.size(); ++segment) {
+        const auto& left = baseline[segment];
+        const auto& right = sliced[segment];
+        if (left.startFrame != right.startFrame || left.endFrame != right.endFrame
+            || left.f0Data.size() != right.f0Data.size())
+            return false;
+        for (size_t frame = 0; frame < left.f0Data.size(); ++frame)
+            if (std::abs(left.f0Data[frame] - right.f0Data[frame]) > 1e-4f)
+                return false;
+    }
+    return true;
+}
 
 TimeHandle handle(uint64_t id, double source, double output, HandleKind kind = HandleKind::UserAdded)
 {
@@ -278,6 +359,18 @@ bool checkResetClampsBoundaryStretchAndResetsInterior()
 
 int main()
 {
+    if (!checkFreshImportedF0Origin()) {
+        std::cerr << "Fresh imported F0 inherited the saved clip origin\n";
+        return 1;
+    }
+    if (!checkRegeneratedNoteOrigins()) {
+        std::cerr << "Regenerated notes lost the sliced F0 origin\n";
+        return 1;
+    }
+    if (!checkTransitionUsesNoteOwnershipGrid()) {
+        std::cerr << "Pitch transitions shifted relative to note ownership on an offset F0 grid\n";
+        return 1;
+    }
     if (!checkSingleHandleClamp()) {
         std::cerr << "TimeGrid single-handle clamp failed\n";
         return 1;

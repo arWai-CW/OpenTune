@@ -214,10 +214,11 @@ std::vector<float> computeZeroPhaseDrift(const std::vector<float>& deviations, i
 
 double noteTransitionFrameAt(const Note& leftNote,
                              const Note& rightNote,
-                             double secondsPerFrame) noexcept
+                             const F0Timeline& timeline) noexcept
 {
     return TimeCoordinate::secondsToStepPosition(
-        0.5 * (leftNote.endTime + rightNote.startTime), secondsPerFrame);
+        0.5 * (leftNote.endTime + rightNote.startTime),
+        timeline.secondsPerFrame(), timeline.originSeconds());
 }
 
 struct NoteTransitionSpan
@@ -443,7 +444,7 @@ std::shared_ptr<const PitchCurveSnapshot> PitchCurve::applyCorrectionToRange(
         }
 
         const double boundaryFrame =
-            noteTransitionFrameAt(notes[leftIndex], notes[rightIndex], secondsPerFrame);
+            noteTransitionFrameAt(notes[leftIndex], notes[rightIndex], f0tl);
         double leftHalf = maxLeftHalf;
         double rightHalf = maxRightHalf;
 
@@ -460,7 +461,7 @@ std::shared_ptr<const PitchCurveSnapshot> PitchCurve::applyCorrectionToRange(
                 * (1.0 - noteInfos[previousRightIndex].retuneSpeed);
             if (previousGapFrames < prevMaxLeftHalf + prevMaxRightHalf) {
                 const double previousBoundaryFrame = noteTransitionFrameAt(
-                    notes[previousLeftIndex], notes[previousRightIndex], secondsPerFrame);
+                    notes[previousLeftIndex], notes[previousRightIndex], f0tl);
                 leftHalf = std::min(
                     leftHalf,
                     boundaryFrame - 0.5 * (previousBoundaryFrame + boundaryFrame));
@@ -479,7 +480,7 @@ std::shared_ptr<const PitchCurveSnapshot> PitchCurve::applyCorrectionToRange(
                 * (1.0 - noteInfos[nextRightIndex].retuneSpeed);
             if (nextGapFrames < nextMaxLeftHalf + nextMaxRightHalf) {
                 const double nextBoundaryFrame = noteTransitionFrameAt(
-                    notes[nextLeftIndex], notes[nextRightIndex], secondsPerFrame);
+                    notes[nextLeftIndex], notes[nextRightIndex], f0tl);
                 rightHalf = std::min(
                     rightHalf,
                     0.5 * (boundaryFrame + nextBoundaryFrame) - boundaryFrame);

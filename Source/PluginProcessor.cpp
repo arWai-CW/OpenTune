@@ -391,7 +391,8 @@ ReferenceFeatureSet OpenTuneAudioProcessor::buildStandardAutoReferenceFeatureSet
         static_cast<int>(originalF0.size()),
         hopSize,
         sampleRate,
-        params);
+        params,
+        pitchSnapshot->getOriginSeconds());
     LegacyNoteGenerator::validate(notes);
 
     const double sourceDurationSeconds = TimeCoordinate::framesToSeconds(
@@ -4652,13 +4653,7 @@ bool OpenTuneAudioProcessor::requestContentRefresh(const OpenTuneAudioProcessor:
                 return;
             }
 
-            auto pitchCurve = std::make_shared<PitchCurve>();
-            pitchCurve->setHopSize(result.hopSize);
-            pitchCurve->setSampleRate(static_cast<double>(result.f0SampleRate));
-            pitchCurve->setOriginalF0(result.f0);
-            if (!result.energy.empty()) {
-                pitchCurve->setOriginalEnergy(result.energy);
-            }
+            auto pitchCurve = makeImportedClipF0Curve(result);
 
             // Re-extraction replaces the curve object, but must not turn the
             // user's erased frames back into ordinary F0 gaps.

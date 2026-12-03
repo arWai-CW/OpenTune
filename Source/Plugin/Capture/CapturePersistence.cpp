@@ -492,6 +492,7 @@ bool CapturePersistence::deserialize(CaptureSession& session, const juce::Memory
         // v12+: restore authoritative absolute sample range directly from persisted values.
         seg->hostStartSample.store(p.hostStartSample, std::memory_order_release);
         seg->hostSampleCount.store(p.hostSampleCount, std::memory_order_release);
+        seg->takeOriginHostSample = p.takeOriginHostSample;
         // T_start/durationSeconds: UI/presentation only; also restored from persisted values.
         seg->T_start.store(p.T_start, std::memory_order_release);
         seg->durationSeconds = p.durationSeconds;
@@ -499,15 +500,21 @@ bool CapturePersistence::deserialize(CaptureSession& session, const juce::Memory
         seg->content = std::make_unique<CaptureSegmentContent>(p.id);
 
         if (p.audio && p.audio->getNumSamples() > 0) {
-            seg->content->applyAudioBuffer(*p.audio, p.captureSampleRate);
             // 来源窗口按 take 本地整数位置还原：两端各投影一次，不经秒值累加。
             const int64_t localStartSample =
                 juce::jmax<int64_t>(0, p.hostStartSample - p.takeOriginHostSample);
-            auto& restored = seg->content->content();
+            ContentState restored;
+            restored.audioBuffer = std::move(p.audio);
+            restored.sampleRate = p.captureSampleRate;
+            restored.firstCanonicalSample = localStartSample;
             restored.sourceWindow.sourceStartSeconds = TimeCoordinate::samplesToSeconds(
                 localStartSample, p.captureSampleRate);
             restored.sourceWindow.sourceEndSeconds = TimeCoordinate::samplesToSeconds(
                 localStartSample + p.hostSampleCount, p.captureSampleRate);
+            if (auto grid = TimeGridSnapshot::makeIdentity(TimeCoordinate::samplesToSeconds(
+                    restored.audioBuffer->getNumSamples(), restored.sampleRate)))
+                restored.timeGrid = std::move(grid);
+            seg->content->applyContentState(std::move(restored));
         }
         seg->content->applyDetectedKey(p.detectedKey);
         const bool hasPitchCurve = p.pitchCurve != nullptr;
