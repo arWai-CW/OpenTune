@@ -44,6 +44,14 @@ struct PianoRollComponentTestProbe
     }
 
     static void refresh(PianoRollComponent& roll) { roll.refreshEditedContentNotes(); }
+    static bool resetTargetsLaterNote(const PianoRollComponent& roll)
+    {
+        const auto& notes = roll.getCommittedNotes();
+        if (notes.size() != 2)
+            return false;
+        const auto edge = juce::Point<int>{roll.sourceTimeToX(notes[1].startTime), noteCentre(roll, 1).y};
+        return roll.noteResetTarget(edge).positions == std::vector<std::size_t>{1};
+    }
 };
 }
 #include "LifecycleTestTrace.h"
@@ -485,7 +493,15 @@ bool verifyNoteResetMenu(OpenTune::OpenTuneAudioProcessor& processor,
     }
     std::puts("Note reset menu: pitch, modulation, drift, timing and all isolate their scope and undo in one step.");
 
+    auto adjacent = other;
+    adjacent.pitch = adjacent.originalPitch = edited.pitch;
+    if (!controller.applyNotesToModification(key, {edited, adjacent}))
+        return false;
     PianoRollComponentTestProbe::refresh(roll);
+    if (!check(PianoRollComponentTestProbe::resetTargetsLaterNote(roll),
+               "reset_clicked_padded_earlier_note_instead_of_later_note"))
+        return false;
+    std::puts("Right-click at a shared pixel targets the later note.");
 
     auto shortCurve = std::make_shared<PitchCurve>();
     shortCurve->replaceOriginalAnalysis(std::vector<float>(5, 220.0f), {}, 160, 16000.0);

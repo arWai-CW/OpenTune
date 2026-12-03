@@ -898,12 +898,21 @@ PianoRollComponent::NoteResetTarget PianoRollComponent::noteResetTarget(
             target.positions.push_back(static_cast<std::size_t>(index));
     if (target.positions.empty() && position && position->x >= getTimelineContentStartX()
         && position->y >= rulerHeight_) {
+        std::optional<std::size_t> paddedHit;
         for (std::size_t i = 0; i < notes.size(); ++i) {
-            if (getNoteBounds(notes[i]).contains(*position)) {
+            if (!getNoteBounds(notes[i]).contains(*position))
+                continue;
+            const int firstX = sourceTimeToX(notes[i].startTime);
+            const int endX = std::max(firstX + 1, sourceTimeToX(notes[i].endTime));
+            if (position->x >= firstX && position->x < endX) {
                 target.positions.push_back(i);
-                break;
+                return target;
             }
+            if (!paddedHit)
+                paddedHit = i;
         }
+        if (paddedHit)
+            target.positions.push_back(*paddedHit);
     }
     return target;
 }
