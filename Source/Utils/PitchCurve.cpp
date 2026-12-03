@@ -260,10 +260,10 @@ std::optional<NoteTransitionSpan> transitionSpan(const std::vector<Note>& notes,
         const double gap = TimeCoordinate::secondsToStepPosition(
             notes[span.rightNoteIndex].startTime - left.endTime, timeline.secondsPerFrame());
         const double width = span.leftHalfWidthFrames + span.rightHalfWidthFrames;
-        return left.outgoingTransitionSeconds != 0.0 && gap < width
+        return left.outgoingTransitionSeconds == 0.0 || gap < width
             ? std::optional<NoteTransitionSpan>{span} : std::nullopt;
     };
-    if (position + 1 >= ordered.size())
+    if (position + 1 >= ordered.size() || notes[ordered[position]].outgoingTransitionSeconds == 0.0)
         return std::nullopt;
     auto span = at(position);
     if (!span)

@@ -152,6 +152,27 @@ bool checkOrdinaryEditRewritesExtendedTransition()
         && std::abs(sample(full) - sample(before.pitchCurve)) > 0.1f;
 }
 
+bool checkZeroTransitionBlocksPreviousBlend()
+{
+    PitchCurve curve;
+    curve.replaceOriginalAnalysis(std::vector<float>(100, 220.0f), {}, 1, 100.0);
+    std::vector<Note> notes(3);
+    notes[0].endTime = notes[1].startTime = 0.4;
+    notes[1].endTime = notes[2].startTime = 0.45;
+    notes[2].endTime = 1.0;
+    notes[0].pitch = 220.0f;
+    notes[1].pitch = 330.0f;
+    notes[2].pitch = 440.0f;
+    for (auto& note : notes)
+        note.originalPitch = 220.0f;
+    notes[0].outgoingTransitionSeconds = 0.4;
+    notes[1].outgoingTransitionSeconds = 0.0;
+    float frame = 0;
+    curve.applyCorrectionToRange(notes, 0, 100, 1.0f, 0.15f)->forEachEffectiveF0Span(
+        45, 46, 1.0f, [&](int, const float* values, int, float ratio) { frame = *values * ratio; });
+    return std::abs(frame - 440.0f) < 0.01f;
+}
+
 TimeHandle handle(uint64_t id, double source, double output, HandleKind kind = HandleKind::UserAdded)
 {
     TimeHandle result;
@@ -422,11 +443,14 @@ bool checkResetClampsBoundaryStretchAndResetsInterior()
 int main()
 {
     const bool edit = checkOrdinaryEditRewritesExtendedTransition();
+    const bool zero = checkZeroTransitionBlocksPreviousBlend();
     if (!edit)
         std::cerr << "Ordinary pitch edit left stale transition on neighbouring note\n";
-    if (!edit)
+    if (!zero)
+        std::cerr << "Previous blend leaked across a zero-width boundary\n";
+    if (!edit || !zero)
         return 1;
-    std::cout << "Ordinary pitch edits rewrite extended transitions.\n";
+    std::cout << "Ordinary pitch edits rewrite extended transitions; zero-width boundaries stop neighbouring blends.\n";
     if (!checkOutgoingTransitionOverride()) {
         std::cerr << "Pitch transition override, Auto, off, or neighbouring write ranges failed\n";
         return 1;
