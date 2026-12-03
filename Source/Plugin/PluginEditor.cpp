@@ -1326,7 +1326,7 @@ void OpenTuneAudioProcessorEditor::announceParameterEdit(AudioEditingScheme::Par
 
 void OpenTuneAudioProcessorEditor::toolSelected(int toolId)
 {
-    if (toolId < 0 || toolId > static_cast<int>(ToolId::Eraser)) {
+    if (toolId < 0 || toolId > static_cast<int>(ToolId::PitchTransition)) {
         return;
     }
 

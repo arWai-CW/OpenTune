@@ -92,6 +92,240 @@ bool checkTransitionUsesNoteOwnershipGrid()
     return true;
 }
 
+bool checkOutgoingTransitionOverride()
+{
+    PitchCurve curve;
+    curve.replaceOriginalAnalysis(std::vector<float>(100, 220.0f), {}, 1, 100.0);
+    const auto timeline = F0Timeline::forCurve(curve);
+    std::vector<Note> notes(3);
+    for (size_t i = 0; i < notes.size(); ++i) {
+        notes[i].startTime = i * 0.3;
+        notes[i].endTime = (i + 1) * 0.3;
+        notes[i].originalPitch = 220.0f;
+        notes[i].pitch = 220.0f + i * 110.0f;
+    }
+    auto longer = notes;
+    longer[0].outgoingTransitionSeconds = 0.4;
+    auto sharp = notes;
+    sharp[0].outgoingTransitionSeconds = 0.0;
+    const auto sample = [&](const std::vector<Note>& n, int frame) {
+        float result = 0;
+        curve.applyCorrectionToRange(n, 0, 100, 1.0f, 0.15f)->forEachEffectiveF0Span(
+            frame, frame + 1, 1.0f, [&](int, const float* values, int, float ratio) {
+                result = *values * ratio;
+            });
+        return result;
+    };
+    const auto ranges = PitchCurve::outgoingTransitionEditRanges(longer, sharp, timeline, 0.15f);
+    return sample(longer, 20) > sample(notes, 20)
+        && sample(notes, 29) > sample(sharp, 29)
+        && ranges.size() == 2 && ranges.front().startFrame == 10
+        && ranges.back().startFrame < 60 && ranges.back().endFrameExclusive > 60
+        && PitchCurve::outgoingTransitionEditRanges(notes, notes, timeline, 0.15f).empty()
+        && PitchCurve::outgoingTransitionEditRanges({}, notes, timeline, 0.15f).empty();
+}
+
+bool checkOrdinaryEditRewritesExtendedTransition()
+{
+    PitchCurve curve;
+    curve.replaceOriginalAnalysis(std::vector<float>(100, 220.0f), {}, 1, 100.0);
+    std::vector<Note> notes(2);
+    notes[0].endTime = notes[1].startTime = 0.4;
+    notes[1].endTime = 1.0;
+    notes[0].pitch = notes[0].originalPitch = notes[1].originalPitch = 220.0f;
+    notes[1].pitch = 330.0f;
+    notes[0].outgoingTransitionSeconds = 0.4;
+    EditableContentSnapshot before;
+    before.notes = notes;
+    before.pitchCurve = curve.applyCorrectionToRange(notes, 0, 100, 1.0f, 0.15f);
+    notes[0].pitch = 275.0f;
+    const auto plan = ContentEditCommands::planNoteCorrectionInRanges(
+        before, notes, {{0, 40}}, {{0.0, 0.4}}, NoteGeneratorParams{}, false);
+    if (!plan)
+        return false;
+    const auto sample = [](const auto& snapshot) {
+        float result = 0;
+        snapshot->forEachEffectiveF0Span(48, 49, 1.0f,
+            [&](int, const float* values, int, float ratio) { result = *values * ratio; });
+        return result;
+    };
+    const auto full = curve.applyCorrectionToRange(notes, 0, 100, 1.0f, 0.15f);
+    return std::abs(sample(plan->curve) - sample(full)) < 1e-4f
+        && std::abs(sample(full) - sample(before.pitchCurve)) > 0.1f;
+}
+
+bool checkZeroTransitionBlocksPreviousBlend()
+{
+    PitchCurve curve;
+    curve.replaceOriginalAnalysis(std::vector<float>(100, 220.0f), {}, 1, 100.0);
+    std::vector<Note> notes(3);
+    notes[0].endTime = notes[1].startTime = 0.4;
+    notes[1].endTime = notes[2].startTime = 0.45;
+    notes[2].endTime = 1.0;
+    notes[0].pitch = 220.0f;
+    notes[1].pitch = 330.0f;
+    notes[2].pitch = 440.0f;
+    for (auto& note : notes)
+        note.originalPitch = 220.0f;
+    notes[0].outgoingTransitionSeconds = 0.4;
+    notes[1].outgoingTransitionSeconds = 0.0;
+    float frame = 0;
+    curve.applyCorrectionToRange(notes, 0, 100, 1.0f, 0.15f)->forEachEffectiveF0Span(
+        45, 46, 1.0f, [&](int, const float* values, int, float ratio) { frame = *values * ratio; });
+    return std::abs(frame - 440.0f) < 0.01f;
+}
+
+bool checkResizeUpdatesSlideClippedByZeroTransition()
+{
+    PitchCurve curve;
+    curve.replaceOriginalAnalysis(std::vector<float>(100, 220.0f), {}, 1, 100.0);
+    std::vector<Note> notes(3);
+    notes[0].endTime = notes[1].startTime = 0.4;
+    notes[1].endTime = notes[2].startTime = 0.45;
+    notes[2].endTime = 0.8;
+    notes[0].pitch = 220.0f;
+    notes[1].pitch = 330.0f;
+    notes[2].pitch = 440.0f;
+    for (auto& note : notes)
+        note.originalPitch = 220.0f;
+    notes[0].outgoingTransitionSeconds = 0.4;
+    notes[1].outgoingTransitionSeconds = 0.0;
+    NoteGeneratorParams params;
+    EditableContentSnapshot before;
+    before.notes = notes;
+    before.pitchCurve = curve.applyCorrectionToRange(notes, 0, 100, 1.0f, params.retuneSpeed);
+    notes[2].startTime = 0.57;
+    const auto plan = ContentEditCommands::planNoteCorrectionInRanges(
+        before, notes, {{45, 80}}, {{0.45, 0.8}}, params, false);
+    const auto sample = [](const auto& snapshot) {
+        float result = 0;
+        snapshot->forEachEffectiveF0Span(42, 43, 1.0f,
+            [&](int, const float* values, int, float ratio) { result = *values * ratio; });
+        return result;
+    };
+    const auto full = curve.applyCorrectionToRange(notes, 0, 100, 1.0f, params.retuneSpeed);
+    return plan && std::abs(sample(plan->curve) - sample(full)) < 1e-4f
+        && std::abs(sample(full) - sample(before.pitchCurve)) > 0.1f;
+}
+
+std::vector<float> renderedFrames(const std::shared_ptr<const PitchCurveSnapshot>& snapshot)
+{
+    std::vector<float> frames(snapshot->size());
+    snapshot->forEachEffectiveF0Span(0, static_cast<int>(frames.size()), 1.0f,
+        [&](int start, const float* samples, int count, float ratio) {
+            for (int i = 0; i < count; ++i)
+                frames[static_cast<size_t>(start + i)] = samples[i] * ratio;
+        });
+    return frames;
+}
+
+bool checkRemoteZeroBoundaryInLocalRender()
+{
+    PitchCurve curve;
+    curve.replaceOriginalAnalysis(std::vector<float>(220, 220.0f), {}, 1, 100.0);
+    std::vector<Note> notes(3);
+    notes[0].endTime = notes[1].startTime = 1.0;
+    notes[1].endTime = 1.05;
+    notes[2].startTime = 1.75;
+    notes[2].endTime = 2.2;
+    notes[0].pitch = 220.0f;
+    notes[1].pitch = 330.0f;
+    notes[2].pitch = 440.0f;
+    for (auto& note : notes)
+        note.originalPitch = 220.0f;
+    notes[0].outgoingTransitionSeconds = 0.5;
+    notes[1].outgoingTransitionSeconds = 0.0;
+    const auto local = renderedFrames(curve.applyCorrectionToRange(notes, 100, 101, 1.0f, 0.15f));
+    const auto full = renderedFrames(curve.applyCorrectionToRange(notes, 0, 220, 1.0f, 0.15f));
+    return local[100] == full[100];
+}
+
+bool checkLocalCorrectionMatchesFullClip()
+{
+    constexpr int frameCount = 400;
+    PitchCurve curve;
+    std::vector<float> f0(frameCount, 220.0f);
+    for (int i = 0; i < frameCount; ++i)
+        f0[static_cast<size_t>(i)] = i % 17 == 0 ? 0.0f : 220.0f + static_cast<float>(i % 9);
+    curve.replaceOriginalAnalysis(f0, {}, 1, 100.0);
+    std::vector<Note> notes(20);
+    for (size_t i = 0; i < notes.size(); ++i) {
+        notes[i].startTime = i * 0.2;
+        notes[i].endTime = (i + 1) * 0.2;
+        notes[i].pitch = 220.0f + static_cast<float>(i) * 8.0f;
+        notes[i].originalPitch = 220.0f;
+        notes[i].outgoingTransitionSeconds = 0.45;
+    }
+    const auto timeline = F0Timeline::forCurve(curve);
+    const NoteGeneratorParams params;
+    const auto renderFull = [&] {
+        return curve.applyCorrectionToRange(notes, 0, frameCount, 1.0f, params.retuneSpeed,
+                                           params.vibratoDepth, params.vibratoRate);
+    };
+    EditableContentSnapshot before;
+    before.notes = notes;
+    before.pitchCurve = renderFull();
+    std::mt19937 rng(12345);
+    for (int iteration = 0; iteration < 120; ++iteration) {
+        const size_t index = 1 + rng() % (notes.size() - 3);
+        std::vector<F0FrameRange> ranges;
+        if (iteration % 4 == 0) {
+            notes[index].pitch = 225.0f + static_cast<float>(rng() % 150);
+            const auto distant = index < notes.size() / 2 ? notes.size() - 1 : size_t{0};
+            notes[distant].pitch = 230.0f + static_cast<float>(rng() % 150);
+            ranges = ContentEditCommands::noteFrameRanges(*before.pitchCurve, notes, {index, distant});
+        } else if (iteration % 4 == 1) {
+            const auto boundary = timeline.exclusiveFrameAt(notes[index].endTime);
+            const auto moved = std::clamp(boundary + static_cast<int>(rng() % 9) - 4,
+                timeline.exclusiveFrameAt(notes[index].startTime) + 2,
+                timeline.exclusiveFrameAt(notes[index + 1].endTime) - 2);
+            notes[index].endTime = notes[index + 1].startTime = timeline.timeAtFrame(moved);
+            ranges = ContentEditCommands::noteFrameRanges(*before.pitchCurve, notes, {index, index + 1});
+        } else {
+            notes[index].outgoingTransitionSeconds = iteration % 4 == 2
+                ? 0.05 + 0.01 * (rng() % 46) : 0.0;
+            ranges = PitchCurve::outgoingTransitionEditRanges(before.notes, notes, timeline, params.retuneSpeed);
+        }
+        if (ranges.empty())
+            continue;
+        const auto plan = ContentEditCommands::planNoteCorrectionInRanges(before, notes, ranges, {}, params, false);
+        if (!plan)
+            return false;
+        const auto local = renderedFrames(plan->curve);
+        const auto full = renderedFrames(renderFull());
+        const auto mismatch = std::mismatch(local.begin(), local.end(), full.begin());
+        if (mismatch.first != local.end()) {
+            std::cerr << "Local/full correction differs at edit " << iteration << ", frame "
+                      << (mismatch.first - local.begin()) << '\n';
+            return false;
+        }
+        before.notes = notes;
+        before.pitchCurve = plan->curve;
+    }
+    return true;
+}
+
+bool checkDisjointRecomputeKeepsSlideTail()
+{
+    PitchCurve curve;
+    curve.replaceOriginalAnalysis(std::vector<float>(220, 220.0f), {}, 1, 100.0);
+    std::vector<Note> notes(2);
+    notes[0].endTime = notes[1].startTime = 1.0;
+    notes[1].endTime = 2.2;
+    notes[0].pitch = notes[0].originalPitch = notes[1].originalPitch = 220.0f;
+    notes[1].pitch = 330.0f;
+    notes[0].outgoingTransitionSeconds = 0.5;
+    const NoteGeneratorParams params;
+    EditableContentSnapshot before;
+    before.notes = notes;
+    before.pitchCurve = curve.applyCorrectionToRange(notes, 0, 220, 1.0f, params.retuneSpeed);
+    notes[1].pitch = 440.0f;
+    const auto plan = ContentEditCommands::planNoteCorrectionInRanges(
+        before, notes, {{110, 120}, {161, 162}}, {}, params, false);
+    const auto full = renderedFrames(curve.applyCorrectionToRange(notes, 0, 220, 1.0f, params.retuneSpeed));
+    return plan && plan->writes.size() == 2 && renderedFrames(plan->curve)[115] == full[115];
+}
+
 TimeHandle handle(uint64_t id, double source, double output, HandleKind kind = HandleKind::UserAdded)
 {
     TimeHandle result;
@@ -427,6 +661,35 @@ bool checkResetClampsBoundaryStretchAndResetsInterior()
 
 int main()
 {
+    const bool remoteBoundary = checkRemoteZeroBoundaryInLocalRender();
+    const bool fullClip = checkLocalCorrectionMatchesFullClip();
+    const bool disjoint = checkDisjointRecomputeKeepsSlideTail();
+    if (!remoteBoundary)
+        std::cerr << "Local rendering ignored a distant zero-width clipping boundary\n";
+    if (!disjoint)
+        std::cerr << "A later disjoint correction range flattened the earlier slide tail\n";
+    if (!remoteBoundary || !fullClip || !disjoint)
+        return 1;
+    std::cout << "Local correction matches a full render frame for frame across 120 seeded edits.\n";
+    if (!checkResizeUpdatesSlideClippedByZeroTransition()) {
+        std::cerr << "Resizing next to a zero-width transition left the previous slide stale\n";
+        return 1;
+    }
+    std::cout << "Resize updates the preceding slide at a moved zero-width boundary.\n";
+    const bool edit = checkOrdinaryEditRewritesExtendedTransition();
+    const bool zero = checkZeroTransitionBlocksPreviousBlend();
+    if (!edit)
+        std::cerr << "Ordinary pitch edit left stale transition on neighbouring note\n";
+    if (!zero)
+        std::cerr << "Previous blend leaked across a zero-width boundary\n";
+    if (!edit || !zero)
+        return 1;
+    std::cout << "Ordinary pitch edits rewrite extended transitions; zero-width boundaries stop neighbouring blends.\n";
+    if (!checkOutgoingTransitionOverride()) {
+        std::cerr << "Pitch transition override, Auto, off, or neighbouring write ranges failed\n";
+        return 1;
+    }
+    std::cout << "Pitch transition: Auto, longer and zero-width spans and neighbouring writes.\n";
     const auto roundTrip = grid({
         handle(1, 0.0, 0.0, HandleKind::ClipStart),
         handle(2, 0.16, 0.17, HandleKind::NoteBoundary),

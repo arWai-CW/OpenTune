@@ -258,6 +258,7 @@ public:
     FrameSelection frameSelection;        // F0 帧选择（独立于音符选择）
     NoteInteractionDraft noteDraft;
     NoteDragState noteDrag;
+    std::optional<juce::Point<float>> pitchTransitionHover;
     NoteResizeState noteResize;
     DrawingState drawing;
     EraserState eraser;

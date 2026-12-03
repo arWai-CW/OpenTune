@@ -294,6 +294,15 @@ public:
         return p;
     }
 
+    static juce::Path getPitchTransitionToolIcon() {
+        juce::Path p;
+        p.startNewSubPath(2.0f, 17.0f);
+        p.lineTo(6.0f, 17.0f);
+        p.cubicTo(13.0f, 17.0f, 11.0f, 7.0f, 18.0f, 7.0f);
+        p.lineTo(22.0f, 7.0f);
+        return p;
+    }
+
     static juce::Path getPitchDriftToolIcon() {
         juce::Path p;
         p.addRoundedRectangle(4.5f, 9.0f, 15.0f, 7.0f, 3.5f);

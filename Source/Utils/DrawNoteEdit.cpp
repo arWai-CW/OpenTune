@@ -137,7 +137,8 @@ DrawNoteEditPlan planDrawNoteEdit(const EditableContentSnapshot& snapshot,
                 input.preserveManualOutsideEdits);
             if (correction) {
                 plan.pitchCurveEdited = true;
-                plan.affectedRange = correction->writes.front();
+                plan.writes = correction->writes;
+                plan.affectedRange = {plan.writes.front().startFrame, plan.writes.back().endFrameExclusive};
                 plan.segmentsToCommit = correction->segments;
                 plan.joinAt = correction->joinAt;
             }

@@ -138,6 +138,7 @@ juce::MemoryBlock CapturePersistence::serialize(const CaptureSession& session)
     // ── 1. Build ValueTree metadata for each persistable segment ─────────
     juce::ValueTree root("CaptureSession");
     int persistedCount = 0;
+    std::vector<std::pair<std::shared_ptr<CaptureSegment>, std::shared_ptr<const EditableContentSnapshot>>> records;
     {
         std::lock_guard<std::mutex> lock(session.mutableMutex_);
         for (const auto& seg : session.mutableSegments_) {
@@ -153,6 +154,20 @@ juce::MemoryBlock CapturePersistence::serialize(const CaptureSession& session)
             segNode.setProperty("captureChannels", seg->captureChannels, nullptr);
             segNode.setProperty("noteTopologyInitialized",
                                 seg->content->content().noteTopologyInitialized ? 1 : 0, nullptr);
+            const auto snapshot = seg->content->snapshotContent();
+            records.emplace_back(seg, snapshot);
+            juce::ValueTree transitions("NoteTransitions");
+            for (size_t i = 0; i < snapshot->notes.size(); ++i) {
+                const double seconds = snapshot->notes[i].outgoingTransitionSeconds;
+                if (!std::isfinite(seconds) || seconds < 0.0)
+                    continue;
+                juce::ValueTree transition("Transition");
+                transition.setProperty("noteIndex", static_cast<juce::int64>(i), nullptr);
+                transition.setProperty("seconds", seconds, nullptr);
+                transitions.appendChild(transition, nullptr);
+            }
+            if (transitions.getNumChildren() != 0)
+                segNode.appendChild(transitions, nullptr);
             root.appendChild(segNode, nullptr);
             ++persistedCount;
         }
@@ -170,11 +185,8 @@ juce::MemoryBlock CapturePersistence::serialize(const CaptureSession& session)
 
     {
         std::lock_guard<std::mutex> lock(session.mutableMutex_);
-        for (const auto& seg : session.mutableSegments_) {
+        for (const auto& [seg, snap] : records) {
             const auto s = seg->getState();
-            if (s == SegmentState::Capturing)
-                continue;
-            const auto snap = seg->content->snapshotContent();
 
             stream.writeInt64(static_cast<juce::int64>(seg->contentKey.objectId));
             stream.writeInt64(static_cast<juce::int64>(seg->creationOrder));
@@ -429,6 +441,15 @@ bool CapturePersistence::deserialize(CaptureSession& session, const juce::Memory
             }
 
             p.notes.push_back(note);
+        }
+        const auto transitions = segNode.getChildWithName("NoteTransitions");
+        for (const auto& transition : transitions) {
+            if (!transition.hasType("Transition"))
+                continue;
+            const int index = transition.getProperty("noteIndex", -1);
+            const double seconds = transition.getProperty("seconds", -1.0);
+            if (index >= 0 && index < noteCount && std::isfinite(seconds) && seconds >= 0.0)
+                p.notes[static_cast<size_t>(index)].outgoingTransitionSeconds = seconds;
         }
         p.noteTopologyInitialized = segNode.hasProperty("noteTopologyInitialized")
             ? static_cast<int>(segNode.getProperty("noteTopologyInitialized", 0)) != 0

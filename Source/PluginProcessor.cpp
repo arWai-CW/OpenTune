@@ -5578,12 +5578,15 @@ DrawNoteCommitResult OpenTuneAudioProcessor::drawNote(
             std::move(plan.beforePatch), std::move(plan.afterPatch)));
     } else {
         // 音符拓扑变更：N 由规划器给出的变动秒区（旧记录 ∪ 新记录）决定。
+        std::vector<ContentEditRangeFrames> writes;
+        writes.reserve(plan.writes.size());
+        for (const auto& range : plan.writes)
+            writes.push_back({range.startFrame, range.endFrameExclusive});
         const auto edit = contentCommands_->commitNotesAndSegmentsUndoableInRanges(
             key,
             plan.afterNotes,
             plan.segmentsToCommit,
-            std::vector<ContentEditRangeFrames>{{plan.affectedRange.startFrame,
-                                                 plan.affectedRange.endFrameExclusive}},
+            writes,
             plan.noteRanges,
             std::move(undoDescription),
             plan.joinAt);
@@ -5606,7 +5609,8 @@ OpenTuneAudioProcessor::NoteResizeCommitResult OpenTuneAudioProcessor::resizePia
     double minDuration,
     uint64_t expectedNotesRevision,
     const std::vector<PitchCorrectionSegment>& segments,
-    F0FrameRange affectedRange,
+    const std::vector<F0FrameRange>& ranges,
+    const std::vector<int>& joinAt,
     juce::String undoDescription)
 {
     NoteResizeCommitResult result;
@@ -5626,7 +5630,7 @@ OpenTuneAudioProcessor::NoteResizeCommitResult OpenTuneAudioProcessor::resizePia
 
     const auto plan = planNoteResizeEdit(
         snapshot->notes, noteIndex, edge, clampedTime, minDuration);
-    if (affectedRange.isEmpty()) {
+    if (ranges.empty()) {
         ContentNoteRangePatch beforePatch;
         ContentNoteRangePatch afterPatch;
         beforePatch.affectedRange = { plan.dirtyStartTime, plan.dirtyEndTime };
@@ -5652,10 +5656,10 @@ OpenTuneAudioProcessor::NoteResizeCommitResult OpenTuneAudioProcessor::resizePia
     if (snapshot->pitchCurve == nullptr)
         return result;
 
-    const ContentEditRangeFrames ownerRange{
-        affectedRange.startFrame,
-        affectedRange.endFrameExclusive
-    };
+    std::vector<ContentEditRangeFrames> writes;
+    writes.reserve(ranges.size());
+    for (const auto& range : ranges)
+        writes.push_back({range.startFrame, range.endFrameExclusive});
     // 音符拓扑变更：N = 受影响音符（拖边目标与让位邻居）的旧秒区 ∪ 新秒区；
     // 写区 W 由调用侧按音符帧体给出，这里只按 W 切段。
     std::vector<NoteRangeSeconds> noteRanges;
@@ -5667,14 +5671,14 @@ OpenTuneAudioProcessor::NoteResizeCommitResult OpenTuneAudioProcessor::resizePia
     };
     collectAffectedNoteRanges(snapshot->notes);
     collectAffectedNoteRanges(plan.afterNotes);
-    const auto edit = contentCommands_->commitNotesAndSegmentsUndoable(
+    const auto edit = contentCommands_->commitNotesAndSegmentsUndoableInRanges(
         key,
-        filterNotesToRange(plan.afterNotes, plan.dirtyStartTime, plan.dirtyEndTime),
-        clipSegmentsToFrameRange(segments, affectedRange.startFrame, affectedRange.endFrameExclusive),
-        ownerRange,
+        plan.afterNotes,
+        segments,
+        writes,
         noteRanges,
-        {},
-        undoDescription);
+        undoDescription,
+        joinAt);
     if (edit.snapshot == nullptr || edit.undoAction == nullptr) {
         result.contentSnapshot = snapshot;
         return result;
@@ -5682,7 +5686,7 @@ OpenTuneAudioProcessor::NoteResizeCommitResult OpenTuneAudioProcessor::resizePia
 
     result.contentSnapshot = edit.snapshot;
     result.status = NoteResizeCommitStatus::Applied;
-    result.affectedRange = affectedRange;
+    result.affectedRange = {ranges.front().startFrame, ranges.back().endFrameExclusive};
     result.pitchCurveEdited = true;
     return result;
 }

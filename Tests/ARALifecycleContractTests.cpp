@@ -1484,13 +1484,15 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
     savedNote.endTime = 0.16;
     savedNote.pitch = savedNote.originalPitch = 220.0f;
     savedNote.pitchOffset = 12.0f;
+    savedNote.outgoingTransitionSeconds = 0.25;
     if (!expect(controller.applyNotesToModification(archiveKey, {savedNote}),
                 "restore_stamp_note_topology_setup_failed"))
         return false;
     const auto retainsSavedNote = [&](OpenTune::ContentKey key) {
         const auto snapshot = controller.readContentSnapshot(key);
         return snapshot && snapshot->noteTopologyInitialized && snapshot->notes.size() == 1
-            && snapshot->notes.front().pitchOffset == savedNote.pitchOffset;
+            && snapshot->notes.front().pitchOffset == savedNote.pitchOffset
+            && snapshot->notes.front().outgoingTransitionSeconds == savedNote.outgoingTransitionSeconds;
     };
 
     const auto setupCurve = controller.readPitchCurve(archiveKey);
@@ -1576,6 +1578,20 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
 
     auto& undoHistory = undoProcessor.getUndoManager();
     auto& redoHistory = redoProcessor.getUndoManager();
+    const auto beforeTransition = controller.readContentSnapshot(archiveKey);
+    auto transitionNotes = beforeTransition->notes;
+    transitionNotes.front().outgoingTransitionSeconds = 0.0;
+    const auto transitionEdit = undoProcessor.commitNoteBasedCorrectionDraft(
+        archiveKey, beforeTransition->notesRevision, transitionNotes, {{7, 17}},
+        OpenTune::NoteGeneratorParams{}, "Pitch transition");
+    const auto* transitionAction = undoHistory.peekUndo();
+    if (!expect(transitionEdit.contentSnapshot != nullptr
+                && transitionEdit.contentSnapshot->notes.front().outgoingTransitionSeconds == 0.0
+                && transitionAction != nullptr && undoHistory.undo() == transitionAction
+                && !undoHistory.canUndo() && retainsSavedNote(archiveKey),
+                "pitch_transition_did_not_undo_in_one_step"))
+        return false;
+    std::puts("ARA pitch transition: note and correction edit undo in one step.");
     const auto* undoEdit = undoProcessor.commitPitchShiftEdit(archiveKey, {1, 0});
     const auto* redoEdit = redoProcessor.commitPitchShiftEdit(archiveKey, {2, 0});
     if (!expect(undoEdit != nullptr && redoEdit != nullptr && redoHistory.undo() == redoEdit
@@ -1688,6 +1704,7 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
     const auto sameSourceCurve = controller.readPitchCurve(archiveKey);
     expect(sameSourceRestored && sameSourceState == OriginalF0State::Ready,
            "same_source_restore_lost_ready_f0");
+    expect(retainsSavedNote(archiveKey), "host_archive_lost_pitch_transition");
     expect(undoHistory.peekUndo() == laterEdit, "host_restore_pruned_edit_history");
     expect(controller.readAudioBuffer(archiveKey) != nullptr,
            "same_source_restore_did_not_materialize_pcm");
@@ -2482,6 +2499,7 @@ bool runContentArchiveVersionRegression(ARA::Host::DocumentController& documentC
                 && actual.vibratoDepth == expected.vibratoDepth
                 && actual.vibratoRate == expected.vibratoRate
                 && actual.isVoiced == expected.isVoiced
+                && actual.outgoingTransitionSeconds == -1.0
                 && actual.outputGainDb == kFixtureGainDb;
             if (version >= 5 && expected.eq.has_value())
                 ok = ok && actual.eq.has_value() && *actual.eq == canonicalEq;

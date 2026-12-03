@@ -306,38 +306,44 @@ std::optional<ContentCorrectionRangesPlan> ContentEditCommands::planNoteCorrecti
     const int count = static_cast<int>(curve.size());
     if (count <= 0)
         return std::nullopt;
-    const auto mergeable = mergeFrameRanges(clipFrameRanges(ranges, count));
-    if (mergeable.empty())
+    const auto requested = mergeFrameRanges(clipFrameRanges(ranges, count));
+    if (requested.empty())
         return std::nullopt;
 
+    const auto timeline = F0Timeline::forCurve(curve);
+    auto affected = requested;
+    for (const auto* topology : {&before.notes, &notes}) {
+        const auto spans = PitchCurve::extendedTransitionRangesForNoteEdits(
+            *topology, requested, timeline, params.retuneSpeed);
+        affected.insert(affected.end(), spans.begin(), spans.end());
+    }
+    const auto mergeable = mergeFrameRanges(std::move(affected));
     auto scratch = PitchCurve::fromSnapshot(before.pitchCurve);
     const float pitchRatio = static_cast<float>(before.pitchShiftSettings.getPitchRatio());
     ContentCorrectionRangesPlan plan;
     plan.noteRanges = std::move(noteRanges);
     std::vector<F0FrameRange> writes;
     for (const auto& range : mergeable) {
-        // 计算区由 applyCorrectionToRange 内部扩 ±context 帧；写区 W 只覆盖请求段
-        // 与相交手工段，两者都在这里各自只做一层，不再叠加扩区。
         const auto write = expandRangeToCoverWholeManualSegments(curve.getCorrectionSegments(), range);
         if (write.isEmpty())
             continue;
-        scratch->applyCorrectionToRange(notes, range.startFrame, range.endFrameExclusive, pitchRatio,
-                                        params.retuneSpeed, params.vibratoDepth, params.vibratoRate,
-                                        1.0f, preserveManualOutsideEdits ? &mergeable : nullptr);
         writes.push_back(write);
     }
     if (writes.empty())
         return std::nullopt;
     plan.writes = mergeFrameRanges(std::move(writes));
+    const auto rendered = scratch->applyCorrectionToRanges(
+        notes, plan.writes, pitchRatio, params.retuneSpeed, params.vibratoDepth, params.vibratoRate,
+        1.0f, preserveManualOutsideEdits ? &requested : nullptr);
     // 段与重接边界按合并后的写区各取一次，同一段不会被重复写入。
     for (const auto& write : plan.writes)
-        for (auto piece : clipSegmentsToFrameRange(scratch->copyCorrectionSegments(),
+        for (auto piece : clipSegmentsToFrameRange(rendered->getCorrectionSegments(),
                                                    write.startFrame, write.endFrameExclusive))
             plan.segments.push_back(std::move(piece));
     plan.joinAt = collectManualJoinBoundaries(curve.getCorrectionSegments(), plan.writes);
 
     // 发布视图 = 提交后曲线：以提交前曲线为基底，对每个写区替换为 scratch 落在这里的
-    // 新段，再按登记边界重接。scratch 的 ±context 计算扩区只用于取段，不进入快照。
+    // 新段，再按登记边界重接。
     auto committed = PitchCurve::fromSnapshot(before.pitchCurve);
     auto committedSegments = curve.getCorrectionSegments();
     for (const auto& write : plan.writes) {

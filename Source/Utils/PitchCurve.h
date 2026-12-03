@@ -441,7 +441,26 @@ public:
         float pitchDriftScale = 1.0f,
         const std::vector<F0FrameRange>* manualReplacementRanges = nullptr);
 
+    std::shared_ptr<const PitchCurveSnapshot> applyCorrectionToRanges(
+        const std::vector<Note>& notes,
+        std::vector<F0FrameRange> ranges,
+        float sourcePitchRatio,
+        float retuneSpeed,
+        float vibratoDepth,
+        float vibratoRate,
+        float pitchDriftScale = 1.0f,
+        const std::vector<F0FrameRange>* manualReplacementRanges = nullptr);
+
     static constexpr int getCorrectedF0BoundaryContextFrames() noexcept { return 8; }
+    static constexpr double kMaxOutgoingTransitionSeconds = 0.5;
+    static double outgoingTransitionLength(const Note& left, const Note& right,
+                                           const F0Timeline& timeline, float retuneSpeed);
+    static std::vector<F0FrameRange> outgoingTransitionEditRanges(
+        const std::vector<Note>& before, const std::vector<Note>& after,
+        const F0Timeline& timeline, float retuneSpeed);
+    static std::vector<F0FrameRange> extendedTransitionRangesForNoteEdits(
+        const std::vector<Note>& notes, const std::vector<F0FrameRange>& edits,
+        const F0Timeline& timeline, float retuneSpeed);
     static F0FrameRange expandNoteBasedCorrectionRange(int startFrame, int endFrameExclusive, int frameCount) noexcept;
 
     std::shared_ptr<const PitchCurveSnapshot> setManualCorrectionRange(

@@ -95,6 +95,11 @@ private:
 
 struct PianoRollComponentTestProbe
 {
+    static PianoRollToolHandler::Context toolContext(PianoRollComponent& roll)
+    {
+        return roll.buildToolHandlerContext();
+    }
+
     static double displayPlayhead(PianoRollComponent& roll, double seconds, bool playing,
                                   bool fromPendingSeek = false)
     {
@@ -474,6 +479,159 @@ bool verifyZoom(const std::shared_ptr<const EditableContentSnapshot>& snapshot,
     reference.restoreViewportState(detail);
     return check(samePixels(Probe::capture(live, scale), Probe::capture(reference, scale)),
                  "deep zoom pan differs from a fresh current-camera render");
+}
+
+bool verifyPitchTransitionGesture(const std::shared_ptr<const EditableContentSnapshot>& snapshot)
+{
+    const auto failed = [](const char* reason) {
+        std::fprintf(stderr, "Pitch Transition: %s\n", reason);
+        return false;
+    };
+    PlayHeadState playhead;
+    UndoManager undo;
+    PianoRollComponent roll(playhead, undo, {}, false);
+    roll.setSize(1000, 600);
+    roll.setAudioEditingScheme(AudioEditingScheme::Scheme::NotesPrimary);
+    auto state = InteractionState{};
+    auto ctx = Probe::toolContext(roll);
+    auto notes = snapshot->notes;
+    notes.resize(3, notes.front());
+    for (size_t i = 0; i < notes.size(); ++i) {
+        notes[i].startTime = 14.0 + i;
+        notes[i].endTime = 15.0 + i;
+        notes[i].pitch = 440.0f;
+    }
+    const auto mapper = [&] {
+        auto view = Probe::viewMapper(roll);
+        return view;
+    };
+    const ContentTimelineProjection placement{0.0, 48.0, 0.0, 48.0};
+    const auto timeline = F0Timeline::forCurve(*snapshot->pitchCurve);
+    ctx.getState = [&]() -> InteractionState& { return state; };
+    ctx.getNoteDraft = [&]() -> NoteInteractionDraft& { return state.noteDraft; };
+    ctx.getCommittedNotes = [&]() -> const std::vector<Note>& { return notes; };
+    ctx.getEditableContentSnapshot = [&] { return snapshot; };
+    ctx.getActiveContentTimeGrid = [&] { return snapshot->timeGrid; };
+    ctx.getContentProjection = [&] { return placement; };
+    ctx.getF0Timeline = [&] { return timeline; };
+    ctx.beginNoteDraft = [&] {
+        state.noteDraft.active = true;
+        state.noteDraft.baselineNotes = state.noteDraft.workingNotes = notes;
+    };
+    ctx.clearNoteDraft = [&] { state.noteDraft.clear(); };
+    int commits = 0;
+    ctx.commitNoteCorrectionDraft = [&](uint64_t, const auto& changed, const auto& ranges) {
+        if (ranges.empty())
+            return false;
+        ++commits;
+        notes = changed;
+        return true;
+    };
+    auto view = roll.viewportState();
+    view.camera.visibleStartSeconds = 13.0;
+    view.camera.pixelsPerSecond = 250.0;
+    view.verticalScrollOffset = mapper().freqToY(440.0f) - 320.0f;
+    roll.restoreViewportState(view);
+    const auto adjustedMapper = mapper();
+    const PianoRollTimeMap adjustedMap(placement, *snapshot->timeGrid, adjustedMapper);
+    const juce::Point<float> center{static_cast<float>(adjustedMap.sourceToX(15.0)),
+        ctx.contentOriginY + mapper().freqToY(440.0f)};
+    const auto event = [&](juce::Point<float> position, int clicks, bool dragged) {
+        const auto now = juce::Time::getCurrentTime();
+        return juce::MouseEvent(juce::Desktop::getInstance().getMainMouseSource(), position,
+            juce::ModifierKeys::leftButtonModifier, 0, 0, 0, 0, 0, &roll, &roll,
+            now, center, now, clicks, dragged);
+    };
+    PianoRollToolHandler handler(std::move(ctx));
+    handler.setTool(ToolId::PitchTransition);
+    state.noteSelection.selectRange(0, 1, notes);
+    handler.mouseMove(event(center, 1, false));
+    if (!state.pitchTransitionHover)
+        return failed("hovering at the boundary did not highlight it");
+    handler.mouseDown(event(center, 1, false));
+    handler.mouseUp(event(center, 1, false));
+    if (commits != 0)
+        return failed("a click committed");
+    const auto above = center.translated(0, -40);
+    handler.mouseDown(event(center, 1, false));
+    handler.mouseDrag(event(above, 1, true));
+    if (commits != 0 || !state.noteDraft.active)
+        return failed("preview committed before mouse-up");
+    handler.mouseUp(event(above, 1, true));
+    if (commits != 1 || notes[0].outgoingTransitionSeconds <= 0.136
+        || std::abs(notes[0].outgoingTransitionSeconds - notes[1].outgoingTransitionSeconds) > 1e-12
+        || notes[2].outgoingTransitionSeconds != -1.0)
+        return failed("vertical multi-select drag did not commit once");
+    handler.mouseDown(event(center, 1, false));
+    const auto below = center.translated(0, 150);
+    handler.mouseDrag(event(below, 1, true));
+    handler.mouseUp(event(below, 1, true));
+    if (commits != 2 || notes[0].outgoingTransitionSeconds != 0.0)
+        return failed("downward drag did not reach zero");
+    handler.mouseDoubleClick(event(center, 2, false));
+    if (commits != 3 || notes[0].outgoingTransitionSeconds != -1.0)
+        return failed("double-click did not restore Auto");
+    std::puts("Pitch Transition: hover, vertical multi-select, one commit on release, zero, and Auto.");
+    return true;
+}
+
+bool verifyResizeWithDisjointTransition()
+{
+    PlayHeadState playhead;
+    UndoManager undo;
+    PianoRollComponent roll(playhead, undo, {}, false);
+    auto ctx = Probe::toolContext(roll);
+    auto snapshot = std::make_shared<EditableContentSnapshot>();
+    PitchCurve curve;
+    curve.replaceOriginalAnalysis(std::vector<float>(100, 220.0f), {}, 1, 100.0);
+    snapshot->pitchCurve = curve.getSnapshot();
+    const auto timeline = F0Timeline::forCurve(*snapshot->pitchCurve);
+    snapshot->notes.resize(3);
+    auto& left = snapshot->notes[0];
+    auto& right = snapshot->notes[1];
+    left.endTime = 0.1;
+    left.pitch = left.originalPitch = 220.0f;
+    left.outgoingTransitionSeconds = 0.49;
+    right.startTime = 0.5;
+    right.endTime = 0.55;
+    right.pitch = 330.0f;
+    right.originalPitch = 220.0f;
+    right.outgoingTransitionSeconds = 0.0;
+    snapshot->notes[2].startTime = 0.55;
+    snapshot->notes[2].endTime = 0.95;
+    InteractionState state;
+    state.noteSelection.setSingle(1, 3);
+    const ContentTimelineProjection placement{0.0, 1.0, 0.0, 1.0};
+    const auto grid = TimeGridSnapshot::makeIdentity(1.0);
+    ctx.getState = [&]() -> InteractionState& { return state; };
+    ctx.getCommittedNotes = [&]() -> const std::vector<Note>& { return snapshot->notes; };
+    ctx.getEditableContentSnapshot = [&] { return snapshot; };
+    ctx.getContentProjection = [&] { return placement; };
+    ctx.getActiveContentTimeGrid = [&] { return grid; };
+    ctx.getF0Timeline = [&] { return timeline; };
+    ctx.accessibilityModeEnabled = [] { return true; };
+    bool plannedDisjoint = false;
+    ctx.planNoteCorrection = [&](const auto& notes, const auto& ranges, auto seconds) {
+        auto plan = ContentEditCommands::planNoteCorrectionInRanges(
+            *snapshot, notes, ranges, std::move(seconds), NoteGeneratorParams{}, false);
+        plannedDisjoint = plan && plan->writes.size() == 2;
+        return plan;
+    };
+    int commits = 0;
+    ctx.commitNoteResize = [&](uint64_t, int, NoteResizeEdge, double, double,
+                               const auto&, const auto& writes, const auto&, juce::String) {
+        if (writes.size() == 2)
+            ++commits;
+        return writes.size() == 2;
+    };
+    PianoRollToolHandler handler(std::move(ctx));
+    handler.keyPressed({juce::KeyPress::leftKey, juce::ModifierKeys::ctrlModifier, 0}, nullptr);
+    if (!plannedDisjoint || commits != 1) {
+        std::fputs("Resize note rejected disjoint correction writes\n", stderr);
+        return false;
+    }
+    std::puts("Resize note commits disjoint correction writes together.");
+    return true;
 }
 
 bool verifyVerticalZoom(const std::shared_ptr<const EditableContentSnapshot>& snapshot)
@@ -1374,6 +1532,10 @@ int main()
     if (!verifyEqPopupLayout())
         return 1;
     const auto snapshot = makeSnapshot();
+    if (!verifyResizeWithDisjointTransition())
+        return 1;
+    if (!verifyPitchTransitionGesture(snapshot))
+        return 1;
     if (!verifyNotesWithoutAnalysis(snapshot))
         return 1;
     if (!verifyVerticalZoom(snapshot))
