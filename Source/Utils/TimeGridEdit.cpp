@@ -219,7 +219,7 @@ std::shared_ptr<const TimeGridSnapshot> planTimeGridMoves(
         for (auto j = first; j < i; ++j) {
             const double output = (*positions)[j - first];
             next[j].output_seconds = output;
-            changed |= output != handles[j].output_seconds;
+            changed |= std::abs(output - handles[j].output_seconds) > 1e-9;
         }
     }
     return changed ? TimeGridSnapshot::makeFromHandles(std::move(next)) : nullptr;

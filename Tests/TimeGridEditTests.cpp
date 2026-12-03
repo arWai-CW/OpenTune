@@ -427,6 +427,18 @@ bool checkResetClampsBoundaryStretchAndResetsInterior()
 
 int main()
 {
+    const auto roundTrip = grid({
+        handle(1, 0.0, 0.0, HandleKind::ClipStart),
+        handle(2, 0.16, 0.17, HandleKind::NoteBoundary),
+        handle(3, 0.18, 0.18, HandleKind::NoteBoundary),
+        handle(4, 1.0, 1.0, HandleKind::ClipEnd)
+    });
+    if (!roundTrip || planTimeGridMoves(roundTrip, {{2, 0.17}})
+        || !planTimeGridMoves(roundTrip, {{2, 0.16999}})) {
+        std::cerr << "TimeGrid batch did not distinguish rounding from an actual edit\n";
+        return 1;
+    }
+    std::cout << "TimeGrid batch treats round-off as a no-op but preserves real moves.\n";
     const auto shortAnchors = grid({
         handle(1, 0.0, 0.0, HandleKind::ClipStart),
         handle(2, 0.20, 0.20, HandleKind::NoteBoundary),
