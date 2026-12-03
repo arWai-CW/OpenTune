@@ -101,6 +101,13 @@ bool testTrimmedCaptureOrigins()
             std::fputs("FAIL: restored take origin is not preserved on re-save\n", stderr);
             passed = false;
         }
+        const auto& grid = snapshot->timeGrid;
+        if (!grid || !grid->isIdentity()
+            || grid->tauInverse(seconds(frames / 2)) != seconds(frames / 2)
+            || grid->tauInverse(seconds(frames + 1)) != seconds(frames)) {
+            std::fputs("FAIL: restored capture timeline clamps before the end of the PCM span\n", stderr);
+            passed = false;
+        }
     }
     return passed;
 }

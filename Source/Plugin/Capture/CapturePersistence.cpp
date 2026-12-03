@@ -511,6 +511,9 @@ bool CapturePersistence::deserialize(CaptureSession& session, const juce::Memory
                 localStartSample, p.captureSampleRate);
             restored.sourceWindow.sourceEndSeconds = TimeCoordinate::samplesToSeconds(
                 localStartSample + p.hostSampleCount, p.captureSampleRate);
+            if (auto grid = TimeGridSnapshot::makeIdentity(TimeCoordinate::samplesToSeconds(
+                    restored.audioBuffer->getNumSamples(), restored.sampleRate)))
+                restored.timeGrid = std::move(grid);
             seg->content->applyContentState(std::move(restored));
         }
         seg->content->applyDetectedKey(p.detectedKey);
