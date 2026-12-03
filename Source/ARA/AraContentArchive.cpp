@@ -527,7 +527,7 @@ std::optional<RestoredModificationContent> restoreAudioModificationContent(
 
             const int kind = h->getIntAttribute("kind");
             if (kind < static_cast<int>(HandleKind::ClipStart)
-                || kind > static_cast<int>(HandleKind::UserAdded))
+                || kind > static_cast<int>(HandleKind::NoteBoundary))
                 return std::nullopt;
             handle.kind = static_cast<HandleKind>(kind);
 

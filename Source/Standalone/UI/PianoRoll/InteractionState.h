@@ -192,6 +192,7 @@ struct TimeToolState
     // Snapshot of the TimeGrid at drag start — used to recompute working
     // snapshot from drag delta (idempotent) instead of accumulating.
     std::shared_ptr<const TimeGridSnapshot> dragOriginalSnapshot;
+    std::shared_ptr<const TimeGridSnapshot> dragNoteBoundarySnapshot;
     double dragStartOutputSeconds = 0.0;
     juce::Point<int> dragStartPixel;
 
@@ -213,6 +214,7 @@ struct TimeToolState
         draggedHandleId = 0;
         dragSnapDisabled = false;
         dragOriginalSnapshot.reset();
+        dragNoteBoundarySnapshot.reset();
         dragStartOutputSeconds = 0.0;
         dragStartPixel = {};
         dragWorkingSnapshot.reset();

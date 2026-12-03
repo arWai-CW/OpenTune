@@ -4826,11 +4826,12 @@ bool OpenTuneAudioProcessor::ensureTimeToolAnchorSeed(ContentKey key)
     const auto existingGrid = snap->timeGrid;
     if (existingGrid != nullptr) {
         const auto& existingHandles = existingGrid->handles();
-        const bool hasInternalOnset = std::any_of(existingHandles.begin(), existingHandles.end(),
+        const bool hasTimingAnchors = std::any_of(existingHandles.begin(), existingHandles.end(),
                                                   [](const TimeHandle& handle) {
-                                                      return handle.kind == HandleKind::InternalOnset;
+                                                      return handle.kind == HandleKind::InternalOnset
+                                                          || handle.kind == HandleKind::NoteBoundary;
                                                   });
-        if (hasInternalOnset || !existingGrid->isIdentity()) {
+        if (hasTimingAnchors || !existingGrid->isIdentity()) {
             return true;
         }
     }

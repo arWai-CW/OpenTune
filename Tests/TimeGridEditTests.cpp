@@ -6,6 +6,7 @@
 #include "Utils/LegacyNoteGenerator.h"
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <random>
 #include <utility>
@@ -429,6 +430,36 @@ bool checkSelectedGroupTwoPassClamp()
         && result->handles()[4].output_seconds == 1.2;
 }
 
+bool checkShortNoteAnchorDragKeepsUnselectedHandlesFixed()
+{
+    const auto original = grid({
+        handle(10, 0.0, 0.0, HandleKind::ClipStart),
+        handle(11, 0.2, 0.2, HandleKind::NoteBoundary),
+        handle(12, 0.4, 0.4, HandleKind::NoteBoundary),
+        handle(13, 0.415, 0.415, HandleKind::NoteBoundary),
+        handle(14, 0.6, 0.6, HandleKind::NoteBoundary),
+        handle(15, 1.0, 1.0, HandleKind::ClipEnd)
+    });
+    bool rejected = false;
+    const auto result = planTimeGridDrag(original, 11, 0.2, 0.23, 11, {14}, false, rejected);
+    if (!result || rejected
+        || std::abs(result->handles()[1].output_seconds - 0.23) >= 1e-12
+        || result->handles()[2].output_seconds != 0.4
+        || result->handles()[3].output_seconds != 0.415
+        || std::abs(result->handles()[4].output_seconds - 0.63) >= 1e-12)
+        return false;
+
+    const auto together = planTimeGridDrag(original, 12, 0.4, 0.49, 12, {13}, false, rejected);
+    const auto single = planTimeGridMoves(original, {{12, 0.41}});
+    return together && !rejected && single
+        && std::abs(together->handles()[2].output_seconds - 0.49) < 1e-12
+        && std::abs(together->handles()[3].output_seconds - 0.505) < 1e-12
+        && together->handles()[1].output_seconds == 0.2
+        && together->handles()[4].output_seconds == 0.6
+        && std::abs(single->handles()[2].output_seconds - 0.4075) < 1e-12
+        && single->handles()[3].output_seconds == 0.415;
+}
+
 bool checkTightGroupRegionAborts()
 {
     const auto original = grid({
@@ -478,6 +509,42 @@ bool checkInsertOutputAndSourceGapRejections()
         && outputGap.snapshot == nullptr
         && sourceGap.status == TimeGridInsertStatus::SourceSpacing
         && sourceGap.snapshot == nullptr;
+}
+
+bool checkNoteBoundaryDrag()
+{
+    const auto original = insertGrid();
+    const auto plan = planNoteBoundaryDrag(original, 0.60, 0.56, 0.64);
+    if (!plan.grid || plan.grid->handles().size() != 7 || original->handles().size() != 4
+        || std::abs(plan.outputSeconds - 0.55) > 1e-12)
+        return false;
+
+    for (const auto& h : plan.grid->handles())
+        if (h.kind == HandleKind::NoteBoundary
+            && std::abs(h.output_seconds - original->tauForward(h.source_seconds)) > 1e-12)
+            return false;
+
+    bool rejected = false;
+    const auto edited = planTimeGridDrag(plan.grid, plan.handleId, plan.outputSeconds,
+                                         0.56, 0, {}, false, rejected);
+    if (!edited || rejected || std::abs(edited->tauForward(0.60) - 0.56) > 1e-12)
+        return false;
+    for (double source : {0.0, 0.5, 0.56, 0.64, 0.7, 1.2})
+        if (std::abs(edited->tauForward(source) - original->tauForward(source)) > 1e-12)
+            return false;
+
+    const auto reuse = planNoteBoundaryDrag(edited, 0.60, 0.56, 0.64);
+    return reuse.grid && reuse.handleId == plan.handleId && reuse.grid->handles().size() == 7
+        && !planNoteBoundaryDrag(nullptr, 0.6, 0.56, 0.64).grid
+        && !planNoteBoundaryDrag(original, 0.6, 0.595, 0.64).grid
+        && !planNoteBoundaryDrag(original, 0.6, 0.6, 0.64).grid
+        && !grid({
+            handle(1, 0.0, 0.0, HandleKind::ClipStart),
+            handle(2, 0.2, 0.2, HandleKind::OnsetVoiced),
+            handle(3, 0.25, 0.25, HandleKind::NoteBoundary),
+            handle(4, 0.3, 0.3, HandleKind::UserAdded),
+            handle(5, 0.6, 0.6, HandleKind::ClipEnd)
+        });
 }
 
 bool checkInsertBoundariesRejected()
@@ -623,6 +690,100 @@ int main()
         return 1;
     }
     std::cout << "Pitch transition: Auto, longer and zero-width spans and neighbouring writes.\n";
+    const auto roundTrip = grid({
+        handle(1, 0.0, 0.0, HandleKind::ClipStart),
+        handle(2, 0.16, 0.17, HandleKind::NoteBoundary),
+        handle(3, 0.18, 0.18, HandleKind::NoteBoundary),
+        handle(4, 1.0, 1.0, HandleKind::ClipEnd)
+    });
+    if (!roundTrip || planTimeGridMoves(roundTrip, {{2, 0.17}})
+        || !planTimeGridMoves(roundTrip, {{2, 0.16999}})) {
+        std::cerr << "TimeGrid batch did not distinguish rounding from an actual edit\n";
+        return 1;
+    }
+    std::cout << "TimeGrid batch treats round-off as a no-op but preserves real moves.\n";
+    const auto altPlaced = grid({
+        handle(1, 0.0, 0.0, HandleKind::ClipStart),
+        handle(2, 0.2, 0.2, HandleKind::UserAdded),
+        handle(3, 0.4, 0.21, HandleKind::UserAdded),
+        handle(4, 0.6, 0.22, HandleKind::UserAdded),
+        handle(5, 0.8, 0.8, HandleKind::UserAdded),
+        handle(6, 1.0, 1.0, HandleKind::ClipEnd)
+    });
+    const auto partial = planTimeGridMoves(altPlaced, {{3, 0.211}, {5, 0.81}});
+    if (!partial || partial->handles()[2].output_seconds != 0.21
+        || partial->handles()[1].output_seconds != 0.2 || partial->handles()[3].output_seconds != 0.22
+        || std::abs(partial->handles()[4].output_seconds - 0.81) > 1e-12
+        || planTimeGridMoves(altPlaced, {{3, 0.211}})) {
+        std::cerr << "TimeGrid batch dropped an independent move beside an infeasible Alt-spaced run\n";
+        return 1;
+    }
+    std::cout << "TimeGrid batch preserves an infeasible Alt-spaced run and moves independent anchors.\n";
+    const auto shortAnchors = grid({
+        handle(1, 0.0, 0.0, HandleKind::ClipStart),
+        handle(2, 0.20, 0.20, HandleKind::NoteBoundary),
+        handle(3, 0.22, 0.22, HandleKind::NoteBoundary),
+        handle(4, 0.24, 0.24, HandleKind::NoteBoundary),
+        handle(5, 1.0, 1.0, HandleKind::ClipEnd)
+    });
+    const auto batch = planTimeGridMoves(shortAnchors, {{2, 0.202}, {4, 0.242}});
+    if (!batch || batch->handles()[1].output_seconds != 0.202
+        || batch->handles()[2].output_seconds != 0.22 || batch->handles()[3].output_seconds != 0.242) {
+        std::cerr << "TimeGrid batch rejected valid short-spaced moves or changed a fixed anchor\n";
+        return 1;
+    }
+    std::cout << "TimeGrid batch accepts short-spaced note moves and preserves fixed anchors.\n";
+    const auto balanced = planTimeGridMoves(shortAnchors, {{2, 0.225}, {3, 0.221}});
+    if (!balanced || std::abs(balanced->handles()[1].output_seconds - 0.218) > 1e-12
+        || std::abs(balanced->handles()[2].output_seconds - 0.228) > 1e-12) {
+        std::cerr << "TimeGrid batch failed to share a spacing collision optimally\n";
+        return 1;
+    }
+    const auto adjacent = planTimeGridMoves(shortAnchors, {{2, 0.10}, {3, 0.50}});
+    if (!adjacent || std::abs(adjacent->handles()[1].output_seconds - 0.19) > 1e-12
+        || std::abs(adjacent->handles()[2].output_seconds - 0.23) > 1e-12
+        || adjacent->handles()[3].output_seconds != 0.24) {
+        std::cerr << "TimeGrid batch dropped a feasible adjacent run before its neighbours settled\n";
+        return 1;
+    }
+    std::cout << "TimeGrid batch settles a contiguous run against its fixed neighbours.\n";
+    std::mt19937 random(522);
+    std::uniform_real_distribution<double> target(0.08, 0.35);
+    for (int trial = 0; trial < 500; ++trial) {
+        const double first = target(random);
+        const double second = target(random);
+        const double previousFirst = std::clamp(first, 0.16, 0.22);
+        const double previousSecond = std::clamp(second, std::max(previousFirst + 0.01, 0.20),
+                                                std::min(previousFirst + 0.04, 0.23));
+        const auto fit = planTimeGridMoves(shortAnchors, {{3, second}, {2, first}});
+        const auto& handles = (fit ? fit : shortAnchors)->handles();
+        const double a = handles[1].output_seconds;
+        const double b = handles[2].output_seconds;
+        const auto loss = [&](double x, double y) { return std::hypot(x - first, y - second); };
+        if (handles.front().output_seconds != 0.0 || handles[3].output_seconds != 0.24
+            || handles.back().output_seconds != 1.0 || a < 0.10 - 1e-12 || a > 0.40 + 1e-12
+            || b < 0.20 - 1e-12 || b > 0.23 + 1e-12 || b - a < 0.01 - 1e-12 || b - a > 0.04 + 1e-12
+            || loss(a, b) > loss(previousFirst, previousSecond) + 1e-12) {
+            std::cerr << "TimeGrid exact fit was illegal or worse than the old clamp\n";
+            return 1;
+        }
+    }
+    std::cout << "TimeGrid exact batch fit is legal and no worse than the old clamp across 500 seeded moves.\n";
+    if (planTimeGridMoves(shortAnchors, {})
+        || planTimeGridMoves(shortAnchors, {{2, std::numeric_limits<double>::quiet_NaN()}, {3, 0.23}})) {
+        std::cerr << "TimeGrid batch accepted empty or invalid requests\n";
+        return 1;
+    }
+    if (!checkShortNoteAnchorDragKeepsUnselectedHandlesFixed()) {
+        std::cerr << "TimeGrid group drag changed an unselected short-spaced note anchor\n";
+        return 1;
+    }
+    std::cout << "TimeGrid group drag keeps short-spaced unselected note anchors fixed.\n";
+    if (!checkNoteBoundaryDrag()) {
+        std::cerr << "TimeGrid note-anchor locality, spacing or reuse failed\n";
+        return 1;
+    }
+    std::cout << "TimeGrid note anchors preserve warped mapping, localize drags, and retain regular spacing.\n";
     if (!checkFreshImportedF0Origin()) {
         std::cerr << "Fresh imported F0 inherited the saved clip origin\n";
         return 1;

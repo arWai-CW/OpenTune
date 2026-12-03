@@ -2234,7 +2234,9 @@ void PianoRollComponent::drawVolumeDragPreview(juce::Graphics& g)
 void PianoRollComponent::drawTimeGridHandles(juce::Graphics& g, OverlayPassItems& pass)
 {
     if (!isTimeView()) return;
-    if (interactionState_.timeTool.selectedHandleId == 0
+    const auto& timeTool = interactionState_.timeTool;
+    const bool previewingNoteBoundary = timeTool.isDraggingHandle && timeTool.dragNoteBoundarySnapshot;
+    if (!previewingNoteBoundary && timeTool.selectedHandleId == 0
         && interactionState_.timeTool.hoveredHandleId == 0
         && interactionState_.timeTool.additionalSelectedIds.empty()) return;
 
@@ -2260,7 +2262,7 @@ void PianoRollComponent::drawTimeGridHandles(juce::Graphics& g, OverlayPassItems
     ctx.maxMidi = maxMidi_;
     ctx.coords = makeViewMapper();
     ctx.timeGridHoveredHandleId = interactionState_.timeTool.hoveredHandleId;
-    ctx.timeGridSelectedHandleId = interactionState_.timeTool.selectedHandleId;
+    ctx.timeGridSelectedHandleId = previewingNoteBoundary ? timeTool.draggedHandleId : timeTool.selectedHandleId;
     ctx.additionalSelectedHandleIds = interactionState_.timeTool.additionalSelectedIds;
     ctx.currentTool = currentTool_;
 

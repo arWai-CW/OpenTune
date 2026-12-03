@@ -421,6 +421,8 @@ private:
     };
 
     NoteHitResult hitTestNoteAt(const std::vector<Note>& notes, const juce::MouseEvent& e) const;
+    NoteHitResult hitTestTimeToolNoteEdge(const juce::MouseEvent& e,
+                                         const TimeGridSnapshot& grid) const;
     int findNoteIndexAt(const std::vector<Note>& notes, double time, float targetPitchHz, float pitchToleranceSemitones);
     std::vector<int> collectSelectedNoteIndices(const std::vector<Note>& notes);
     void deselectAllNotes();
