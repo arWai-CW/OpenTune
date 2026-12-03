@@ -1992,10 +1992,10 @@ void testDetectorTrackingConfirmsNeighboringHalfPeriod()
 // AutoTune path; anything beyond it selects the vocoder. Boundary ratios are
 // computed in double from exp2 so the comparison is exact.
 // ---------------------------------------------------------------------------
-// 测试本地 chunk 路由判定：与已删除的 ChunkRenderStrategy::chunkNeedsVocoder
-// 逐位等同（遍历 chunk 帧、跳过任一侧非正、按 kPitchShiftThresholdCents 比较），
-// 供本合同套件表达 chunk 级期望。
-bool chunkNeedsVocoder(const float* correctedF0,
+// 本套件的 chunk 级路由期望：遍历 chunk 帧、跳过任一侧非正 F0、按
+// kPitchShiftThresholdCents 比较，表达 NoteBased 段在 chunk 边界上的路由结果。
+// 手绘段与线锚段一律进声码器，该规则由生产唯一掩码 PitchCurve::computeVocoderMask 承担。
+bool chunkNeedsVocoderForNoteBasedFrames(const float* correctedF0,
                        int numF0Frames,
                        const std::vector<float>& originalF0,
                        int f0StartFrame)
@@ -2040,13 +2040,13 @@ void testPitchShiftRateContractAt75Cents()
     const float overUpper = static_cast<float>(200.0 * above75);
     const float overLower = static_cast<float>(200.0 * below75);
 
-    expectTrue(!chunkNeedsVocoder(&atUpper, 1, original, 0),
+    expectTrue(!chunkNeedsVocoderForNoteBasedFrames(&atUpper, 1, original, 0),
                "routing: exactly +75 cents stays in AutoTune");
-    expectTrue(!chunkNeedsVocoder(&atLower, 1, original, 0),
+    expectTrue(!chunkNeedsVocoderForNoteBasedFrames(&atLower, 1, original, 0),
                "routing: exactly -75 cents stays in AutoTune");
-    expectTrue(chunkNeedsVocoder(&overUpper, 1, original, 0),
+    expectTrue(chunkNeedsVocoderForNoteBasedFrames(&overUpper, 1, original, 0),
                "routing: +75.5 cents selects the vocoder");
-    expectTrue(chunkNeedsVocoder(&overLower, 1, original, 0),
+    expectTrue(chunkNeedsVocoderForNoteBasedFrames(&overLower, 1, original, 0),
                "routing: -75.5 cents selects the vocoder");
 }
 
@@ -2536,7 +2536,7 @@ void testTargetStepWithStalePeriodRejectsLightRender()
             static_cast<float>(afterStep ? kHighFreq : kLowFreq);
         correctedF0[static_cast<size_t>(k)] = originalF0[static_cast<size_t>(k)];
     }
-    expectTrue(!chunkNeedsVocoder(
+    expectTrue(!chunkNeedsVocoderForNoteBasedFrames(
                    correctedF0.data(), numF0Frames, originalF0, 0),
                "target step: both tracks step together inside the light contract");
     expectTrue(static_cast<double>(kStepFrame) * samplesPerFrame
@@ -2592,7 +2592,7 @@ void testLowFrequencyHoldRejectsUnverifiableTarget()
         correctedF0[static_cast<size_t>(k)] = static_cast<float>(
             k >= kStepFrame ? kSecondTargetF0 : kFirstTargetF0);
     }
-    expectTrue(!chunkNeedsVocoder(
+    expectTrue(!chunkNeedsVocoderForNoteBasedFrames(
                    correctedF0.data(), numF0Frames, originalF0, 0),
                "low frequency: both targets stay inside the light contract");
 
@@ -2630,17 +2630,17 @@ void testLightPitchRoutingBounds()
     const float above = 220.0f * std::exp2(76.0f / 1200.0f);
     const float corrected[] = {below, above, 220.0f, 220.0f, above};
 
-    expectTrue(!chunkNeedsVocoder(corrected, 1, original, 0),
+    expectTrue(!chunkNeedsVocoderForNoteBasedFrames(corrected, 1, original, 0),
                "routing: 74 cents stays in AutoTune");
-    expectTrue(chunkNeedsVocoder(corrected + 1, 1, original, 1),
+    expectTrue(chunkNeedsVocoderForNoteBasedFrames(corrected + 1, 1, original, 1),
                "routing: 76 cents uses the vocoder");
-    expectTrue(chunkNeedsVocoder(corrected, 2, original, 0),
+    expectTrue(chunkNeedsVocoderForNoteBasedFrames(corrected, 2, original, 0),
                "routing: any frame above 75 cents selects the vocoder");
-    expectTrue(!chunkNeedsVocoder(corrected + 2, 1, original, 2),
+    expectTrue(!chunkNeedsVocoderForNoteBasedFrames(corrected + 2, 1, original, 2),
                "routing: neutral frame stays in AutoTune");
-    expectTrue(!chunkNeedsVocoder(corrected + 3, 1, original, 3),
+    expectTrue(!chunkNeedsVocoderForNoteBasedFrames(corrected + 3, 1, original, 3),
                "routing: unvoiced frame stays in AutoTune");
-    expectTrue(chunkNeedsVocoder(corrected + 4, 1, original, 4),
+    expectTrue(chunkNeedsVocoderForNoteBasedFrames(corrected + 4, 1, original, 4),
                "routing: global F0 start offset is respected");
 }
 
@@ -2710,7 +2710,7 @@ void testSnapModeTrackLocksFullRetuneNoteBesideSlowNote()
         makeNote(1.31, 1.99, 0.15f),
     };
     const auto track = OpenTune::buildSnapModeTrack(
-        notes, kSecondsPerFrame, kChunkStartFrame, kChunkFrameCount);
+        notes, kSecondsPerFrame, kChunkStartFrame, kChunkFrameCount, 0.0);
 
     int fullRetuneFrames = 0;
     int slowFrames = 0;
@@ -2740,7 +2740,7 @@ void testSnapModeTrackLocksFullRetuneNoteBesideSlowNote()
     // left inside the block.
     constexpr int kOffsetChunkStartFrame = 100;
     const auto offsetTrack = OpenTune::buildSnapModeTrack(
-        notes, kSecondsPerFrame, kOffsetChunkStartFrame, kChunkFrameCount);
+        notes, kSecondsPerFrame, kOffsetChunkStartFrame, kChunkFrameCount, 0.0);
     int offsetSlowFrames = 0;
     for (int frame = 0; frame < kChunkFrameCount; ++frame) {
         const double time = static_cast<double>(kOffsetChunkStartFrame + frame)
@@ -2791,7 +2791,7 @@ void testSnapModeTrackKeepsRemoteChunkBitExact()
             makeNote(10.0, 11.0, remoteRetuneSpeed),
         };
         const auto track = OpenTune::buildSnapModeTrack(
-            notes, kSecondsPerFrame, 0, kNumF0Frames);
+            notes, kSecondsPerFrame, 0, kNumF0Frames, 0.0);
         for (int frame = 0; frame < kNumF0Frames; ++frame)
             expectTrue(track[frame],
                        "remote chunk: 100% note frames stay locked");
@@ -2938,7 +2938,7 @@ void testSnapModeTrackFramePredicateMatchesTargetF0()
         makeNote(0.955, 1.2, 0.15f),
     };
     const auto track = OpenTune::buildSnapModeTrack(
-        notes, kSecondsPerFrame, 0, kChunkFrameCount);
+        notes, kSecondsPerFrame, 0, kChunkFrameCount, 0.0);
 
     int hitFrames = 0;
     for (int frame = 0; frame < kChunkFrameCount; ++frame) {
@@ -2969,7 +2969,7 @@ void testSnapModeTrackFramePredicateMatchesTargetF0()
     // would unlock the first twenty entries instead.
     constexpr int kOffsetChunkStartFrame = 100;
     const auto offsetTrack = OpenTune::buildSnapModeTrack(
-        notes, kSecondsPerFrame, kOffsetChunkStartFrame, kChunkFrameCount);
+        notes, kSecondsPerFrame, kOffsetChunkStartFrame, kChunkFrameCount, 0.0);
     int offsetHitFrames = 0;
     for (int frame = 0; frame < kChunkFrameCount; ++frame) {
         const double time = static_cast<double>(kOffsetChunkStartFrame + frame)

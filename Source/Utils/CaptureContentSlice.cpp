@@ -37,7 +37,8 @@ std::vector<Note> sliceNotesToLocalRange(const std::vector<Note>& notes,
 std::shared_ptr<PitchCurve> slicePitchCurveToFrameRange(
     const std::shared_ptr<const PitchCurveSnapshot>& pitchCurve,
     int startFrame,
-    int endFrameExclusive)
+    int endFrameExclusive,
+    double originSeconds)
 {
     if (pitchCurve == nullptr || endFrameExclusive <= startFrame) {
         return nullptr;
@@ -58,6 +59,7 @@ std::shared_ptr<PitchCurve> slicePitchCurveToFrameRange(
     auto slicedCurve = std::make_shared<PitchCurve>();
     slicedCurve->setHopSize(hopSize);
     slicedCurve->setSampleRate(sampleRate);
+    slicedCurve->setOriginSeconds(originSeconds);
 
     slicedCurve->setOriginalF0(std::vector<float>(originalF0.begin() + startFrame, originalF0.begin() + endFrameExclusive));
 
@@ -97,24 +99,36 @@ std::shared_ptr<PitchCurve> slicePitchCurveToFrameRange(
 std::shared_ptr<PitchCurve> slicePitchCurveToLocalRange(
     const std::shared_ptr<const PitchCurveSnapshot>& pitchCurve,
     double startSeconds,
-    double endSeconds)
+    double endSeconds,
+    double parentOriginSeconds)
 {
     if (pitchCurve == nullptr || endSeconds <= startSeconds) {
         return nullptr;
     }
 
-    const auto frameRange = f0FrameRangeForSeconds(*pitchCurve, startSeconds, endSeconds);
+    const auto frameRange = f0FrameRangeForSeconds(
+        pitchCurve->getHopSize(), pitchCurve->getSampleRate(),
+        static_cast<int>(pitchCurve->getOriginalF0().size()),
+        startSeconds, endSeconds, parentOriginSeconds);
     if (!frameRange.has_value()) {
         return nullptr;
     }
 
-    return slicePitchCurveToFrameRange(pitchCurve, frameRange->startFrame, frameRange->endFrameExclusive);
+    // 子曲线帧 0 落在切片起点之前的最近帧边界，残差记作原点，帧时间不再重排。
+    const double frameTime = TimeCoordinate::framesToSeconds(frameRange->startFrame,
+                                                             pitchCurve->getHopSize(),
+                                                             pitchCurve->getSampleRate(),
+                                                             parentOriginSeconds);
+    return slicePitchCurveToFrameRange(pitchCurve, frameRange->startFrame,
+                                       frameRange->endFrameExclusive,
+                                       frameTime - startSeconds);
 }
 
 ContentState sliceContentState(const ContentState& source,
                                int64_t offsetSamples,
                                int64_t count,
-                               double sampleRate)
+                               double sampleRate,
+                               int64_t parentWindowStartSample)
 {
     ContentState sliced;
 
@@ -138,19 +152,19 @@ ContentState sliceContentState(const ContentState& source,
         sliced.audioBuffer = std::move(bufferCopy);
     }
 
-    const double offsetSeconds = static_cast<double>(clampedStart) / sampleRate;
-    const double endSeconds = static_cast<double>(clampedEnd) / sampleRate;
+    const double offsetSeconds = TimeCoordinate::samplesToSeconds(clampedStart, sampleRate);
+    const double endSeconds = TimeCoordinate::samplesToSeconds(clampedEnd, sampleRate);
 
     sliced.notes = sliceNotesToLocalRange(source.notes, offsetSeconds, endSeconds);
     sliced.analysis.silentGaps.clear();
     for (const auto& gap : source.analysis.silentGaps) {
-        const int64_t overlapStart = std::max<int64_t>(gap.startSample, offsetSamples);
-        const int64_t overlapEnd = std::min<int64_t>(gap.endSampleExclusive, offsetSamples + count);
+        const int64_t overlapStart = std::max<int64_t>(gap.startSample, clampedStart);
+        const int64_t overlapEnd = std::min<int64_t>(gap.endSampleExclusive, clampedEnd);
         if (overlapEnd <= overlapStart)
             continue;
         SilentGap slicedGap;
-        slicedGap.startSample = overlapStart - offsetSamples;
-        slicedGap.endSampleExclusive = overlapEnd - offsetSamples;
+        slicedGap.startSample = overlapStart - clampedStart;
+        slicedGap.endSampleExclusive = overlapEnd - clampedStart;
         slicedGap.minLevel_dB = gap.minLevel_dB;
         sliced.analysis.silentGaps.push_back(slicedGap);
     }
@@ -158,7 +172,9 @@ ContentState sliceContentState(const ContentState& source,
     std::shared_ptr<const PitchCurveSnapshot> sourceCurve = source.analysis.pitchCurve
         ? source.analysis.pitchCurve->getSnapshot()
         : nullptr;
-    sliced.analysis.pitchCurve = slicePitchCurveToLocalRange(sourceCurve, offsetSeconds, endSeconds);
+    sliced.analysis.pitchCurve = slicePitchCurveToLocalRange(
+        sourceCurve, offsetSeconds, endSeconds,
+        source.analysis.pitchCurve != nullptr ? source.analysis.pitchCurve->getOriginSeconds() : 0.0);
     sliced.analysis.originalF0State = sliced.analysis.pitchCurve != nullptr
         ? OriginalF0State::Ready
         : OriginalF0State::NotRequested;
@@ -169,23 +185,24 @@ ContentState sliceContentState(const ContentState& source,
     sliced.analysis.detectedKey = source.analysis.detectedKey;
     sliced.pitchShiftSettings = source.pitchShiftSettings;
     sliced.noteTopologyInitialized = source.noteTopologyInitialized;
-    // 保留原始 native 共享描述；来源窗口按父权威起点加本次操作秒偏移更新，
-    // canonical 原点只从绝对秒投影一次，不累加已取整的 canonical 增量。
+    // 保留原始 native 共享描述；来源窗口两端由父窗口的精确样本地址加整数偏移
+    // 各自投影一次，不再累加已经投影过的秒值。
     sliced.sourceWindow = source.sourceWindow;
-    const double slicedStartSeconds = source.sourceWindow.sourceStartSeconds + offsetSeconds;
+    const double slicedStartSeconds = TimeCoordinate::samplesToSeconds(
+        parentWindowStartSample + clampedStart, sampleRate);
     sliced.sourceWindow.sourceStartSeconds = slicedStartSeconds;
-    sliced.sourceWindow.sourceEndSeconds = slicedStartSeconds
-        + static_cast<double>(std::max<int64_t>(0, clampedEnd - clampedStart)) / sampleRate;
+    sliced.sourceWindow.sourceEndSeconds = TimeCoordinate::samplesToSeconds(
+        parentWindowStartSample + clampedEnd, sampleRate);
     sliced.nativeSource = source.nativeSource;
-    sliced.firstCanonicalSample = PlaybackSampleGeometry::projectToSample(
-        slicedStartSeconds * TimeCoordinate::kRenderSampleRate);
+    sliced.firstCanonicalSample = TimeCoordinate::secondsToSamplesNearest(
+        slicedStartSeconds, TimeCoordinate::kRenderSampleRate);
     sliced.sampleRate = sampleRate;
 
-    // 显式使用切片权威区间初始化时长网格。
-    const double slicedDurationSeconds =
-        static_cast<double>(std::max<int64_t>(0, clampedEnd - clampedStart)) / sampleRate;
-    if (auto grid = TimeGridSnapshot::makeIdentity(slicedDurationSeconds))
-        sliced.timeGrid = std::move(grid);
+    // 时间网格保留局部 warp：内部 handle 保持父坐标不拉伸，尾段延到总时长守恒。
+    sliced.timeGrid = source.timeGrid != nullptr
+        ? source.timeGrid->sliceToLocalRange(offsetSeconds, endSeconds)
+        : TimeGridSnapshot::makeIdentity(
+              TimeCoordinate::samplesToSeconds(std::max<int64_t>(0, clampedEnd - clampedStart), sampleRate));
 
     return sliced;
 }

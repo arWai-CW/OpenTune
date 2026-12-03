@@ -297,16 +297,8 @@ public:
         return params;
     }
     int findLineAnchorSegmentNear(int x, int y) const;
-    void selectLineAnchorSegment(int idx);
-    void toggleLineAnchorSegmentSelection(int idx);
-    void clearLineAnchorSegmentSelection();
 
     double getContentDurationSeconds() const;
-    std::pair<double, double> getSelectionTimeRange() const
-    {
-        return { std::min(interactionState_.selection.selectionStartTime, interactionState_.selection.selectionEndTime),
-                 std::max(interactionState_.selection.selectionStartTime, interactionState_.selection.selectionEndTime) };
-    }
 
     /** 设置单内容投影；返回投影是否有变化。 */
     bool setContentProjection(const ContentTimelineProjection& projection);
@@ -531,6 +523,7 @@ private:
     bool handlePointerShortcut(const KeyShortcutConfig::KeyBinding& binding);
 
     void onScrollVBlankCallback(double timestampSec);
+    double resolveDisplayedPlayheadSeconds(double seconds, bool playing, bool fromPendingSeek);
     /** 播放头呈现唯一提交点：写呈现位置并按传入脏区 repaint（空脏区不 repaint）。 */
     void commitPlayheadPresentation(double seconds, const juce::Rectangle<int>& dirtyArea);
     int getTimelineContentViewportWidth() const;
@@ -644,8 +637,7 @@ private:
 
     F0Timeline currentF0Timeline() const noexcept {
         if (currentCurve_ == nullptr || currentCurve_->size() == 0) return {};
-        return { currentCurve_->getHopSize(), currentCurve_->getSampleRate(),
-                 static_cast<int>(currentCurve_->size()) };
+        return F0Timeline::forCurve(*currentCurve_);
     }
 
     const TimelineContentPlacement* findEditedPlacement() const noexcept;
@@ -888,6 +880,7 @@ private:
     juce::MouseCursor eqCursor_;
 
     double playheadTimeForPaint_ = 0.0;
+    double lastDisplayedPlayheadSeconds_ = -1.0;
     double pendingSeekTime_ = -1.0;  // -1.0 sentinel: no pending seek
     double pendingSeekIssuedAtSeconds_ = 0.0;
     double pendingSeekHostTimeAtGesture_ = 0.0;

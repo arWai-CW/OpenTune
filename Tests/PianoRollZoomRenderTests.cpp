@@ -94,6 +94,12 @@ private:
 
 struct PianoRollComponentTestProbe
 {
+    static double displayPlayhead(PianoRollComponent& roll, double seconds, bool playing,
+                                  bool fromPendingSeek = false)
+    {
+        return roll.resolveDisplayedPlayheadSeconds(seconds, playing, fromPendingSeek);
+    }
+
     static void zoom(PianoRollComponent& roll, int x, double factor)
     {
         roll.beginZoomPreviewAt(x, factor);
@@ -129,7 +135,7 @@ struct PianoRollComponentTestProbe
     static void endGesture(PianoRollComponent& roll)
     {
         roll.zoomDeadlineTicks_ = 0;
-        roll.probeReportWindowStart_ = juce::Time::getMillisecondCounterHiRes();
+        roll.probeReportWindowStart_ = OpenTune::TimeCoordinate::monotonicMilliseconds();
     }
 
     static juce::Image capture(PianoRollComponent& roll, float scale)
@@ -1250,11 +1256,34 @@ bool verifyEqPopupLayout()
     return true;
 }
 
+bool verifyPlayheadSeekDisplay()
+{
+    OpenTune::PlayHeadState playhead;
+    playhead.blockDurationSeconds.store(0.03125);
+    OpenTune::UndoManager undo;
+    PianoRollComponent roll(playhead, undo, {}, false);
+    if (Probe::displayPlayhead(roll, 4.0, false) != 4.0
+        || Probe::displayPlayhead(roll, 3.984375, false) != 3.984375
+        || Probe::displayPlayhead(roll, 4.0, true) != 4.0
+        || Probe::displayPlayhead(roll, 3.984375, true) != 4.0
+        || Probe::displayPlayhead(roll, 3.984375, true, true) != 3.984375
+        || Probe::displayPlayhead(roll, 3.9765625, true) != 3.984375
+        || Probe::displayPlayhead(roll, 3.0, true) != 3.0)
+    {
+        std::fputs("Playhead: paused or pending seek did not bypass playback jitter filtering.\n", stderr);
+        return false;
+    }
+    std::puts("Playhead: paused and pending backward seeks bypass playback jitter filtering.");
+    return true;
+}
+
 } // namespace
 
 int main()
 {
     juce::ScopedJuceInitialiser_GUI gui;
+    if (!verifyPlayheadSeekDisplay())
+        return 1;
     if (!verifyEqPopupLayout())
         return 1;
     const auto snapshot = makeSnapshot();

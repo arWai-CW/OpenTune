@@ -50,7 +50,7 @@ inline void applyAutomationGain(juce::AudioBuffer<float>& destination,
         return;
     constexpr float kDbToLinear = 0.11512925465f;
     for (int s = 0; s < numSamples; ++s) {
-        const double outputSeconds = outputStartSeconds + static_cast<double>(s) / targetSampleRate;
+        const double outputSeconds = outputStartSeconds + TimeCoordinate::samplesToSeconds(s, targetSampleRate);
         const double sourceSeconds = forceUnwarped
             ? outputSeconds : snapshot.timeGrid->tauInverse(outputSeconds);
         const float gain = std::exp(snapshot.volumeEnvelope.evalAt(sourceSeconds) * kDbToLinear);

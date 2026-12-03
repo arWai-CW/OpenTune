@@ -3,7 +3,6 @@
 #include "../Source/Inference/TimeStretchCache.h"
 #include "../Source/Inference/VocoderInferenceService.h"
 #include "../Source/Inference/VocoderInterface.h"
-#include "../Source/Inference/VocoderSidecarMetadata.h"
 #include "../Source/Runtime/ProcessRenderRuntime.h"
 #include "LifecycleTestTrace.h"
 #include "LifecycleWatchdog.h"
@@ -56,22 +55,6 @@ struct ProcessRenderRuntimeTestAccess
 
 namespace
 {
-class DefaultVocoderCapability final : public OpenTune::VocoderInterface
-{
-public:
-    std::vector<float> synthesize(const std::vector<float>&,
-                                  const std::vector<float>&,
-                                  const float*,
-                                  size_t,
-                                  Ort::RunOptions&) override
-    {
-        return {};
-    }
-
-    float getFMax() const override { return 16000.0f; }
-    void setMelFMax(float) override {}
-};
-
 bool checkRenderContract(bool value, const char* reason)
 {
     if (! value)
@@ -159,28 +142,6 @@ bool runRenderCacheCompletionContract()
         return false;
 
     return checkRenderContract(cache.isCanonicalSettled(), "completion_contract_not_settled");
-}
-
-bool runHighFrequencyMetadataContract()
-{
-    DefaultVocoderCapability defaultVocoder;
-    juce::StringArray absent;
-    absent.add("mel_fmax: 16000");
-    juce::StringArray disabled;
-    disabled.add("needs_high_frequency_original: false");
-    juce::StringArray enabled;
-    enabled.add("needs_high_frequency_original: true");
-    juce::StringArray nested;
-    nested.add("model:");
-    nested.add("  needs_high_frequency_original: true");
-
-    return checkRenderContract(
-        !defaultVocoder.needsHighFrequencyOriginal()
-            && !OpenTune::sidecarNeedsHighFrequencyOriginal(absent)
-            && !OpenTune::sidecarNeedsHighFrequencyOriginal(disabled)
-            && OpenTune::sidecarNeedsHighFrequencyOriginal(enabled)
-            && !OpenTune::sidecarNeedsHighFrequencyOriginal(nested),
-        "high_frequency_original_metadata_contract_regressed");
 }
 
 bool runVocoderInferenceErrorMappingContract()
@@ -321,8 +282,8 @@ bool runRenderCacheCapacityContract()
         limit.store(baseline + 8192, std::memory_order_release);
         OpenTune::RenderCache cache;
         cache.setCanonicalSource(canonicalPcm, 0, nativeSource);
-        using OpenTune::PlaybackSampleGeometry::projectToSample;
-        const int preparedSamples = static_cast<int>(projectToSample(
+        using OpenTune::TimeCoordinate::roundHalfUpToInt64;
+        const int preparedSamples = static_cast<int>(roundHalfUpToInt64(
             static_cast<double>(256) * 48000.0 / OpenTune::RenderCache::kSampleRate));
         cache.reconcileFullPlanAndRequest({{0, 256}}, {{0, 256}}, 1);
         const auto job = cache.getPendingJobs();
@@ -403,8 +364,8 @@ bool runRenderCacheCapacityContract()
         limit.store(baseline + 65536, std::memory_order_release);
         OpenTune::RenderCache cache;
         cache.setCanonicalSource(canonicalPcm, 0, nativeSource);
-        using OpenTune::PlaybackSampleGeometry::projectToSample;
-        const int preparedSamples = static_cast<int>(projectToSample(
+        using OpenTune::TimeCoordinate::roundHalfUpToInt64;
+        const int preparedSamples = static_cast<int>(roundHalfUpToInt64(
             static_cast<double>(512) * 48000.0 / OpenTune::RenderCache::kSampleRate));
         const std::vector<OpenTune::RenderCache::PlannedChunk> plan{{0, 256}, {256, 512}};
         cache.reconcileFullPlanAndRequest(plan, {{0, 512}}, 1);
@@ -579,10 +540,10 @@ bool runRenderCacheCapacityContract()
         {
             const size_t bytesBeforeEdit =
                 OpenTune::RenderCache::renderCacheCurrentBytes().load(std::memory_order_acquire);
-            using OpenTune::PlaybackSampleGeometry::projectToSample;
-            const int64_t preparedFirstEnd = projectToSample(
+            using OpenTune::TimeCoordinate::roundHalfUpToInt64;
+            const int64_t preparedFirstEnd = roundHalfUpToInt64(
                 static_cast<double>(256) * 48000.0 / OpenTune::RenderCache::kSampleRate);
-            const int64_t preparedPlanEnd = projectToSample(
+            const int64_t preparedPlanEnd = roundHalfUpToInt64(
                 static_cast<double>(512) * 48000.0 / OpenTune::RenderCache::kSampleRate);
             const int64_t preparedChunkStart = preparedFirstEnd;
             // Both adjacent canonical chunks intersect the other chunk's real
@@ -765,7 +726,6 @@ bool runBoundaryIdentityPublishesRawContract()
     job.audioSampleRate = 44100.0;
     job.startSample = pending.front().startSample;
     job.endSampleExclusive = pending.front().endSampleExclusive;
-    job.queuedChunkStartSample = pending.front().startSample;
     job.targetRevision = pending.front().targetRevision;
 
     auto& runtime = OpenTune::ProcessRenderRuntime::getInstance();
@@ -814,7 +774,6 @@ bool runClaimBeyondAudioSettlesFailureContract()
     job.audioSampleRate = 44100.0;
     job.startSample = pending.front().startSample;
     job.endSampleExclusive = pending.front().endSampleExclusive;
-    job.queuedChunkStartSample = pending.front().startSample;
     job.targetRevision = pending.front().targetRevision;
 
     auto& runtime = OpenTune::ProcessRenderRuntime::getInstance();
@@ -930,8 +889,6 @@ int runChild(int argc, char** argv)
         {"watchdogMs", OpenTuneTest::jsonNumber(OpenTuneTest::lifecycleWatchdogApprovalTimeoutMs)}
     });
     juce::ScopedJuceInitialiser_GUI juceInitialiser;
-    if (!runHighFrequencyMetadataContract())
-        return 1;
     if (!runRenderCacheCapacityContract())
     {
         std::fprintf(stderr, "{\"event\":\"render_cache_capacity\",\"result\":\"failure\"}\n");

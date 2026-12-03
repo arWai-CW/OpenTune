@@ -127,13 +127,6 @@ public:
                                                 const juce::String& reason,
                                                 std::shared_ptr<RenderCache> renderCache,
                                                 std::shared_ptr<CompletionGate> gate);
-    // Gate-less variant for owners that fence teardown with their own reception
-    // token instead of a runtime completion gate.
-    static void notifyApplicationRenderFailure(ContentKey key,
-                                                uint64_t contentRevision,
-                                                uint64_t targetRevision,
-                                                const juce::String& reason,
-                                                std::shared_ptr<RenderCache> renderCache);
     // The notification body itself. Message thread only, no re-queue: an owner
     // that fences teardown with a reception token calls this inside its own
     // dispatch so the liveness check and the dialog share one dispatch point.
@@ -235,7 +228,6 @@ private:
         float fMax{16000.0f};
         MelFilterbankSpec melFilterbank;
         float melLogEps{1.0e-5f};
-        bool needsHighFrequencyOriginal{false};
     };
 
     // 不持 vocoderRunMutex_ 调用。谓词：域可用、关停、域不可用、或该 CRS 的

@@ -125,11 +125,12 @@ public:
         int hopSize,
         double sampleRate,
         uint64_t renderGeneration = 0,
-        std::vector<F0FrameRange> erasedRanges = {})
+        std::vector<F0FrameRange> erasedRanges = {},
+        double originSeconds = 0.0)
         : PitchCurveSnapshot(std::move(originalF0),
                              std::make_shared<const OriginalEnergy>(std::move(originalEnergy)),
                              std::move(correctionSegments), hopSize, sampleRate,
-                             renderGeneration, std::move(erasedRanges))
+                             renderGeneration, std::move(erasedRanges), originSeconds)
     {}
 
     PitchCurveSnapshot(
@@ -139,7 +140,8 @@ public:
         int hopSize,
         double sampleRate,
         uint64_t renderGeneration,
-        std::vector<F0FrameRange> erasedRanges)
+        std::vector<F0FrameRange> erasedRanges,
+        double originSeconds)
         : originalF0_(std::move(originalF0))
         , originalEnergy_(std::move(originalEnergy))
         , correctionSegments_(std::move(correctionSegments))
@@ -147,6 +149,7 @@ public:
         , sampleRate_(sampleRate)
         , renderGeneration_(renderGeneration)
         , erasedRanges_(std::move(erasedRanges))
+        , originSeconds_(originSeconds)
         , vocoderMask_(computeVocoderMask(originalF0_, correctionSegments_))
     {}
 
@@ -158,6 +161,8 @@ public:
     const std::vector<F0FrameRange>& getErasedRanges() const { return erasedRanges_; }
     int getHopSize() const { return hopSize_; }
     double getSampleRate() const { return sampleRate_; }
+    /// F0 帧 0 的来源时间（内容本地秒）。切片保留子帧相位时非 0。
+    double getOriginSeconds() const { return originSeconds_; }
 
     bool isEmpty() const { return originalF0_.empty(); }
     size_t size() const { return originalF0_.size(); }
@@ -250,6 +255,7 @@ private:
     const std::vector<PitchCorrectionSegment> correctionSegments_;
     const int hopSize_;
     const double sampleRate_;
+    const double originSeconds_ = 0.0;
     const uint64_t renderGeneration_;
     const std::vector<F0FrameRange> erasedRanges_;
     const std::vector<bool> vocoderMask_;
@@ -269,6 +275,17 @@ public:
     size_t size() const { return getSnapshot()->size(); }
     int getHopSize() const { return getSnapshot()->getHopSize(); }
     double getSampleRate() const { return getSnapshot()->getSampleRate(); }
+
+    /// F0 帧 0 的来源时间。切片保留相位时非 0；重建快照不改变它。
+    double getOriginSeconds() const { return getSnapshot()->getOriginSeconds(); }
+    void setOriginSeconds(double seconds) {
+        const auto oldSnapshot = getSnapshot();
+        std::atomic_store(&snapshot_, std::make_shared<const PitchCurveSnapshot>(
+            oldSnapshot->getOriginalF0(), oldSnapshot->getOriginalEnergyRef(),
+            oldSnapshot->getCorrectionSegments(), oldSnapshot->getHopSize(),
+            oldSnapshot->getSampleRate(), oldSnapshot->getRenderGeneration(),
+            oldSnapshot->getErasedRanges(), seconds));
+    }
     bool hasCorrectionInRange(int startFrame, int endFrame) const {
         return getSnapshot()->hasCorrectionInRange(startFrame, endFrame);
     }
@@ -296,7 +313,8 @@ public:
             oldSnapshot->getCorrectionSegments(),
             oldSnapshot->getHopSize(),
             oldSnapshot->getSampleRate(),
-            oldSnapshot->getRenderGeneration(), std::vector<F0FrameRange>{}
+            oldSnapshot->getRenderGeneration(), std::vector<F0FrameRange>{},
+            oldSnapshot->getOriginSeconds()
         );
         std::atomic_store(&snapshot_, newSnapshot);
     }
@@ -316,7 +334,7 @@ public:
             oldSnapshot->getCorrectionSegments(),
             oldSnapshot->getHopSize(),
             oldSnapshot->getSampleRate(),
-            oldSnapshot->getRenderGeneration(), oldSnapshot->getErasedRanges()
+            oldSnapshot->getRenderGeneration(), oldSnapshot->getErasedRanges(), oldSnapshot->getOriginSeconds()
         );
         std::atomic_store(&snapshot_, newSnapshot);
     }
@@ -350,7 +368,7 @@ public:
             oldSnapshot->getCorrectionSegments(),
             oldSnapshot->getHopSize(),
             oldSnapshot->getSampleRate(),
-            oldSnapshot->getRenderGeneration(), oldSnapshot->getErasedRanges()
+            oldSnapshot->getRenderGeneration(), oldSnapshot->getErasedRanges(), oldSnapshot->getOriginSeconds()
         );
         std::atomic_store(&snapshot_, newSnapshot);
     }
@@ -379,7 +397,8 @@ public:
         auto newSnapshot = std::make_shared<const PitchCurveSnapshot>(
             oldSnapshot->getOriginalF0(), oldSnapshot->getOriginalEnergyRef(),
             oldSnapshot->getCorrectionSegments(), oldSnapshot->getHopSize(),
-            oldSnapshot->getSampleRate(), incrementGeneration(), std::move(merged));
+            oldSnapshot->getSampleRate(), incrementGeneration(), std::move(merged),
+            oldSnapshot->getOriginSeconds());
         std::atomic_store(&snapshot_, newSnapshot);
     }
 
@@ -406,7 +425,7 @@ public:
             oldSnapshot->getCorrectionSegments(),
             oldSnapshot->getHopSize(),
             oldSnapshot->getSampleRate(),
-            oldSnapshot->getRenderGeneration(), oldSnapshot->getErasedRanges()
+            oldSnapshot->getRenderGeneration(), oldSnapshot->getErasedRanges(), oldSnapshot->getOriginSeconds()
         );
         std::atomic_store(&snapshot_, newSnapshot);
     }
@@ -452,7 +471,7 @@ public:
             std::move(normalized),
             oldSnapshot->getHopSize(),
             oldSnapshot->getSampleRate(),
-            newGen, oldSnapshot->getErasedRanges()
+            newGen, oldSnapshot->getErasedRanges(), oldSnapshot->getOriginSeconds()
         );
         std::atomic_store(&snapshot_, newSnapshot);
     }
@@ -489,7 +508,7 @@ public:
             segments,
             oldSnapshot->getHopSize(),
             oldSnapshot->getSampleRate(),
-            newGen, oldSnapshot->getErasedRanges()
+            newGen, oldSnapshot->getErasedRanges(), oldSnapshot->getOriginSeconds()
         );
         std::atomic_store(&snapshot_, newSnapshot);
     }
@@ -515,7 +534,7 @@ public:
             oldSnapshot->getCorrectionSegments(),
             hopSize,
             oldSnapshot->getSampleRate(),
-            oldSnapshot->getRenderGeneration(), oldSnapshot->getErasedRanges()
+            oldSnapshot->getRenderGeneration(), oldSnapshot->getErasedRanges(), oldSnapshot->getOriginSeconds()
         );
         std::atomic_store(&snapshot_, newSnapshot);
     }
@@ -528,7 +547,7 @@ public:
             oldSnapshot->getCorrectionSegments(),
             oldSnapshot->getHopSize(),
             sampleRate,
-            oldSnapshot->getRenderGeneration(), oldSnapshot->getErasedRanges()
+            oldSnapshot->getRenderGeneration(), oldSnapshot->getErasedRanges(), oldSnapshot->getOriginSeconds()
         );
         std::atomic_store(&snapshot_, newSnapshot);
     }
@@ -542,7 +561,7 @@ public:
         copiedCurve->snapshot_ = std::make_shared<const PitchCurveSnapshot>(
             snapshot->getOriginalF0(), snapshot->getOriginalEnergyRef(), snapshot->getCorrectionSegments(),
             snapshot->getHopSize(), snapshot->getSampleRate(), copiedCurve->incrementGeneration(),
-            snapshot->getErasedRanges());
+            snapshot->getErasedRanges(), snapshot->getOriginSeconds());
         return copiedCurve;
     }
 

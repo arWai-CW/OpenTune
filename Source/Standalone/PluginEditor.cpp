@@ -213,17 +213,6 @@ ContentTimelineProjection makePianoRollProjection(const StandaloneArrangement::P
 
 
 
-juce::String renderStatusToString(RenderStatus status)
-{
-    switch (status) {
-        case RenderStatus::Idle: return "idle";
-        case RenderStatus::Rendering: return "rendering";
-        case RenderStatus::Ready: return "ready";
-    }
-
-    return "unknown";
-}
-
 // 轨道随机颜色策略：四组权重 Vivid 40% / Muted 30% / 色盲安全 20% / 受约束任意色相 10%
 // 深色 DAW 完整不透明色，每组内随机取色，与当前色相同时取同组下一色（无重抽循环）
 static juce::Colour pickTrackRandomColor(juce::Colour current)
@@ -317,12 +306,15 @@ static bool runDebugSelfTests(OpenTuneAudioProcessor& processor, juce::AudioProc
         if (notes.empty()) {
             return false;
         }
-        // LegacyNoteGenerator extends the tail by whole-frame steps derived from tailExtendMs.
-        const double hopSecs = 160.0 / 16000.0;
-        const double baseEndSeconds = static_cast<double>(f0.size()) * hopSecs;
-        const double tailExtendSeconds = (std::ceil(params.policy.tailExtendMs / 1000.0 / hopSecs)) * hopSecs;
-        const double expectedEndSeconds = baseEndSeconds + tailExtendSeconds;
-        if (std::abs(notes[0].endTime - expectedEndSeconds) > 480.0 / TimeCoordinate::kRenderSampleRate) {
+        // 端点用独立字面量锁定业务契约：200 帧 × 10 ms + 15 ms 尾延 = 2.015 s。
+        constexpr double kExpectedTailSeconds = 0.015;
+        const double baseEndSeconds =
+            TimeCoordinate::framesToSeconds(static_cast<int>(f0.size()), kHopSize, kF0SampleRate);
+        const double expectedEndSeconds = baseEndSeconds + kExpectedTailSeconds;
+        if (LegacyNoteGenerator::tailExtendSeconds(params.policy.tailExtendMs) != kExpectedTailSeconds) {
+            return false;
+        }
+        if (std::abs(notes[0].endTime - expectedEndSeconds) > TimeCoordinate::kSecondsPerRenderSample) {
             return false;
         }
     }
@@ -1088,10 +1080,10 @@ OpenTuneAudioProcessorEditor::~OpenTuneAudioProcessorEditor()
             }
 
         AppLogger::log("ShutdownDiag: restoreAsioSampleRateToSystem begin");
-        const auto restoreStart = juce::Time::getMillisecondCounter();
+        const double restoreStart = OpenTune::TimeCoordinate::monotonicMilliseconds();
         restoreAsioSampleRateToSystem(holder->deviceManager, "editor exit");
         AppLogger::log("ShutdownDiag: restoreAsioSampleRateToSystem elapsedMs="
-            + juce::String(juce::Time::getMillisecondCounter() - restoreStart));
+            + juce::String(OpenTune::TimeCoordinate::monotonicMilliseconds() - restoreStart));
     }
 
     // Stop timer
@@ -1114,11 +1106,11 @@ OpenTuneAudioProcessorEditor::~OpenTuneAudioProcessorEditor()
     const auto projectJobCount = projectWorkerPool_.getNumJobs();
     AppLogger::log("ShutdownDiag: projectWorkerPool.removeAllJobs begin jobCount="
         + juce::String(projectJobCount));
-    const auto projectJobsStart = juce::Time::getMillisecondCounter();
+    const double projectJobsStart = OpenTune::TimeCoordinate::monotonicMilliseconds();
     projectWorkerPool_.removeAllJobs(false, -1);
     AppLogger::log("ShutdownDiag: projectWorkerPool.removeAllJobs jobCount="
         + juce::String(projectJobCount)
-        + " elapsedMs=" + juce::String(juce::Time::getMillisecondCounter() - projectJobsStart));
+        + " elapsedMs=" + juce::String(OpenTune::TimeCoordinate::monotonicMilliseconds() - projectJobsStart));
 
     // Remove custom LookAndFeel
     setLookAndFeel(nullptr);
@@ -1562,8 +1554,8 @@ bool OpenTuneAudioProcessorEditor::keyPressed(const juce::KeyPress& key)
 
 bool OpenTuneAudioProcessorEditor::shouldAcceptUndoRedoShortcut()
 {
-    const uint32_t nowMs = juce::Time::getMillisecondCounter();
-    constexpr uint32_t debounceMs = 120;
+    const double nowMs = OpenTune::TimeCoordinate::monotonicMilliseconds();
+    constexpr double debounceMs = 120.0;
 
     if (lastUndoRedoShortcutMs_ != 0 && (nowMs - lastUndoRedoShortcutMs_) < debounceMs) {
         return false;
@@ -2167,12 +2159,13 @@ void OpenTuneAudioProcessorEditor::updateRenderBadgeFromDiscreteState()
     }
 
 #if JUCE_DEBUG
-    const RenderStatusSnapshot statusSnapshot = getRenderStatusSnapshot();
     if (++diagnosticHeartbeatCounter_ >= 300) {
         diagnosticHeartbeatCounter_ = 0;
-        const auto diagnosticInfo = processorRef_.getDiagnosticInfo(getStandaloneActiveTrack(processorRef_), statusSnapshot.placementId);
-        AppLogger::log("StandaloneEditor: render status=" + renderStatusToString(statusSnapshot.status)
-            + " contentKey=" + juce::String(static_cast<juce::int64>(diagnosticInfo.contentKey.objectId))
+        const int activeTrack = getStandaloneActiveTrack(processorRef_);
+        const int placementIndex = getStandaloneSelectedPlacementIndex(processorRef_, activeTrack);
+        const uint64_t placementId = (placementIndex >= 0) ? processorRef_.getPlacementId(activeTrack, placementIndex) : 0;
+        const auto diagnosticInfo = processorRef_.getDiagnosticInfo(activeTrack, placementId);
+        AppLogger::log("StandaloneEditor: contentKey=" + juce::String(static_cast<juce::int64>(diagnosticInfo.contentKey.objectId))
             + " placementId=" + juce::String(static_cast<juce::int64>(diagnosticInfo.placementId))
             + " desiredRev=" + juce::String(static_cast<juce::int64>(diagnosticInfo.desiredRevision))
             + " publishedRev=" + juce::String(static_cast<juce::int64>(diagnosticInfo.publishedRevision))
@@ -2282,30 +2275,6 @@ void OpenTuneAudioProcessorEditor::syncTrackColorsToPanel()
 {
     for (int i = 0; i < MAX_TRACKS; ++i)
         trackPanel_.setTrackColour(i, getStandaloneTrackColour(processorRef_, i));
-}
-
-RenderStatusSnapshot OpenTuneAudioProcessorEditor::getRenderStatusSnapshot() const
-{
-    const int trackId = getStandaloneActiveTrack(processorRef_);
-    const int placementIndex = getStandaloneSelectedPlacementIndex(processorRef_, trackId);
-    const uint64_t placementId = (placementIndex >= 0) ? processorRef_.getPlacementId(trackId, placementIndex) : 0;
-    const ContentKey contentKey = getStandaloneContentKey(processorRef_, trackId, placementIndex);
-
-    RenderStatusSnapshot snapshot;
-    snapshot.contentKey = contentKey;
-    snapshot.placementId = placementId;
-    if (!contentKey.isValid()) {
-        return snapshot;
-    }
-
-    auto renderCache = processorRef_.getContentRenderService()->getRenderCache(contentKey);
-    if (renderCache == nullptr) {
-        snapshot.contentKey = ContentKey{};
-        snapshot.placementId = 0;
-        return snapshot;
-    }
-
-    return makeRenderStatusSnapshot(contentKey, placementId, renderCache->getStateSnapshot());
 }
 
 void OpenTuneAudioProcessorEditor::syncPianoRollFromPlacementSelection(int trackId, int placementIndex)
@@ -2514,8 +2483,6 @@ void OpenTuneAudioProcessorEditor::retuneSpeedChanged(float speed)
     if (result.status == AudioEditingScheme::ParameterEditStatus::NoTarget) {
         pianoRoll_.setCreationDefault(AudioEditingScheme::ParameterId::RetuneSpeed, normalizedSpeed);
     }
-    if (result.changed)
-        projectSession_.markDirty();
     syncParameterPanelFromSelection(result.status == AudioEditingScheme::ParameterEditStatus::Failed);
 }
 
@@ -2525,8 +2492,6 @@ void OpenTuneAudioProcessorEditor::vibratoDepthChanged(float value)
     if (result.status == AudioEditingScheme::ParameterEditStatus::NoTarget) {
         pianoRoll_.setCreationDefault(AudioEditingScheme::ParameterId::VibratoDepth, value);
     }
-    if (result.changed)
-        projectSession_.markDirty();
     syncParameterPanelFromSelection(result.status == AudioEditingScheme::ParameterEditStatus::Failed);
 }
 
@@ -2536,8 +2501,6 @@ void OpenTuneAudioProcessorEditor::vibratoRateChanged(float value)
     if (result.status == AudioEditingScheme::ParameterEditStatus::NoTarget) {
         pianoRoll_.setCreationDefault(AudioEditingScheme::ParameterId::VibratoRate, value);
     }
-    if (result.changed)
-        projectSession_.markDirty();
     syncParameterPanelFromSelection(result.status == AudioEditingScheme::ParameterEditStatus::Failed);
 }
 
@@ -2545,8 +2508,6 @@ void OpenTuneAudioProcessorEditor::noteSplitChanged(float value)
 {
     // NoTarget 时 editParameter 内部已回落更新创建默认值
     auto result = pianoRoll_.editParameter(AudioEditingScheme::ParameterId::NoteSplit, value);
-    if (result.changed)
-        projectSession_.markDirty();
     syncParameterPanelFromSelection(result.status == AudioEditingScheme::ParameterEditStatus::Failed);
 }
 
@@ -3606,7 +3567,6 @@ void OpenTuneAudioProcessorEditor::afterUndoRedo()
     // A history step can retire contents and change the arrangement: report it as one structural change, as the
     // product commands do, so that every consumer (dirty, redraw, API jobs) sees the settled history.
     processorRef_.notifyPlacementChanged();
-    projectSession_.markDirty();
     syncActiveSelectionFromProcessor();
 }
 
@@ -4477,8 +4437,6 @@ void OpenTuneAudioProcessorEditor::autoTuneRequested()
         }
         return;
     }
-
-    projectSession_.markDirty();
 }
 
 void OpenTuneAudioProcessorEditor::pitchShiftRequested()

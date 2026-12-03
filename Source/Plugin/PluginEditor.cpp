@@ -613,7 +613,6 @@ void OpenTuneAudioProcessorEditor::maybeStartOnboarding()
 // 触发源：JUCE Timer。
 //
 //   [连续呈现 / 已批准退休职责 —— 保持原节拍]
-//   - collectPlaybackSnapshots()（ARA 绑定）：snapshot 回收
 //   - applyUiZoomIfNeeded()：UI zoom
 //   - getHostTransportMetadataGeneration()：host transport metadata generation acquire
 //   - getTimelineDisplayModeGeneration()：显示模式偏好代际（原子读，非产品查询；变化才读模式）
@@ -652,8 +651,6 @@ void OpenTuneAudioProcessorEditor::timerCallback()
 
 #if JucePlugin_Enable_ARA
     attachAraPresentation();
-    if (processorRef_.isBoundToARA())
-        processorRef_.collectPlaybackSnapshots();
     const bool hasAraController = processorRef_.getDocumentController() != nullptr;
     if (hasAraController != topBar_.areToolActionsVisible())
         referenceEditor_->refreshControls();
@@ -798,9 +795,10 @@ void OpenTuneAudioProcessorEditor::updateRenderBadgeFromDiscreteState()
     // a while is done, so it is clear playback now has the correction. Short renders stay silent
     // so this does not talk over the note speech after every key press.
     if (shouldShowBadge && !renderBadgeWasShown_) {
-        renderStartedMs_ = juce::Time::getMillisecondCounter();
+        renderStartedMs_ = OpenTune::TimeCoordinate::monotonicMilliseconds();
     } else if (!shouldShowBadge && renderBadgeWasShown_ && !shouldShowOverlay
-               && juce::Time::getMillisecondCounter() - renderStartedMs_ >= kRenderDoneSpeechMinMs) {
+               && OpenTune::TimeCoordinate::monotonicMilliseconds() - renderStartedMs_
+                      >= static_cast<double>(kRenderDoneSpeechMinMs)) {
         a11y::announce(pianoRoll_, LOC_RAW("Rendering done"), a11y::SpeechQueue::keepAll);
     }
     renderBadgeWasShown_ = shouldShowBadge;

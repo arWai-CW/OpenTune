@@ -5,6 +5,7 @@
 #include "../../Content/EditableContentSnapshot.h"
 #include "../../Utils/AppLogger.h"
 #include "../../Utils/ChannelLayoutLogger.h"
+#include "../../Utils/TimeCoordinate.h"
 #include "../../Utils/PitchCurve.h"
 #include "../../Utils/NoteEqSettings.h"
 
@@ -50,6 +51,8 @@ namespace {
 
         stream.writeInt(snapshot->getHopSize());
         stream.writeDouble(snapshot->getSampleRate());
+        // F0 帧 0 的来源时间：切片保留的子帧相位，回档必须还原。
+        stream.writeDouble(snapshot->getOriginSeconds());
         writeFloatVector(stream, snapshot->getOriginalF0());
         writeFloatVector(stream, snapshot->getOriginalEnergy());
 
@@ -77,7 +80,8 @@ namespace {
     std::shared_ptr<PitchCurve> readPitchCurve(juce::MemoryInputStream& stream,
                                                bool hasPitchDriftScale,
                                                bool hasErasedRanges,
-                                               bool hasBaseF0Data)
+                                               bool hasBaseF0Data,
+                                               bool hasOriginSeconds)
     {
         if (stream.readInt() == 0)
             return nullptr;
@@ -85,6 +89,7 @@ namespace {
         auto curve = std::make_shared<PitchCurve>();
         curve->setHopSize(stream.readInt());
         curve->setSampleRate(stream.readDouble());
+        const double originSeconds = hasOriginSeconds ? stream.readDouble() : 0.0;
         curve->setOriginalF0(readFloatVector(stream));
         curve->setOriginalEnergy(readFloatVector(stream));
 
@@ -119,6 +124,8 @@ namespace {
         curve->replaceCorrectionSegments(segments);
         if (!erasedRanges.empty())
             curve->replaceErasedRangesInRange(0, static_cast<int>(curve->size()), erasedRanges);
+        // The origin is written once, after every field is in place.
+        curve->setOriginSeconds(originSeconds);
         return curve;
     }
 }  // namespace
@@ -179,6 +186,8 @@ juce::MemoryBlock CapturePersistence::serialize(const CaptureSession& session)
             // v12+: authoritative absolute sample range (sole recovery truth for playback position).
             stream.writeInt64(seg->hostStartSample.load(std::memory_order_acquire));
             stream.writeInt64(seg->hostSampleCount.load(std::memory_order_acquire));
+            // v15: take 原点，来源窗口按 (hostStartSample - takeOrigin) 还原。
+            stream.writeInt64(static_cast<juce::int64>(seg->takeOriginHostSample));
 
             int numSamples = 0;
             int numChannels = 0;
@@ -306,6 +315,7 @@ bool CapturePersistence::deserialize(CaptureSession& session, const juce::Memory
         SegmentState segmentState{SegmentState::Processing};
         int64_t  hostStartSample{0};
         int64_t  hostSampleCount{0};
+        int64_t  takeOriginHostSample{0};
         std::shared_ptr<juce::AudioBuffer<float>> audio;
         OriginalF0State originalF0State{OriginalF0State::NotRequested};
         DetectedKey detectedKey;
@@ -343,6 +353,8 @@ bool CapturePersistence::deserialize(CaptureSession& session, const juce::Memory
         // v12+: authoritative absolute sample range.
         p.hostStartSample   = stream.readInt64();
         p.hostSampleCount   = stream.readInt64();
+        // v15+: take 原点；v12–v14 视为根段（窗口从 0 开始）。
+        p.takeOriginHostSample = fileVersion >= 15 ? stream.readInt64() : p.hostStartSample;
 
         const int numAudioSamples  = stream.readInt();
         const int numAudioChannels = stream.readInt();
@@ -360,7 +372,8 @@ bool CapturePersistence::deserialize(CaptureSession& session, const juce::Memory
         p.detectedKey.origin = static_cast<Origin>(stream.readInt());
         p.pitchCurve = readPitchCurve(stream, /*hasPitchDriftScale=*/true,
                                       /*hasErasedRanges=*/fileVersion >= 13,
-                                      /*hasBaseF0Data=*/fileVersion >= 14);
+                                      /*hasBaseF0Data=*/fileVersion >= 14,
+                                      /*hasOriginSeconds=*/fileVersion >= 16);
 
         const int noteCount = stream.readInt();
         if (noteCount < 0)
@@ -462,6 +475,15 @@ bool CapturePersistence::deserialize(CaptureSession& session, const juce::Memory
     uint64_t maxIdSeen = 0;
     std::vector<ContentKey> keysToPublish;
     for (auto& p : persisted) {
+        // 载入边界不变量：权威整数跨度必须与 PCM 样本数一致，不一致的记录不参与恢复。
+        if (p.hostSampleCount > 0 && p.audio != nullptr
+            && static_cast<int64_t>(p.audio->getNumSamples()) != p.hostSampleCount) {
+            AppLogger::warn("CapturePersistence: dropping segment id="
+                            + juce::String(static_cast<juce::int64>(p.id))
+                            + " hostSampleCount=" + juce::String(static_cast<juce::int64>(p.hostSampleCount))
+                            + " pcmSamples=" + juce::String(p.audio->getNumSamples()));
+            continue;
+        }
         auto seg = std::make_shared<CaptureSegment>();
         seg->contentKey = ContentKey{DomainKind::RegularVST3Capture, p.id, 0};
         seg->creationOrder = p.creationOrder;
@@ -478,6 +500,14 @@ bool CapturePersistence::deserialize(CaptureSession& session, const juce::Memory
 
         if (p.audio && p.audio->getNumSamples() > 0) {
             seg->content->applyAudioBuffer(*p.audio, p.captureSampleRate);
+            // 来源窗口按 take 本地整数位置还原：两端各投影一次，不经秒值累加。
+            const int64_t localStartSample =
+                juce::jmax<int64_t>(0, p.hostStartSample - p.takeOriginHostSample);
+            auto& restored = seg->content->content();
+            restored.sourceWindow.sourceStartSeconds = TimeCoordinate::samplesToSeconds(
+                localStartSample, p.captureSampleRate);
+            restored.sourceWindow.sourceEndSeconds = TimeCoordinate::samplesToSeconds(
+                localStartSample + p.hostSampleCount, p.captureSampleRate);
         }
         seg->content->applyDetectedKey(p.detectedKey);
         const bool hasPitchCurve = p.pitchCurve != nullptr;

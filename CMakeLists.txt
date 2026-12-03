@@ -787,8 +787,6 @@ set(OPENTUNE_COMMON_SOURCES
         Source/DSP/ResamplingManager.h
         Source/DSP/MelSpectrogram.cpp
         Source/DSP/MelSpectrogram.h
-        Source/DSP/HybridAperiodicResidual.cpp
-        Source/DSP/HybridAperiodicResidual.h
         Source/DSP/F0KeyDetector.cpp
         Source/DSP/F0KeyDetector.h
         Source/DSP/AutoTunePitchShifter.cpp
@@ -960,6 +958,7 @@ set(OPENTUNE_COMMON_SOURCES
         Source/Utils/TimeGridEditAction.h
         Source/Utils/SilentGapDetector.cpp
         Source/Utils/SilentGapDetector.h
+        Source/Utils/TimeCoordinate.cpp
         Source/Utils/TimeCoordinate.h
         Source/Utils/CaptureContentSlice.cpp
         Source/Utils/CaptureContentSlice.h
@@ -1863,7 +1862,10 @@ if(OPENTUNE_BUILD_TESTS)
     endif()
 
     # PlayHeadState header-only contract test (projection publish entry, read boundaries)
-    add_executable(OpenTunePlayHeadStateTests Tests/PlayHeadStateTests.cpp)
+    add_executable(OpenTunePlayHeadStateTests
+        Tests/PlayHeadStateTests.cpp
+        Source/Utils/TimeCoordinate.cpp
+    )
     target_include_directories(OpenTunePlayHeadStateTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/Source)
     target_link_libraries(OpenTunePlayHeadStateTests PRIVATE juce::juce_audio_processors)
     if(MSVC)
@@ -1916,17 +1918,6 @@ if(OPENTUNE_BUILD_TESTS)
         target_compile_options(OpenTunePhaseVocoderTests PRIVATE /utf-8 /EHsc)
     endif()
     add_test(NAME PhaseVocoderPitchShifterTests COMMAND OpenTunePhaseVocoderTests)
-
-    add_executable(OpenTuneHybridAperiodicResidualTests
-        Tests/HybridAperiodicResidualTests.cpp
-        Source/DSP/HybridAperiodicResidual.cpp
-    )
-    target_include_directories(OpenTuneHybridAperiodicResidualTests
-        PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/Source)
-    if(MSVC)
-        target_compile_options(OpenTuneHybridAperiodicResidualTests PRIVATE /utf-8 /EHsc)
-    endif()
-    add_test(NAME HybridAperiodicResidualTests COMMAND OpenTuneHybridAperiodicResidualTests)
 
     # 真实 include 生产 Note/PitchControlConfig/PitchUtils/AudioEditingScheme 的契约测试（纯标准库）：字段/常量漂移即编译失败
     add_executable(OpenTunePitchParameterTests
@@ -2579,6 +2570,7 @@ if(OPENTUNE_BUILD_TESTS)
     add_executable(OpenTuneWaveformRangePeakTests
         Tests/WaveformRangePeakTests.cpp
         Source/Standalone/UI/WaveformMipmap.cpp
+        Source/Utils/TimeCoordinate.cpp
     )
     target_include_directories(OpenTuneWaveformRangePeakTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/Source)
     target_link_libraries(OpenTuneWaveformRangePeakTests PRIVATE juce::juce_audio_basics)
@@ -2651,6 +2643,7 @@ if(OPENTUNE_BUILD_TESTS)
         "${ARA_SDK_PATH}/ARA_Library/Utilities/ARAChannelFormat.cpp"
     )
     target_include_directories(ARALifecycleContractTests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/Source/Standalone"
         "${ARA_SDK_PATH}/ARA_Library"
         "${ARA_SDK_PATH}/ARA_API"
     )

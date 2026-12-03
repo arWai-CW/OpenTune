@@ -207,7 +207,7 @@ juce::AudioBuffer<float> SoundTouchStretcher::stretch(const juce::AudioBuffer<fl
             if (offset + outputFrames >= available)
                 break;
             const double reached = position[static_cast<size_t>(offset + outputFrames)] - sourceStart;
-            if (reached <= 0.0 || std::abs(reached - sourceFrames) < 0.02 * sampleRate_)
+            if (reached <= 0.0 || std::abs(reached - sourceFrames) < toSample(0.02))
                 break;
             tempo *= sourceFrames / reached;
         }

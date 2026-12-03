@@ -1,4 +1,5 @@
 #include "TimeGrid.h"
+#include "Utils/TimeCoordinate.h"
 #include "AppLogger.h"
 
 #include <algorithm>
@@ -112,9 +113,11 @@ bool TimeGridSnapshot::validate(const std::vector<TimeHandle>& handles, juce::St
         }
         // Internal handle spacing: require 150 ms minimum source-time spacing
         if (!isEndpointOnly && !hasMinimumSourceSpacing(prev.source_seconds, curr.source_seconds)) {
-            const double srcGapMs = (curr.source_seconds - prev.source_seconds) * 1000.0;
+            const double srcGapMs =
+                TimeCoordinate::secondsToMilliseconds(curr.source_seconds - prev.source_seconds);
             outError = "Handles must have source_seconds spacing >= "
-                       + juce::String(static_cast<int>(kMinSourceSpacingSeconds * 1000.0))
+                       + juce::String(static_cast<int>(
+                             TimeCoordinate::secondsToMilliseconds(kMinSourceSpacingSeconds)))
                        + " ms at index "
                        + juce::String((int)i)
                        + " (prev=" + juce::String(prev.source_seconds, 9)
@@ -191,6 +194,63 @@ std::shared_ptr<const TimeGridSnapshot> TimeGridSnapshot::bootstrapIdentity()
 {
     static const std::shared_ptr<const TimeGridSnapshot> bootstrap = makeIdentity(/*totalDurationSeconds=*/0.001);
     return bootstrap;
+}
+
+std::shared_ptr<const TimeGridSnapshot> TimeGridSnapshot::sliceToLocalRange(double startSeconds,
+                                                                           double endSeconds) const
+{
+    const double duration = endSeconds - startSeconds;
+    if (isIdentity())
+        return makeIdentity(duration);
+
+    const double outputStart = tauForward(startSeconds);
+
+    std::vector<TimeHandle> handles;
+    handles.reserve(handles_.size() + 1);
+
+    TimeHandle clipStart;
+    clipStart.id = makeStableId();
+    clipStart.kind = HandleKind::ClipStart;
+    handles.push_back(clipStart);
+
+    for (const auto& handle : handles_)
+    {
+        if (handle.isEndpoint())
+            continue;
+
+        const double sourceLocal = handle.source_seconds - startSeconds;
+        const double outputLocal = handle.output_seconds - outputStart;
+        if (sourceLocal >= duration || outputLocal >= duration)
+            break;  // 源/输出单调：后续 handle 只会更靠外
+        if (sourceLocal <= 0.0 || outputLocal <= 0.0)
+            continue;
+        if (sourceLocal < kMinSourceSpacingSeconds
+            || sourceLocal > duration - kMinSourceSpacingSeconds)
+            continue;
+        if (sourceLocal - handles.back().source_seconds < kMinSourceSpacingSeconds)
+            continue;
+        if (outputLocal <= handles.back().output_seconds)
+            continue;
+
+        TimeHandle sliced = handle;
+        sliced.source_seconds = sourceLocal;
+        sliced.output_seconds = outputLocal;
+        handles.push_back(sliced);
+    }
+
+    if (handles.size() > 1 && duration - handles.back().source_seconds < kMinSourceSpacingSeconds)
+        return makeIdentity(duration);
+
+    TimeHandle clipEnd;
+    clipEnd.id = makeStableId();
+    clipEnd.source_seconds = duration;
+    clipEnd.output_seconds = duration;
+    clipEnd.kind = HandleKind::ClipEnd;
+    handles.push_back(clipEnd);
+
+    if (auto sliced = makeFromHandles(std::move(handles)))
+        return sliced;
+    return makeIdentity(duration);
 }
 
 double TimeGridSnapshot::totalDurationSeconds() const noexcept

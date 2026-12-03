@@ -398,8 +398,8 @@ bool OpenTunePlaybackRenderer::processBlock(juce::AudioBuffer<float>& buffer,
             item.source.preparedDry.firstPreparedSample);
 
         const double outputStartSeconds = item.semanticAnchorSeconds
-            + static_cast<double>(overlap.begin - placement.playbackBeginSample)
-                / planSampleRate;
+            + TimeCoordinate::samplesToSeconds(overlap.begin - placement.playbackBeginSample,
+                                               planSampleRate);
 
         const PlaybackReadRequest request{item.source,
                                           address.preparedGlobalIndex,
@@ -412,11 +412,12 @@ bool OpenTunePlaybackRenderer::processBlock(juce::AudioBuffer<float>& buffer,
         int copied = readPlaybackAudio(request, playbackScratch_, 0);
         if (!item.readsNativeTiming)
         {
-            const int64_t sourceOrigin = PlaybackSampleGeometry::projectToSample(
-                item.source.contentSnapshot->sourceWindow.sourceStartSeconds * planSampleRate);
+            const int64_t sourceOrigin = TimeCoordinate::secondsToSamplesNearest(
+                item.source.contentSnapshot->sourceWindow.sourceStartSeconds, planSampleRate);
             const auto readUnwarped = [&](int offset, int count) {
                 return readPlaybackAudio({item.source, address.preparedGlobalIndex + sourceOrigin + offset,
-                    planSampleRate, count, outputStartSeconds + offset / planSampleRate, true},
+                    planSampleRate, count,
+                    outputStartSeconds + TimeCoordinate::samplesToSeconds(offset, planSampleRate), true},
                     playbackScratch_, offset);
             };
 
