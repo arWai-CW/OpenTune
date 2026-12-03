@@ -445,63 +445,36 @@ std::shared_ptr<const PitchCurveSnapshot> PitchCurve::applyCorrectionToRange(
     float pitchDriftScale,
     const std::vector<F0FrameRange>* manualReplacementRanges)
 {
+    const auto range = expandNoteBasedCorrectionRange(startFrame, endFrame, static_cast<int>(getSnapshot()->size()));
+    return applyCorrectionToRanges(notes, {range}, sourcePitchRatio, retuneSpeed,
+                                   vibratoDepth, vibratoRate, pitchDriftScale, manualReplacementRanges);
+}
+
+std::shared_ptr<const PitchCurveSnapshot> PitchCurve::applyCorrectionToRanges(
+    const std::vector<Note>& notes,
+    std::vector<F0FrameRange> ranges,
+    float sourcePitchRatio,
+    float retuneSpeed,
+    float vibratoDepth,
+    float vibratoRate,
+    float pitchDriftScale,
+    const std::vector<F0FrameRange>* manualReplacementRanges)
+{
     auto oldSnapshot = getSnapshot();
     const auto& originalF0 = oldSnapshot->getOriginalF0();
-    
-    if (originalF0.empty() || startFrame >= endFrame) {
-        return oldSnapshot;
-    }
-
     const int maxFrame = static_cast<int>(originalF0.size());
-    if (startFrame >= maxFrame) return oldSnapshot;
-    if (endFrame > maxFrame) endFrame = maxFrame;
-    if (startFrame < 0) startFrame = 0;
+    for (auto& range : ranges) {
+        range.startFrame = std::clamp(range.startFrame, 0, maxFrame);
+        range.endFrameExclusive = std::clamp(range.endFrameExclusive, 0, maxFrame);
+    }
+    ranges = mergeFrameRanges(std::move(ranges));
 
     const int hopSize = oldSnapshot->getHopSize();
     const double sampleRate = oldSnapshot->getSampleRate();
-    if (hopSize <= 0 || sampleRate <= 0.0) {
+    if (ranges.empty() || notes.empty() || hopSize <= 0 || sampleRate <= 0.0)
         return oldSnapshot;
-    }
 
-    auto calculationRange = expandNoteBasedCorrectionRange(startFrame, endFrame, maxFrame);
-    if (calculationRange.isEmpty()) {
-        return oldSnapshot;
-    }
-    const auto f0tl = F0Timeline::forCurve(*this);
-    const double secondsPerFrame = f0tl.secondsPerFrame();
-    double widestOverride = 0.0;
-    for (const auto& note : notes)
-        if (std::isfinite(note.outgoingTransitionSeconds))
-            widestOverride = std::max(widestOverride, note.outgoingTransitionSeconds);
-    if (widestOverride > 0.0) {
-        const int context = static_cast<int>(std::ceil(
-            std::min(widestOverride, kMaxOutgoingTransitionSeconds) / secondsPerFrame));
-        calculationRange.startFrame = std::min(calculationRange.startFrame, std::max(0, startFrame - context));
-        calculationRange.endFrameExclusive = std::max(calculationRange.endFrameExclusive,
-                                                       std::min(maxFrame, endFrame + context));
-    }
-    const int calculationStartFrame = calculationRange.startFrame;
-    const int calculationEndFrame = calculationRange.endFrameExclusive;
-
-    auto correctionSegments = oldSnapshot->getCorrectionSegments();
-    // Keep manual curves during normal recalculation. Mixed editing restores
-    // their untouched portions after rendering the changed note frames.
-    clearSegmentsInRangePreserveOutside(correctionSegments, calculationStartFrame, calculationEndFrame,
-                                        manualReplacementRanges == nullptr);
-
-    // 手工段覆盖表：calculationRange 内被手工段占用的帧不让 NoteBased 重算写入，
-    // 主循环对这些帧写 0 让位；insertVoicedSegmentPieces 按有声分片后，
-    // NoteBased 段在手工段边界自然断开，两段共存。
-    std::vector<bool> manualCovered(static_cast<size_t>(calculationEndFrame - calculationStartFrame), false);
-    for (const auto& seg : correctionSegments) {
-        if (!isManualCorrectionSource(seg.source))
-            continue;
-        const int overlapStart = std::max(seg.startFrame, calculationStartFrame);
-        const int overlapEnd = std::min(seg.endFrame, calculationEndFrame);
-        for (int f = overlapStart; f < overlapEnd; ++f)
-            manualCovered[static_cast<size_t>(f - calculationStartFrame)] = true;
-    }
-
+    const auto f0tl = F0Timeline::forCurve(*oldSnapshot);
     std::vector<NoteCorrectionInfo> noteInfos(notes.size());
 
     const float radToDeg = 180.0f / juce::MathConstants<float>::pi;
@@ -509,19 +482,12 @@ std::shared_ptr<const PitchCurveSnapshot> PitchCurve::applyCorrectionToRange(
     const float slopeAngleMaxDeg = 30.0f;
     const float slopeAt45DegSemitonesPerSecond = 7.0f;
 
-    std::vector<size_t> relevantNoteIndices;
+    const auto orderedNotes = chronologicalNoteIndices(notes);
     for (size_t noteIndex = 0; noteIndex < notes.size(); ++noteIndex) {
         const auto& note = notes[noteIndex];
 
         size_t noteStartFrame = static_cast<size_t>(f0tl.frameAtOrBefore(note.startTime));
         size_t noteEndFrame = static_cast<size_t>(f0tl.exclusiveFrameAt(note.endTime));
-
-        if (static_cast<int>(noteEndFrame) <= calculationStartFrame
-            || static_cast<int>(noteStartFrame) >= calculationEndFrame) {
-            continue;
-        }
-
-        relevantNoteIndices.push_back(noteIndex);
 
         NoteCorrectionInfo info;
         float anchorPitch = note.originalPitch;
@@ -578,16 +544,8 @@ std::shared_ptr<const PitchCurveSnapshot> PitchCurve::applyCorrectionToRange(
         noteInfos[noteIndex] = info;
     }
 
-    if (relevantNoteIndices.empty()) {
-        return oldSnapshot;
-    }
-    std::stable_sort(relevantNoteIndices.begin(), relevantNoteIndices.end(),
-        [&notes](size_t left, size_t right) {
-            return notes[left].startTime < notes[right].startTime;
-        });
-
     const auto calculateTransitionSpan = [&](size_t position) {
-        return transitionSpan(notes, relevantNoteIndices, position, f0tl, retuneSpeed);
+        return transitionSpan(notes, orderedNotes, position, f0tl, retuneSpeed);
     };
 
     // 预计算每个音符的漂移分量d(t)：零相位汉宁窗FIR，完整音符作为分析域
@@ -641,13 +599,17 @@ std::shared_ptr<const PitchCurveSnapshot> PitchCurve::applyCorrectionToRange(
         info.noteEndFrame = fullEnd;
     }
 
-    std::vector<float> correctedF0Buffer(calculationEndFrame - calculationStartFrame, 0.0f);
+    auto correctionSegments = oldSnapshot->getCorrectionSegments();
+    for (const auto& range : ranges)
+        clearSegmentsInRangePreserveOutside(correctionSegments, range.startFrame, range.endFrameExclusive,
+                                            manualReplacementRanges == nullptr);
+
     size_t activeNoteCursor = 0;
     size_t transitionPairCursor = 0;
     std::optional<NoteTransitionSpan> currentTransitionSpan;
     const auto updateCurrentTransitionSpan = [&]() {
         currentTransitionSpan.reset();
-        while (transitionPairCursor + 1 < relevantNoteIndices.size()) {
+        while (transitionPairCursor + 1 < orderedNotes.size()) {
             currentTransitionSpan = calculateTransitionSpan(transitionPairCursor);
             if (currentTransitionSpan.has_value()) {
                 return;
@@ -657,204 +619,221 @@ std::shared_ptr<const PitchCurveSnapshot> PitchCurve::applyCorrectionToRange(
     };
     updateCurrentTransitionSpan();
 
-    for (int i = calculationStartFrame; i < calculationEndFrame; ++i) {
-        // 手工段覆盖帧写 0 让位：置于有声判断之前，覆盖帧不参与 NoteBased 重算。
-        if (manualCovered[static_cast<size_t>(i - calculationStartFrame)]) {
-            correctedF0Buffer[i - calculationStartFrame] = 0.0f;
-            continue;
-        }
-        const float rawF0 = originalF0[i];
-        float f0 = rawF0 > 0.0f ? rawF0 * sourcePitchRatio : rawF0;
-        if (f0 <= 0.0f) {
-            correctedF0Buffer[i - calculationStartFrame] = 0.0f;
-            continue;
-        }
-
-        const double timeSeconds = f0tl.timeAtFrame(i);
-
-        while (activeNoteCursor < relevantNoteIndices.size()
-               && timeSeconds >= notes[relevantNoteIndices[activeNoteCursor]].endTime) {
-            ++activeNoteCursor;
-        }
-
-        const Note* activeNote = nullptr;
-        size_t activeNoteIndex = 0;
-        if (activeNoteCursor < relevantNoteIndices.size()) {
-            const size_t idx = relevantNoteIndices[activeNoteCursor];
-            const auto& note = notes[idx];
-            if (timeSeconds >= note.startTime && timeSeconds < note.endTime) {
-                activeNote = &note;
-                activeNoteIndex = idx;
+    for (const auto& range : ranges) {
+        const int calculationStartFrame = range.startFrame;
+        const int calculationEndFrame = range.endFrameExclusive;
+        std::vector<float> correctedF0Buffer(calculationEndFrame - calculationStartFrame, 0.0f);
+        std::vector<bool> manualCovered(correctedF0Buffer.size(), false);
+        if (manualReplacementRanges == nullptr) {
+            for (const auto& seg : oldSnapshot->getCorrectionSegments()) {
+                if (!isManualCorrectionSource(seg.source))
+                    continue;
+                const int overlapStart = std::max(seg.startFrame, calculationStartFrame);
+                const int overlapEnd = std::min(seg.endFrame, calculationEndFrame);
+                for (int f = overlapStart; f < overlapEnd; ++f)
+                    manualCovered[static_cast<size_t>(f - calculationStartFrame)] = true;
             }
         }
 
-        const double frameCenter = static_cast<double>(i) + 0.5;
-        while (currentTransitionSpan.has_value()) {
-            const auto& span = *currentTransitionSpan;
-            const double spanEnd = span.boundaryFrame + span.rightHalfWidthFrames;
-            if (frameCenter < spanEnd) {
-                break;
+        for (int i = calculationStartFrame; i < calculationEndFrame; ++i) {
+            // 手工段覆盖帧写 0 让位：置于有声判断之前，覆盖帧不参与 NoteBased 重算。
+            if (manualCovered[static_cast<size_t>(i - calculationStartFrame)]) {
+                correctedF0Buffer[i - calculationStartFrame] = 0.0f;
+                continue;
             }
-            ++transitionPairCursor;
-            updateCurrentTransitionSpan();
-        }
-
-        const NoteTransitionSpan* transitionSpan = nullptr;
-        if (currentTransitionSpan.has_value()) {
-            const auto& span = *currentTransitionSpan;
-            const double spanStart = span.boundaryFrame - span.leftHalfWidthFrames;
-            if (frameCenter >= spanStart)
-                transitionSpan = &span;
-        }
-
-        float targetMidi = 0.0f;
-        float anchorMidi = 0.0f;
-        float transitionRetuneSpeed = 0.0f;
-        bool hasTransitionContext = false;
-        if (transitionSpan != nullptr) {
-            const auto& leftInfo = noteInfos[transitionSpan->leftNoteIndex];
-            const auto& rightInfo = noteInfos[transitionSpan->rightNoteIndex];
-            const double totalWidth = transitionSpan->leftHalfWidthFrames + transitionSpan->rightHalfWidthFrames;
-            if (leftInfo.anchorMidi > 0.0f
-                && rightInfo.anchorMidi > 0.0f
-                && totalWidth > 0.0) {
-                const float t = static_cast<float>(
-                    (frameCenter - (transitionSpan->boundaryFrame - transitionSpan->leftHalfWidthFrames))
-                    / totalWidth);
-                const float w = smootherstep(t);
-                targetMidi = leftInfo.targetMidi + (rightInfo.targetMidi - leftInfo.targetMidi) * w;
-                anchorMidi = leftInfo.anchorMidi + (rightInfo.anchorMidi - leftInfo.anchorMidi) * w;
-                transitionRetuneSpeed = leftInfo.retuneSpeed
-                    + (rightInfo.retuneSpeed - leftInfo.retuneSpeed) * w;
-                hasTransitionContext = true;
-            }
-        }
-
-        if (activeNote) {
-            const auto& activeInfo = noteInfos[activeNoteIndex];
-            if (!hasTransitionContext) {
-                targetMidi = activeInfo.targetMidi;
-                anchorMidi = activeInfo.anchorMidi;
-                transitionRetuneSpeed = activeInfo.retuneSpeed;
-            }
-
-            float vibratoOffsetSemitones = 0.0f;
-            float noteVibratoDepth = activeNote->vibratoDepth;
-            float noteVibratoRate = activeNote->vibratoRate;
-            if (noteVibratoDepth > 0.0f) {
-                const double timeInNote = timeSeconds - activeNote->startTime;
-                const float depthSemitones = (noteVibratoDepth / 100.0f) * 1.0f;
-                vibratoOffsetSemitones = depthSemitones * std::sin(
-                    2.0f * juce::MathConstants<float>::pi * noteVibratoRate * static_cast<float>(timeInNote));
-            }
-
-            const float targetBaseF0 = PitchUtils::midiToFreq(targetMidi);
-
-            float baseF0 = f0;
-            if (activeInfo.rotationRad != 0.0f) {
-                const double tSec = timeSeconds;
-                float x = static_cast<float>(tSec - activeInfo.timeCenterSeconds);
-                float y = PitchUtils::freqToMidi(f0) - activeInfo.anchorMidi;
-                float c = std::cos(activeInfo.rotationRad);
-                float s = std::sin(activeInfo.rotationRad);
-                float yRot = x * s + y * c;
-                baseF0 = PitchUtils::midiToFreq(activeInfo.anchorMidi + yRot);
-            }
-
-            float shiftedF0 = baseF0;
-            if (activeInfo.anchorPitch > 0.0f && targetBaseF0 > 0.0f) {
-                const float sourceResidualSemitones =
-                    PitchUtils::freqToMidi(baseF0) - anchorMidi;
-                shiftedF0 = PitchUtils::midiToFreq(targetMidi + sourceResidualSemitones);
-            }
-
-            // --- Pitch Drift: scale only the slow drift component d(t), leave vibrato untouched ---
-            {
-                float framePitchDriftScale = pitchDriftScale;
-                if (activeNote->pitchDriftScale != 1.0f) {
-                    framePitchDriftScale = activeNote->pitchDriftScale;
-                }
-                if (framePitchDriftScale != 1.0f && activeNote->startTime < activeNote->endTime) {
-                    // 使用预计算的零相位漂移分量d(t)
-                    const auto& driftInfo = noteDriftInfos[activeNoteIndex];
-                    if (i >= driftInfo.noteStartFrame && i < driftInfo.noteEndFrame) {
-                        const int localFrame = i - driftInfo.noteStartFrame;
-                        const float driftComponent = driftInfo.driftComponent[localFrame];
-                        
-                        // Deviation is measured around the current absolute
-                        // transition target, after target/anchor interpolation.
-                        const float devSemitones = PitchUtils::freqToMidi(shiftedF0) - targetMidi;
-                        // 调制分量m(t) = devSemitones - d(t)
-                        const float modulationComponent = devSemitones - driftComponent;
-                        
-                        // 缩放漂移分量，保留调制分量不变
-                        // f'(t) = transitionTarget + s*d(t) + m(t)
-                        const float scaledDev = driftComponent * framePitchDriftScale + modulationComponent;
-                        shiftedF0 = PitchUtils::midiToFreq(targetMidi + scaledDev);
-                    }
-                }
-            }
-
-            // Vibrato is a per-note modulation, independent of retune strength.
-            const float correctedBaseF0 = PitchUtils::mixRetune(
-                shiftedF0, targetBaseF0, transitionRetuneSpeed);
-            correctedF0Buffer[i - calculationStartFrame] = correctedBaseF0 > 0.0f
-                ? PitchUtils::midiToFreq(
-                    PitchUtils::freqToMidi(correctedBaseF0) + vibratoOffsetSemitones)
-                : correctedBaseF0;
-        } else {
-            if (hasTransitionContext) {
-                const float sourceResidualSemitones =
-                    PitchUtils::freqToMidi(f0) - anchorMidi;
-                const float correctedMidi = targetMidi
-                    + sourceResidualSemitones * (1.0f - transitionRetuneSpeed);
-                correctedF0Buffer[i - calculationStartFrame] = PitchUtils::midiToFreq(correctedMidi);
+            const float rawF0 = originalF0[i];
+            float f0 = rawF0 > 0.0f ? rawF0 * sourcePitchRatio : rawF0;
+            if (f0 <= 0.0f) {
+                correctedF0Buffer[i - calculationStartFrame] = 0.0f;
                 continue;
             }
 
-            const NoteCorrectionInfo* nearestInfo = nullptr;
-            float bestDist = 1e30f;
-            const size_t firstCandidatePosition = activeNoteCursor > 0 ? activeNoteCursor - 1 : 0;
-            for (size_t candidatePosition = firstCandidatePosition;
-                 candidatePosition < relevantNoteIndices.size()
-                     && candidatePosition <= activeNoteCursor;
-                 ++candidatePosition) {
-                const size_t idx = relevantNoteIndices[candidatePosition];
+            const double timeSeconds = f0tl.timeAtFrame(i);
+
+            while (activeNoteCursor < orderedNotes.size()
+                   && timeSeconds >= notes[orderedNotes[activeNoteCursor]].endTime) {
+                ++activeNoteCursor;
+            }
+
+            const Note* activeNote = nullptr;
+            size_t activeNoteIndex = 0;
+            if (activeNoteCursor < orderedNotes.size()) {
+                const size_t idx = orderedNotes[activeNoteCursor];
                 const auto& note = notes[idx];
-                const auto& info = noteInfos[idx];
-                if (info.anchorPitch <= 0.0f || info.anchorMidi <= 0.0f)
-                    continue;
-                const float dist = (timeSeconds < note.startTime)
-                    ? static_cast<float>(note.startTime - timeSeconds)
-                    : static_cast<float>(timeSeconds - note.endTime);
-                if (dist < bestDist) {
-                    bestDist = dist;
-                    nearestInfo = &info;
+                if (timeSeconds >= note.startTime && timeSeconds < note.endTime) {
+                    activeNote = &note;
+                    activeNoteIndex = idx;
                 }
             }
 
-            if (nearestInfo != nullptr) {
-                const float sourceResidualSemitones =
-                    PitchUtils::freqToMidi(f0) - nearestInfo->anchorMidi;
-                const float correctedMidi = nearestInfo->targetMidi
-                    + sourceResidualSemitones * (1.0f - nearestInfo->retuneSpeed);
-                correctedF0Buffer[i - calculationStartFrame] = PitchUtils::midiToFreq(correctedMidi);
+            const double frameCenter = static_cast<double>(i) + 0.5;
+            while (currentTransitionSpan.has_value()) {
+                const auto& span = *currentTransitionSpan;
+                const double spanEnd = span.boundaryFrame + span.rightHalfWidthFrames;
+                if (frameCenter < spanEnd) {
+                    break;
+                }
+                ++transitionPairCursor;
+                updateCurrentTransitionSpan();
+            }
+
+            const NoteTransitionSpan* transitionSpan = nullptr;
+            if (currentTransitionSpan.has_value()) {
+                const auto& span = *currentTransitionSpan;
+                const double spanStart = span.boundaryFrame - span.leftHalfWidthFrames;
+                if (frameCenter >= spanStart)
+                    transitionSpan = &span;
+            }
+
+            float targetMidi = 0.0f;
+            float anchorMidi = 0.0f;
+            float transitionRetuneSpeed = 0.0f;
+            bool hasTransitionContext = false;
+            if (transitionSpan != nullptr) {
+                const auto& leftInfo = noteInfos[transitionSpan->leftNoteIndex];
+                const auto& rightInfo = noteInfos[transitionSpan->rightNoteIndex];
+                const double totalWidth = transitionSpan->leftHalfWidthFrames + transitionSpan->rightHalfWidthFrames;
+                if (leftInfo.anchorMidi > 0.0f
+                    && rightInfo.anchorMidi > 0.0f
+                    && totalWidth > 0.0) {
+                    const float t = static_cast<float>(
+                        (frameCenter - (transitionSpan->boundaryFrame - transitionSpan->leftHalfWidthFrames))
+                        / totalWidth);
+                    const float w = smootherstep(t);
+                    targetMidi = leftInfo.targetMidi + (rightInfo.targetMidi - leftInfo.targetMidi) * w;
+                    anchorMidi = leftInfo.anchorMidi + (rightInfo.anchorMidi - leftInfo.anchorMidi) * w;
+                    transitionRetuneSpeed = leftInfo.retuneSpeed
+                        + (rightInfo.retuneSpeed - leftInfo.retuneSpeed) * w;
+                    hasTransitionContext = true;
+                }
+            }
+
+            if (activeNote) {
+                const auto& activeInfo = noteInfos[activeNoteIndex];
+                if (!hasTransitionContext) {
+                    targetMidi = activeInfo.targetMidi;
+                    anchorMidi = activeInfo.anchorMidi;
+                    transitionRetuneSpeed = activeInfo.retuneSpeed;
+                }
+
+                float vibratoOffsetSemitones = 0.0f;
+                float noteVibratoDepth = activeNote->vibratoDepth;
+                float noteVibratoRate = activeNote->vibratoRate;
+                if (noteVibratoDepth > 0.0f) {
+                    const double timeInNote = timeSeconds - activeNote->startTime;
+                    const float depthSemitones = (noteVibratoDepth / 100.0f) * 1.0f;
+                    vibratoOffsetSemitones = depthSemitones * std::sin(
+                        2.0f * juce::MathConstants<float>::pi * noteVibratoRate * static_cast<float>(timeInNote));
+                }
+
+                const float targetBaseF0 = PitchUtils::midiToFreq(targetMidi);
+
+                float baseF0 = f0;
+                if (activeInfo.rotationRad != 0.0f) {
+                    const double tSec = timeSeconds;
+                    float x = static_cast<float>(tSec - activeInfo.timeCenterSeconds);
+                    float y = PitchUtils::freqToMidi(f0) - activeInfo.anchorMidi;
+                    float c = std::cos(activeInfo.rotationRad);
+                    float s = std::sin(activeInfo.rotationRad);
+                    float yRot = x * s + y * c;
+                    baseF0 = PitchUtils::midiToFreq(activeInfo.anchorMidi + yRot);
+                }
+
+                float shiftedF0 = baseF0;
+                if (activeInfo.anchorPitch > 0.0f && targetBaseF0 > 0.0f) {
+                    const float sourceResidualSemitones =
+                        PitchUtils::freqToMidi(baseF0) - anchorMidi;
+                    shiftedF0 = PitchUtils::midiToFreq(targetMidi + sourceResidualSemitones);
+                }
+
+                // --- Pitch Drift: scale only the slow drift component d(t), leave vibrato untouched ---
+                {
+                    float framePitchDriftScale = pitchDriftScale;
+                    if (activeNote->pitchDriftScale != 1.0f) {
+                        framePitchDriftScale = activeNote->pitchDriftScale;
+                    }
+                    if (framePitchDriftScale != 1.0f && activeNote->startTime < activeNote->endTime) {
+                        // 使用预计算的零相位漂移分量d(t)
+                        const auto& driftInfo = noteDriftInfos[activeNoteIndex];
+                        if (i >= driftInfo.noteStartFrame && i < driftInfo.noteEndFrame) {
+                            const int localFrame = i - driftInfo.noteStartFrame;
+                            const float driftComponent = driftInfo.driftComponent[localFrame];
+
+                            // Deviation is measured around the current absolute
+                            // transition target, after target/anchor interpolation.
+                            const float devSemitones = PitchUtils::freqToMidi(shiftedF0) - targetMidi;
+                            // 调制分量m(t) = devSemitones - d(t)
+                            const float modulationComponent = devSemitones - driftComponent;
+
+                            // 缩放漂移分量，保留调制分量不变
+                            // f'(t) = transitionTarget + s*d(t) + m(t)
+                            const float scaledDev = driftComponent * framePitchDriftScale + modulationComponent;
+                            shiftedF0 = PitchUtils::midiToFreq(targetMidi + scaledDev);
+                        }
+                    }
+                }
+
+                // Vibrato is a per-note modulation, independent of retune strength.
+                const float correctedBaseF0 = PitchUtils::mixRetune(
+                    shiftedF0, targetBaseF0, transitionRetuneSpeed);
+                correctedF0Buffer[i - calculationStartFrame] = correctedBaseF0 > 0.0f
+                    ? PitchUtils::midiToFreq(
+                        PitchUtils::freqToMidi(correctedBaseF0) + vibratoOffsetSemitones)
+                    : correctedBaseF0;
             } else {
-                correctedF0Buffer[i - calculationStartFrame] = f0;
+                if (hasTransitionContext) {
+                    const float sourceResidualSemitones =
+                        PitchUtils::freqToMidi(f0) - anchorMidi;
+                    const float correctedMidi = targetMidi
+                        + sourceResidualSemitones * (1.0f - transitionRetuneSpeed);
+                    correctedF0Buffer[i - calculationStartFrame] = PitchUtils::midiToFreq(correctedMidi);
+                    continue;
+                }
+
+                const NoteCorrectionInfo* nearestInfo = nullptr;
+                float bestDist = 1e30f;
+                const size_t firstCandidatePosition = activeNoteCursor > 0 ? activeNoteCursor - 1 : 0;
+                for (size_t candidatePosition = firstCandidatePosition;
+                     candidatePosition < orderedNotes.size()
+                         && candidatePosition <= activeNoteCursor;
+                     ++candidatePosition) {
+                    const size_t idx = orderedNotes[candidatePosition];
+                    const auto& note = notes[idx];
+                    const auto& info = noteInfos[idx];
+                    if (info.anchorPitch <= 0.0f || info.anchorMidi <= 0.0f)
+                        continue;
+                    const float dist = (timeSeconds < note.startTime)
+                        ? static_cast<float>(note.startTime - timeSeconds)
+                        : static_cast<float>(timeSeconds - note.endTime);
+                    if (dist < bestDist) {
+                        bestDist = dist;
+                        nearestInfo = &info;
+                    }
+                }
+
+                if (nearestInfo != nullptr) {
+                    const float sourceResidualSemitones =
+                        PitchUtils::freqToMidi(f0) - nearestInfo->anchorMidi;
+                    const float correctedMidi = nearestInfo->targetMidi
+                        + sourceResidualSemitones * (1.0f - nearestInfo->retuneSpeed);
+                    correctedF0Buffer[i - calculationStartFrame] = PitchUtils::midiToFreq(correctedMidi);
+                } else {
+                    correctedF0Buffer[i - calculationStartFrame] = f0;
+                }
             }
         }
+
+        PitchCorrectionSegment newSeg(calculationStartFrame, calculationEndFrame, correctedF0Buffer, PitchCorrectionSegment::Source::NoteBased);
+        newSeg.parameterSnapshot.retuneSpeed = retuneSpeed;
+        newSeg.parameterSnapshot.vibratoDepth = vibratoDepth;
+        newSeg.parameterSnapshot.vibratoRate = vibratoRate;
+        newSeg.parameterSnapshot.pitchDriftScale = pitchDriftScale;
+
+        if (manualReplacementRanges != nullptr)
+            preserveManualSegmentsOutsideEdits(correctionSegments, oldSnapshot->getCorrectionSegments(),
+                                               newSeg, *manualReplacementRanges);
+        insertVoicedSegmentPieces(correctionSegments, newSeg, originalF0);
     }
-
-    PitchCorrectionSegment newSeg(calculationStartFrame, calculationEndFrame, correctedF0Buffer, PitchCorrectionSegment::Source::NoteBased);
-    newSeg.parameterSnapshot.retuneSpeed = retuneSpeed;
-    newSeg.parameterSnapshot.vibratoDepth = vibratoDepth;
-    newSeg.parameterSnapshot.vibratoRate = vibratoRate;
-    newSeg.parameterSnapshot.pitchDriftScale = pitchDriftScale;
-
-    if (manualReplacementRanges != nullptr)
-        preserveManualSegmentsOutsideEdits(correctionSegments, oldSnapshot->getCorrectionSegments(),
-                                           newSeg, *manualReplacementRanges);
-    insertVoicedSegmentPieces(correctionSegments, newSeg, originalF0);
 
     uint64_t newGen = incrementGeneration();
     auto newSnapshot = std::make_shared<const PitchCurveSnapshot>(
