@@ -966,7 +966,8 @@ void PianoRollComponent::resetNotes(const NoteResetTarget& target, const NoteRes
     const auto ranges = snapshot->pitchCurve != nullptr
         ? ContentEditCommands::noteFrameRanges(*snapshot->pitchCurve, plan.notes, plan.changedPositions)
         : std::vector<F0FrameRange>{};
-    const auto result = ranges.empty() && !nextGrid
+    const bool noteOnly = ranges.empty() && !nextGrid;
+    const auto result = noteOnly
         ? processor_->commitNoteDraft(target.key, target.notesRevision, plan.notes, entry.label)
         : processor_->commitNoteBasedCorrectionDraft(
             target.key, target.notesRevision, plan.notes, ranges, getCurrentAutoTuneParams(),
@@ -979,6 +980,8 @@ void PianoRollComponent::resetNotes(const NoteResetTarget& target, const NoteRes
         applyEditedContentCurve(result.contentSnapshot->pitchCurve);
         requestContentRedraw();
         parameterTargetDidChange();
+        if (noteOnly)
+            listeners_.call([](Listener& listener) { listener.contentEdited(); });
     }
 }
 

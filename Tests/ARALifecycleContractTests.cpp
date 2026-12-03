@@ -414,26 +414,30 @@ bool verifyNoteResetMenu(OpenTune::OpenTuneAudioProcessor& processor,
     const std::array<const char*, 5> labels{"Reset Pitch", "Reset Modulation", "Reset Drift", "Reset Timing", "Reset All"};
     const auto cursor = history.cursor();
     juce::Component& component = roll;
-    for (std::size_t i = 0; i < labels.size(); ++i) {
-        PianoRollComponentTestProbe::refresh(roll);
-        if (i != 0)
-            PianoRollComponentTestProbe::select(roll, 0);
-        const auto press = PianoRollComponentTestProbe::noteCentre(roll, i == 0 ? 0 : 1);
+    const auto chooseReset = [&](const char* label, juce::Point<int> press) {
         component.mouseDown(event(component, press, press));
         auto* popup = roll.findChildWithID("pianoRollToolSelectionBar");
         juce::Button* reset = nullptr;
         if (popup) {
             for (auto* child : popup->getChildren())
-                if (child->getName() == labels[i])
+                if (child->getName() == label)
                     reset = dynamic_cast<juce::Button*>(child);
         }
         if (!check(reset != nullptr, "note_reset_button_missing")) {
-            std::fprintf(stderr, "Missing %s at (%d, %d)\n", labels[i], press.x, press.y);
+            std::fprintf(stderr, "Missing %s at (%d, %d)\n", label, press.x, press.y);
             return false;
         }
         const auto release = roll.getLocalPoint(reset, reset->getLocalBounds().getCentre());
         component.mouseDrag(event(component, release, press));
         component.mouseUp(event(component, release, press));
+        return true;
+    };
+    for (std::size_t i = 0; i < labels.size(); ++i) {
+        PianoRollComponentTestProbe::refresh(roll);
+        if (i != 0)
+            PianoRollComponentTestProbe::select(roll, 0);
+        if (!chooseReset(labels[i], PianoRollComponentTestProbe::noteCentre(roll, i == 0 ? 0 : 1)))
+            return false;
         const auto actual = processor.getContentSnapshot(key);
         auto expected = edited;
         if (i == 0 || i == 4)
@@ -479,12 +483,37 @@ bool verifyNoteResetMenu(OpenTune::OpenTuneAudioProcessor& processor,
                        && undone->timeGrid == grid, "note_reset_undo_failed"))
             return false;
     }
+    std::puts("Note reset menu: pitch, modulation, drift, timing and all isolate their scope and undo in one step.");
+
+    PianoRollComponentTestProbe::refresh(roll);
+
+    auto shortCurve = std::make_shared<PitchCurve>();
+    shortCurve->replaceOriginalAnalysis(std::vector<float>(5, 220.0f), {}, 160, 16000.0);
+    if (!controller.applyOriginalF0ToModification(key, shortCurve))
+        return false;
+    struct EditListener final : PianoRollComponent::Listener {
+        int edits = 0;
+        void contentEdited() override { ++edits; }
+        bool playheadPositionChangeRequested(double) override { return false; }
+        void playPauseToggleRequested() override {}
+        void stopPlaybackRequested() override {}
+    } listener;
+    roll.addListener(&listener);
+    const bool picked = chooseReset("Reset Modulation", PianoRollComponentTestProbe::noteCentre(roll, 0));
+    roll.removeListener(&listener);
+    const auto noteOnly = processor.getContentSnapshot(key);
+    const bool notesOnlyNotified = check(picked && noteOnly && noteOnly->notes.size() == 2
+            && noteOnly->notes[0].retuneSpeed == defaults.retuneSpeed && listener.edits == 1,
+        "note_only_reset_did_not_notify_project_edit");
+    if (picked && history.cursor() == cursor + 1)
+        history.undo();
     history.clearRedo();
     roll.setProcessor(nullptr);
     if (!controller.applyTimeGridToModification(key, previous->timeGrid))
         return false;
-    std::puts("Note reset menu: pitch, modulation, drift, timing and all isolate their scope and undo in one step.");
-    return true;
+    if (notesOnlyNotified)
+        std::puts("Note-only reset notifies the project editor.");
+    return notesOnlyNotified;
 }
 
 bool runPlaybackRendererLifecycleRegression(ARA::ARADocumentControllerRef documentControllerRef,
