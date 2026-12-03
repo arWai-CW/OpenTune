@@ -192,7 +192,7 @@ bool checkResizeUpdatesSlideClippedByZeroTransition()
     EditableContentSnapshot before;
     before.notes = notes;
     before.pitchCurve = curve.applyCorrectionToRange(notes, 0, 100, 1.0f, params.retuneSpeed);
-    notes[2].startTime = 0.49;
+    notes[2].startTime = 0.57;
     const auto plan = ContentEditCommands::planNoteCorrectionInRanges(
         before, notes, {{45, 80}}, {{0.45, 0.8}}, params, false);
     const auto sample = [](const auto& snapshot) {
