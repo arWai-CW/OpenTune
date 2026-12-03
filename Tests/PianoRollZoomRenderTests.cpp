@@ -574,6 +574,60 @@ bool verifyPitchTransitionGesture(const std::shared_ptr<const EditableContentSna
     return true;
 }
 
+bool verifyResizeWithDisjointTransition()
+{
+    PlayHeadState playhead;
+    UndoManager undo;
+    PianoRollComponent roll(playhead, undo, {}, false);
+    auto ctx = Probe::toolContext(roll);
+    auto snapshot = std::make_shared<EditableContentSnapshot>();
+    PitchCurve curve;
+    curve.replaceOriginalAnalysis(std::vector<float>(100, 220.0f), {}, 1, 100.0);
+    snapshot->pitchCurve = curve.getSnapshot();
+    const auto timeline = F0Timeline::forCurve(*snapshot->pitchCurve);
+    snapshot->notes.resize(2);
+    auto& left = snapshot->notes[0];
+    auto& right = snapshot->notes[1];
+    left.endTime = 0.1;
+    left.pitch = left.originalPitch = 220.0f;
+    left.outgoingTransitionSeconds = 0.49;
+    right.startTime = 0.5;
+    right.endTime = 0.9;
+    right.pitch = 330.0f;
+    right.originalPitch = 220.0f;
+    InteractionState state;
+    state.noteSelection.setSingle(1, 2);
+    const ContentTimelineProjection placement{0.0, 1.0, 0.0, 1.0};
+    ctx.getState = [&]() -> InteractionState& { return state; };
+    ctx.getCommittedNotes = [&]() -> const std::vector<Note>& { return snapshot->notes; };
+    ctx.getEditableContentSnapshot = [&] { return snapshot; };
+    ctx.getContentProjection = [&] { return placement; };
+    ctx.getF0Timeline = [&] { return timeline; };
+    ctx.accessibilityModeEnabled = [] { return true; };
+    bool plannedDisjoint = false;
+    ctx.planNoteCorrection = [&](const auto& notes, const auto& ranges, auto seconds) {
+        auto plan = ContentEditCommands::planNoteCorrectionInRanges(
+            *snapshot, notes, ranges, std::move(seconds), NoteGeneratorParams{}, false);
+        plannedDisjoint = plan && plan->writes.size() == 2;
+        return plan;
+    };
+    int commits = 0;
+    ctx.commitNoteResize = [&](uint64_t, int, NoteResizeEdge, double, double,
+                               const auto&, const auto& writes, const auto&, juce::String) {
+        if (writes.size() == 2)
+            ++commits;
+        return writes.size() == 2;
+    };
+    PianoRollToolHandler handler(std::move(ctx));
+    handler.keyPressed({juce::KeyPress::rightKey, juce::ModifierKeys::ctrlModifier, 0}, nullptr);
+    if (!plannedDisjoint || commits != 1) {
+        std::fputs("Resize note rejected disjoint correction writes\n", stderr);
+        return false;
+    }
+    std::puts("Resize note commits disjoint correction writes together.");
+    return true;
+}
+
 bool verifyVerticalZoom(const std::shared_ptr<const EditableContentSnapshot>& snapshot)
 {
     PlayHeadState playhead;
@@ -1386,6 +1440,8 @@ int main()
     if (!verifyEqPopupLayout())
         return 1;
     const auto snapshot = makeSnapshot();
+    if (!verifyResizeWithDisjointTransition())
+        return 1;
     if (!verifyPitchTransitionGesture(snapshot))
         return 1;
     if (!verifyNotesWithoutAnalysis(snapshot))

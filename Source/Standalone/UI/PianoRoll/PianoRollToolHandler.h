@@ -136,7 +136,8 @@ public:
         // Uses the revision captured by beginNoteDraft for note-based correction edits.
         std::function<bool(uint64_t, const std::vector<Note>&, const std::vector<F0FrameRange>&)> commitNoteCorrectionDraft;
         std::function<bool(uint64_t, int, NoteResizeEdge, double, double,
-                           const std::vector<PitchCorrectionSegment>&, F0FrameRange, juce::String)>
+                           const std::vector<PitchCorrectionSegment>&, const std::vector<F0FrameRange>&,
+                           const std::vector<int>&, juce::String)>
             commitNoteResize;
         // === OpenDyne（NotesPrimary）提交与配置回调 ===
         // Volume Envelope 事务：Processor 消息线程读 snapshot → planner 校验

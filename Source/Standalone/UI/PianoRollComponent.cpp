@@ -397,14 +397,15 @@ PianoRollToolHandler::Context PianoRollComponent::buildToolHandlerContext() {
                                       double clampedTime,
                                       double minDuration,
                                       const std::vector<PitchCorrectionSegment>& segments,
-                                      F0FrameRange affectedRange,
+                                      const std::vector<F0FrameRange>& ranges,
+                                      const std::vector<int>& joinAt,
                                       juce::String description) -> bool {
         if (processor_ == nullptr || !editedContentKey_.isValid())
             return false;
 
         const auto result = processor_->resizePianoRollNote(
             editedContentKey_, noteIndex, edge, clampedTime, minDuration,
-            expectedNotesRevision, segments, affectedRange, std::move(description));
+            expectedNotesRevision, segments, ranges, joinAt, std::move(description));
         pendingUndoDescription_ = {};
         if (result.status == OpenTuneAudioProcessor::NoteResizeCommitStatus::StaleRevision) {
             closeEqPopup();

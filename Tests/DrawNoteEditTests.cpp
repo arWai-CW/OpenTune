@@ -323,6 +323,24 @@ bool checkMixDrawNotePrecedence()
         && sourceAt(handAfter->getCorrectionSegments(), 30) == Source::NoteBased;
 }
 
+bool checkDisjointTransitionAndDrawWrites()
+{
+    auto snapshot = makeSnapshot({makeNote(0.0, 0.1, 220.0f), makeNote(0.5, 0.95, 330.0f)});
+    snapshot.notes.front().outgoingTransitionSeconds = 0.49;
+    PitchCurve curve;
+    curve.replaceOriginalAnalysis(std::vector<float>(100, 220.0f), {}, 1, 100.0);
+    snapshot.pitchCurve = curve.getSnapshot();
+    const auto plan = planDrawNoteEdit(snapshot, makeInput(0.8, 0.9, 440.0f), snapshot.notesRevision);
+    if (!plan.pitchCurveEdited || plan.writes.size() != 2
+        || plan.writes[0].startFrame > 30 || plan.writes[1].endFrameExclusive < 90
+        || plan.writes[0].endFrameExclusive >= plan.writes[1].startFrame) {
+        std::cerr << "Draw note dropped its own write range when a separate transition was affected\n";
+        return false;
+    }
+    std::cout << "Draw note retains both disjoint correction ranges.\n";
+    return true;
+}
+
 bool checkMixDisjointNoteChanges()
 {
     using Source = PitchCorrectionSegment::Source;
@@ -372,6 +390,8 @@ bool checkMixDisjointNoteChanges()
 
 int main()
 {
+    if (!checkDisjointTransitionAndDrawWrites())
+        return 1;
     if (!checkMixDrawNotePrecedence() || !checkMixDisjointNoteChanges()) {
         std::cerr << "Mix note/manual precedence failed\n";
         return 1;

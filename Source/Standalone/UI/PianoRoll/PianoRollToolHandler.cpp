@@ -111,11 +111,9 @@ std::shared_ptr<const EditableContentSnapshot> buildNoteBasedCorrectionState(
 bool commitNoteBasedCorrection(PianoRollToolHandler::Context& ctx,
                                const std::vector<Note>& notes,
                                const std::vector<F0FrameRange>& ranges,
-                               const std::function<bool(const std::vector<PitchCorrectionSegment>&,
-                                                        F0FrameRange)>& commit = {})
+                               const std::function<bool(const ContentCorrectionRangesPlan&)>& commit = {})
 {
     if (commit) {
-        // 单段提交（resize）：规划器逐段写出后仍是单段。
         std::vector<NoteRangeSeconds> noteRanges =
             noteSecondsInRanges(ctx, ctx.getCommittedNotes(), ranges);
         const auto afterNoteRanges = noteSecondsInRanges(ctx, notes, ranges);
@@ -123,8 +121,7 @@ bool commitNoteBasedCorrection(PianoRollToolHandler::Context& ctx,
         const auto plan = ctx.planNoteCorrection
             ? ctx.planNoteCorrection(notes, ranges, std::move(noteRanges))
             : std::nullopt;
-        return plan && plan->writes.size() == 1
-            && commit(plan->segments, plan->writes.front());
+        return plan && commit(*plan);
     }
 
     const auto expectedNotesRevision = ctx.getNoteDraft().expectedNotesRevision;
@@ -1140,10 +1137,11 @@ void PianoRollToolHandler::resizeSelectedNoteByKeyboard(bool startEdge, int dire
     // Same transaction as a mouse resize (revision check, one undo step).
     const auto expectedRevision = ctx_.getNotesRevision ? ctx_.getNotesRevision() : 0;
     const auto commitResize = [this, expectedRevision, idx, edge, clampedTime]
-        (const std::vector<PitchCorrectionSegment>& segments, F0FrameRange affectedRange) {
+        (const ContentCorrectionRangesPlan& correction) {
         return ctx_.commitNoteResize
             && ctx_.commitNoteResize(expectedRevision, idx, edge, clampedTime, kNoteResizeMinDuration,
-                                     segments, affectedRange, LOC_RAW("Resize note"));
+                                     correction.segments, correction.writes, correction.joinAt,
+                                     LOC_RAW("Resize note"));
     };
     const auto contentSnapshot = ctx_.getEditableContentSnapshot();
     // 写区 = 受影响音符（旧记录 ∪ 新记录）的帧体；秒包络只用于挑出受影响音符。
@@ -1155,7 +1153,7 @@ void PianoRollToolHandler::resizeSelectedNoteByKeyboard(bool startEdge, int dire
         : F0FrameRange{frameBodies.front().startFrame, frameBodies.back().endFrameExclusive};
     const bool committed = (contentSnapshot != nullptr && contentSnapshot->pitchCurve != nullptr && !f0Range.isEmpty())
                                ? commitNoteBasedCorrection(ctx_, plan.afterNotes, {f0Range}, commitResize)
-                               : commitResize({}, {});
+                               : commitResize({});
     if (!committed) {
         notifyKeyboardNote(KeyboardNoteEvent::EditFailed, committedNotes(ctx_), -1);
         return;
@@ -2624,14 +2622,15 @@ void PianoRollToolHandler::handleSelectUp(const juce::MouseEvent& e)
         const auto clampedTime = resize.clampedTime;
         if (contentSnapshot != nullptr && contentSnapshot->pitchCurve != nullptr && !editRange.isEmpty()) {
             const auto commitResize = [this, expectedNotesRevision, resizeIdx, edge, clampedTime]
-                (const std::vector<PitchCorrectionSegment>& segments, F0FrameRange affectedRange) {
+                (const ContentCorrectionRangesPlan& correction) {
                 return ctx_.commitNoteResize(expectedNotesRevision,
                                              resizeIdx,
                                              edge,
                                              clampedTime,
                                              kNoteResizeMinDuration,
-                                             segments,
-                                             affectedRange,
+                                             correction.segments,
+                                             correction.writes,
+                                             correction.joinAt,
                                              LOC_RAW("Resize note"));
             };
             commitNoteBasedCorrection(ctx_, notes, {editRange}, commitResize);
@@ -2641,6 +2640,7 @@ void PianoRollToolHandler::handleSelectUp(const juce::MouseEvent& e)
                                   edge,
                                   clampedTime,
                                   kNoteResizeMinDuration,
+                                  {},
                                   {},
                                   {},
                                   LOC_RAW("Resize note"));

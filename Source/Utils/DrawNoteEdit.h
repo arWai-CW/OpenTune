@@ -33,6 +33,7 @@ struct DrawNoteEditPlan
     ContentNoteRangePatch afterPatch;
     bool pitchCurveEdited = false;
     F0FrameRange affectedRange;
+    std::vector<F0FrameRange> writes;
     std::vector<PitchCorrectionSegment> segmentsToCommit;
     std::vector<NoteRangeSeconds> noteRanges;
     std::vector<int> joinAt;
