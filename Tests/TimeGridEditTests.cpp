@@ -173,6 +173,39 @@ bool checkZeroTransitionBlocksPreviousBlend()
     return std::abs(frame - 440.0f) < 0.01f;
 }
 
+bool checkResizeUpdatesSlideClippedByZeroTransition()
+{
+    PitchCurve curve;
+    curve.replaceOriginalAnalysis(std::vector<float>(100, 220.0f), {}, 1, 100.0);
+    std::vector<Note> notes(3);
+    notes[0].endTime = notes[1].startTime = 0.4;
+    notes[1].endTime = notes[2].startTime = 0.45;
+    notes[2].endTime = 0.8;
+    notes[0].pitch = 220.0f;
+    notes[1].pitch = 330.0f;
+    notes[2].pitch = 440.0f;
+    for (auto& note : notes)
+        note.originalPitch = 220.0f;
+    notes[0].outgoingTransitionSeconds = 0.4;
+    notes[1].outgoingTransitionSeconds = 0.0;
+    NoteGeneratorParams params;
+    EditableContentSnapshot before;
+    before.notes = notes;
+    before.pitchCurve = curve.applyCorrectionToRange(notes, 0, 100, 1.0f, params.retuneSpeed);
+    notes[2].startTime = 0.49;
+    const auto plan = ContentEditCommands::planNoteCorrectionInRanges(
+        before, notes, {{45, 80}}, {{0.45, 0.8}}, params, false);
+    const auto sample = [](const auto& snapshot) {
+        float result = 0;
+        snapshot->forEachEffectiveF0Span(42, 43, 1.0f,
+            [&](int, const float* values, int, float ratio) { result = *values * ratio; });
+        return result;
+    };
+    const auto full = curve.applyCorrectionToRange(notes, 0, 100, 1.0f, params.retuneSpeed);
+    return plan && std::abs(sample(plan->curve) - sample(full)) < 1e-4f
+        && std::abs(sample(full) - sample(before.pitchCurve)) > 0.1f;
+}
+
 TimeHandle handle(uint64_t id, double source, double output, HandleKind kind = HandleKind::UserAdded)
 {
     TimeHandle result;
@@ -442,6 +475,11 @@ bool checkResetClampsBoundaryStretchAndResetsInterior()
 
 int main()
 {
+    if (!checkResizeUpdatesSlideClippedByZeroTransition()) {
+        std::cerr << "Resizing next to a zero-width transition left the previous slide stale\n";
+        return 1;
+    }
+    std::cout << "Resize updates the preceding slide at a moved zero-width boundary.\n";
     const bool edit = checkOrdinaryEditRewritesExtendedTransition();
     const bool zero = checkZeroTransitionBlocksPreviousBlend();
     if (!edit)

@@ -369,14 +369,20 @@ std::vector<F0FrameRange> PitchCurve::extendedTransitionRangesForNoteEdits(
             return edit.startFrame < range.endFrameExclusive && range.startFrame < edit.endFrameExclusive;
         });
     };
+    const auto touchesNote = [&](size_t position) {
+        const auto& note = notes[ordered[position]];
+        return touches({timeline.exclusiveFrameAt(note.startTime), timeline.exclusiveFrameAt(note.endTime)});
+    };
     std::vector<F0FrameRange> ranges;
     for (size_t i = 0; i + 1 < ordered.size(); ++i) {
         const auto& left = notes[ordered[i]];
-        const auto& right = notes[ordered[i + 1]];
         if (!(left.outgoingTransitionSeconds > 0.0))
             continue;
-        if (!touches({timeline.exclusiveFrameAt(left.startTime), timeline.exclusiveFrameAt(left.endTime)})
-            && !touches({timeline.exclusiveFrameAt(right.startTime), timeline.exclusiveFrameAt(right.endTime)}))
+        const bool touchesPreviousBoundary = i > 0
+            && notes[ordered[i - 1]].outgoingTransitionSeconds == 0.0 && touchesNote(i - 1);
+        const bool touchesNextBoundary = i + 2 < ordered.size()
+            && notes[ordered[i + 1]].outgoingTransitionSeconds == 0.0 && touchesNote(i + 2);
+        if (!touchesNote(i) && !touchesNote(i + 1) && !touchesPreviousBoundary && !touchesNextBoundary)
             continue;
         if (const auto span = transitionSpan(notes, ordered, i, timeline, retuneSpeed)) {
             const auto range = transitionFrameRange(span->boundaryFrame - span->leftHalfWidthFrames,
