@@ -279,6 +279,48 @@ bool checkNotePitchControls()
     return render() == baseline;
 }
 
+bool checkPitchControlsAcrossTransition()
+{
+    PitchCurve curve;
+    curve.replaceOriginalAnalysis(std::vector<float>(120, 240.0f), {}, 1, 100.0);
+    std::vector<Note> notes(2);
+    notes[0].endTime = notes[1].startTime = 0.6;
+    notes[1].endTime = 1.2;
+    notes[0].outgoingTransitionSeconds = 0.4;
+    for (auto& note : notes) {
+        note.pitch = note.originalPitch = 220.0f;
+        note.retuneSpeed = 1.0f;
+    }
+    for (bool flex : {true, false}) {
+        notes[0].flexTuneCents = flex ? 40.0f : 0.0f;
+        notes[0].humanize = flex ? 0.0f : 1.0f;
+        const auto frames = renderedFrames(curve.applyCorrectionToRange(notes, 0, 120, 1.0f, 1.0f));
+        const char* name = flex ? "Flex-Tune" : "Humanize";
+        std::cout << name << " transition: " << frames[59] << " Hz -> " << frames[60] << " Hz\n";
+        if (std::abs(frames[35] - 240.0f) > 0.01f || std::abs(frames[85] - 220.0f) > 0.01f)
+            return false;
+        for (int i = 41; i <= 80; ++i)
+            if (frames[i - 1] - frames[i] > 1.5f || frames[i] - frames[i - 1] > 0.01f)
+                return false;
+    }
+    notes[0].outgoingTransitionSeconds = -1.0;
+    notes[0].retuneSpeed = notes[1].retuneSpeed = 0.5f;
+    EditableContentSnapshot before;
+    before.notes = notes;
+    before.pitchCurve = curve.applyCorrectionToRange(notes, 0, 120, 1.0f, 0.5f);
+    notes[0].humanize = 0.0f;
+    NoteGeneratorParams params;
+    params.retuneSpeed = 0.5f;
+    const auto ranges = ContentEditCommands::noteFrameRanges(*before.pitchCurve, notes, {0});
+    const auto plan = ContentEditCommands::planNoteCorrectionInRanges(before, notes, ranges, {}, params, false);
+    const auto full = curve.applyCorrectionToRange(notes, 0, 120, 1.0f, 0.5f);
+    if (!plan || renderedFrames(plan->curve) != renderedFrames(full)) {
+        std::cerr << "Removing Humanize left stale frames across the Auto transition\n";
+        return false;
+    }
+    return true;
+}
+
 bool checkLocalCorrectionMatchesFullClip()
 {
     constexpr int frameCount = 400;
@@ -707,6 +749,8 @@ bool checkResetClampsBoundaryStretchAndResetsInterior()
 
 int main()
 {
+    if (!checkPitchControlsAcrossTransition())
+        return 1;
     if (!checkNotePitchControls()) {
         std::cerr << "Flex-Tune, Humanize, or the off output regressed\n";
         return 1;

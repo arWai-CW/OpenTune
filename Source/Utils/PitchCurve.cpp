@@ -358,9 +358,13 @@ std::vector<F0FrameRange> PitchCurve::extendedTransitionRangesForNoteEdits(
     const std::vector<Note>& notes, const std::vector<F0FrameRange>& edits,
     const F0Timeline& timeline, float retuneSpeed)
 {
+    const auto hasPitchControls = [](const Note& note) {
+        return note.flexTuneCents > 0.0f || note.humanize > 0.0f;
+    };
     if (timeline.isEmpty() || edits.empty()
-        || std::none_of(notes.begin(), notes.end(),
-                        [](const Note& note) { return note.outgoingTransitionSeconds > 0.0; }))
+        || std::none_of(notes.begin(), notes.end(), [&](const Note& note) {
+            return note.outgoingTransitionSeconds > 0.0 || hasPitchControls(note);
+        }))
         return {};
 
     const auto ordered = chronologicalNoteIndices(notes);
@@ -376,7 +380,8 @@ std::vector<F0FrameRange> PitchCurve::extendedTransitionRangesForNoteEdits(
     std::vector<F0FrameRange> ranges;
     for (size_t i = 0; i + 1 < ordered.size(); ++i) {
         const auto& left = notes[ordered[i]];
-        if (!(left.outgoingTransitionSeconds > 0.0))
+        if (!(left.outgoingTransitionSeconds > 0.0)
+            && !hasPitchControls(left) && !hasPitchControls(notes[ordered[i + 1]]))
             continue;
         const bool touchesPreviousBoundary = i > 0
             && notes[ordered[i - 1]].outgoingTransitionSeconds == 0.0 && touchesNote(i - 1);
@@ -688,6 +693,7 @@ std::shared_ptr<const PitchCurveSnapshot> PitchCurve::applyCorrectionToRanges(
             float targetMidi = 0.0f;
             float anchorMidi = 0.0f;
             float transitionRetuneSpeed = 0.0f;
+            float transitionWeight = 0.0f;
             bool hasTransitionContext = false;
             if (transitionSpan != nullptr) {
                 const auto& leftInfo = noteInfos[transitionSpan->leftNoteIndex];
@@ -700,6 +706,7 @@ std::shared_ptr<const PitchCurveSnapshot> PitchCurve::applyCorrectionToRanges(
                         (frameCenter - (transitionSpan->boundaryFrame - transitionSpan->leftHalfWidthFrames))
                         / totalWidth);
                     const float w = smootherstep(t);
+                    transitionWeight = w;
                     targetMidi = leftInfo.targetMidi + (rightInfo.targetMidi - leftInfo.targetMidi) * w;
                     anchorMidi = leftInfo.anchorMidi + (rightInfo.anchorMidi - leftInfo.anchorMidi) * w;
                     transitionRetuneSpeed = leftInfo.retuneSpeed
@@ -708,13 +715,58 @@ std::shared_ptr<const PitchCurveSnapshot> PitchCurve::applyCorrectionToRanges(
                 }
             }
 
+            if (activeNote && !hasTransitionContext) {
+                const auto& info = noteInfos[activeNoteIndex];
+                targetMidi = info.targetMidi;
+                anchorMidi = info.anchorMidi;
+                transitionRetuneSpeed = info.retuneSpeed;
+            }
+
+            float humanizeReduction = 0.0f;
+            float flexBypass = 0.0f;
+            const auto humanizeAtFrame = [&](const Note& note) {
+                if (!(note.humanize > 0.0f))
+                    return 0.0f;
+                const float sustain = smootherstep(static_cast<float>(
+                    (timeSeconds - note.startTime - 0.080) / 0.120));
+                const float longNote = smootherstep(static_cast<float>(
+                    (note.getDuration() - 0.200) / 0.200));
+                return note.humanize * sustain * longNote;
+            };
+            const auto flexAtFrame = [&](const Note& note) {
+                const float threshold = note.flexTuneCents;
+                if (!(threshold > 0.0f))
+                    return 0.0f;
+                const float distance = 100.0f * std::abs(PitchUtils::freqToMidi(f0) - targetMidi);
+                if (distance >= threshold)
+                    return 1.0f;
+                const float width = std::min(25.0f, threshold * 0.5f);
+                return distance > threshold - width
+                    ? smootherstep((distance - threshold + width) / width) : 0.0f;
+            };
+            if (hasTransitionContext) {
+                const auto& left = notes[transitionSpan->leftNoteIndex];
+                const auto& right = notes[transitionSpan->rightNoteIndex];
+                humanizeReduction = juce::jmap(transitionWeight, humanizeAtFrame(left), humanizeAtFrame(right));
+                flexBypass = juce::jmap(transitionWeight, flexAtFrame(left), flexAtFrame(right));
+            } else if (activeNote) {
+                humanizeReduction = humanizeAtFrame(*activeNote);
+                flexBypass = flexAtFrame(*activeNote);
+            }
+            if (humanizeReduction > 0.0f)
+                transitionRetuneSpeed *= 1.0f - humanizeReduction;
+
+            const auto applyFlexBypass = [&](float corrected) {
+                if (flexBypass >= 1.0f)
+                    return f0;
+                if (flexBypass > 0.0f && corrected > 0.0f)
+                    return PitchUtils::midiToFreq(juce::jmap(flexBypass, PitchUtils::freqToMidi(corrected),
+                                                            PitchUtils::freqToMidi(f0)));
+                return corrected;
+            };
+
             if (activeNote) {
                 const auto& activeInfo = noteInfos[activeNoteIndex];
-                if (!hasTransitionContext) {
-                    targetMidi = activeInfo.targetMidi;
-                    anchorMidi = activeInfo.anchorMidi;
-                    transitionRetuneSpeed = activeInfo.retuneSpeed;
-                }
 
                 float vibratoOffsetSemitones = 0.0f;
                 float noteVibratoDepth = activeNote->vibratoDepth;
@@ -773,40 +825,21 @@ std::shared_ptr<const PitchCurveSnapshot> PitchCurve::applyCorrectionToRanges(
                     }
                 }
 
-                if (activeNote->humanize > 0.0f) {
-                    const float sustain = smootherstep(static_cast<float>(
-                        (timeSeconds - activeNote->startTime - 0.080) / 0.120));
-                    const float longNote = smootherstep(static_cast<float>(
-                        (activeNote->getDuration() - 0.200) / 0.200));
-                    transitionRetuneSpeed *= 1.0f - activeNote->humanize * sustain * longNote;
-                }
                 const float correctedBaseF0 = PitchUtils::mixRetune(
                     shiftedF0, targetBaseF0, transitionRetuneSpeed);
                 // Vibrato is a per-note modulation, independent of retune strength.
-                float corrected = correctedBaseF0 > 0.0f
+                const float corrected = correctedBaseF0 > 0.0f
                     ? PitchUtils::midiToFreq(
                         PitchUtils::freqToMidi(correctedBaseF0) + vibratoOffsetSemitones)
                     : correctedBaseF0;
-                if (activeNote->flexTuneCents > 0.0f && corrected > 0.0f && targetBaseF0 > 0.0f) {
-                    const float detectedMidi = PitchUtils::freqToMidi(f0);
-                    const float distance = 100.0f * std::abs(detectedMidi - targetMidi);
-                    const float threshold = activeNote->flexTuneCents;
-                    const float width = std::min(25.0f, threshold * 0.5f);
-                    if (distance >= threshold)
-                        corrected = f0;
-                    else if (distance > threshold - width)
-                        corrected = PitchUtils::midiToFreq(juce::jmap(
-                            smootherstep((distance - threshold + width) / width),
-                            PitchUtils::freqToMidi(corrected), detectedMidi));
-                }
-                correctedF0Buffer[i - calculationStartFrame] = corrected;
+                correctedF0Buffer[i - calculationStartFrame] = applyFlexBypass(corrected);
             } else {
                 if (hasTransitionContext) {
                     const float sourceResidualSemitones =
                         PitchUtils::freqToMidi(f0) - anchorMidi;
                     const float correctedMidi = targetMidi
                         + sourceResidualSemitones * (1.0f - transitionRetuneSpeed);
-                    correctedF0Buffer[i - calculationStartFrame] = PitchUtils::midiToFreq(correctedMidi);
+                    correctedF0Buffer[i - calculationStartFrame] = applyFlexBypass(PitchUtils::midiToFreq(correctedMidi));
                     continue;
                 }
 

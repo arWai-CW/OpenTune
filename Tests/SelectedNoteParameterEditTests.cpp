@@ -150,9 +150,11 @@ bool checkPurePlanForParameter(AudioEditingScheme::ParameterId id, float value,
         || noteRanges[1].startFrame != 200 || noteRanges[1].endFrameExclusive != 230)
         return false;
 
-    // 写区只覆盖被编辑音符的帧体与相交手工段，不再按上下文扩区。
+    const bool blendsPitchControls = id == AudioEditingScheme::ParameterId::FlexTune
+        || id == AudioEditingScheme::ParameterId::Humanize;
     const auto expectedFirst = expandRangeToCoverWholeManualSegments(
-        curveSnapshot->getCorrectionSegments(), noteRanges[0]);
+        curveSnapshot->getCorrectionSegments(),
+        blendsPitchControls ? F0FrameRange{20, 60} : noteRanges[0]);
     const auto expectedSecond = expandRangeToCoverWholeManualSegments(
         curveSnapshot->getCorrectionSegments(), noteRanges[1]);
     if (patch->affectedRanges[0].startFrame != expectedFirst.startFrame
