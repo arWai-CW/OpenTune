@@ -307,6 +307,19 @@ F0FrameRange transitionFrameRange(double start, double end, const F0Timeline& ti
             static_cast<int>(std::clamp(std::floor(end) + 1.0, 0.0, static_cast<double>(count)))};
 }
 
+void includeTransitionGap(double& start, double& end, const Note& left, const Note& right,
+                          const F0Timeline& timeline)
+{
+    if (left.endTime >= right.startTime)
+        return;
+    const auto frameCenterAt = [&](double seconds) {
+        return TimeCoordinate::secondsToStepPosition(
+            seconds, timeline.secondsPerFrame(), timeline.originSeconds()) + 0.5;
+    };
+    start = std::min(start, frameCenterAt(left.endTime));
+    end = std::max(end, frameCenterAt(right.startTime));
+}
+
 } // namespace
 
 double PitchCurve::outgoingTransitionLength(const Note& left, const Note& right,
@@ -346,6 +359,10 @@ std::vector<F0FrameRange> PitchCurve::outgoingTransitionEditRanges(
             end = std::max(end, center + span->rightHalfWidthFrames);
         }
         if (changed || start < end) {
+            if (oldSpan || newSpan) {
+                includeTransitionGap(start, end, before[ordered[i]], before[ordered[i + 1]], timeline);
+                includeTransitionGap(start, end, after[ordered[i]], after[ordered[i + 1]], timeline);
+            }
             const auto range = transitionFrameRange(start, end, timeline);
             if (!range.isEmpty())
                 ranges.push_back(range);
@@ -393,14 +410,8 @@ std::vector<F0FrameRange> PitchCurve::extendedTransitionRangesForNoteEdits(
         if (const auto span = transitionSpan(notes, ordered, i, timeline, retuneSpeed)) {
             double start = span->boundaryFrame - span->leftHalfWidthFrames;
             double end = span->boundaryFrame + span->rightHalfWidthFrames;
-            if (hasPitchControls) {
-                const auto frameCenterAt = [&](double seconds) {
-                    return TimeCoordinate::secondsToStepPosition(
-                        seconds, timeline.secondsPerFrame(), timeline.originSeconds()) + 0.5;
-                };
-                start = std::min(start, frameCenterAt(left.endTime));
-                end = std::max(end, frameCenterAt(notes[ordered[i + 1]].startTime));
-            }
+            if (hasPitchControls)
+                includeTransitionGap(start, end, left, notes[ordered[i + 1]], timeline);
             const auto range = transitionFrameRange(start, end, timeline);
             if (!range.isEmpty())
                 ranges.push_back(range);

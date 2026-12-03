@@ -428,11 +428,29 @@ bool checkLocalCorrectionMatchesFullClip()
     before.notes = notes;
     before.pitchCurve = renderFull();
     std::mt19937 rng(12345);
-    for (int iteration = 0; iteration < 360; ++iteration) {
-        const size_t index = 1 + rng() % (notes.size() - 3);
+    for (int iteration = 0; iteration < 420; ++iteration) {
+        const size_t index = iteration >= 360 ? 5 : 1 + rng() % (notes.size() - 3);
         std::vector<F0FrameRange> ranges;
         const int kind = iteration < 120 ? iteration % 4 : iteration < 240 ? iteration % 6 : iteration % 8;
-        if (kind == 0) {
+        if (iteration >= 360) {
+            const double gap = iteration == 360 ? 0.08 : 0.015 + 0.001 * (rng() % 66);
+            notes[index - 1].endTime = 1.12;
+            notes[index - 1].outgoingTransitionSeconds = 0.0;
+            notes[index].startTime = 1.12;
+            notes[index].endTime = 1.13;
+            notes[index + 1].startTime = notes[index].endTime + gap;
+            notes[index + 1].endTime = notes[index + 2].startTime = 1.23;
+            notes[index + 1].outgoingTransitionSeconds = 0.0;
+            notes[index].outgoingTransitionSeconds = -1.0;
+            notes[index].retuneSpeed = 0.75f;
+            notes[index + 1].retuneSpeed = 0.0f;
+            notes[index].flexTuneCents = 40.0f;
+            before.notes = notes;
+            before.pitchCurve = renderFull();
+            notes[index].outgoingTransitionSeconds = iteration == 360 || iteration % 2 == 0
+                ? 0.0 : 0.01 + 0.001 * (rng() % 170);
+            ranges = PitchCurve::outgoingTransitionEditRanges(before.notes, notes, timeline, params.retuneSpeed);
+        } else if (kind == 0) {
             notes[index].pitch = 225.0f + static_cast<float>(rng() % 150);
             const auto distant = index < notes.size() / 2 ? notes.size() - 1 : size_t{0};
             notes[distant].pitch = 230.0f + static_cast<float>(rng() % 150);
@@ -858,7 +876,7 @@ int main()
         std::cerr << "A later disjoint correction range flattened the earlier slide tail\n";
     if (!remoteBoundary || !fullClip || !disjoint)
         return 1;
-    std::cout << "Local correction matches a full render frame for frame across 360 seeded edits.\n";
+    std::cout << "Local correction matches a full render frame for frame across 420 edits, including 60 voiced-gap transition changes.\n";
     if (!checkResizeUpdatesSlideClippedByZeroTransition()) {
         std::cerr << "Resizing next to a zero-width transition left the previous slide stale\n";
         return 1;
