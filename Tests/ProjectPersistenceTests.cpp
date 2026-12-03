@@ -1,4 +1,5 @@
 #include "Utils/ProjectPersistence.h"
+#include "Utils/TimeGrid.h"
 
 #include <cstdio>
 #include <limits>
@@ -40,7 +41,15 @@ int main()
         return 1;
 
     juce::TemporaryFile file(".otproj");
-    if (!persistence.writeProjectFile(loaded.value(), file.getFile()))
+    auto withAnchors = loaded.value();
+    using OpenTune::HandleKind;
+    withAnchors.contents.front().timeGrid.handles = {
+        {1, static_cast<uint8_t>(HandleKind::ClipStart), 0.0, 0.0},
+        {2, static_cast<uint8_t>(HandleKind::NoteBoundary), 0.04, 0.045},
+        {3, static_cast<uint8_t>(HandleKind::NoteBoundary), 0.08, 0.08},
+        {4, static_cast<uint8_t>(HandleKind::ClipEnd), 0.2, 0.2}
+    };
+    if (!persistence.writeProjectFile(withAnchors, file.getFile()))
         return 1;
     const auto reopened = persistence.readProjectFile(file.getFile());
     if (!reopened || reopened.value().contents.size() != 1)
@@ -57,5 +66,23 @@ int main()
         std::fputs("FAIL: project reopen lost the copied clip's F0 origin or correction frames\n", stderr);
         return 1;
     }
+    const auto& anchors = reopened.value().contents.front().timeGrid.handles;
+    const auto& expected = withAnchors.contents.front().timeGrid.handles;
+    if (anchors.size() != expected.size()) {
+        std::fputs("FAIL: project reopen lost note anchors\n", stderr);
+        return 1;
+    }
+    std::vector<OpenTune::TimeHandle> handles;
+    for (size_t i = 0; i < anchors.size(); ++i) {
+        const auto& a = anchors[i];
+        const auto& e = expected[i];
+        if (a.id != e.id || a.kind != e.kind || a.sourceSeconds != e.sourceSeconds
+            || a.outputSeconds != e.outputSeconds)
+            return 1;
+        handles.push_back({a.id, a.sourceSeconds, a.outputSeconds, static_cast<HandleKind>(a.kind)});
+    }
+    if (!OpenTune::TimeGridSnapshot::makeFromHandles(std::move(handles)))
+        return 1;
+    std::puts("ProjectPersistence: warped note anchors survive save/reopen.");
     std::puts("ProjectPersistence: copied F0 origin and correction frames survive reopen; legacy projects load.");
 }
