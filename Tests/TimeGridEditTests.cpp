@@ -6,6 +6,7 @@
 #include "Utils/LegacyNoteGenerator.h"
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -425,6 +426,33 @@ bool checkResetClampsBoundaryStretchAndResetsInterior()
 
 int main()
 {
+    const auto shortAnchors = grid({
+        handle(1, 0.0, 0.0, HandleKind::ClipStart),
+        handle(2, 0.20, 0.20, HandleKind::NoteBoundary),
+        handle(3, 0.22, 0.22, HandleKind::NoteBoundary),
+        handle(4, 0.24, 0.24, HandleKind::NoteBoundary),
+        handle(5, 1.0, 1.0, HandleKind::ClipEnd)
+    });
+    const auto batch = planTimeGridMoves(shortAnchors, {{2, 0.202}, {4, 0.242}});
+    if (!batch || batch->handles()[1].output_seconds != 0.202
+        || batch->handles()[2].output_seconds != 0.22 || batch->handles()[3].output_seconds != 0.242) {
+        std::cerr << "TimeGrid batch rejected valid short-spaced moves or changed a fixed anchor\n";
+        return 1;
+    }
+    std::cout << "TimeGrid batch accepts short-spaced note moves and preserves fixed anchors.\n";
+    const auto adjacent = planTimeGridMoves(shortAnchors, {{2, 0.10}, {3, 0.50}});
+    if (!adjacent || std::abs(adjacent->handles()[1].output_seconds - 0.16) > 1e-12
+        || std::abs(adjacent->handles()[2].output_seconds - 0.20) > 1e-12
+        || adjacent->handles()[3].output_seconds != 0.24) {
+        std::cerr << "TimeGrid batch dropped a feasible adjacent run before its neighbours settled\n";
+        return 1;
+    }
+    std::cout << "TimeGrid batch settles a contiguous run against its fixed neighbours.\n";
+    if (planTimeGridMoves(shortAnchors, {})
+        || planTimeGridMoves(shortAnchors, {{2, std::numeric_limits<double>::quiet_NaN()}, {3, 0.23}})) {
+        std::cerr << "TimeGrid batch accepted empty or invalid requests\n";
+        return 1;
+    }
     if (!checkShortNoteAnchorDragKeepsUnselectedHandlesFixed()) {
         std::cerr << "TimeGrid group drag changed an unselected short-spaced note anchor\n";
         return 1;

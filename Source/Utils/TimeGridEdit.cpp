@@ -107,59 +107,61 @@ std::shared_ptr<const TimeGridSnapshot> planTimeGridMoves(
     if (original == nullptr)
         return nullptr;
     const auto& handles = original->handles();
-    std::vector<double> outputs;
-    outputs.reserve(handles.size());
-    for (const auto& handle : handles)
-        outputs.push_back(handle.output_seconds);
-
-    std::vector<std::pair<std::size_t, double>> requested;
+    std::vector<std::optional<double>> targets(handles.size());
     for (const auto& move : moves)
         for (std::size_t i = 1; i + 1 < handles.size(); ++i)
             if (handles[i].id == move.handleId) {
-                requested.emplace_back(i, move.outputSeconds);
+                if (!std::isfinite(move.outputSeconds))
+                    return nullptr;
+                targets[i] = move.outputSeconds;
                 break;
             }
-    if (requested.empty())
-        return nullptr;
 
-    if (requested.size() == 1) {
-        const auto [index, output] = requested.front();
-        bool validationRejected = false;
-        const auto moved = planTimeGridDrag(
-            original, handles[index].id, handles[index].output_seconds, output,
-            handles[index].id, {}, false, validationRejected);
-        if (moved == nullptr)
-            return nullptr;
-        for (std::size_t i = 0; i < handles.size(); ++i)
-            if (moved->handles()[i].output_seconds != outputs[i])
-                return moved;
-        return nullptr;
-    }
-
-    auto targets = outputs;
-    for (const auto& [index, output] : requested)
-        targets[index] = output;
-    auto limited = targets;
-    for (const auto& [index, output] : requested) {
-        juce::ignoreUnused(output);
-        const double lower = targets[index - 1] + TimeGridSnapshot::kMinOutputSpacingSeconds;
-        const double upper = targets[index + 1] - TimeGridSnapshot::kMinOutputSpacingSeconds;
-        if (lower <= upper)
-            limited[index] = juce::jlimit(lower, upper, targets[index]);
-    }
-    for (std::size_t i = 1; i + 1 < limited.size(); ++i) {
-        const double lower = limited[i - 1] + TimeGridSnapshot::kMinOutputSpacingSeconds;
-        const double upper = limited[i + 1] - TimeGridSnapshot::kMinOutputSpacingSeconds;
-        if (lower > upper)
-            return nullptr;
-        limited[i] = juce::jlimit(lower, upper, limited[i]);
-    }
-
-    std::vector<TimeHandle> next(handles.begin(), handles.end());
+    const auto gapAt = [&](std::size_t right) {
+        return dragGap(handles[right - 1], handles[right], false);
+    };
+    auto next = handles;
     bool changed = false;
-    for (std::size_t i = 0; i < next.size(); ++i) {
-        changed = changed || limited[i] != outputs[i];
-        next[i].output_seconds = limited[i];
+    for (std::size_t i = 1; i + 1 < handles.size();) {
+        if (!targets[i]) {
+            ++i;
+            continue;
+        }
+        const auto first = i++;
+        while (targets[i])
+            ++i;
+
+        double remainingMin = 0.0;
+        double remainingMax = 0.0;
+        std::size_t unboundedGaps = 0;
+        for (auto j = first; j < i; ++j) {
+            const auto gap = gapAt(j + 1);
+            remainingMin += gap.minimum;
+            if (std::isinf(gap.maximum))
+                ++unboundedGaps;
+            else
+                remainingMax += gap.maximum;
+        }
+        const double right = handles[i].output_seconds;
+        for (auto j = first; j < i; ++j) {
+            const auto leftGap = gapAt(j);
+            const double left = next[j - 1].output_seconds;
+            const double lower = unboundedGaps ? left + leftGap.minimum
+                : std::max(left + leftGap.minimum, right - remainingMax);
+            const double upper = std::min(left + leftGap.maximum, right - remainingMin);
+            if (lower > upper + 1e-9)
+                return nullptr;
+            const double output = std::clamp(*targets[j], std::min(lower, upper), upper);
+            next[j].output_seconds = output;
+            changed |= output != handles[j].output_seconds;
+
+            const auto rightGap = gapAt(j + 1);
+            remainingMin -= rightGap.minimum;
+            if (std::isinf(rightGap.maximum))
+                --unboundedGaps;
+            else
+                remainingMax -= rightGap.maximum;
+        }
     }
     return changed ? TimeGridSnapshot::makeFromHandles(std::move(next)) : nullptr;
 }
