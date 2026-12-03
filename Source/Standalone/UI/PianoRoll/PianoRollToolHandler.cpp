@@ -374,7 +374,7 @@ void PianoRollToolHandler::mouseDown(const juce::MouseEvent& e)
             if (ctx_.invalidateInteractionPreview) ctx_.invalidateInteractionPreview(dirtyBefore.getUnion(ctx_.getLineAnchorPreviewBounds()));
             return;
         }
-        showToolContextMenu(e);
+        ctx_.showToolSelectionMenu(e);
         return;
     }
 
@@ -3584,12 +3584,6 @@ void PianoRollToolHandler::handleDrawNoteUp(const juce::MouseEvent& e)
     ctx_.applyDrawNoteResult(result, beforeNotes, selectedNoteIndex);
     if (result.status == DrawNoteCommitStatus::Applied)
         finishParameterTargetChange(before, true);
-}
-
-void PianoRollToolHandler::showToolContextMenu(const juce::MouseEvent& e)
-{
-    juce::ignoreUnused(e);
-    ctx_.showToolSelectionMenu();
 }
 
 void PianoRollToolHandler::handleLineAnchorMouseDown(const juce::MouseEvent& e)
