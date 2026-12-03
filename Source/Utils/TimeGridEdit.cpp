@@ -137,22 +137,43 @@ std::shared_ptr<const TimeGridSnapshot> planTimeGridMoves(
     }
 
     auto targets = outputs;
-    for (const auto& [index, output] : requested)
+    std::vector<bool> moving(handles.size(), false);
+    for (const auto& [index, output] : requested) {
         targets[index] = output;
+        moving[index] = true;
+    }
+    const auto limit = [&](const auto& positions, std::size_t index) -> std::optional<double> {
+        const auto left = dragGap(handles[index - 1], handles[index], false);
+        const auto right = dragGap(handles[index], handles[index + 1], false);
+        const double lower = std::max(positions[index - 1] + left.minimum,
+                                      positions[index + 1] - right.maximum);
+        const double upper = std::min(positions[index - 1] + left.maximum,
+                                      positions[index + 1] - right.minimum);
+        if (lower > upper + 1e-9)
+            return std::nullopt;
+        return juce::jlimit(std::min(lower, upper), upper, positions[index]);
+    };
     auto limited = targets;
     for (const auto& [index, output] : requested) {
         juce::ignoreUnused(output);
-        const double lower = targets[index - 1] + TimeGridSnapshot::kMinOutputSpacingSeconds;
-        const double upper = targets[index + 1] - TimeGridSnapshot::kMinOutputSpacingSeconds;
-        if (lower <= upper)
-            limited[index] = juce::jlimit(lower, upper, targets[index]);
+        if (const auto value = limit(targets, index))
+            limited[index] = *value;
     }
     for (std::size_t i = 1; i + 1 < limited.size(); ++i) {
-        const double lower = limited[i - 1] + TimeGridSnapshot::kMinOutputSpacingSeconds;
-        const double upper = limited[i + 1] - TimeGridSnapshot::kMinOutputSpacingSeconds;
-        if (lower > upper)
+        if (!moving[i])
+            continue;
+        const auto value = limit(limited, i);
+        if (!value)
             return nullptr;
-        limited[i] = juce::jlimit(lower, upper, limited[i]);
+        limited[i] = *value;
+    }
+    for (std::size_t i = 1; i < limited.size(); ++i) {
+        if (!moving[i - 1] && !moving[i])
+            continue;
+        const auto gap = dragGap(handles[i - 1], handles[i], false);
+        const auto spacing = limited[i] - limited[i - 1];
+        if (spacing < gap.minimum - 1e-9 || spacing > gap.maximum + 1e-9)
+            return nullptr;
     }
 
     std::vector<TimeHandle> next(handles.begin(), handles.end());
