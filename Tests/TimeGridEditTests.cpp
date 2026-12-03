@@ -8,6 +8,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <random>
 #include <utility>
 #include <vector>
 
@@ -440,14 +441,42 @@ int main()
         return 1;
     }
     std::cout << "TimeGrid batch accepts short-spaced note moves and preserves fixed anchors.\n";
+    const auto balanced = planTimeGridMoves(shortAnchors, {{2, 0.225}, {3, 0.221}});
+    if (!balanced || std::abs(balanced->handles()[1].output_seconds - 0.218) > 1e-12
+        || std::abs(balanced->handles()[2].output_seconds - 0.228) > 1e-12) {
+        std::cerr << "TimeGrid batch failed to share a spacing collision optimally\n";
+        return 1;
+    }
     const auto adjacent = planTimeGridMoves(shortAnchors, {{2, 0.10}, {3, 0.50}});
-    if (!adjacent || std::abs(adjacent->handles()[1].output_seconds - 0.16) > 1e-12
-        || std::abs(adjacent->handles()[2].output_seconds - 0.20) > 1e-12
+    if (!adjacent || std::abs(adjacent->handles()[1].output_seconds - 0.19) > 1e-12
+        || std::abs(adjacent->handles()[2].output_seconds - 0.23) > 1e-12
         || adjacent->handles()[3].output_seconds != 0.24) {
         std::cerr << "TimeGrid batch dropped a feasible adjacent run before its neighbours settled\n";
         return 1;
     }
     std::cout << "TimeGrid batch settles a contiguous run against its fixed neighbours.\n";
+    std::mt19937 random(522);
+    std::uniform_real_distribution<double> target(0.08, 0.35);
+    for (int trial = 0; trial < 500; ++trial) {
+        const double first = target(random);
+        const double second = target(random);
+        const double previousFirst = std::clamp(first, 0.16, 0.22);
+        const double previousSecond = std::clamp(second, std::max(previousFirst + 0.01, 0.20),
+                                                std::min(previousFirst + 0.04, 0.23));
+        const auto fit = planTimeGridMoves(shortAnchors, {{3, second}, {2, first}});
+        const auto& handles = (fit ? fit : shortAnchors)->handles();
+        const double a = handles[1].output_seconds;
+        const double b = handles[2].output_seconds;
+        const auto loss = [&](double x, double y) { return std::hypot(x - first, y - second); };
+        if (handles.front().output_seconds != 0.0 || handles[3].output_seconds != 0.24
+            || handles.back().output_seconds != 1.0 || a < 0.10 - 1e-12 || a > 0.40 + 1e-12
+            || b < 0.20 - 1e-12 || b > 0.23 + 1e-12 || b - a < 0.01 - 1e-12 || b - a > 0.04 + 1e-12
+            || loss(a, b) > loss(previousFirst, previousSecond) + 1e-12) {
+            std::cerr << "TimeGrid exact fit was illegal or worse than the old clamp\n";
+            return 1;
+        }
+    }
+    std::cout << "TimeGrid exact batch fit is legal and no worse than the old clamp across 500 seeded moves.\n";
     if (planTimeGridMoves(shortAnchors, {})
         || planTimeGridMoves(shortAnchors, {{2, std::numeric_limits<double>::quiet_NaN()}, {3, 0.23}})) {
         std::cerr << "TimeGrid batch accepted empty or invalid requests\n";
