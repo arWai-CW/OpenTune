@@ -306,10 +306,18 @@ std::optional<ContentCorrectionRangesPlan> ContentEditCommands::planNoteCorrecti
     const int count = static_cast<int>(curve.size());
     if (count <= 0)
         return std::nullopt;
-    const auto mergeable = mergeFrameRanges(clipFrameRanges(ranges, count));
-    if (mergeable.empty())
+    const auto requested = mergeFrameRanges(clipFrameRanges(ranges, count));
+    if (requested.empty())
         return std::nullopt;
 
+    const auto timeline = F0Timeline::forCurve(curve);
+    auto affected = requested;
+    for (const auto* topology : {&before.notes, &notes}) {
+        const auto spans = PitchCurve::extendedTransitionRangesForNoteEdits(
+            *topology, requested, timeline, params.retuneSpeed);
+        affected.insert(affected.end(), spans.begin(), spans.end());
+    }
+    const auto mergeable = mergeFrameRanges(std::move(affected));
     auto scratch = PitchCurve::fromSnapshot(before.pitchCurve);
     const float pitchRatio = static_cast<float>(before.pitchShiftSettings.getPitchRatio());
     ContentCorrectionRangesPlan plan;
@@ -323,7 +331,7 @@ std::optional<ContentCorrectionRangesPlan> ContentEditCommands::planNoteCorrecti
             continue;
         scratch->applyCorrectionToRange(notes, range.startFrame, range.endFrameExclusive, pitchRatio,
                                         params.retuneSpeed, params.vibratoDepth, params.vibratoRate,
-                                        1.0f, preserveManualOutsideEdits ? &mergeable : nullptr);
+                                        1.0f, preserveManualOutsideEdits ? &requested : nullptr);
         writes.push_back(write);
     }
     if (writes.empty())

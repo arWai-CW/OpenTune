@@ -123,6 +123,35 @@ bool checkOutgoingTransitionOverride()
         && PitchCurve::outgoingTransitionEditRanges({}, notes, timeline, 0.15f).empty();
 }
 
+bool checkOrdinaryEditRewritesExtendedTransition()
+{
+    PitchCurve curve;
+    curve.replaceOriginalAnalysis(std::vector<float>(100, 220.0f), {}, 1, 100.0);
+    std::vector<Note> notes(2);
+    notes[0].endTime = notes[1].startTime = 0.4;
+    notes[1].endTime = 1.0;
+    notes[0].pitch = notes[0].originalPitch = notes[1].originalPitch = 220.0f;
+    notes[1].pitch = 330.0f;
+    notes[0].outgoingTransitionSeconds = 0.4;
+    EditableContentSnapshot before;
+    before.notes = notes;
+    before.pitchCurve = curve.applyCorrectionToRange(notes, 0, 100, 1.0f, 0.15f);
+    notes[0].pitch = 275.0f;
+    const auto plan = ContentEditCommands::planNoteCorrectionInRanges(
+        before, notes, {{0, 40}}, {{0.0, 0.4}}, NoteGeneratorParams{}, false);
+    if (!plan)
+        return false;
+    const auto sample = [](const auto& snapshot) {
+        float result = 0;
+        snapshot->forEachEffectiveF0Span(48, 49, 1.0f,
+            [&](int, const float* values, int, float ratio) { result = *values * ratio; });
+        return result;
+    };
+    const auto full = curve.applyCorrectionToRange(notes, 0, 100, 1.0f, 0.15f);
+    return std::abs(sample(plan->curve) - sample(full)) < 1e-4f
+        && std::abs(sample(full) - sample(before.pitchCurve)) > 0.1f;
+}
+
 TimeHandle handle(uint64_t id, double source, double output, HandleKind kind = HandleKind::UserAdded)
 {
     TimeHandle result;
@@ -392,6 +421,12 @@ bool checkResetClampsBoundaryStretchAndResetsInterior()
 
 int main()
 {
+    const bool edit = checkOrdinaryEditRewritesExtendedTransition();
+    if (!edit)
+        std::cerr << "Ordinary pitch edit left stale transition on neighbouring note\n";
+    if (!edit)
+        return 1;
+    std::cout << "Ordinary pitch edits rewrite extended transitions.\n";
     if (!checkOutgoingTransitionOverride()) {
         std::cerr << "Pitch transition override, Auto, off, or neighbouring write ranges failed\n";
         return 1;

@@ -289,6 +289,24 @@ struct NoteCorrectionInfo
     double timeCenterSeconds = 0.0;
 };
 
+std::vector<size_t> chronologicalNoteIndices(const std::vector<Note>& notes)
+{
+    std::vector<size_t> ordered(notes.size());
+    for (size_t i = 0; i < ordered.size(); ++i)
+        ordered[i] = i;
+    std::stable_sort(ordered.begin(), ordered.end(), [&](size_t a, size_t b) {
+        return notes[a].startTime < notes[b].startTime;
+    });
+    return ordered;
+}
+
+F0FrameRange transitionFrameRange(double start, double end, const F0Timeline& timeline)
+{
+    const int count = timeline.endFrameExclusive();
+    return {static_cast<int>(std::clamp(std::floor(start), 0.0, static_cast<double>(count))),
+            static_cast<int>(std::clamp(std::floor(end) + 1.0, 0.0, static_cast<double>(count)))};
+}
+
 } // namespace
 
 double PitchCurve::outgoingTransitionLength(const Note& left, const Note& right,
@@ -306,12 +324,7 @@ std::vector<F0FrameRange> PitchCurve::outgoingTransitionEditRanges(
 {
     if (before.size() != after.size() || timeline.isEmpty())
         return {};
-    std::vector<size_t> ordered(before.size());
-    for (size_t i = 0; i < ordered.size(); ++i)
-        ordered[i] = i;
-    std::stable_sort(ordered.begin(), ordered.end(), [&](size_t a, size_t b) {
-        return before[a].startTime < before[b].startTime;
-    });
+    const auto ordered = chronologicalNoteIndices(before);
     const auto changedAt = [&](size_t i) {
         return before[ordered[i]].outgoingTransitionSeconds != after[ordered[i]].outgoingTransitionSeconds;
     };
@@ -333,11 +346,43 @@ std::vector<F0FrameRange> PitchCurve::outgoingTransitionEditRanges(
             end = std::max(end, center + span->rightHalfWidthFrames);
         }
         if (changed || start < end) {
-            const auto count = timeline.endFrameExclusive();
-            const int first = juce::jlimit(0, count, static_cast<int>(std::floor(start)));
-            const int last = juce::jlimit(0, count, static_cast<int>(std::floor(end)) + 1);
-            if (first < last)
-                ranges.push_back({first, last});
+            const auto range = transitionFrameRange(start, end, timeline);
+            if (!range.isEmpty())
+                ranges.push_back(range);
+        }
+    }
+    return ranges;
+}
+
+std::vector<F0FrameRange> PitchCurve::extendedTransitionRangesForNoteEdits(
+    const std::vector<Note>& notes, const std::vector<F0FrameRange>& edits,
+    const F0Timeline& timeline, float retuneSpeed)
+{
+    if (timeline.isEmpty() || edits.empty()
+        || std::none_of(notes.begin(), notes.end(),
+                        [](const Note& note) { return note.outgoingTransitionSeconds > 0.0; }))
+        return {};
+
+    const auto ordered = chronologicalNoteIndices(notes);
+    const auto touches = [&](F0FrameRange range) {
+        return !range.isEmpty() && std::any_of(edits.begin(), edits.end(), [&](F0FrameRange edit) {
+            return edit.startFrame < range.endFrameExclusive && range.startFrame < edit.endFrameExclusive;
+        });
+    };
+    std::vector<F0FrameRange> ranges;
+    for (size_t i = 0; i + 1 < ordered.size(); ++i) {
+        const auto& left = notes[ordered[i]];
+        const auto& right = notes[ordered[i + 1]];
+        if (!(left.outgoingTransitionSeconds > 0.0))
+            continue;
+        if (!touches({timeline.exclusiveFrameAt(left.startTime), timeline.exclusiveFrameAt(left.endTime)})
+            && !touches({timeline.exclusiveFrameAt(right.startTime), timeline.exclusiveFrameAt(right.endTime)}))
+            continue;
+        if (const auto span = transitionSpan(notes, ordered, i, timeline, retuneSpeed)) {
+            const auto range = transitionFrameRange(span->boundaryFrame - span->leftHalfWidthFrames,
+                                                    span->boundaryFrame + span->rightHalfWidthFrames, timeline);
+            if (!range.isEmpty())
+                ranges.push_back(range);
         }
     }
     return ranges;

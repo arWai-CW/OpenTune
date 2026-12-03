@@ -448,6 +448,9 @@ public:
     static std::vector<F0FrameRange> outgoingTransitionEditRanges(
         const std::vector<Note>& before, const std::vector<Note>& after,
         const F0Timeline& timeline, float retuneSpeed);
+    static std::vector<F0FrameRange> extendedTransitionRangesForNoteEdits(
+        const std::vector<Note>& notes, const std::vector<F0FrameRange>& edits,
+        const F0Timeline& timeline, float retuneSpeed);
     static F0FrameRange expandNoteBasedCorrectionRange(int startFrame, int endFrameExclusive, int frameCount) noexcept;
 
     std::shared_ptr<const PitchCurveSnapshot> setManualCorrectionRange(
