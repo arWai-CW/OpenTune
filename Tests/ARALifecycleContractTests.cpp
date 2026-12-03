@@ -2377,6 +2377,16 @@ bool runContentArchiveVersionRegression(ARA::Host::DocumentController& documentC
     expect(controller.applyOriginalF0ToModification(readyKey, fixtureCurve),
            "content_archive_fixture_ready_f0_failed");
 
+    using OpenTune::HandleKind;
+    const auto noteAnchors = OpenTune::TimeGridSnapshot::makeFromHandles({
+        {1, 0.0, 0.0, HandleKind::ClipStart},
+        {2, 0.04, 0.045, HandleKind::NoteBoundary},
+        {3, 0.08, 0.08, HandleKind::NoteBoundary},
+        {4, 0.2, 0.2, HandleKind::ClipEnd}
+    });
+    expect(noteAnchors && controller.applyTimeGridToModification(readyKey, noteAnchors),
+           "content_archive_note_anchor_setup_failed");
+
     // Modification-only store: the filter carries modification refs only, so
     // the stream holds exactly the two modification records.
     const std::vector<ARA::ARAAudioModificationRef> storeRefs{pendingModification, readyModification};
@@ -2622,6 +2632,13 @@ bool runContentArchiveVersionRegression(ARA::Host::DocumentController& documentC
 
             if (version == OpenTune::AraContentArchive::kVersion)
             {
+                const auto& grid = restored->content.timeGrid;
+                const bool anchorsRestored = grid && grid->handles().size() == 4
+                    && grid->handles()[1].kind == HandleKind::NoteBoundary
+                    && grid->handles()[2].kind == HandleKind::NoteBoundary
+                    && std::abs(grid->tauForward(0.04) - 0.045) < 1e-12;
+                if (expect(anchorsRestored, "content_archive_note_anchor_roundtrip_failed"))
+                    std::puts("ARA v10 archive: warped note anchors survive save/reopen.");
                 juce::XmlElement reserialized("AudioModificationContent");
                 OpenTune::AraContentArchive::serializeAudioModificationContent(
                     restored->content, restored->analysisContinuationPending,

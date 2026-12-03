@@ -1,6 +1,7 @@
 #include "Standalone/UI/PianoRollComponent.h"
 #include "Standalone/UI/PianoRoll/EqPopupComponent.h"
 #include "Standalone/UI/PianoRoll/PianoRollTimeMap.h"
+#include "Standalone/UI/PianoRoll/PianoRollToolHandler.h"
 #include "Standalone/UI/PianoRoll/WaveformPreheatPlanner.h"
 #include "Utils/PlayHeadState.h"
 #include "Utils/TimeCoordinate.h"
@@ -1224,6 +1225,90 @@ bool verifyWaveformPreheatColumnEndpoints()
     return true;
 }
 
+bool verifyTimeToolNoteEdgeDrag()
+{
+    InteractionState state;
+    ViewMapper mapper;
+    mapper.pixelsPerSecond = 1000.0;
+    mapper.pixelsPerSemitone = 10.0f;
+    mapper.maxMidi = 72.0f;
+    const auto original = TimeGridSnapshot::makeIdentity(1.0);
+    auto active = original;
+    std::vector<Note> notes(2);
+    notes[0].startTime = 0.2;
+    notes[0].endTime = 0.25;
+    notes[1].startTime = 0.25;
+    notes[1].endTime = 0.32;
+    for (auto& note : notes) {
+        note.pitch = 220.0f;
+        note.originalPitch = 220.0f;
+    }
+    const ContentTimelineProjection projection{0.0, 1.0, 0.0, 1.0};
+    int commits = 0;
+    bool usesOriginal = false;
+    auto cursor = juce::MouseCursor(juce::MouseCursor::NormalCursor);
+    PianoRollToolHandler::Context ctx{};
+    ctx.getState = [&]() -> InteractionState& { return state; };
+    ctx.getViewMapper = [&] { return mapper; };
+    ctx.getPianoKeyWidth = [] { return 0; };
+    ctx.getContentProjection = [&] { return projection; };
+    ctx.getCommittedNotes = [&]() -> const std::vector<Note>& { return notes; };
+    ctx.getActiveContentTimeGrid = [&] { return active; };
+    ctx.grabKeyboardFocus = [] {};
+    ctx.clearNoteDraft = [] {};
+    ctx.setMouseCursor = [&](const juce::MouseCursor& next) { cursor = next; };
+    ctx.commitTimeGrid = [&](auto next, auto previous, juce::String) {
+        ++commits;
+        usesOriginal = previous == active;
+        active = std::move(next);
+        return true;
+    };
+    PianoRollToolHandler tool(std::move(ctx));
+    tool.setTool(ToolId::TimeTool);
+    juce::Component target;
+    const float y = mapper.freqToY(notes[0].getAdjustedPitch());
+    const auto event = [&](float x, bool dragged = false) {
+        const auto now = juce::Time::getCurrentTime();
+        return juce::MouseEvent(juce::Desktop::getInstance().getMainMouseSource(), {x, y},
+                                juce::ModifierKeys::leftButtonModifier, 0, 0, 0, 0, 0,
+                                &target, &target, now, {250.0f, y}, now, 1, dragged);
+    };
+    tool.mouseMove(event(250.0f));
+    tool.mouseDown(event(250.0f));
+    tool.mouseDrag(event(256.0f, true));
+    tool.mouseUp(event(256.0f));
+    if (cursor != juce::MouseCursor(juce::MouseCursor::LeftRightResizeCursor)
+        || commits != 0 || active != original || state.timeTool.dragNoteBoundarySnapshot) {
+        std::fputs("Time tool: hover or sub-threshold gesture failed.\n", stderr);
+        return false;
+    }
+    tool.mouseDown(event(250.0f));
+    tool.mouseDrag(event(265.0f, true));
+    if (commits != 0 || !state.timeTool.isDraggingHandle)
+        return false;
+    tool.mouseUp(event(265.0f));
+    if (commits != 1 || !usesOriginal || active->handles().size() != 5
+        || std::abs(active->tauForward(0.25) - 0.265) > 1e-12
+        || active->tauForward(0.2) != 0.2 || active->tauForward(0.32) != 0.32) {
+        std::fputs("Time tool: edge drag did not commit one local warp with its pins.\n", stderr);
+        return false;
+    }
+
+    active = TimeGridSnapshot::makeFromHandles({
+        {1, 0.0, 0.0, HandleKind::ClipStart},
+        {2, 0.246, 0.246, HandleKind::UserAdded},
+        {3, 1.0, 1.0, HandleKind::ClipEnd}
+    });
+    tool.mouseDown(event(250.0f));
+    if (state.timeTool.draggedHandleId != 2 || state.timeTool.dragNoteBoundarySnapshot) {
+        std::fputs("Time tool: nearby existing handle did not take priority.\n", stderr);
+        return false;
+    }
+    tool.mouseUp(event(250.0f));
+    std::puts("Time tool: note-edge hover, click without pins, single local commit, and existing handle priority.");
+    return true;
+}
+
 bool verifyEqPopupLayout()
 {
     juce::Component parent;
@@ -1369,6 +1454,8 @@ bool verifyPlayheadSeekDisplay()
 int main()
 {
     juce::ScopedJuceInitialiser_GUI gui;
+    if (!verifyTimeToolNoteEdgeDrag())
+        return 1;
     if (!verifyPlayheadSeekDisplay())
         return 1;
     if (!verifyEqPopupLayout())

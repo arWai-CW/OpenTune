@@ -194,6 +194,36 @@ bool checkSelectedGroupTwoPassClamp()
         && result->handles()[4].output_seconds == 1.2;
 }
 
+bool checkShortNoteAnchorDragKeepsUnselectedHandlesFixed()
+{
+    const auto original = grid({
+        handle(10, 0.0, 0.0, HandleKind::ClipStart),
+        handle(11, 0.2, 0.2, HandleKind::NoteBoundary),
+        handle(12, 0.4, 0.4, HandleKind::NoteBoundary),
+        handle(13, 0.415, 0.415, HandleKind::NoteBoundary),
+        handle(14, 0.6, 0.6, HandleKind::NoteBoundary),
+        handle(15, 1.0, 1.0, HandleKind::ClipEnd)
+    });
+    bool rejected = false;
+    const auto result = planTimeGridDrag(original, 11, 0.2, 0.23, 11, {14}, false, rejected);
+    if (!result || rejected
+        || std::abs(result->handles()[1].output_seconds - 0.23) >= 1e-12
+        || result->handles()[2].output_seconds != 0.4
+        || result->handles()[3].output_seconds != 0.415
+        || std::abs(result->handles()[4].output_seconds - 0.63) >= 1e-12)
+        return false;
+
+    const auto together = planTimeGridDrag(original, 12, 0.4, 0.49, 12, {13}, false, rejected);
+    const auto single = planTimeGridMoves(original, {{12, 0.41}});
+    return together && !rejected && single
+        && std::abs(together->handles()[2].output_seconds - 0.49) < 1e-12
+        && std::abs(together->handles()[3].output_seconds - 0.505) < 1e-12
+        && together->handles()[1].output_seconds == 0.2
+        && together->handles()[4].output_seconds == 0.6
+        && std::abs(single->handles()[2].output_seconds - 0.4075) < 1e-12
+        && single->handles()[3].output_seconds == 0.415;
+}
+
 bool checkTightGroupRegionAborts()
 {
     const auto original = grid({
@@ -243,6 +273,42 @@ bool checkInsertOutputAndSourceGapRejections()
         && outputGap.snapshot == nullptr
         && sourceGap.status == TimeGridInsertStatus::SourceSpacing
         && sourceGap.snapshot == nullptr;
+}
+
+bool checkNoteBoundaryDrag()
+{
+    const auto original = insertGrid();
+    const auto plan = planNoteBoundaryDrag(original, 0.60, 0.56, 0.64);
+    if (!plan.grid || plan.grid->handles().size() != 7 || original->handles().size() != 4
+        || std::abs(plan.outputSeconds - 0.55) > 1e-12)
+        return false;
+
+    for (const auto& h : plan.grid->handles())
+        if (h.kind == HandleKind::NoteBoundary
+            && std::abs(h.output_seconds - original->tauForward(h.source_seconds)) > 1e-12)
+            return false;
+
+    bool rejected = false;
+    const auto edited = planTimeGridDrag(plan.grid, plan.handleId, plan.outputSeconds,
+                                         0.56, 0, {}, false, rejected);
+    if (!edited || rejected || std::abs(edited->tauForward(0.60) - 0.56) > 1e-12)
+        return false;
+    for (double source : {0.0, 0.5, 0.56, 0.64, 0.7, 1.2})
+        if (std::abs(edited->tauForward(source) - original->tauForward(source)) > 1e-12)
+            return false;
+
+    const auto reuse = planNoteBoundaryDrag(edited, 0.60, 0.56, 0.64);
+    return reuse.grid && reuse.handleId == plan.handleId && reuse.grid->handles().size() == 7
+        && !planNoteBoundaryDrag(nullptr, 0.6, 0.56, 0.64).grid
+        && !planNoteBoundaryDrag(original, 0.6, 0.595, 0.64).grid
+        && !planNoteBoundaryDrag(original, 0.6, 0.6, 0.64).grid
+        && !grid({
+            handle(1, 0.0, 0.0, HandleKind::ClipStart),
+            handle(2, 0.2, 0.2, HandleKind::OnsetVoiced),
+            handle(3, 0.25, 0.25, HandleKind::NoteBoundary),
+            handle(4, 0.3, 0.3, HandleKind::UserAdded),
+            handle(5, 0.6, 0.6, HandleKind::ClipEnd)
+        });
 }
 
 bool checkInsertBoundariesRejected()
@@ -359,6 +425,16 @@ bool checkResetClampsBoundaryStretchAndResetsInterior()
 
 int main()
 {
+    if (!checkShortNoteAnchorDragKeepsUnselectedHandlesFixed()) {
+        std::cerr << "TimeGrid group drag changed an unselected short-spaced note anchor\n";
+        return 1;
+    }
+    std::cout << "TimeGrid group drag keeps short-spaced unselected note anchors fixed.\n";
+    if (!checkNoteBoundaryDrag()) {
+        std::cerr << "TimeGrid note-anchor locality, spacing or reuse failed\n";
+        return 1;
+    }
+    std::cout << "TimeGrid note anchors preserve warped mapping, localize drags, and retain regular spacing.\n";
     if (!checkFreshImportedF0Origin()) {
         std::cerr << "Fresh imported F0 inherited the saved clip origin\n";
         return 1;

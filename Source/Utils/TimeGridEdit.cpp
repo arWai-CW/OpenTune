@@ -3,8 +3,28 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <limits>
 
 namespace OpenTune {
+
+namespace {
+
+struct DragGap {
+    double minimum;
+    double maximum;
+};
+
+DragGap dragGap(const TimeHandle& left, const TimeHandle& right, bool snapDisabled)
+{
+    if (left.kind == HandleKind::NoteBoundary || right.kind == HandleKind::NoteBoundary) {
+        const double span = right.source_seconds - left.source_seconds;
+        return {span * TimeGridSnapshot::kMinStretchRatio, span * TimeGridSnapshot::kMaxStretchRatio};
+    }
+    return {snapDisabled ? 0.0 : TimeGridSnapshot::kMinOutputSpacingSeconds,
+            std::numeric_limits<double>::infinity()};
+}
+
+}
 
 std::shared_ptr<const TimeGridSnapshot> planTimeGridDrag(
     const std::shared_ptr<const TimeGridSnapshot>& original,
@@ -38,41 +58,41 @@ std::shared_ptr<const TimeGridSnapshot> planTimeGridDrag(
     };
     const bool draggedHandleSelected = isSelected(draggedHandleId);
     const bool isGroupDrag = !additionalSelectedIds.empty() && draggedHandleSelected;
-    const double minSpacing = snapDisabled
-        ? 0.000
-        : TimeGridSnapshot::kMinOutputSpacingSeconds;
-    const double minOutput = originalHandles[static_cast<size_t>(draggedIndex - 1)].output_seconds
-        + minSpacing;
-    const double maxOutput = originalHandles[static_cast<size_t>(draggedIndex + 1)].output_seconds
-        - minSpacing;
-    const double clampedOutput = juce::jlimit(minOutput, maxOutput, newOutputSeconds);
-    const double uniformDelta = clampedOutput - dragStartOutputSeconds;
-
-    std::vector<TimeHandle> newHandles(originalHandles.begin(), originalHandles.end());
-    if (isGroupDrag) {
-        std::vector<double> tentative(newHandles.size());
-        for (size_t i = 0; i < newHandles.size(); ++i)
-            tentative[i] = newHandles[i].output_seconds;
-
-        for (size_t i = 1; i < newHandles.size() - 1; ++i) {
-            if (newHandles[i].isEndpoint())
-                continue;
-            if (isSelected(newHandles[i].id))
-                tentative[i] = newHandles[i].output_seconds + uniformDelta;
+    const auto moves = [&](size_t index) {
+        return !originalHandles[index].isEndpoint()
+            && (isGroupDrag ? isSelected(originalHandles[index].id)
+                            : index == static_cast<size_t>(draggedIndex));
+    };
+    const auto gapAt = [&](size_t right) {
+        return dragGap(originalHandles[right - 1], originalHandles[right], snapDisabled);
+    };
+    auto newHandles = originalHandles;
+    for (size_t i = 1; i + 1 < originalHandles.size();) {
+        if (!moves(i)) {
+            ++i;
+            continue;
         }
-
-        for (size_t i = 1; i < tentative.size() - 1; ++i) {
-            const double localMin = tentative[i - 1] + minSpacing;
-            const double localMax = tentative[i + 1] - minSpacing;
-            if (localMin > localMax)
+        const size_t first = i++;
+        while (i + 1 < originalHandles.size() && moves(i)) {
+            const auto gap = gapAt(i);
+            const double existing = originalHandles[i].output_seconds - originalHandles[i - 1].output_seconds;
+            if (existing < gap.minimum - 1e-9 || existing > gap.maximum + 1e-9)
                 return nullptr;
-            tentative[i] = juce::jlimit(localMin, localMax, tentative[i]);
+            ++i;
         }
-
-        for (size_t i = 0; i < newHandles.size(); ++i)
-            newHandles[i].output_seconds = tentative[i];
-    } else {
-        newHandles[static_cast<size_t>(draggedIndex)].output_seconds = clampedOutput;
+        const auto leftGap = gapAt(first);
+        const auto rightGap = gapAt(i);
+        const double left = originalHandles[first - 1].output_seconds;
+        const double right = originalHandles[i].output_seconds;
+        const double start = originalHandles[first].output_seconds;
+        const double end = originalHandles[i - 1].output_seconds;
+        const double lower = std::max(left + leftGap.minimum - start, right - rightGap.maximum - end);
+        const double upper = std::min(left + leftGap.maximum - start, right - rightGap.minimum - end);
+        if (lower > upper)
+            return nullptr;
+        const double delta = juce::jlimit(lower, upper, newOutputSeconds - dragStartOutputSeconds);
+        for (size_t j = first; j < i; ++j)
+            newHandles[j].output_seconds += delta;
     }
 
     auto snapshot = TimeGridSnapshot::makeFromHandles(std::move(newHandles));
@@ -104,10 +124,6 @@ std::shared_ptr<const TimeGridSnapshot> planTimeGridMoves(
 
     if (requested.size() == 1) {
         const auto [index, output] = requested.front();
-        const double lower = outputs[index - 1] + TimeGridSnapshot::kMinOutputSpacingSeconds;
-        const double upper = outputs[index + 1] - TimeGridSnapshot::kMinOutputSpacingSeconds;
-        if (lower > upper)
-            return nullptr;
         bool validationRejected = false;
         const auto moved = planTimeGridDrag(
             original, handles[index].id, handles[index].output_seconds, output,
@@ -234,9 +250,11 @@ TimeGridInsertResult planTimeGridInsert(
             result.status = TimeGridInsertStatus::OutputSpacing;
             return result;
         }
-        const double previous = std::min(handle.source_seconds, clickedSourceSeconds);
-        const double current = std::max(handle.source_seconds, clickedSourceSeconds);
-        if (!TimeGridSnapshot::hasMinimumSourceSpacing(previous, current)) {
+        const TimeHandle candidate{0, clickedSourceSeconds, clickedOutputSeconds, HandleKind::UserAdded};
+        const bool sourceSpacingValid = handle.source_seconds < clickedSourceSeconds
+            ? TimeGridSnapshot::hasMinimumSourceSpacing(handle, candidate)
+            : TimeGridSnapshot::hasMinimumSourceSpacing(candidate, handle);
+        if (!sourceSpacingValid) {
             result.status = TimeGridInsertStatus::SourceSpacing;
             return result;
         }
@@ -276,6 +294,57 @@ TimeGridInsertResult planTimeGridInsert(
     result.status = TimeGridInsertStatus::Inserted;
     result.insertedHandleId = insertedHandle.id;
     return result;
+}
+
+NoteBoundaryDragPlan planNoteBoundaryDrag(
+    const std::shared_ptr<const TimeGridSnapshot>& original,
+    double edgeSourceSeconds, double leftPinSourceSeconds, double rightPinSourceSeconds)
+{
+    if (!original || original->empty() || !std::isfinite(leftPinSourceSeconds)
+        || !std::isfinite(rightPinSourceSeconds)
+        || leftPinSourceSeconds < 0.0 || rightPinSourceSeconds > original->totalDurationSeconds()
+        || !(leftPinSourceSeconds < edgeSourceSeconds && edgeSourceSeconds < rightPinSourceSeconds))
+        return {};
+
+    auto handles = original->handles();
+    uint64_t nextId = 0;
+    for (const auto& handle : handles)
+        nextId = std::max(nextId, handle.id);
+
+    const auto pin = [&](double source) -> uint64_t {
+        constexpr double tolerance = 1e-9;
+        auto at = std::lower_bound(handles.begin(), handles.end(), source,
+            [](const TimeHandle& handle, double seconds) { return handle.source_seconds < seconds; });
+        if (at != handles.end() && std::abs(at->source_seconds - source) <= tolerance)
+            return at->id;
+        if (at != handles.begin() && std::abs((at - 1)->source_seconds - source) <= tolerance)
+            return (at - 1)->id;
+        if (at == handles.begin() || at == handles.end() || nextId == UINT64_MAX)
+            return 0;
+        const TimeHandle inserted{++nextId, source, original->tauForward(source), HandleKind::NoteBoundary};
+        if (!TimeGridSnapshot::hasMinimumSourceSpacing(*(at - 1), inserted)
+            || !TimeGridSnapshot::hasMinimumSourceSpacing(inserted, *at))
+            return 0;
+        handles.insert(at, inserted);
+        return inserted.id;
+    };
+
+    // An existing closer handle already bounds the affected region.
+    const bool hasLeftPin = std::any_of(handles.begin(), handles.end(), [&](const auto& handle) {
+        return handle.source_seconds >= leftPinSourceSeconds && handle.source_seconds < edgeSourceSeconds - 1e-9;
+    });
+    const bool hasRightPin = std::any_of(handles.begin(), handles.end(), [&](const auto& handle) {
+        return handle.source_seconds <= rightPinSourceSeconds && handle.source_seconds > edgeSourceSeconds + 1e-9;
+    });
+    if ((!hasLeftPin && pin(leftPinSourceSeconds) == 0)
+        || (!hasRightPin && pin(rightPinSourceSeconds) == 0))
+        return {};
+    const auto id = pin(edgeSourceSeconds);
+    if (id == 0)
+        return {};
+    auto grid = TimeGridSnapshot::makeFromHandles(std::move(handles));
+    return grid ? NoteBoundaryDragPlan{std::move(grid), id, original->tauForward(edgeSourceSeconds)}
+                : NoteBoundaryDragPlan{};
 }
 
 TimeGridDeleteResult planTimeGridDelete(

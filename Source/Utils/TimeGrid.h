@@ -38,7 +38,8 @@ enum class HandleKind : uint8_t {
     OnsetSibilant = 3,
     OnsetSilence = 4,
     InternalOnset = 5,
-    UserAdded = 6      // 用户手动双击插入
+    UserAdded = 6,     // 用户手动双击插入
+    NoteBoundary = 7
 };
 
 // Confidence 标识 handle 的生成置信度。
@@ -77,11 +78,14 @@ public:
 
     static constexpr double kMinOutputSpacingSeconds = 0.030;
     static constexpr double kMinSourceSpacingSeconds = 0.150;
+    static constexpr double kMinNoteBoundarySpacingSeconds = 0.010; // one FCPE frame (160 samples at 16 kHz)
     static constexpr double kMinStretchRatio = 0.5;
     static constexpr double kMaxStretchRatio = 2.0;
 
     static bool hasMinimumSourceSpacing(double previousSourceSeconds,
                                         double currentSourceSeconds) noexcept;
+    static bool hasMinimumSourceSpacing(const TimeHandle& previous,
+                                        const TimeHandle& current) noexcept;
 
     static bool supportsStretchRatio(double sourceDuration, double outputDuration) noexcept
     {

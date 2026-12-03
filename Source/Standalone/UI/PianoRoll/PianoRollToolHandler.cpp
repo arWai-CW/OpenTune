@@ -19,6 +19,7 @@ namespace OpenTune {
 namespace {
 
 constexpr int kNoteResizeEdgeThresholdPx = 6;
+constexpr int kTimelineExtendedHitArea = 20;
 constexpr float kNotePitchHitToleranceSemitones = 1.0f;
 constexpr double kNoteResizeMinDuration = 0.02;
 
@@ -131,7 +132,7 @@ bool commitNoteBasedCorrection(PianoRollToolHandler::Context& ctx,
     return ctx.commitNoteCorrectionDraft(expectedNotesRevision, notes, ranges);
 }
 
-const std::vector<Note>& committedNotes(PianoRollToolHandler::Context& ctx)
+const std::vector<Note>& committedNotes(const PianoRollToolHandler::Context& ctx)
 {
     return ctx.getCommittedNotes();
 }
@@ -379,8 +380,7 @@ void PianoRollToolHandler::mouseDown(const juce::MouseEvent& e)
     }
 
     const int rulerHeight = ctx_.contentOriginY;
-    constexpr int timelineExtendedHitArea = 20;
-    const int timelineBottomExtended = rulerHeight + timelineExtendedHitArea;
+    const int timelineBottomExtended = rulerHeight + kTimelineExtendedHitArea;
     if (e.y < timelineBottomExtended && e.x >= ctx_.getPianoKeyWidth()) {
         timelineSeekActive_ = true;
         timelineSeekTime_ = -1.0;
@@ -3888,6 +3888,39 @@ uint64_t PianoRollToolHandler::hitTestTimeGridHandle(const juce::MouseEvent& e) 
     return closestId;
 }
 
+PianoRollToolHandler::NoteHitResult PianoRollToolHandler::hitTestTimeToolNoteEdge(
+    const juce::MouseEvent& e, const TimeGridSnapshot& grid) const
+{
+    const auto projection = ctx_.getContentProjection();
+    if (e.x < ctx_.getPianoKeyWidth() || e.y < ctx_.contentOriginY + kTimelineExtendedHitArea
+        || !projection.isValid())
+        return {};
+
+    const auto mapper = ctx_.getViewMapper();
+    const PianoRollTimeMap map(projection, grid, mapper);
+    const float mouseMidi = mapper.freqToMidi(mapper.yToFreq(static_cast<float>(e.y - ctx_.contentOriginY)));
+    int closest = kNoteResizeEdgeThresholdPx + 1;
+    NoteHitResult hit;
+    const auto& notes = committedNotes(ctx_);
+    for (int i = 0; i < static_cast<int>(notes.size()); ++i) {
+        const auto& note = notes[static_cast<size_t>(i)];
+        if (std::abs(mouseMidi - mapper.freqToMidi(note.getAdjustedPitch())) > kNotePitchHitToleranceSemitones)
+            continue;
+        const auto consider = [&](double source, NoteResizeEdge edge) {
+            if (!(source > 0.0 && source < grid.totalDurationSeconds()))
+                return;
+            const int distance = std::abs(e.x - map.sourceToX(source));
+            if (distance < closest) {
+                closest = distance;
+                hit = {i, edge};
+            }
+        };
+        consider(note.startTime, NoteResizeEdge::Left);
+        consider(note.endTime, NoteResizeEdge::Right);
+    }
+    return hit;
+}
+
 void PianoRollToolHandler::handleTimeToolMouseMove(const juce::MouseEvent& e)
 {
     auto& tt = ctx_.getState().timeTool;
@@ -3895,7 +3928,9 @@ void PianoRollToolHandler::handleTimeToolMouseMove(const juce::MouseEvent& e)
     const uint64_t hovered = hitTestTimeGridHandle(e);
     tt.hoveredHandleId = hovered;
 
-    if (hovered != 0) {
+    const auto grid = hovered == 0 && !e.mods.isShiftDown() && ctx_.getActiveContentTimeGrid
+        ? ctx_.getActiveContentTimeGrid() : nullptr;
+    if (hovered != 0 || (grid && hitTestTimeToolNoteEdge(e, *grid).noteIndex >= 0)) {
         ctx_.setMouseCursor(juce::MouseCursor::LeftRightResizeCursor);
     } else {
         ctx_.setMouseCursor(juce::MouseCursor::NormalCursor);
@@ -3910,6 +3945,45 @@ void PianoRollToolHandler::handleTimeToolMouseDown(const juce::MouseEvent& e)
 {
     auto& tt = ctx_.getState().timeTool;
     const uint64_t hitId = hitTestTimeGridHandle(e);
+
+    if (!e.mods.isShiftDown() && ctx_.getActiveContentTimeGrid) {
+        const auto grid = ctx_.getActiveContentTimeGrid();
+        const auto hit = grid ? hitTestTimeToolNoteEdge(e, *grid) : NoteHitResult{};
+        if (hit.noteIndex >= 0) {
+            const auto& notes = committedNotes(ctx_);
+            const auto& note = notes[static_cast<size_t>(hit.noteIndex)];
+            const bool leftEdge = hit.edge == NoteResizeEdge::Left;
+            const double edge = leftEdge ? note.startTime : note.endTime;
+            double leftPin = 0.0;
+            double rightPin = grid->totalDurationSeconds();
+            if (leftEdge) {
+                rightPin = std::min(rightPin, note.endTime);
+                for (const auto& neighbour : notes)
+                    if (neighbour.endTime <= edge)
+                        leftPin = std::max(leftPin, neighbour.startTime);
+            } else {
+                leftPin = std::max(leftPin, note.startTime);
+                for (const auto& neighbour : notes)
+                    if (neighbour.startTime >= edge)
+                        rightPin = std::min(rightPin, neighbour.endTime);
+            }
+            const auto plan = planNoteBoundaryDrag(grid, edge, leftPin, rightPin);
+            if (plan.grid && (hitId == 0 || hitId == plan.handleId)) {
+                tt.dragPending = true;
+                tt.isDraggingHandle = false;
+                tt.draggedHandleId = plan.handleId;
+                tt.dragSnapDisabled = e.mods.isAltDown();
+                tt.dragOriginalSnapshot = grid;
+                tt.dragNoteBoundarySnapshot = plan.grid;
+                tt.dragWorkingSnapshot = plan.grid;
+                tt.dragStartOutputSeconds = plan.outputSeconds;
+                tt.dragStartPixel = e.getPosition();
+                return;
+            }
+            if (hitId == 0)
+                return;
+        }
+    }
 
     if (hitId == 0) {
         // Clicked empty space 锟?seek playhead + clear selection.
@@ -4010,17 +4084,23 @@ void PianoRollToolHandler::handleTimeToolMouseDrag(const juce::MouseEvent& e)
     const double timelineTime = ctx_.getViewMapper().xToTime(e.x);
     const auto projection = ctx_.getContentProjection();
     if (!projection.isValid()) return;
-    const double newOutputTime = projection.projectTimelineTimeToContent(timelineTime);
+    double newOutputTime = projection.projectTimelineTimeToContent(timelineTime);
+    const bool noteBoundary = tt.dragNoteBoundarySnapshot != nullptr;
+    if (noteBoundary) {
+        const double pointerStart = projection.projectTimelineTimeToContent(
+            ctx_.getViewMapper().xToTime(tt.dragStartPixel.x));
+        newOutputTime += tt.dragStartOutputSeconds - pointerStart;
+    }
     if (newOutputTime < 0.0) return;
 
     bool validationRejected = false;
     auto newSnap = planTimeGridDrag(
-        tt.dragOriginalSnapshot,
+        noteBoundary ? tt.dragNoteBoundarySnapshot : tt.dragOriginalSnapshot,
         tt.draggedHandleId,
         tt.dragStartOutputSeconds,
         newOutputTime,
-        tt.selectedHandleId,
-        tt.additionalSelectedIds,
+        noteBoundary ? 0 : tt.selectedHandleId,
+        noteBoundary ? std::vector<uint64_t>{} : tt.additionalSelectedIds,
         tt.dragSnapDisabled,
         validationRejected);
     if (newSnap == nullptr) {
@@ -4040,25 +4120,40 @@ void PianoRollToolHandler::handleTimeToolMouseUp(const juce::MouseEvent& /*e*/)
     // 搂8.4: 濡傛灉浠庢湭瓒婅繃鎷栧姩闃堝€硷紝浠呬繚锟?selection 涓嶆彁浜わ拷?
     if (tt.dragPending) {
         tt.dragPending = false;
+        tt.draggedHandleId = 0;
         tt.dragOriginalSnapshot.reset();
+        tt.dragNoteBoundarySnapshot.reset();
         tt.dragWorkingSnapshot.reset();
         return;
     }
 
     if (!tt.isDraggingHandle) return;
 
+    const bool noteBoundary = tt.dragNoteBoundarySnapshot != nullptr;
+    const auto moved = [&](const TimeHandle& handle) {
+        return handle.id == tt.draggedHandleId
+            && std::abs(handle.output_seconds - tt.dragStartOutputSeconds) > 1e-9;
+    };
     if (tt.dragWorkingSnapshot != nullptr
         && tt.dragWorkingSnapshot != tt.dragOriginalSnapshot
+        && (!noteBoundary || std::any_of(tt.dragWorkingSnapshot->handles().begin(),
+                                        tt.dragWorkingSnapshot->handles().end(), moved))
         && ctx_.commitTimeGrid) {
-        ctx_.commitTimeGrid(tt.dragWorkingSnapshot,
-                            tt.dragOriginalSnapshot,
-                            LOC_RAW("Drag time handle"));
+        if (ctx_.commitTimeGrid(tt.dragWorkingSnapshot, tt.dragOriginalSnapshot,
+                               noteBoundary ? LOC_RAW("Stretch note") : LOC_RAW("Drag time handle"))
+            && noteBoundary) {
+            tt.selectedHandleId = tt.draggedHandleId;
+            tt.additionalSelectedIds.clear();
+        }
     }
 
     tt.isDraggingHandle = false;
     tt.draggedHandleId = 0;
     tt.dragOriginalSnapshot.reset();
+    tt.dragNoteBoundarySnapshot.reset();
     tt.dragWorkingSnapshot.reset();
+    if (noteBoundary && ctx_.repaintTimeGridHandles)
+        ctx_.repaintTimeGridHandles();
 }
 
 // ============================================================================
@@ -4067,7 +4162,7 @@ void PianoRollToolHandler::handleTimeToolMouseUp(const juce::MouseEvent& /*e*/)
 // Constraints (per spec time-tool-interaction.md):
 //   - Click must be on empty area (no existing handle within 卤5 px)
 //   - Click position must satisfy TimeGrid output/source spacing
-//   - source_seconds initially equals output_seconds (identity insertion);
+//   - source_seconds is mapped from output_seconds through the current grid;
 //     subsequent drag operations modify only output_seconds
 // ============================================================================
 void PianoRollToolHandler::handleTimeToolMouseDoubleClick(const juce::MouseEvent& e)
@@ -4075,6 +4170,8 @@ void PianoRollToolHandler::handleTimeToolMouseDoubleClick(const juce::MouseEvent
     if (!ctx_.getActiveContentTimeGrid || !ctx_.commitTimeGrid) return;
     auto snap = ctx_.getActiveContentTimeGrid();
     if (snap == nullptr) return;
+    if (hitTestTimeGridHandle(e) == 0 && hitTestTimeToolNoteEdge(e, *snap).noteIndex >= 0)
+        return;
 
     const double timelineTime = ctx_.getViewMapper().xToTime(e.x);
     const auto projection = ctx_.getContentProjection();

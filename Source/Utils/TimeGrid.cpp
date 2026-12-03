@@ -31,6 +31,15 @@ bool TimeGridSnapshot::hasMinimumSourceSpacing(double previousSourceSeconds,
         >= kMinSourceSpacingSeconds - kSourceSpacingComparisonEpsilon;
 }
 
+bool TimeGridSnapshot::hasMinimumSourceSpacing(const TimeHandle& previous,
+                                               const TimeHandle& current) noexcept
+{
+    if (previous.kind == HandleKind::NoteBoundary || current.kind == HandleKind::NoteBoundary)
+        return current.source_seconds - previous.source_seconds
+            >= kMinNoteBoundarySpacingSeconds - kSourceSpacingComparisonEpsilon;
+    return hasMinimumSourceSpacing(previous.source_seconds, current.source_seconds);
+}
+
 bool TimeGridSnapshot::validate(const std::vector<TimeHandle>& handles, juce::String& outError)
 {
     outError.clear();
@@ -86,7 +95,7 @@ bool TimeGridSnapshot::validate(const std::vector<TimeHandle>& handles, juce::St
     }
 
     // Strict monotonicity (source AND output)
-    // Internal/internal and internal/endpoint spacing: 150 ms minimum source-time spacing
+    size_t lastRegularHandle = 0;
     for (size_t i = 1; i < handles.size(); ++i) {
         const auto& prev = handles[i - 1];
         const auto& curr = handles[i];
@@ -111,20 +120,22 @@ bool TimeGridSnapshot::validate(const std::vector<TimeHandle>& handles, juce::St
                        + ", curr=" + juce::String(curr.output_seconds, 9) + ")";
             return false;
         }
-        // Internal handle spacing: require 150 ms minimum source-time spacing
-        if (!isEndpointOnly && !hasMinimumSourceSpacing(prev.source_seconds, curr.source_seconds)) {
+        // Note boundaries do not relax spacing between regular handles.
+        const bool isRegular = curr.kind != HandleKind::NoteBoundary;
+        const bool regularSpacingValid = !isRegular || (lastRegularHandle == 0 && curr.isEndpoint())
+            || hasMinimumSourceSpacing(handles[lastRegularHandle].source_seconds, curr.source_seconds);
+        if (!isEndpointOnly && (!hasMinimumSourceSpacing(prev, curr) || !regularSpacingValid)) {
             const double srcGapMs =
                 TimeCoordinate::secondsToMilliseconds(curr.source_seconds - prev.source_seconds);
-            outError = "Handles must have source_seconds spacing >= "
-                       + juce::String(static_cast<int>(
-                             TimeCoordinate::secondsToMilliseconds(kMinSourceSpacingSeconds)))
-                       + " ms at index "
+            outError = "Handles violate minimum source_seconds spacing at index "
                        + juce::String((int)i)
                        + " (prev=" + juce::String(prev.source_seconds, 9)
                        + ", curr=" + juce::String(curr.source_seconds, 9)
                        + ", gap=" + juce::String(srcGapMs, 3) + " ms)";
             return false;
         }
+        if (isRegular)
+            lastRegularHandle = i;
     }
 
     // Total duration preservation (端点不变量).
@@ -200,7 +211,8 @@ std::shared_ptr<const TimeGridSnapshot> TimeGridSnapshot::sliceToLocalRange(doub
                                                                            double endSeconds) const
 {
     const double duration = endSeconds - startSeconds;
-    if (isIdentity())
+    if (isIdentity() && std::none_of(handles_.begin(), handles_.end(),
+        [](const auto& handle) { return handle.kind == HandleKind::NoteBoundary; }))
         return makeIdentity(duration);
 
     const double outputStart = tauForward(startSeconds);
@@ -213,6 +225,13 @@ std::shared_ptr<const TimeGridSnapshot> TimeGridSnapshot::sliceToLocalRange(doub
     clipStart.kind = HandleKind::ClipStart;
     handles.push_back(clipStart);
 
+    TimeHandle clipEnd;
+    clipEnd.id = makeStableId();
+    clipEnd.source_seconds = duration;
+    clipEnd.output_seconds = duration;
+    clipEnd.kind = HandleKind::ClipEnd;
+    size_t lastRegularHandle = 0;
+
     for (const auto& handle : handles_)
     {
         if (handle.isEndpoint())
@@ -224,28 +243,23 @@ std::shared_ptr<const TimeGridSnapshot> TimeGridSnapshot::sliceToLocalRange(doub
             break;  // 源/输出单调：后续 handle 只会更靠外
         if (sourceLocal <= 0.0 || outputLocal <= 0.0)
             continue;
-        if (sourceLocal < kMinSourceSpacingSeconds
-            || sourceLocal > duration - kMinSourceSpacingSeconds)
-            continue;
-        if (sourceLocal - handles.back().source_seconds < kMinSourceSpacingSeconds)
-            continue;
         if (outputLocal <= handles.back().output_seconds)
             continue;
 
         TimeHandle sliced = handle;
         sliced.source_seconds = sourceLocal;
         sliced.output_seconds = outputLocal;
+        const bool isRegular = sliced.kind != HandleKind::NoteBoundary;
+        if (!hasMinimumSourceSpacing(handles.back(), sliced)
+            || !hasMinimumSourceSpacing(sliced, clipEnd)
+            || (isRegular && (!hasMinimumSourceSpacing(handles[lastRegularHandle], sliced)
+                || !hasMinimumSourceSpacing(sliced.source_seconds, duration))))
+            continue;
+        if (isRegular)
+            lastRegularHandle = handles.size();
         handles.push_back(sliced);
     }
 
-    if (handles.size() > 1 && duration - handles.back().source_seconds < kMinSourceSpacingSeconds)
-        return makeIdentity(duration);
-
-    TimeHandle clipEnd;
-    clipEnd.id = makeStableId();
-    clipEnd.source_seconds = duration;
-    clipEnd.output_seconds = duration;
-    clipEnd.kind = HandleKind::ClipEnd;
     handles.push_back(clipEnd);
 
     if (auto sliced = makeFromHandles(std::move(handles)))
