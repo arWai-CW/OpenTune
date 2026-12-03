@@ -230,6 +230,55 @@ struct NoteTransitionSpan
     double rightHalfWidthFrames = 0.0;  // boundary 右侧过渡宽度，由右音符 retuneSpeed 缩放
 };
 
+float effectiveRetuneSpeed(const Note& note, float retuneSpeed)
+{
+    return juce::jlimit(0.0f, 1.0f, note.retuneSpeed >= 0.0f ? note.retuneSpeed : retuneSpeed);
+}
+
+NoteTransitionSpan requestedTransition(const std::vector<Note>& notes, size_t leftIndex,
+                                       size_t rightIndex, const F0Timeline& timeline, float retuneSpeed)
+{
+    const auto& left = notes[leftIndex];
+    const auto& right = notes[rightIndex];
+    const double context = PitchCurve::getCorrectedF0BoundaryContextFrames();
+    const bool explicitLength = std::isfinite(left.outgoingTransitionSeconds)
+        && left.outgoingTransitionSeconds >= 0.0;
+    const double explicitHalf = explicitLength
+        ? 0.5 * std::min(left.outgoingTransitionSeconds, PitchCurve::kMaxOutgoingTransitionSeconds)
+            / timeline.secondsPerFrame() : 0.0;
+    return {leftIndex, rightIndex, noteTransitionFrameAt(left, right, timeline),
+        explicitLength ? explicitHalf : context * (1.0 - effectiveRetuneSpeed(left, retuneSpeed)),
+        explicitLength ? explicitHalf : context * (1.0 - effectiveRetuneSpeed(right, retuneSpeed))};
+}
+
+std::optional<NoteTransitionSpan> transitionSpan(const std::vector<Note>& notes,
+    const std::vector<size_t>& ordered, size_t position, const F0Timeline& timeline, float retuneSpeed)
+{
+    const auto at = [&](size_t pair) -> std::optional<NoteTransitionSpan> {
+        auto span = requestedTransition(notes, ordered[pair], ordered[pair + 1], timeline, retuneSpeed);
+        const auto& left = notes[span.leftNoteIndex];
+        const double gap = TimeCoordinate::secondsToStepPosition(
+            notes[span.rightNoteIndex].startTime - left.endTime, timeline.secondsPerFrame());
+        const double width = span.leftHalfWidthFrames + span.rightHalfWidthFrames;
+        return left.outgoingTransitionSeconds != 0.0 && gap < width
+            ? std::optional<NoteTransitionSpan>{span} : std::nullopt;
+    };
+    if (position + 1 >= ordered.size())
+        return std::nullopt;
+    auto span = at(position);
+    if (!span)
+        return std::nullopt;
+    if (position > 0)
+        if (const auto previous = at(position - 1))
+            span->leftHalfWidthFrames = std::min(span->leftHalfWidthFrames,
+                span->boundaryFrame - 0.5 * (previous->boundaryFrame + span->boundaryFrame));
+    if (position + 2 < ordered.size())
+        if (const auto next = at(position + 1))
+            span->rightHalfWidthFrames = std::min(span->rightHalfWidthFrames,
+                0.5 * (span->boundaryFrame + next->boundaryFrame) - span->boundaryFrame);
+    return span;
+}
+
 struct NoteCorrectionInfo
 {
     float anchorPitch = 0.0f;
@@ -241,6 +290,58 @@ struct NoteCorrectionInfo
 };
 
 } // namespace
+
+double PitchCurve::outgoingTransitionLength(const Note& left, const Note& right,
+                                            const F0Timeline& timeline, float retuneSpeed)
+{
+    if (left.outgoingTransitionSeconds >= 0.0)
+        return left.outgoingTransitionSeconds;
+    return timeline.secondsPerFrame() * getCorrectedF0BoundaryContextFrames()
+        * (2.0 - effectiveRetuneSpeed(left, retuneSpeed) - effectiveRetuneSpeed(right, retuneSpeed));
+}
+
+std::vector<F0FrameRange> PitchCurve::outgoingTransitionEditRanges(
+    const std::vector<Note>& before, const std::vector<Note>& after,
+    const F0Timeline& timeline, float retuneSpeed)
+{
+    if (before.size() != after.size() || timeline.isEmpty())
+        return {};
+    std::vector<size_t> ordered(before.size());
+    for (size_t i = 0; i < ordered.size(); ++i)
+        ordered[i] = i;
+    std::stable_sort(ordered.begin(), ordered.end(), [&](size_t a, size_t b) {
+        return before[a].startTime < before[b].startTime;
+    });
+    const auto changedAt = [&](size_t i) {
+        return before[ordered[i]].outgoingTransitionSeconds != after[ordered[i]].outgoingTransitionSeconds;
+    };
+    std::vector<F0FrameRange> ranges;
+    for (size_t i = 0; i + 1 < ordered.size(); ++i) {
+        const bool changed = changedAt(i);
+        if (!changed && !(i > 0 && changedAt(i - 1))
+            && !(i + 2 < ordered.size() && changedAt(i + 1)))
+            continue;
+        const auto oldSpan = transitionSpan(before, ordered, i, timeline, retuneSpeed);
+        const auto newSpan = transitionSpan(after, ordered, i, timeline, retuneSpeed);
+        const double center = noteTransitionFrameAt(before[ordered[i]], before[ordered[i + 1]], timeline);
+        double start = center;
+        double end = center;
+        for (const auto& span : {oldSpan, newSpan}) {
+            if (!span)
+                continue;
+            start = std::min(start, center - span->leftHalfWidthFrames);
+            end = std::max(end, center + span->rightHalfWidthFrames);
+        }
+        if (changed || start < end) {
+            const auto count = timeline.endFrameExclusive();
+            const int first = juce::jlimit(0, count, static_cast<int>(std::floor(start)));
+            const int last = juce::jlimit(0, count, static_cast<int>(std::floor(end)) + 1);
+            if (first < last)
+                ranges.push_back({first, last});
+        }
+    }
+    return ranges;
+}
 
 bool PitchCurveSnapshot::hasCorrectionInRange(int startFrame, int endFrame) const {
     if (correctionSegments_.empty()) {
@@ -311,9 +412,22 @@ std::shared_ptr<const PitchCurveSnapshot> PitchCurve::applyCorrectionToRange(
         return oldSnapshot;
     }
 
-    const auto calculationRange = expandNoteBasedCorrectionRange(startFrame, endFrame, maxFrame);
+    auto calculationRange = expandNoteBasedCorrectionRange(startFrame, endFrame, maxFrame);
     if (calculationRange.isEmpty()) {
         return oldSnapshot;
+    }
+    const auto f0tl = F0Timeline::forCurve(*this);
+    const double secondsPerFrame = f0tl.secondsPerFrame();
+    double widestOverride = 0.0;
+    for (const auto& note : notes)
+        if (std::isfinite(note.outgoingTransitionSeconds))
+            widestOverride = std::max(widestOverride, note.outgoingTransitionSeconds);
+    if (widestOverride > 0.0) {
+        const int context = static_cast<int>(std::ceil(
+            std::min(widestOverride, kMaxOutgoingTransitionSeconds) / secondsPerFrame));
+        calculationRange.startFrame = std::min(calculationRange.startFrame, std::max(0, startFrame - context));
+        calculationRange.endFrameExclusive = std::max(calculationRange.endFrameExclusive,
+                                                       std::min(maxFrame, endFrame + context));
     }
     const int calculationStartFrame = calculationRange.startFrame;
     const int calculationEndFrame = calculationRange.endFrameExclusive;
@@ -344,8 +458,6 @@ std::shared_ptr<const PitchCurveSnapshot> PitchCurve::applyCorrectionToRange(
     const float slopeAngleMaxDeg = 30.0f;
     const float slopeAt45DegSemitonesPerSecond = 7.0f;
 
-    const F0Timeline f0tl = F0Timeline::forCurve(*this);
-    const double secondsPerFrame = f0tl.secondsPerFrame();
     std::vector<size_t> relevantNoteIndices;
     for (size_t noteIndex = 0; noteIndex < notes.size(); ++noteIndex) {
         const auto& note = notes[noteIndex];
@@ -367,8 +479,7 @@ std::shared_ptr<const PitchCurveSnapshot> PitchCurve::applyCorrectionToRange(
         info.anchorMidi = PitchUtils::freqToMidi(anchorPitch);
         info.targetMidi = PitchUtils::freqToMidi(note.getAdjustedPitch());
         // 负值 = 跟随全局旋钮：进入 NoteBased 重建计算前解析为本次重算传入的全局 retuneSpeed。
-        info.retuneSpeed = juce::jlimit(0.0f, 1.0f,
-            note.retuneSpeed >= 0.0f ? note.retuneSpeed : retuneSpeed);
+        info.retuneSpeed = effectiveRetuneSpeed(note, retuneSpeed);
         info.timeCenterSeconds = (note.startTime + note.endTime) * 0.5;
 
         if (info.anchorMidi > 0.0f && noteStartFrame < noteEndFrame) {
@@ -419,75 +530,13 @@ std::shared_ptr<const PitchCurveSnapshot> PitchCurve::applyCorrectionToRange(
     if (relevantNoteIndices.empty()) {
         return oldSnapshot;
     }
-    std::sort(relevantNoteIndices.begin(), relevantNoteIndices.end(),
+    std::stable_sort(relevantNoteIndices.begin(), relevantNoteIndices.end(),
         [&notes](size_t left, size_t right) {
             return notes[left].startTime < notes[right].startTime;
         });
 
-    const double defaultHalfWidthFrames =
-        static_cast<double>(getCorrectedF0BoundaryContextFrames());
-    const auto calculateTransitionSpan = [&](size_t position)
-        -> std::optional<NoteTransitionSpan> {
-        if (position + 1 >= relevantNoteIndices.size()) {
-            return std::nullopt;
-        }
-
-        const size_t leftIndex = relevantNoteIndices[position];
-        const size_t rightIndex = relevantNoteIndices[position + 1];
-        const double gapFrames = TimeCoordinate::secondsToStepPosition(
-            notes[rightIndex].startTime - notes[leftIndex].endTime, secondsPerFrame);
-        // 最大可能 span 需要的间隙（两侧都取 default 时的总宽度）
-        const double maxLeftHalf = defaultHalfWidthFrames * (1.0 - noteInfos[leftIndex].retuneSpeed);
-        const double maxRightHalf = defaultHalfWidthFrames * (1.0 - noteInfos[rightIndex].retuneSpeed);
-        if (gapFrames >= maxLeftHalf + maxRightHalf) {
-            return std::nullopt;
-        }
-
-        const double boundaryFrame =
-            noteTransitionFrameAt(notes[leftIndex], notes[rightIndex], f0tl);
-        double leftHalf = maxLeftHalf;
-        double rightHalf = maxRightHalf;
-
-        // 防止相邻过渡区重叠：clip 到前一边界的中点
-        if (position > 0) {
-            const size_t previousLeftIndex = relevantNoteIndices[position - 1];
-            const size_t previousRightIndex = relevantNoteIndices[position];
-            const double previousGapFrames = TimeCoordinate::secondsToStepPosition(
-                notes[previousRightIndex].startTime - notes[previousLeftIndex].endTime,
-                secondsPerFrame);
-            const double prevMaxLeftHalf = defaultHalfWidthFrames
-                * (1.0 - noteInfos[previousLeftIndex].retuneSpeed);
-            const double prevMaxRightHalf = defaultHalfWidthFrames
-                * (1.0 - noteInfos[previousRightIndex].retuneSpeed);
-            if (previousGapFrames < prevMaxLeftHalf + prevMaxRightHalf) {
-                const double previousBoundaryFrame = noteTransitionFrameAt(
-                    notes[previousLeftIndex], notes[previousRightIndex], f0tl);
-                leftHalf = std::min(
-                    leftHalf,
-                    boundaryFrame - 0.5 * (previousBoundaryFrame + boundaryFrame));
-            }
-        }
-
-        if (position + 2 < relevantNoteIndices.size()) {
-            const size_t nextLeftIndex = relevantNoteIndices[position + 1];
-            const size_t nextRightIndex = relevantNoteIndices[position + 2];
-            const double nextGapFrames = TimeCoordinate::secondsToStepPosition(
-                notes[nextRightIndex].startTime - notes[nextLeftIndex].endTime,
-                secondsPerFrame);
-            const double nextMaxLeftHalf = defaultHalfWidthFrames
-                * (1.0 - noteInfos[nextLeftIndex].retuneSpeed);
-            const double nextMaxRightHalf = defaultHalfWidthFrames
-                * (1.0 - noteInfos[nextRightIndex].retuneSpeed);
-            if (nextGapFrames < nextMaxLeftHalf + nextMaxRightHalf) {
-                const double nextBoundaryFrame = noteTransitionFrameAt(
-                    notes[nextLeftIndex], notes[nextRightIndex], f0tl);
-                rightHalf = std::min(
-                    rightHalf,
-                    0.5 * (boundaryFrame + nextBoundaryFrame) - boundaryFrame);
-            }
-        }
-
-        return NoteTransitionSpan{leftIndex, rightIndex, boundaryFrame, leftHalf, rightHalf};
+    const auto calculateTransitionSpan = [&](size_t position) {
+        return transitionSpan(notes, relevantNoteIndices, position, f0tl, retuneSpeed);
     };
 
     // 预计算每个音符的漂移分量d(t)：零相位汉宁窗FIR，完整音符作为分析域

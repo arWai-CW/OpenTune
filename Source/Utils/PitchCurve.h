@@ -442,6 +442,12 @@ public:
         const std::vector<F0FrameRange>* manualReplacementRanges = nullptr);
 
     static constexpr int getCorrectedF0BoundaryContextFrames() noexcept { return 8; }
+    static constexpr double kMaxOutgoingTransitionSeconds = 0.5;
+    static double outgoingTransitionLength(const Note& left, const Note& right,
+                                           const F0Timeline& timeline, float retuneSpeed);
+    static std::vector<F0FrameRange> outgoingTransitionEditRanges(
+        const std::vector<Note>& before, const std::vector<Note>& after,
+        const F0Timeline& timeline, float retuneSpeed);
     static F0FrameRange expandNoteBasedCorrectionRange(int startFrame, int endFrameExclusive, int frameCount) noexcept;
 
     std::shared_ptr<const PitchCurveSnapshot> setManualCorrectionRange(

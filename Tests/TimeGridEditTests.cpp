@@ -90,6 +90,39 @@ bool checkTransitionUsesNoteOwnershipGrid()
     return true;
 }
 
+bool checkOutgoingTransitionOverride()
+{
+    PitchCurve curve;
+    curve.replaceOriginalAnalysis(std::vector<float>(100, 220.0f), {}, 1, 100.0);
+    const auto timeline = F0Timeline::forCurve(curve);
+    std::vector<Note> notes(3);
+    for (size_t i = 0; i < notes.size(); ++i) {
+        notes[i].startTime = i * 0.3;
+        notes[i].endTime = (i + 1) * 0.3;
+        notes[i].originalPitch = 220.0f;
+        notes[i].pitch = 220.0f + i * 110.0f;
+    }
+    auto longer = notes;
+    longer[0].outgoingTransitionSeconds = 0.4;
+    auto sharp = notes;
+    sharp[0].outgoingTransitionSeconds = 0.0;
+    const auto sample = [&](const std::vector<Note>& n, int frame) {
+        float result = 0;
+        curve.applyCorrectionToRange(n, 0, 100, 1.0f, 0.15f)->forEachEffectiveF0Span(
+            frame, frame + 1, 1.0f, [&](int, const float* values, int, float ratio) {
+                result = *values * ratio;
+            });
+        return result;
+    };
+    const auto ranges = PitchCurve::outgoingTransitionEditRanges(longer, sharp, timeline, 0.15f);
+    return sample(longer, 20) > sample(notes, 20)
+        && sample(notes, 29) > sample(sharp, 29)
+        && ranges.size() == 2 && ranges.front().startFrame == 10
+        && ranges.back().startFrame < 60 && ranges.back().endFrameExclusive > 60
+        && PitchCurve::outgoingTransitionEditRanges(notes, notes, timeline, 0.15f).empty()
+        && PitchCurve::outgoingTransitionEditRanges({}, notes, timeline, 0.15f).empty();
+}
+
 TimeHandle handle(uint64_t id, double source, double output, HandleKind kind = HandleKind::UserAdded)
 {
     TimeHandle result;
@@ -359,6 +392,11 @@ bool checkResetClampsBoundaryStretchAndResetsInterior()
 
 int main()
 {
+    if (!checkOutgoingTransitionOverride()) {
+        std::cerr << "Pitch transition override, Auto, off, or neighbouring write ranges failed\n";
+        return 1;
+    }
+    std::cout << "Pitch transition: Auto, longer and zero-width spans and neighbouring writes.\n";
     if (!checkFreshImportedF0Origin()) {
         std::cerr << "Fresh imported F0 inherited the saved clip origin\n";
         return 1;

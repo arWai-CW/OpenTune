@@ -547,6 +547,8 @@ juce::ValueTree ProjectPersistence::notesToValueTree(const std::vector<Note>& no
         nt.setProperty("originalPitch", note.originalPitch, nullptr);
         nt.setProperty("pitchOffset", note.pitchOffset, nullptr);
         nt.setProperty("retuneSpeed", note.retuneSpeed, nullptr);
+        if (std::isfinite(note.outgoingTransitionSeconds) && note.outgoingTransitionSeconds >= 0.0)
+            nt.setProperty("outgoingTransitionSeconds", note.outgoingTransitionSeconds, nullptr);
         nt.setProperty("pitchDriftScale", note.pitchDriftScale, nullptr);
         nt.setProperty("vibratoDepth", note.vibratoDepth, nullptr);
         nt.setProperty("vibratoRate", note.vibratoRate, nullptr);
@@ -591,6 +593,9 @@ std::vector<Note> ProjectPersistence::notesFromValueTree(const juce::ValueTree& 
         note.originalPitch = child.getProperty("originalPitch", 0.0f);
         note.pitchOffset = child.getProperty("pitchOffset", 0.0f);
         note.retuneSpeed = child.getProperty("retuneSpeed", PitchControlConfig::kDefaultRetuneSpeedNormalized);
+        const double transition = child.getProperty("outgoingTransitionSeconds", -1.0);
+        if (std::isfinite(transition) && transition >= 0.0)
+            note.outgoingTransitionSeconds = transition;
         note.pitchDriftScale = child.getProperty("pitchDriftScale", 1.0f);
         note.vibratoDepth = child.getProperty("vibratoDepth", PitchControlConfig::kDefaultVibratoDepth);
         note.vibratoRate = child.getProperty("vibratoRate", PitchControlConfig::kDefaultVibratoRateHz);

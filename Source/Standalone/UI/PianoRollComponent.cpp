@@ -777,6 +777,7 @@ PianoRollToolHandler::Context PianoRollComponent::buildToolHandlerContext() {
     toolCtx.repaintTimeGridHandles = [this]() {
         repaint();
     };
+    toolCtx.redrawPitchTransitionPreview = [this]() { requestContentRedraw(); };
 
     return toolCtx;
 }
@@ -818,6 +819,7 @@ juce::Path makeToolIcon(ToolId id) {
         case ToolId::Pitch:           return ToolbarIcons::getPitchToolIcon();
         case ToolId::PitchModulation: return ToolbarIcons::getPitchModulationToolIcon();
         case ToolId::PitchDrift:      return ToolbarIcons::getPitchDriftToolIcon();
+        case ToolId::PitchTransition: return ToolbarIcons::getPitchTransitionToolIcon();
         case ToolId::VolumeEnvelope:  return ToolbarIcons::getVolumeEnvelopeToolIcon();
         case ToolId::TimeTool:        return ToolbarIcons::getTimeToolIcon();
         case ToolId::Scissors:        return ToolbarIcons::getScissorsToolIcon();
@@ -853,6 +855,7 @@ void PianoRollComponent::showToolMenuFromKeyboard()
             { ToolId::Pitch, LOC(kToolODPitch), Id::ToolODPitch },
             { ToolId::PitchModulation, LOC(kToolODPitchModulation), Id::ToolODPitchModulation },
             { ToolId::PitchDrift, LOC(kToolODPitchDrift), Id::ToolODPitchDrift },
+            { ToolId::PitchTransition, LOC_RAW("Pitch transition"), Id::Count },
             { ToolId::HandDraw, LOC(kToolHandDraw), Id::ToolHandDraw },
             { ToolId::Eraser, LOC(kEraser), Id::Count },
             { ToolId::VolumeEnvelope, LOC(kToolODVolumeEnvelope), Id::ToolODVolumeEnvelope },
@@ -953,6 +956,7 @@ void PianoRollComponent::showToolSelectionBar(juce::Point<int> screenPos)
         subItems = {
             { ToolId::PitchModulation, LOC(kToolODPitchModulation), "", []{ return makeToolIcon(ToolId::PitchModulation); } },
             { ToolId::PitchDrift,      LOC(kToolODPitchDrift), "", []{ return makeToolIcon(ToolId::PitchDrift); } },
+            { ToolId::PitchTransition, LOC_RAW("Pitch transition"), "", []{ return makeToolIcon(ToolId::PitchTransition); } },
         };
     } else {
         mainItems = {
@@ -2059,6 +2063,11 @@ void PianoRollComponent::drawTransientOverlay(juce::Graphics& g, OverlayPassItem
             drawScissorsPreview(g, *timeMap);
         drawModDriftDragPreview(g);
         drawVolumeDragPreview(g);
+        if (currentTool_ == ToolId::PitchTransition && interactionState_.pitchTransitionHover) {
+            g.setColour(juce::Colours::white);
+            g.drawEllipse(juce::Rectangle<float>(10.0f, 10.0f)
+                .withCentre(*interactionState_.pitchTransitionHover), 1.5f);
+        }
     }
 
     // ⚡️ Cursor preview (豁免路径): DrawNote tool 的绘制中 note preview
@@ -4775,7 +4784,8 @@ void PianoRollComponent::setAudioEditingScheme(AudioEditingScheme::Scheme scheme
     } else if (!nowOpenDyne && wasOpenDyne) {
         if (currentTool_ == ToolId::Pitch || currentTool_ == ToolId::PitchModulation || currentTool_ == ToolId::PitchDrift)
             setCurrentTool(ToolId::DrawNote);
-        else if (currentTool_ == ToolId::VolumeEnvelope || currentTool_ == ToolId::Scissors)
+        else if (currentTool_ == ToolId::VolumeEnvelope || currentTool_ == ToolId::Scissors
+                 || currentTool_ == ToolId::PitchTransition)
             setCurrentTool(ToolId::Select);
     }
 
@@ -4885,6 +4895,7 @@ void PianoRollComponent::setCurrentTool(ToolId tool) {
         case ToolId::Pitch:
         case ToolId::PitchModulation:
         case ToolId::PitchDrift:
+        case ToolId::PitchTransition:
         case ToolId::VolumeEnvelope:
         case ToolId::Scissors:
             setMouseCursor(juce::MouseCursor::CrosshairCursor);
@@ -5088,6 +5099,12 @@ void PianoRollComponent::parameterTargetWillChange(Listener::ParameterTargetChan
 void PianoRollComponent::parameterTargetDidChange()
 {
     listeners_.call([](Listener& listener) { listener.parameterTargetDidChange(); });
+}
+
+void PianoRollComponent::mouseExit(const juce::MouseEvent&)
+{
+    if (toolHandler_)
+        toolHandler_->clearPitchTransitionHover();
 }
 
 void PianoRollComponent::mouseMove(const juce::MouseEvent& e) {
@@ -7104,6 +7121,7 @@ juce::String PianoRollComponent::keyboardToolName(ToolId tool) const
         case ToolId::Pitch:           return LOC(kToolODPitch);
         case ToolId::PitchModulation: return LOC(kToolODPitchModulation);
         case ToolId::PitchDrift:      return LOC(kToolODPitchDrift);
+        case ToolId::PitchTransition: return LOC_RAW("Pitch transition");
         case ToolId::VolumeEnvelope:  return LOC(kToolODVolumeEnvelope);
         case ToolId::Scissors:        return LOC(kToolODScissors);
         case ToolId::HandDraw:        return LOC(kTooltipHandDraw);
