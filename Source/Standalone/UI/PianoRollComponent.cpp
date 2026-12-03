@@ -885,6 +885,7 @@ std::vector<PianoRollComponent::NoteResetEntry> PianoRollComponent::noteResetEnt
         { Reset::Pitch, LOC_RAW("Reset Pitch") },
         { Reset::Modulation, LOC_RAW("Reset Modulation") },
         { Reset::Drift, LOC_RAW("Reset Drift") },
+        { Reset::Transition, LOC_RAW("Reset Transition") },
         { Reset::Timing, LOC_RAW("Reset Timing") },
         { Reset::All, LOC_RAW("Reset All") }
     };
@@ -969,21 +970,38 @@ void PianoRollComponent::resetNotes(const NoteResetTarget& target, const NoteRes
         }
     }
     const auto nextGrid = planNoteBoundaryReset(snapshot->timeGrid, edges, retainedEdges);
-    const auto plan = contentCommands_->planNoteValueEdit(snapshot->notes, request);
-    if (plan.changedPositions.empty()) {
+    auto plan = contentCommands_->planNoteValueEdit(snapshot->notes, request);
+    bool transitionChanged = false;
+    if (applies(NoteReset::Transition)) {
+        for (const auto index : target.positions) {
+            auto& note = plan.notes[index];
+            if (note.outgoingTransitionSeconds != defaults.outgoingTransitionSeconds) {
+                note.outgoingTransitionSeconds = defaults.outgoingTransitionSeconds;
+                note.dirty = true;
+                transitionChanged = true;
+            }
+        }
+    }
+    if (plan.changedPositions.empty() && !transitionChanged) {
         if (nextGrid)
             commitTimeGrid(nextGrid, snapshot->timeGrid, entry.label);
         return;
     }
 
-    const auto ranges = snapshot->pitchCurve != nullptr
+    auto ranges = snapshot->pitchCurve != nullptr
         ? ContentEditCommands::noteFrameRanges(*snapshot->pitchCurve, plan.notes, plan.changedPositions)
         : std::vector<F0FrameRange>{};
+    const auto params = getCurrentAutoTuneParams();
+    if (transitionChanged && snapshot->pitchCurve != nullptr) {
+        const auto transitionRanges = PitchCurve::outgoingTransitionEditRanges(
+            snapshot->notes, plan.notes, F0Timeline::forCurve(*snapshot->pitchCurve), params.retuneSpeed);
+        ranges.insert(ranges.end(), transitionRanges.begin(), transitionRanges.end());
+    }
     const bool noteOnly = ranges.empty() && !nextGrid;
     const auto result = noteOnly
         ? processor_->commitNoteDraft(target.key, target.notesRevision, plan.notes, entry.label)
         : processor_->commitNoteBasedCorrectionDraft(
-            target.key, target.notesRevision, plan.notes, ranges, getCurrentAutoTuneParams(),
+            target.key, target.notesRevision, plan.notes, ranges, params,
             entry.label, openDyneMixEnabled_, nextGrid);
     if (result.status == OpenTuneAudioProcessor::NoteDraftCommitStatus::Applied) {
         cachedNotes_ = result.contentSnapshot->notes;

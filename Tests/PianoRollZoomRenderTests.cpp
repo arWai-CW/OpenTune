@@ -100,6 +100,11 @@ struct PianoRollComponentTestProbe
     static void toolbarMouseUp(PianoRollComponent& roll, const juce::MouseEvent& event) { roll.mouseUp(event); }
     static bool toolbarEscape(PianoRollComponent& roll) { return roll.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)); }
     static ToolId selectedTool(const PianoRollComponent& roll) { return roll.currentTool_; }
+    static bool hasMenuTool(const PianoRollComponent& roll, ToolId tool)
+    {
+        const auto entries = roll.toolMenuEntries();
+        return std::any_of(entries.begin(), entries.end(), [tool](const auto& entry) { return entry.tool == tool; });
+    }
 
     static PianoRollToolHandler::Context toolContext(PianoRollComponent& roll)
     {
@@ -549,6 +554,17 @@ bool verifyToolSelectionBar()
     button.mouseUp(click);
     if (popup() != nullptr || Probe::selectedTool(roll) != ToolId::PitchModulation)
         return fail("left-click did not select modulation after the quick right-click");
+
+    Probe::toolbarMouseDown(roll, event(roll, start, start, right));
+    auto* transition = popup() != nullptr ? buttonAt(*popup(), 4) : nullptr;
+    if (!Probe::hasMenuTool(roll, ToolId::PitchTransition) || transition == nullptr
+        || transition->getTooltip() != "Pitch transition")
+        return fail("Pitch Transition is missing from the shared tool menu");
+    position = pointOver(*transition);
+    Probe::toolbarMouseDrag(roll, event(roll, position, start, right));
+    Probe::toolbarMouseUp(roll, event(roll, position, start, right));
+    if (popup() != nullptr || Probe::selectedTool(roll) != ToolId::PitchTransition)
+        return fail("right release did not select Pitch Transition");
 
     const juce::Point<int> outside{100, 140};
     Probe::toolbarMouseDown(roll, event(roll, start, start, right));

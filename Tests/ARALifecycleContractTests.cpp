@@ -374,6 +374,7 @@ bool verifyNoteResetMenu(OpenTune::OpenTuneAudioProcessor& processor,
     edited.retuneSpeed = 0.85f;
     edited.pitchDriftScale = 0.3f;
     edited.vibratoDepth = 42.0f;
+    edited.outgoingTransitionSeconds = 0.12;
     Note other = edited;
     other.startTime = edited.endTime;
     other.endTime = 0.75;
@@ -416,10 +417,12 @@ bool verifyNoteResetMenu(OpenTune::OpenTuneAudioProcessor& processor,
             && actual.pitch == expected.pitch && actual.originalPitch == expected.originalPitch
             && actual.pitchOffset == expected.pitchOffset && actual.retuneSpeed == expected.retuneSpeed
             && actual.pitchDriftScale == expected.pitchDriftScale && actual.vibratoDepth == expected.vibratoDepth
-            && actual.vibratoRate == expected.vibratoRate && actual.eq == expected.eq;
+            && actual.vibratoRate == expected.vibratoRate && actual.eq == expected.eq
+            && actual.outgoingTransitionSeconds == expected.outgoingTransitionSeconds;
     };
     const Note defaults;
-    const std::array<const char*, 5> labels{"Reset Pitch", "Reset Modulation", "Reset Drift", "Reset Timing", "Reset All"};
+    const std::array<const char*, 6> labels{"Reset Pitch", "Reset Modulation", "Reset Drift",
+                                           "Reset Timing", "Reset Transition", "Reset All"};
     const auto cursor = history.cursor();
     juce::Component& component = roll;
     const auto chooseReset = [&](const char* label, juce::Point<int> press) {
@@ -448,14 +451,17 @@ bool verifyNoteResetMenu(OpenTune::OpenTuneAudioProcessor& processor,
             return false;
         const auto actual = processor.getContentSnapshot(key);
         auto expected = edited;
-        if (i == 0 || i == 4)
+        const bool resetAll = i == labels.size() - 1;
+        if (i == 0 || resetAll)
             expected.pitchOffset = 0.0f;
-        if (i == 1 || i == 4)
+        if (i == 1 || resetAll)
             expected.retuneSpeed = defaults.retuneSpeed;
-        if (i == 2 || i == 4)
+        if (i == 2 || resetAll)
             expected.pitchDriftScale = defaults.pitchDriftScale;
+        if (i == 4 || resetAll)
+            expected.outgoingTransitionSeconds = defaults.outgoingTransitionSeconds;
         const auto gridMatches = [&](const auto& snapshot) {
-            if (i != 3 && i != 4)
+            if (i != 3 && !resetAll)
                 return snapshot->timeGrid == grid;
             const auto& handles = snapshot->timeGrid->handles();
             return handles.size() == 5 && handles[1].id == 3 && handles[1].output_seconds == 0.39
@@ -469,7 +475,7 @@ bool verifyNoteResetMenu(OpenTune::OpenTuneAudioProcessor& processor,
             std::fprintf(stderr, "Incorrect %s result\n", labels[i]);
             return false;
         }
-        if (i == 4) {
+        if (resetAll) {
             const auto conflicting = TimeGridSnapshot::makeIdentity(1.0);
             const auto* pending = history.peekUndo();
             if (!check(controller.applyTimeGridToModification(key, conflicting), "reset_undo_conflict_setup_failed"))
@@ -484,6 +490,13 @@ bool verifyNoteResetMenu(OpenTune::OpenTuneAudioProcessor& processor,
             if (!check(controller.applyTimeGridToModification(key, actual->timeGrid), "reset_undo_retry_setup_failed"))
                 return false;
         }
+        if (i == 4) {
+            PianoRollComponentTestProbe::refresh(roll);
+            PianoRollComponentTestProbe::select(roll, 0);
+            if (!chooseReset(labels[i], PianoRollComponentTestProbe::noteCentre(roll, 1))
+                || !check(history.cursor() == cursor + 1, "reset_auto_transition_added_undo"))
+                return false;
+        }
         const auto* action = history.undo();
         const auto undone = processor.getContentSnapshot(key);
         if (!check(action != nullptr && history.cursor() == cursor && undone && undone->notes.size() == 2
@@ -491,7 +504,7 @@ bool verifyNoteResetMenu(OpenTune::OpenTuneAudioProcessor& processor,
                        && undone->timeGrid == grid, "note_reset_undo_failed"))
             return false;
     }
-    std::puts("Note reset menu: pitch, modulation, drift, timing and all isolate their scope and undo in one step.");
+    std::puts("Note reset menu: pitch, modulation, drift, timing, transition and all isolate their scope and undo in one step.");
 
     auto adjacent = other;
     adjacent.pitch = adjacent.originalPitch = edited.pitch;

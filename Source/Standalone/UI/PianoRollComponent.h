@@ -684,7 +684,7 @@ private:
         juce::String name;
         KeyShortcutConfig::ShortcutId shortcut;
     };
-    enum class NoteReset { Pitch, Modulation, Drift, Timing, All };
+    enum class NoteReset { Pitch, Modulation, Drift, Transition, Timing, All };
     struct NoteResetEntry {
         NoteReset action;
         juce::String label;
