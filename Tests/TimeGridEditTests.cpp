@@ -120,8 +120,7 @@ bool checkOutgoingTransitionOverride()
     const auto ranges = PitchCurve::outgoingTransitionEditRanges(longer, sharp, timeline, 0.15f);
     return sample(longer, 20) > sample(notes, 20)
         && sample(notes, 29) > sample(sharp, 29)
-        && ranges.size() == 2 && ranges.front().startFrame == 10
-        && ranges.back().startFrame < 60 && ranges.back().endFrameExclusive > 60
+        && ranges.size() == 1 && ranges.front().startFrame == 10
         && PitchCurve::outgoingTransitionEditRanges(notes, notes, timeline, 0.15f).empty()
         && PitchCurve::outgoingTransitionEditRanges({}, notes, timeline, 0.15f).empty();
 }
@@ -428,7 +427,7 @@ bool checkLocalCorrectionMatchesFullClip()
     before.notes = notes;
     before.pitchCurve = renderFull();
     std::mt19937 rng(12345);
-    for (int iteration = 0; iteration < 420; ++iteration) {
+    for (int iteration = 0; iteration < 480; ++iteration) {
         const size_t index = iteration >= 360 ? 5 : 1 + rng() % (notes.size() - 3);
         std::vector<F0FrameRange> ranges;
         const int kind = iteration < 120 ? iteration % 4 : iteration < 240 ? iteration % 6 : iteration % 8;
@@ -479,6 +478,21 @@ bool checkLocalCorrectionMatchesFullClip()
             }
             if (kind != 7)
                 ranges = ContentEditCommands::noteFrameRanges(*before.pitchCurve, notes, {index});
+        }
+        if (iteration >= 420) {
+            const auto target = 1 + rng() % (notes.size() - 3);
+            notes = before.notes;
+            notes[target - 1].outgoingTransitionSeconds = -1.0;
+            notes[target - 1].retuneSpeed = notes[target].retuneSpeed = 0.15f;
+            notes[target].outgoingTransitionSeconds = 0.10 + 0.001 * (rng() % 61);
+            notes[target].pitchOffset = 2.0f + 0.1f * (rng() % 40);
+            before.notes = notes;
+            before.pitchCurve = renderFull();
+            notes[target].pitchOffset = 0.0f;
+            notes[target].outgoingTransitionSeconds = -1.0;
+            ranges = PitchCurve::outgoingTransitionEditRanges(before.notes, notes, timeline, params.retuneSpeed);
+            const auto body = ContentEditCommands::noteFrameRanges(*before.pitchCurve, notes, {target});
+            ranges.insert(ranges.end(), body.begin(), body.end());
         }
         if (ranges.empty())
             continue;
@@ -876,7 +890,7 @@ int main()
         std::cerr << "A later disjoint correction range flattened the earlier slide tail\n";
     if (!remoteBoundary || !fullClip || !disjoint)
         return 1;
-    std::cout << "Local correction matches a full render frame for frame across 420 edits, including 60 voiced-gap transition changes.\n";
+    std::cout << "Local correction matches a full render frame for frame across 420 edits, including 60 voiced-gap transition changes and 60 combined pitch/transition resets.\n";
     if (!checkResizeUpdatesSlideClippedByZeroTransition()) {
         std::cerr << "Resizing next to a zero-width transition left the previous slide stale\n";
         return 1;

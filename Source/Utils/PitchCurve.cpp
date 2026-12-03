@@ -341,14 +341,23 @@ std::vector<F0FrameRange> PitchCurve::outgoingTransitionEditRanges(
     const auto changedAt = [&](size_t i) {
         return before[ordered[i]].outgoingTransitionSeconds != after[ordered[i]].outgoingTransitionSeconds;
     };
+    const auto targetChangedAt = [&](size_t i) {
+        return before[ordered[i]].getAdjustedPitch() != after[ordered[i]].getAdjustedPitch();
+    };
     std::vector<F0FrameRange> ranges;
     for (size_t i = 0; i + 1 < ordered.size(); ++i) {
         const bool changed = changedAt(i);
-        if (!changed && !(i > 0 && changedAt(i - 1))
+        const bool targetChanged = targetChangedAt(i) || targetChangedAt(i + 1);
+        if (!changed && !targetChanged && !(i > 0 && changedAt(i - 1))
             && !(i + 2 < ordered.size() && changedAt(i + 1)))
             continue;
         const auto oldSpan = transitionSpan(before, ordered, i, timeline, retuneSpeed);
         const auto newSpan = transitionSpan(after, ordered, i, timeline, retuneSpeed);
+        if (!changed && !targetChanged && ((!oldSpan && !newSpan)
+            || (oldSpan && newSpan
+                && oldSpan->leftHalfWidthFrames == newSpan->leftHalfWidthFrames
+                && oldSpan->rightHalfWidthFrames == newSpan->rightHalfWidthFrames)))
+            continue;
         const double center = noteTransitionFrameAt(before[ordered[i]], before[ordered[i + 1]], timeline);
         double start = center;
         double end = center;
