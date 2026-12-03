@@ -3386,6 +3386,18 @@ bool PianoRollComponent::getSingleSelectedNoteParameters(float& retuneSpeedPerce
     return true;
 }
 
+std::optional<std::pair<float, float>> PianoRollComponent::getSelectedNotePitchControls() const
+{
+    const auto notes = getEditedContentNotesCopy();
+    for (const int index : interactionState_.noteSelection.selectedIndices) {
+        if (index >= 0 && static_cast<std::size_t>(index) < notes.size()) {
+            const auto& note = notes[static_cast<std::size_t>(index)];
+            return std::pair{note.flexTuneCents, note.humanize};
+        }
+    }
+    return std::nullopt;
+}
+
 juce::String PianoRollComponent::describeParameterEdit(AudioEditingScheme::ParameterId id,
                                                        const AudioEditingScheme::ParameterEditResult& result) const
 {
@@ -3408,8 +3420,18 @@ juce::String PianoRollComponent::describeParameterEdit(AudioEditingScheme::Param
 
 AudioEditingScheme::ParameterEditResult PianoRollComponent::editParameter(AudioEditingScheme::ParameterId id, float value) {
     AudioEditingScheme::ParameterEditResult result;
+    const bool selectedOnly = id == AudioEditingScheme::ParameterId::FlexTune
+        || id == AudioEditingScheme::ParameterId::Humanize;
+    if (selectedOnly && interactionState_.noteSelection.empty())
+        return result;
 
     switch (id) {
+        case AudioEditingScheme::ParameterId::FlexTune:
+            value = Note::normalizeFlexTune(value);
+            break;
+        case AudioEditingScheme::ParameterId::Humanize:
+            value = Note::normalizeHumanize(value);
+            break;
         case AudioEditingScheme::ParameterId::RetuneSpeed:
             value = juce::jlimit(0.0f, 1.0f, value);
             break;
@@ -3549,6 +3571,8 @@ AudioEditingScheme::ParameterEditResult PianoRollComponent::editParameter(AudioE
         lastKnownNotesRevision_ = committedSnapshot->notesRevision;
         lastKnownPitchRevision_ = committedSnapshot->pitchRevision;
         requestContentRedraw();
+        if (selectedOnly)
+            listeners_.call([](Listener& listener) { listener.contentEdited(); });
         return result;
     }
 
@@ -3569,6 +3593,9 @@ AudioEditingScheme::ParameterEditResult PianoRollComponent::editParameter(AudioE
             case AudioEditingScheme::ParameterId::RetuneSpeed: effectiveRetuneSpeed = value; break;
             case AudioEditingScheme::ParameterId::VibratoDepth: effectiveVibratoDepth = value; break;
             case AudioEditingScheme::ParameterId::VibratoRate: effectiveVibratoRate = value; break;
+            case AudioEditingScheme::ParameterId::NoteSplit:
+            case AudioEditingScheme::ParameterId::FlexTune:
+            case AudioEditingScheme::ParameterId::Humanize: return result;
         }
         std::vector<F0FrameRange> frameRanges;
         frameRanges.reserve(frameSel.ranges.size());
@@ -3609,6 +3636,9 @@ AudioEditingScheme::ParameterEditResult PianoRollComponent::editParameter(AudioE
 
 void PianoRollComponent::setCreationDefault(AudioEditingScheme::ParameterId id, float value) {
     switch (id) {
+        case AudioEditingScheme::ParameterId::FlexTune:
+        case AudioEditingScheme::ParameterId::Humanize:
+            break;
         case AudioEditingScheme::ParameterId::RetuneSpeed:
             currentRetuneSpeed_ = juce::jlimit(0.0f, 1.0f, value);
             break;

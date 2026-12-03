@@ -34,7 +34,9 @@ enum class ParameterId
     RetuneSpeed = 0,
     VibratoDepth,
     VibratoRate,
-    NoteSplit
+    NoteSplit,
+    FlexTune,
+    Humanize
 };
 
 struct ParameterTargetContext

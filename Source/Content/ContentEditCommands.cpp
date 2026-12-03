@@ -61,6 +61,7 @@ SelectedNoteResetPlan planSelectedNoteReset(const EditableContentSnapshot& snaps
         if (note.pitch == sungPitch && note.pitchOffset == 0.0f && note.pitchDriftScale == defaults.pitchDriftScale
             && note.retuneSpeed == defaults.retuneSpeed && note.vibratoDepth == defaults.vibratoDepth
             && note.vibratoRate == defaults.vibratoRate && !note.eq
+            && note.flexTuneCents == defaults.flexTuneCents && note.humanize == defaults.humanize
             && !curve.hasCorrectionInRange(start, end))
             continue;
 
@@ -73,6 +74,8 @@ SelectedNoteResetPlan planSelectedNoteReset(const EditableContentSnapshot& snaps
         reset.retuneSpeed = defaults.retuneSpeed;
         reset.vibratoDepth = defaults.vibratoDepth;
         reset.vibratoRate = defaults.vibratoRate;
+        reset.flexTuneCents = defaults.flexTuneCents;
+        reset.humanize = defaults.humanize;
         reset.eq.reset();
         reset.dirty = true;
         plan.noteRanges.push_back({note.startTime, note.endTime});
@@ -261,6 +264,10 @@ ContentNoteValueEditPlan ContentEditCommands::planNoteValueEdit(
                 changed = setParameter(note.vibratoDepth, depth, stored) || changed;
                 changed = setParameter(note.vibratoRate, rate, stored) || changed;
                 changed = setParameter(note.pitchDriftScale, edit.pitchDriftScale, stored) || changed;
+                if (edit.flexTuneCents)
+                    changed = setParameter(note.flexTuneCents, Note::normalizeFlexTune(*edit.flexTuneCents), stored) || changed;
+                if (edit.humanize)
+                    changed = setParameter(note.humanize, Note::normalizeHumanize(*edit.humanize), stored) || changed;
                 break;
             }
         }

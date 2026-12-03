@@ -28,6 +28,8 @@ bool sameNote(const Note& left, const Note& right)
         && left.vibratoDepth == right.vibratoDepth
         && left.vibratoRate == right.vibratoRate
         && left.pitchDriftScale == right.pitchDriftScale
+        && left.flexTuneCents == right.flexTuneCents
+        && left.humanize == right.humanize
         && left.dirty == right.dirty;
 }
 
@@ -132,6 +134,8 @@ bool checkPurePlanForParameter(AudioEditingScheme::ParameterId id, float value,
             case AudioEditingScheme::ParameterId::RetuneSpeed: note.retuneSpeed = value; break;
             case AudioEditingScheme::ParameterId::VibratoDepth: note.vibratoDepth = value; break;
             case AudioEditingScheme::ParameterId::VibratoRate: note.vibratoRate = value; break;
+            case AudioEditingScheme::ParameterId::FlexTune: note.flexTuneCents = value; break;
+            case AudioEditingScheme::ParameterId::Humanize: note.humanize = value; break;
             case AudioEditingScheme::ParameterId::NoteSplit: return false;
         }
     }
@@ -470,6 +474,10 @@ int main()
                                       35.0f, 0.15f, 0.0f, 7.5f)
         || !checkPurePlanForParameter(AudioEditingScheme::ParameterId::VibratoRate,
                                       9.0f, 0.15f, 0.0f, 7.5f)
+        || !checkPurePlanForParameter(AudioEditingScheme::ParameterId::FlexTune,
+                                      75.0f, 0.15f, 0.0f, 7.5f)
+        || !checkPurePlanForParameter(AudioEditingScheme::ParameterId::Humanize,
+                                      0.375f, 0.15f, 0.0f, 7.5f)
         || !checkSharedNoteValuePlanner()
         || !checkStaleNotesRevisionRejected()
         || !testFrameEmptyShortNoteParameterEditCommits()

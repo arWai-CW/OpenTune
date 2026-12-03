@@ -213,6 +213,8 @@ bool checkSplitThenMergeRestoresBoundary()
     const auto f0 = makeF0();
     std::vector<Note> original = { makeNote(0.0, 1.0, 220.0f) };
     original.front().outgoingTransitionSeconds = 0.25;
+    original.front().flexTuneCents = 75.0f;
+    original.front().humanize = 0.375f;
     const auto split = planScissorsSplit(original, 0.5, f0, f0tl);
     if (split.cutCount != 1)
         return false;
@@ -220,6 +222,8 @@ bool checkSplitThenMergeRestoresBoundary()
     // 容差与旧 UI 一致为正（像素容差换算），此处取 0.01s。
     auto pieces = split.afterNotes;
     const bool splitKeepsOutgoing = pieces[0].outgoingTransitionSeconds == -1.0
+        && pieces[0].flexTuneCents == 75.0f && pieces[1].flexTuneCents == 75.0f
+        && pieces[0].humanize == 0.375f && pieces[1].humanize == 0.375f
         && pieces[1].outgoingTransitionSeconds == 0.25;
     if (!splitKeepsOutgoing)
         std::cerr << "Split copied the outgoing transition to the new boundary\n";
@@ -228,7 +232,8 @@ bool checkSplitThenMergeRestoresBoundary()
     if (merge.mergeCount != 1 || merge.afterNotes.size() != 1)
         return false;
     const auto& restored = merge.afterNotes[0];
-    if (restored.outgoingTransitionSeconds != 0.25)
+    if (restored.outgoingTransitionSeconds != 0.25
+        || restored.flexTuneCents != 75.0f || restored.humanize != 0.375f)
         std::cerr << "Merge kept the removed boundary's transition\n";
     return splitKeepsOutgoing && restored.outgoingTransitionSeconds == 0.25
         && restored.startTime == 0.0 && restored.endTime == 1.0 && restored.dirty;

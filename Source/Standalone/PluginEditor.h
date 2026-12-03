@@ -97,6 +97,8 @@ public:
 
     // ParameterPanel::Listener
     void retuneSpeedChanged(float speed) override;
+    void flexTuneChanged(float value) override;
+    void humanizeChanged(float value) override;
     void vibratoDepthChanged(float value) override;
     void vibratoRateChanged(float value) override;
     void noteSplitChanged(float value) override;

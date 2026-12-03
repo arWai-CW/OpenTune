@@ -773,13 +773,33 @@ std::shared_ptr<const PitchCurveSnapshot> PitchCurve::applyCorrectionToRanges(
                     }
                 }
 
-                // Vibrato is a per-note modulation, independent of retune strength.
+                if (activeNote->humanize > 0.0f) {
+                    const float sustain = smootherstep(static_cast<float>(
+                        (timeSeconds - activeNote->startTime - 0.080) / 0.120));
+                    const float longNote = smootherstep(static_cast<float>(
+                        (activeNote->getDuration() - 0.200) / 0.200));
+                    transitionRetuneSpeed *= 1.0f - activeNote->humanize * sustain * longNote;
+                }
                 const float correctedBaseF0 = PitchUtils::mixRetune(
                     shiftedF0, targetBaseF0, transitionRetuneSpeed);
-                correctedF0Buffer[i - calculationStartFrame] = correctedBaseF0 > 0.0f
+                // Vibrato is a per-note modulation, independent of retune strength.
+                float corrected = correctedBaseF0 > 0.0f
                     ? PitchUtils::midiToFreq(
                         PitchUtils::freqToMidi(correctedBaseF0) + vibratoOffsetSemitones)
                     : correctedBaseF0;
+                if (activeNote->flexTuneCents > 0.0f && corrected > 0.0f && targetBaseF0 > 0.0f) {
+                    const float detectedMidi = PitchUtils::freqToMidi(f0);
+                    const float distance = 100.0f * std::abs(detectedMidi - targetMidi);
+                    const float threshold = activeNote->flexTuneCents;
+                    const float width = std::min(25.0f, threshold * 0.5f);
+                    if (distance >= threshold)
+                        corrected = f0;
+                    else if (distance > threshold - width)
+                        corrected = PitchUtils::midiToFreq(juce::jmap(
+                            smootherstep((distance - threshold + width) / width),
+                            PitchUtils::freqToMidi(corrected), detectedMidi));
+                }
+                correctedF0Buffer[i - calculationStartFrame] = corrected;
             } else {
                 if (hasTransitionContext) {
                     const float sourceResidualSemitones =

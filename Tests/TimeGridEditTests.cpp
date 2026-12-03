@@ -4,6 +4,7 @@
 #include "Utils/F0Timeline.h"
 #include "Utils/TimeGridEdit.h"
 #include "Utils/LegacyNoteGenerator.h"
+#include "Utils/PitchUtils.h"
 #include <cmath>
 #include <iostream>
 #include <limits>
@@ -240,6 +241,44 @@ bool checkRemoteZeroBoundaryInLocalRender()
     return local[100] == full[100];
 }
 
+bool checkNotePitchControls()
+{
+    PitchCurve curve;
+    std::vector<float> input(100, 225.0f);
+    input[33] = 220.0f * std::exp2(67.5f / 1200.0f);
+    input[34] = 270.0f;
+    curve.replaceOriginalAnalysis(input, {}, 160, 16000.0);
+    std::vector<Note> notes(2);
+    notes[0].startTime = 0.0;
+    notes[0].endTime = 0.6;
+    notes[1].startTime = 0.7;
+    notes[1].endTime = 0.85;
+    for (auto& note : notes) {
+        note.pitch = note.originalPitch = 220.0f;
+        note.retuneSpeed = 1.0f;
+    }
+    const auto render = [&] {
+        return renderedFrames(curve.applyCorrectionToRange(notes, 0, 100, 1.0f, 1.0f, 0.0f, 5.0f));
+    };
+    const auto baseline = render();
+    notes[0].flexTuneCents = 80.0f;
+    const auto flex = render();
+    if (flex[34] != input[34] || flex[30] != baseline[30] || baseline[34] == input[34])
+        return false;
+    const float midpointMidi = (PitchUtils::freqToMidi(input[33])
+                                + PitchUtils::freqToMidi(baseline[33])) * 0.5f;
+    if (std::abs(PitchUtils::freqToMidi(flex[33]) - midpointMidi) > 0.001f)
+        return false;
+    notes[0].flexTuneCents = 0.0f;
+    notes[0].humanize = notes[1].humanize = 1.0f;
+    const auto humanized = render();
+    if (humanized[2] != baseline[2] || humanized[75] != baseline[75]
+        || std::abs(humanized[30] - input[30]) >= std::abs(baseline[30] - input[30]))
+        return false;
+    notes[0].humanize = notes[1].humanize = 0.0f;
+    return render() == baseline;
+}
+
 bool checkLocalCorrectionMatchesFullClip()
 {
     constexpr int frameCount = 400;
@@ -266,25 +305,32 @@ bool checkLocalCorrectionMatchesFullClip()
     before.notes = notes;
     before.pitchCurve = renderFull();
     std::mt19937 rng(12345);
-    for (int iteration = 0; iteration < 120; ++iteration) {
+    for (int iteration = 0; iteration < 240; ++iteration) {
         const size_t index = 1 + rng() % (notes.size() - 3);
         std::vector<F0FrameRange> ranges;
-        if (iteration % 4 == 0) {
+        const int kind = iteration < 120 ? iteration % 4 : iteration % 6;
+        if (kind == 0) {
             notes[index].pitch = 225.0f + static_cast<float>(rng() % 150);
             const auto distant = index < notes.size() / 2 ? notes.size() - 1 : size_t{0};
             notes[distant].pitch = 230.0f + static_cast<float>(rng() % 150);
             ranges = ContentEditCommands::noteFrameRanges(*before.pitchCurve, notes, {index, distant});
-        } else if (iteration % 4 == 1) {
+        } else if (kind == 1) {
             const auto boundary = timeline.exclusiveFrameAt(notes[index].endTime);
             const auto moved = std::clamp(boundary + static_cast<int>(rng() % 9) - 4,
                 timeline.exclusiveFrameAt(notes[index].startTime) + 2,
                 timeline.exclusiveFrameAt(notes[index + 1].endTime) - 2);
             notes[index].endTime = notes[index + 1].startTime = timeline.timeAtFrame(moved);
             ranges = ContentEditCommands::noteFrameRanges(*before.pitchCurve, notes, {index, index + 1});
-        } else {
-            notes[index].outgoingTransitionSeconds = iteration % 4 == 2
+        } else if (kind <= 3) {
+            notes[index].outgoingTransitionSeconds = kind == 2
                 ? 0.05 + 0.01 * (rng() % 46) : 0.0;
             ranges = PitchCurve::outgoingTransitionEditRanges(before.notes, notes, timeline, params.retuneSpeed);
+        } else {
+            if (kind == 4)
+                notes[index].flexTuneCents = static_cast<float>(rng() % 181);
+            else
+                notes[index].humanize = static_cast<float>(rng() % 101) / 100.0f;
+            ranges = ContentEditCommands::noteFrameRanges(*before.pitchCurve, notes, {index});
         }
         if (ranges.empty())
             continue;
@@ -661,6 +707,11 @@ bool checkResetClampsBoundaryStretchAndResetsInterior()
 
 int main()
 {
+    if (!checkNotePitchControls()) {
+        std::cerr << "Flex-Tune, Humanize, or the off output regressed\n";
+        return 1;
+    }
+    std::cout << "Flex-Tune preserves far pitches; Humanize preserves attacks and short notes; off is unchanged.\n";
     const bool remoteBoundary = checkRemoteZeroBoundaryInLocalRender();
     const bool fullClip = checkLocalCorrectionMatchesFullClip();
     const bool disjoint = checkDisjointRecomputeKeepsSlideTail();
@@ -670,7 +721,7 @@ int main()
         std::cerr << "A later disjoint correction range flattened the earlier slide tail\n";
     if (!remoteBoundary || !fullClip || !disjoint)
         return 1;
-    std::cout << "Local correction matches a full render frame for frame across 120 seeded edits.\n";
+    std::cout << "Local correction matches a full render frame for frame across 240 seeded edits.\n";
     if (!checkResizeUpdatesSlideClippedByZeroTransition()) {
         std::cerr << "Resizing next to a zero-width transition left the previous slide stale\n";
         return 1;

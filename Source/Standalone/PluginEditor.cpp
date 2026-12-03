@@ -1894,6 +1894,10 @@ void OpenTuneAudioProcessorEditor::syncParameterPanelFromSelection(bool forceCli
     }
 
     showingSingleNoteParams_ = decision.nextShowingSelectionParameters;
+    const auto controls = pianoRoll_.getSelectedNotePitchControls();
+    parameterPanel_.setNotePitchControls(controls.has_value(),
+                                        controls ? controls->first : 0.0f,
+                                        controls ? controls->second : 0.0f);
 }
 
 void OpenTuneAudioProcessorEditor::restoreStandaloneWindowGeometryOnce()
@@ -2484,6 +2488,18 @@ void OpenTuneAudioProcessorEditor::retuneSpeedChanged(float speed)
         pianoRoll_.setCreationDefault(AudioEditingScheme::ParameterId::RetuneSpeed, normalizedSpeed);
     }
     syncParameterPanelFromSelection(result.status == AudioEditingScheme::ParameterEditStatus::Failed);
+}
+
+void OpenTuneAudioProcessorEditor::flexTuneChanged(float value)
+{
+    pianoRoll_.editParameter(AudioEditingScheme::ParameterId::FlexTune, value);
+    syncParameterPanelFromSelection();
+}
+
+void OpenTuneAudioProcessorEditor::humanizeChanged(float value)
+{
+    pianoRoll_.editParameter(AudioEditingScheme::ParameterId::Humanize, value);
+    syncParameterPanelFromSelection();
 }
 
 void OpenTuneAudioProcessorEditor::vibratoDepthChanged(float value)
