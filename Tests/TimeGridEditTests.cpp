@@ -453,7 +453,7 @@ bool checkCombinedCorrectionKeepsIncomingManualFrames()
     before.notes[1].outgoingTransitionSeconds = 0.12;
     curve.applyCorrectionToRange(before.notes, 0, 100, 1.0f, 0.15f);
     before.pitchCurve = curve.setManualCorrectionRange(
-        31, 33, {280.0f, 280.0f}, PitchCorrectionSegment::Source::HandDraw);
+        22, 33, std::vector<float>(11, 280.0f), PitchCorrectionSegment::Source::HandDraw);
     auto after = before.notes;
     after[1].pitchOffset = 0.0f;
     after[1].outgoingTransitionSeconds = -1.0;
@@ -467,7 +467,10 @@ bool checkCombinedCorrectionKeepsIncomingManualFrames()
         return false;
     const auto frames = renderedFrames(plan->curve);
     const auto old = renderedFrames(before.pitchCurve);
-    if (frames[32] != 280.0f || std::abs(frames[34] - 220.0f) > 0.01f
+    if (frames[22] != 280.0f || frames[32] != 280.0f || std::abs(frames[34] - 220.0f) > 0.01f
+        || std::any_of(plan->writes.begin(), plan->writes.end(), [](F0FrameRange range) {
+            return range.startFrame <= 22 && range.endFrameExclusive > 22;
+        })
         || std::abs(old[34] - frames[34]) < 1.0f)
         return false;
     std::cout << "Incoming generated blend refreshes without replacing manual frames on the previous note.\n";

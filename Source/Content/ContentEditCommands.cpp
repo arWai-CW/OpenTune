@@ -330,16 +330,14 @@ std::optional<ContentCorrectionRangesPlan> ContentEditCommands::planNoteCorrecti
     const float pitchRatio = static_cast<float>(before.pitchShiftSettings.getPitchRatio());
     ContentCorrectionRangesPlan plan;
     plan.noteRanges = std::move(noteRanges);
-    std::vector<F0FrameRange> writes;
-    for (const auto& range : mergeable) {
-        const auto write = expandRangeToCoverWholeManualSegments(curve.getCorrectionSegments(), range);
-        if (write.isEmpty())
-            continue;
-        writes.push_back(write);
+    if (preserveManualOutsideEdits && manualReplacementRanges != nullptr) {
+        plan.writes = mergeable;
+    } else {
+        std::vector<F0FrameRange> writes;
+        for (const auto& range : mergeable)
+            writes.push_back(expandRangeToCoverWholeManualSegments(curve.getCorrectionSegments(), range));
+        plan.writes = mergeFrameRanges(std::move(writes));
     }
-    if (writes.empty())
-        return std::nullopt;
-    plan.writes = mergeFrameRanges(std::move(writes));
     const auto rendered = scratch->applyCorrectionToRanges(
         notes, plan.writes, pitchRatio, params.retuneSpeed, params.vibratoDepth, params.vibratoRate,
         1.0f, preserveManualOutsideEdits
