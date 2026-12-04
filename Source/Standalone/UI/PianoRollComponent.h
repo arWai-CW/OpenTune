@@ -270,6 +270,7 @@ public:
     void setVibratoRate(float rate) { currentVibratoRate_ = rate; }
     float getCurrentVibratoRate() const { return currentVibratoRate_; }
     bool getSingleSelectedNoteParameters(float& retuneSpeedPercent, float& vibratoDepth, float& vibratoRate) const;
+    std::optional<std::pair<float, float>> getSelectedNotePitchControls() const;
 
     AudioEditingScheme::ParameterEditResult editParameter(AudioEditingScheme::ParameterId id, float value);
     // Accessibility: where the user is in the song while REAPER is paused or stopped

@@ -3,6 +3,7 @@
 #include "UiAssets.h"
 #include "../../Utils/PitchControlConfig.h"
 #include "../../Utils/LocalizationManager.h"
+#include "../../Utils/Note.h"
 #include <cmath>
 #include <algorithm>
 #include <array>
@@ -419,6 +420,31 @@ ParameterPanel::ParameterPanel()
     contentComponent_.addAndMakeVisible(retuneSpeedSlider_);
     retuneSpeedSlider_.setTooltip(LOC(kTooltipRetuneSpeed));
 
+    setupLabel(flexTuneLabel_, LOC_RAW("Flex-Tune"));
+    setupLabel(humanizeLabel_, LOC_RAW("Humanize"));
+    for (auto* label : {&flexTuneLabel_, &humanizeLabel_}) {
+        label->setJustificationType(juce::Justification::centred);
+        contentComponent_.addAndMakeVisible(*label);
+    }
+    setupLargeKnob(flexTuneSlider_, 0.0, Note::kMaxFlexTuneCents, 0.0, " ct");
+    setupLargeKnob(humanizeSlider_, 0.0, 100.0, 0.0, "%");
+    for (auto* slider : {&flexTuneSlider_, &humanizeSlider_}) {
+        slider->getProperties().set("minimalKnob", true);
+        slider->setChangeNotificationOnlyOnRelease(true);
+        slider->setCommitUnchangedReset(true);
+        slider->setKeySteps(1.0, 0.1, 10.0);
+        slider->setEnabled(false);
+        contentComponent_.addAndMakeVisible(*slider);
+    }
+    flexTuneSlider_.setTooltip(LOC_RAW("Selected notes: keep natural pitch outside this distance from the target. Zero is off."));
+    humanizeSlider_.setTooltip(LOC_RAW("Selected notes: slow correction on long sustains without changing the attack."));
+    flexTuneSlider_.onCommit = [this] {
+        listeners_.call([this](Listener& l) { l.flexTuneChanged(static_cast<float>(flexTuneSlider_.getValue())); });
+    };
+    humanizeSlider_.onCommit = [this] {
+        listeners_.call([this](Listener& l) { l.humanizeChanged(static_cast<float>(humanizeSlider_.getValue()) / 100.0f); });
+    };
+
     setupLabel(vibratoDepthLabel_, LOC(kVibratoDepth));
     vibratoDepthLabel_.setJustificationType(juce::Justification::centred);
     contentComponent_.addAndMakeVisible(vibratoDepthLabel_);
@@ -605,6 +631,10 @@ void ParameterPanel::applyAccessibilityTitles()
 {
     // The value editor picks up the knob name too (see LargeKnobLookAndFeel::createSliderTextBox).
     retuneSpeedSlider_.setTitle(LOC(kRetuneSpeed));
+    flexTuneLabel_.setText(LOC_RAW("Flex-Tune"), juce::dontSendNotification);
+    humanizeLabel_.setText(LOC_RAW("Humanize"), juce::dontSendNotification);
+    flexTuneSlider_.setTitle(LOC_RAW("Flex-Tune"));
+    humanizeSlider_.setTitle(LOC_RAW("Humanize"));
     vibratoDepthSlider_.setTitle(LOC(kVibratoDepth));
     vibratoRateSlider_.setTitle(LOC(kVibratoRate));
     noteSplitSlider_.setTitle(LOC(kNoteSplit));
@@ -636,6 +666,8 @@ ParameterPanel::~ParameterPanel()
 {
     juce::Desktop::getInstance().removeFocusChangeListener(this);
     retuneSpeedSlider_.setLookAndFeel(nullptr);
+    flexTuneSlider_.setLookAndFeel(nullptr);
+    humanizeSlider_.setLookAndFeel(nullptr);
     vibratoDepthSlider_.setLookAndFeel(nullptr);
     vibratoRateSlider_.setLookAndFeel(nullptr);
     noteSplitSlider_.setLookAndFeel(nullptr);
@@ -869,6 +901,12 @@ int ParameterPanel::layoutContent(int width)
 
     y += rowHeight + spacing;
 
+    flexTuneLabel_.setBounds(contentLeft, y, colWidth, labelHeight);
+    flexTuneSlider_.setBounds(contentLeft + 4, y + labelHeight, colWidth - 8, rowHeight - labelHeight);
+    humanizeLabel_.setBounds(contentLeft + colWidth, y, contentWidth - colWidth, labelHeight);
+    humanizeSlider_.setBounds(contentLeft + colWidth + 4, y + labelHeight, contentWidth - colWidth - 8, rowHeight - labelHeight);
+    y += rowHeight + spacing;
+
     // ── Pitch Shift 按钮 ──
     pitchShiftButton_->setBounds(contentLeft + 4, y, contentWidth - 8, pitchShiftButtonHeight);
     return y + pitchShiftButtonHeight + innerPadding;
@@ -924,6 +962,8 @@ void ParameterPanel::applyTheme()
     pitchCorrectionHeader_.setColour(juce::Label::textColourId, UIColors::textPrimary);
 
     retuneSpeedLabel_.setColour(juce::Label::textColourId, UIColors::textSecondary);
+    flexTuneLabel_.setColour(juce::Label::textColourId, UIColors::textSecondary);
+    humanizeLabel_.setColour(juce::Label::textColourId, UIColors::textSecondary);
     vibratoDepthLabel_.setColour(juce::Label::textColourId, UIColors::textSecondary);
     vibratoRateLabel_.setColour(juce::Label::textColourId, UIColors::textSecondary);
     noteSplitLabel_.setColour(juce::Label::textColourId, UIColors::textSecondary);
@@ -1198,9 +1238,19 @@ void ParameterPanel::setVibratoRate(float value)
     vibratoRateSlider_.setValue(value, juce::dontSendNotification);
 }
 
+void ParameterPanel::setNotePitchControls(bool enabled, float flexTuneCents, float humanize)
+{
+    flexTuneSlider_.setEnabled(enabled);
+    humanizeSlider_.setEnabled(enabled);
+    flexTuneSlider_.setValue(flexTuneCents, juce::dontSendNotification);
+    humanizeSlider_.setValue(humanize * 100.0f, juce::dontSendNotification);
+}
+
 void ParameterPanel::commitPendingEdits()
 {
     retuneSpeedSlider_.commitPending();
+    flexTuneSlider_.commitPending();
+    humanizeSlider_.commitPending();
     vibratoDepthSlider_.commitPending();
     vibratoRateSlider_.commitPending();
     noteSplitSlider_.commitPending();
@@ -1209,6 +1259,8 @@ void ParameterPanel::commitPendingEdits()
 void ParameterPanel::cancelPendingEdits()
 {
     retuneSpeedSlider_.cancelPending();
+    flexTuneSlider_.cancelPending();
+    humanizeSlider_.cancelPending();
     vibratoDepthSlider_.cancelPending();
     vibratoRateSlider_.cancelPending();
     noteSplitSlider_.cancelPending();

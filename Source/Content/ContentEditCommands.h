@@ -60,6 +60,8 @@ struct ContentNoteValueEdit {
     std::optional<double> vibratoDepth;
     std::optional<double> vibratoRate;
     std::optional<double> pitchDriftScale;
+    std::optional<double> flexTuneCents;
+    std::optional<double> humanize;
 };
 
 struct ContentNoteValueEditRequest {

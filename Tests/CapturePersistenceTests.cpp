@@ -128,6 +128,8 @@ bool testTransitionPersistence()
     segment->content->applyNotes(notes);
     const auto legacy = source.serialize();
     notes[0].outgoingTransitionSeconds = 0.25;
+    notes[0].flexTuneCents = 75.0f;
+    notes[0].humanize = 0.375f;
     segment->content->applyNotes(notes);
     CaptureSession restored({});
     const auto check = [&](const auto& archive, double expected) {
@@ -139,6 +141,9 @@ bool testTransitionPersistence()
         const auto snapshot = restoredSegment->content->snapshotContent();
         return snapshot->notes.size() == 2
             && snapshot->notes[0].outgoingTransitionSeconds == expected
+            && snapshot->notes[0].flexTuneCents == (expected < 0.0 ? 0.0f : 75.0f)
+            && snapshot->notes[0].humanize == (expected < 0.0 ? 0.0f : 0.375f)
+            && snapshot->notes[1].flexTuneCents == 0.0f && snapshot->notes[1].humanize == 0.0f
             && snapshot->notes[1].outgoingTransitionSeconds == -1.0;
     };
     return check(legacy, -1.0) && check(source.serialize(), 0.25);

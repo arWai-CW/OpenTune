@@ -33,6 +33,8 @@ EditableContentSnapshot makeSnapshot()
     note.vibratoDepth = 8.0f;
     note.vibratoRate = 5.0f;
     note.pitchDriftScale = 0.2f;
+    note.flexTuneCents = 75.0f;
+    note.humanize = 0.375f;
     note.eq = EqSettings{};
     for (const auto& range : std::vector<NoteRangeSeconds>{{0.02, 0.054}, {0.054, 0.10}, {0.10, 0.16}}) {
         note.startTime = range.startSeconds;
@@ -104,11 +106,15 @@ void checkReset()
         require(note.pitch == note.originalPitch && note.pitchOffset == 0.0f && !note.eq
                 && note.pitchDriftScale == defaults.pitchDriftScale && note.retuneSpeed == defaults.retuneSpeed
                 && note.vibratoDepth == defaults.vibratoDepth && note.vibratoRate == defaults.vibratoRate
+                && note.flexTuneCents == defaults.flexTuneCents && note.humanize == defaults.humanize
                 && note.startTime == before.notes[static_cast<size_t>(i)].startTime
                 && note.endTime == before.notes[static_cast<size_t>(i)].endTime, "selected note did not reset");
     }
     require(plan.notes[1].pitchOffset == before.notes[1].pitchOffset && plan.notes[1].eq.has_value(),
             "reset changed an unselected note's parameters");
+    require(plan.notes[1].flexTuneCents == before.notes[1].flexTuneCents
+            && plan.notes[1].humanize == before.notes[1].humanize,
+            "reset changed an unselected note's pitch controls");
     require(std::abs(plan.volumeEnvelope->evalAt(0.035)) < 1e-5f
             && std::abs(plan.volumeEnvelope->evalAt(0.135)) < 1e-5f, "selected gain did not reset");
     for (const double t : {0.01, 0.054, 0.06, 0.075, 0.098, 0.10, 0.19})
@@ -140,6 +146,8 @@ void checkReset()
 
     require(manager.undo() != nullptr && !manager.canUndo(), "reset should undo in one step");
     require(commands->state.notes[0].pitchOffset == before.notes[0].pitchOffset
+            && commands->state.notes[0].flexTuneCents == before.notes[0].flexTuneCents
+            && commands->state.notes[0].humanize == before.notes[0].humanize
             && commands->state.pitchCurve->hasCorrectionInRange(2, 6)
             && commands->state.volumeEnvelope == before.volumeEnvelope, "undo did not restore the previous edits");
     require(manager.redo() != nullptr && commands->state.notes[2].pitchOffset == 0.0f

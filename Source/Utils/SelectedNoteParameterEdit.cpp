@@ -48,6 +48,12 @@ std::optional<SelectedNoteParameterPatch> planSelectedNoteParameterEdit(
         case AudioEditingScheme::ParameterId::VibratoRate:
             for (auto& edit : request.edits) edit.vibratoRate = value;
             break;
+        case AudioEditingScheme::ParameterId::FlexTune:
+            for (auto& edit : request.edits) edit.flexTuneCents = value;
+            break;
+        case AudioEditingScheme::ParameterId::Humanize:
+            for (auto& edit : request.edits) edit.humanize = value;
+            break;
         case AudioEditingScheme::ParameterId::NoteSplit: return std::nullopt;
     }
     auto valuePlan = commands.planNoteValueEdit(snapshot.notes, request);

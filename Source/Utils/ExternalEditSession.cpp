@@ -43,6 +43,10 @@ void writeNoteElement(juce::XmlElement& parent, const Note& note)
     element->setAttribute("retuneSpeed", note.retuneSpeed);
     if (std::isfinite(note.outgoingTransitionSeconds) && note.outgoingTransitionSeconds >= 0.0)
         element->setAttribute("outgoingTransitionSeconds", note.outgoingTransitionSeconds);
+    if (note.flexTuneCents > 0.0f)
+        element->setAttribute("flexTuneCents", note.flexTuneCents);
+    if (note.humanize > 0.0f)
+        element->setAttribute("humanize", note.humanize);
     element->setAttribute("pitchDriftScale", note.pitchDriftScale);
     element->setAttribute("vibratoDepth", note.vibratoDepth);
     element->setAttribute("vibratoRate", note.vibratoRate);
@@ -78,6 +82,8 @@ std::vector<Note> readNotes(const juce::XmlElement& parent)
         const double transition = element->getDoubleAttribute("outgoingTransitionSeconds", -1.0);
         if (std::isfinite(transition) && transition >= 0.0)
             note.outgoingTransitionSeconds = transition;
+        note.flexTuneCents = Note::normalizeFlexTune(element->getDoubleAttribute("flexTuneCents", 0.0));
+        note.humanize = Note::normalizeHumanize(element->getDoubleAttribute("humanize", 0.0));
         note.pitchDriftScale = static_cast<float>(element->getDoubleAttribute("pitchDriftScale", 1.0));
         note.vibratoDepth = static_cast<float>(element->getDoubleAttribute("vibratoDepth"));
         note.vibratoRate = static_cast<float>(element->getDoubleAttribute("vibratoRate"));

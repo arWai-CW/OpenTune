@@ -35,6 +35,19 @@ struct Note {
     bool dirty = false;             // 脏标记，用于增量渲染
     std::optional<EqSettings> eq;   // Per-note EQ：nullopt = 无 EQ；active=false = 保留设置但全局旁通
     double outgoingTransitionSeconds = -1.0;
+    float flexTuneCents = 0.0f;
+    float humanize = 0.0f;
+
+    static constexpr float kMaxFlexTuneCents = 200.0f;
+    static float normalizeFlexTune(double value) noexcept
+    {
+        return std::isfinite(value) ? static_cast<float>(std::clamp(value, 0.0, double(kMaxFlexTuneCents))) : 0.0f;
+    }
+
+    static float normalizeHumanize(double value) noexcept
+    {
+        return std::isfinite(value) ? static_cast<float>(std::clamp(value, 0.0, 1.0)) : 0.0f;
+    }
 
     double getDuration() const {
         return endTime - startTime;

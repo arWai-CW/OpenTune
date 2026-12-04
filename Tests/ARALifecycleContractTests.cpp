@@ -1823,6 +1823,8 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
     savedNote.pitch = savedNote.originalPitch = 220.0f;
     savedNote.pitchOffset = 12.0f;
     savedNote.outgoingTransitionSeconds = 0.25;
+    savedNote.flexTuneCents = 75.0f;
+    savedNote.humanize = 0.375f;
     if (!expect(controller.applyNotesToModification(archiveKey, {savedNote}),
                 "restore_stamp_note_topology_setup_failed"))
         return false;
@@ -1830,7 +1832,9 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
         const auto snapshot = controller.readContentSnapshot(key);
         return snapshot && snapshot->noteTopologyInitialized && snapshot->notes.size() == 1
             && snapshot->notes.front().pitchOffset == savedNote.pitchOffset
-            && snapshot->notes.front().outgoingTransitionSeconds == savedNote.outgoingTransitionSeconds;
+            && snapshot->notes.front().outgoingTransitionSeconds == savedNote.outgoingTransitionSeconds
+            && snapshot->notes.front().flexTuneCents == savedNote.flexTuneCents
+            && snapshot->notes.front().humanize == savedNote.humanize;
     };
 
     const auto setupCurve = controller.readPitchCurve(archiveKey);
@@ -1930,6 +1934,23 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
                 "pitch_transition_did_not_undo_in_one_step"))
         return false;
     std::puts("ARA pitch transition: note and correction edit undo in one step.");
+    for (const auto [id, value] : {
+             std::pair{OpenTune::AudioEditingScheme::ParameterId::FlexTune, 90.0f},
+             std::pair{OpenTune::AudioEditingScheme::ParameterId::Humanize, 0.5f}}) {
+        const auto before = controller.readContentSnapshot(archiveKey);
+        const auto edit = undoProcessor.editSelectedNoteParameter(
+            archiveKey, {0}, before->notesRevision, id, value, 0.15f, 0.0f, 5.0f, "Edit note", false);
+        const auto* action = undoHistory.peekUndo();
+        if (!expect(edit.changed && edit.contentSnapshot
+                    && (id == OpenTune::AudioEditingScheme::ParameterId::FlexTune
+                        ? edit.contentSnapshot->notes.front().flexTuneCents
+                        : edit.contentSnapshot->notes.front().humanize) == value
+                    && action != nullptr && undoHistory.undo() == action
+                    && !undoHistory.canUndo() && retainsSavedNote(archiveKey),
+                    "note_pitch_control_did_not_undo_in_one_step"))
+            return false;
+    }
+    std::puts("ARA Flex-Tune and Humanize: each selected-note edit undoes in one step.");
     const auto* undoEdit = undoProcessor.commitPitchShiftEdit(archiveKey, {1, 0});
     const auto* redoEdit = redoProcessor.commitPitchShiftEdit(archiveKey, {2, 0});
     if (!expect(undoEdit != nullptr && redoEdit != nullptr && redoHistory.undo() == redoEdit
@@ -2838,6 +2859,7 @@ bool runContentArchiveVersionRegression(ARA::Host::DocumentController& documentC
                 && actual.vibratoRate == expected.vibratoRate
                 && actual.isVoiced == expected.isVoiced
                 && actual.outgoingTransitionSeconds == -1.0
+                && actual.flexTuneCents == 0.0f && actual.humanize == 0.0f
                 && actual.outputGainDb == kFixtureGainDb;
             if (version >= 5 && expected.eq.has_value())
                 ok = ok && actual.eq.has_value() && *actual.eq == canonicalEq;

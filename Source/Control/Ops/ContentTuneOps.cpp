@@ -361,6 +361,7 @@ bool sameNote(const Note& a, const Note& b)
     return a.startTime == b.startTime && a.endTime == b.endTime && a.pitch == b.pitch
            && a.originalPitch == b.originalPitch && a.pitchOffset == b.pitchOffset && a.retuneSpeed == b.retuneSpeed
            && a.vibratoDepth == b.vibratoDepth && a.vibratoRate == b.vibratoRate
+           && a.flexTuneCents == b.flexTuneCents && a.humanize == b.humanize
            && a.pitchDriftScale == b.pitchDriftScale && a.isVoiced == b.isVoiced;
 }
 

@@ -19,6 +19,8 @@ int main()
     entry.notes[0].endTime = entry.notes[1].startTime = 0.2;
     entry.notes[1].endTime = 0.4;
     entry.notes[0].outgoingTransitionSeconds = 0.0;
+    entry.notes[0].flexTuneCents = 75.0f;
+    entry.notes[0].humanize = 0.375f;
 
     auto tree = persistence.toValueTree(snapshot);
     auto content = tree.getChildWithName("Contents").getChild(0);
@@ -64,6 +66,8 @@ int main()
     const auto& corrections = reopened.value().contents.front().correctionSegments;
     const auto& notes = reopened.value().contents.front().notes;
     if (notes.size() != 2 || notes[0].outgoingTransitionSeconds != 0.0
+        || notes[0].flexTuneCents != 75.0f || notes[0].humanize != 0.375f
+        || notes[1].flexTuneCents != 0.0f || notes[1].humanize != 0.0f
         || notes[1].outgoingTransitionSeconds != -1.0
         || savedContent.getChildWithName("Notes").getChild(1).hasProperty("outgoingTransitionSeconds")) {
         std::fputs("FAIL: standalone transition override or Auto did not round trip\n", stderr);
