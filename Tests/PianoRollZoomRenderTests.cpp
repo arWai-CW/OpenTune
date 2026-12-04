@@ -524,8 +524,10 @@ bool verifyToolSelectionBar()
     };
     auto* modulation = buttonAt(*bar, 2);
     auto* drift = buttonAt(*bar, 3);
-    if (modulation == nullptr || drift == nullptr)
-        return fail("modulation and drift are not top-level buttons");
+    auto* transition = buttonAt(*bar, 4);
+    if (modulation == nullptr || drift == nullptr || transition == nullptr
+        || transition->getTooltip() != "Pitch transition")
+        return fail("modulation, drift and transition are not top-level buttons");
     const auto pointOver = [&](juce::Button& button) {
         return roll.getLocalPoint(&button, button.getLocalBounds().getCentre());
     };
