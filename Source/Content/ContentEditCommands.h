@@ -235,7 +235,8 @@ public:
         const std::vector<F0FrameRange>& ranges,
         std::vector<NoteRangeSeconds> noteRanges,
         const NoteGeneratorParams& params,
-        bool preserveManualOutsideEdits = false);
+        bool preserveManualOutsideEdits = false,
+        const std::vector<F0FrameRange>* manualReplacementRanges = nullptr);
 
     // 帧选区参数烘焙的完整操作：按选择顺序在同一个 scratch 上逐段重算，
     // 只烘焙 displayedCurve 上原有修正的段，无变化不提交，需要时一次性撤销提交。

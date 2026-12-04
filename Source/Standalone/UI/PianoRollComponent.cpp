@@ -992,7 +992,11 @@ void PianoRollComponent::resetNotes(const NoteResetTarget& target, const NoteRes
         ? ContentEditCommands::noteFrameRanges(*snapshot->pitchCurve, plan.notes, plan.changedPositions)
         : std::vector<F0FrameRange>{};
     const auto params = getCurrentAutoTuneParams();
+    std::vector<F0FrameRange> manualReplacementRanges;
     if (transitionChanged && snapshot->pitchCurve != nullptr) {
+        if (entry.action == NoteReset::All && openDyneMixEnabled_)
+            manualReplacementRanges = ContentEditCommands::noteFrameRanges(
+                *snapshot->pitchCurve, plan.notes, target.positions);
         const auto transitionRanges = PitchCurve::outgoingTransitionEditRanges(
             snapshot->notes, plan.notes, F0Timeline::forCurve(*snapshot->pitchCurve), params.retuneSpeed);
         ranges.insert(ranges.end(), transitionRanges.begin(), transitionRanges.end());
@@ -1002,7 +1006,8 @@ void PianoRollComponent::resetNotes(const NoteResetTarget& target, const NoteRes
         ? processor_->commitNoteDraft(target.key, target.notesRevision, plan.notes, entry.label)
         : processor_->commitNoteBasedCorrectionDraft(
             target.key, target.notesRevision, plan.notes, ranges, params,
-            entry.label, openDyneMixEnabled_, nextGrid);
+            entry.label, openDyneMixEnabled_, nextGrid,
+            transitionChanged && entry.action == NoteReset::All ? &manualReplacementRanges : nullptr);
     if (result.status == OpenTuneAudioProcessor::NoteDraftCommitStatus::Applied) {
         cachedNotes_ = result.contentSnapshot->notes;
         lastKnownNotesRevision_ = result.contentSnapshot->notesRevision;

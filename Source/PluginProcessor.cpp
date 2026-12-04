@@ -5492,7 +5492,8 @@ OpenTuneAudioProcessor::NoteDraftCommitResult OpenTuneAudioProcessor::commitNote
     NoteGeneratorParams params,
     juce::String undoDescription,
     bool preserveManualOutsideEdits,
-    std::shared_ptr<const TimeGridSnapshot> resetTimeGrid)
+    std::shared_ptr<const TimeGridSnapshot> resetTimeGrid,
+    const std::vector<F0FrameRange>* manualReplacementRanges)
 {
     NoteDraftCommitResult result;
     auto* messageManager = juce::MessageManager::getInstanceWithoutCreating();
@@ -5517,7 +5518,8 @@ OpenTuneAudioProcessor::NoteDraftCommitResult OpenTuneAudioProcessor::commitNote
 
     // N = 真正变动记录（旧 ∪ 新）的各条秒区：未改动的间隙不进入 N。
     const auto correction = ContentEditCommands::planNoteCorrectionInRanges(
-        *snapshot, workingNotes, ranges, draftPlan.changedNoteRanges, params, preserveManualOutsideEdits);
+        *snapshot, workingNotes, ranges, draftPlan.changedNoteRanges, params,
+        preserveManualOutsideEdits, manualReplacementRanges);
     if (!correction && (resetTimeGrid == nullptr || !ranges.empty()))
         return result;
 

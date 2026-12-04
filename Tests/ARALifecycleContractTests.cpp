@@ -545,6 +545,47 @@ bool verifyNoteResetMenu(OpenTune::OpenTuneAudioProcessor& processor,
         return false;
     std::puts("Reset Transition preserves hand-drawn correction on the unchanged neighboring transition.");
     history.undo();
+    auto combinedNotes = std::vector<Note>{edited, other, third};
+    combinedNotes[0].outgoingTransitionSeconds = -1.0;
+    combinedNotes[0].retuneSpeed = 0.15f;
+    combinedNotes[1].retuneSpeed = 0.15f;
+    combinedNotes[1].pitchOffset = 8.0f;
+    const PitchCorrectionSegment incomingManual(31, 33, std::vector<float>(2, 280.0f),
+                                                PitchCorrectionSegment::Source::HandDraw);
+    auto combinedCurve = PitchCurve::fromSnapshot(curve->getSnapshot());
+    combinedCurve->replaceCorrectionSegments({});
+    combinedCurve->applyCorrectionToRange(combinedNotes, 0, 100, 1.0f, roll.getCurrentAutoTuneParams().retuneSpeed);
+    combinedCurve->setManualCorrectionRange(31, 33, incomingManual.f0Data, incomingManual.source);
+    if (!controller.applyNotesToModification(key, combinedNotes)
+        || !controller.applyOriginalF0ToModification(key, combinedCurve))
+        return false;
+    const auto sample = [](const auto& pitch, int frame) {
+        float result = 0.0f;
+        pitch->forEachEffectiveF0Span(frame, frame + 1, 1.0f,
+            [&](int, const float* values, int, float ratio) { result = *values * ratio; });
+        return result;
+    };
+    const float oldIncoming = sample(combinedCurve->getSnapshot(), 34);
+    PianoRollComponentTestProbe::refresh(roll);
+    PianoRollComponentTestProbe::select(roll, 1);
+    if (!chooseReset("Reset All", PianoRollComponentTestProbe::noteCentre(roll, 1)))
+        return false;
+    const auto combined = processor.getContentSnapshot(key);
+    auto expectedNotes = combinedNotes;
+    expectedNotes[1].pitchOffset = 0.0f;
+    expectedNotes[1].retuneSpeed = defaults.retuneSpeed;
+    expectedNotes[1].pitchDriftScale = defaults.pitchDriftScale;
+    expectedNotes[1].outgoingTransitionSeconds = defaults.outgoingTransitionSeconds;
+    const auto expected = combinedCurve->applyCorrectionToRange(
+        expectedNotes, 0, 100, 1.0f, roll.getCurrentAutoTuneParams().retuneSpeed);
+    if (!check(combined && combined->pitchCurve
+                   && std::abs(sample(expected, 34) - oldIncoming) > 1.0f
+                   && sample(combined->pitchCurve, 34) == sample(expected, 34)
+                   && sample(combined->pitchCurve, 32) == 280.0f,
+               "reset_all_incoming_transition_stale_or_overwrote_manual"))
+        return false;
+    std::puts("Reset All refreshes the incoming blend while preserving manual correction on the previous note.");
+    history.undo();
     if (!controller.applyNotesToModification(key, {edited, adjacent}))
         return false;
     PianoRollComponentTestProbe::refresh(roll);

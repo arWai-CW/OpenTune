@@ -298,7 +298,8 @@ std::optional<ContentCorrectionRangesPlan> ContentEditCommands::planNoteCorrecti
     const std::vector<Note>& notes,
     const std::vector<F0FrameRange>& ranges,
     std::vector<NoteRangeSeconds> noteRanges,
-    const NoteGeneratorParams& params, bool preserveManualOutsideEdits)
+    const NoteGeneratorParams& params, bool preserveManualOutsideEdits,
+    const std::vector<F0FrameRange>* manualReplacementRanges)
 {
     if (before.pitchCurve == nullptr)
         return std::nullopt;
@@ -334,7 +335,8 @@ std::optional<ContentCorrectionRangesPlan> ContentEditCommands::planNoteCorrecti
     plan.writes = mergeFrameRanges(std::move(writes));
     const auto rendered = scratch->applyCorrectionToRanges(
         notes, plan.writes, pitchRatio, params.retuneSpeed, params.vibratoDepth, params.vibratoRate,
-        1.0f, preserveManualOutsideEdits ? &requested : nullptr);
+        1.0f, preserveManualOutsideEdits
+            ? (manualReplacementRanges != nullptr ? manualReplacementRanges : &requested) : nullptr);
     // 段与重接边界按合并后的写区各取一次，同一段不会被重复写入。
     for (const auto& write : plan.writes)
         for (auto piece : clipSegmentsToFrameRange(rendered->getCorrectionSegments(),
