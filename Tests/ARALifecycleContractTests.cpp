@@ -550,12 +550,13 @@ bool verifyNoteResetMenu(OpenTune::OpenTuneAudioProcessor& processor,
     combinedNotes[0].retuneSpeed = 0.15f;
     combinedNotes[1].retuneSpeed = 0.15f;
     combinedNotes[1].pitchOffset = 8.0f;
-    const PitchCorrectionSegment incomingManual(31, 33, std::vector<float>(2, 280.0f),
+    const PitchCorrectionSegment incomingManual(22, 33, std::vector<float>(11, 280.0f),
                                                 PitchCorrectionSegment::Source::HandDraw);
     auto combinedCurve = PitchCurve::fromSnapshot(curve->getSnapshot());
     combinedCurve->replaceCorrectionSegments({});
     combinedCurve->applyCorrectionToRange(combinedNotes, 0, 100, 1.0f, roll.getCurrentAutoTuneParams().retuneSpeed);
-    combinedCurve->setManualCorrectionRange(31, 33, incomingManual.f0Data, incomingManual.source);
+    combinedCurve->setManualCorrectionRange(incomingManual.startFrame, incomingManual.endFrame,
+                                            incomingManual.f0Data, incomingManual.source);
     if (!controller.applyNotesToModification(key, combinedNotes)
         || !controller.applyOriginalF0ToModification(key, combinedCurve))
         return false;
@@ -581,11 +582,29 @@ bool verifyNoteResetMenu(OpenTune::OpenTuneAudioProcessor& processor,
     if (!check(combined && combined->pitchCurve
                    && std::abs(sample(expected, 34) - oldIncoming) > 1.0f
                    && sample(combined->pitchCurve, 34) == sample(expected, 34)
-                   && sample(combined->pitchCurve, 32) == 280.0f,
+                   && sample(combined->pitchCurve, 32) == 280.0f
+                   && sample(combined->pitchCurve, 22) == 280.0f,
                "reset_all_incoming_transition_stale_or_overwrote_manual"))
         return false;
     std::puts("Reset All refreshes the incoming blend while preserving manual correction on the previous note.");
+    auto concurrentCurve = PitchCurve::fromSnapshot(combined->pitchCurve);
+    concurrentCurve->setManualCorrectionRange(22, 23, {290.0f}, incomingManual.source);
+    if (!controller.applyOriginalF0ToModification(key, concurrentCurve))
+        return false;
+    const auto* resetAllAction = history.undo();
+    const auto undoneCombined = processor.getContentSnapshot(key);
+    if (!check(resetAllAction != nullptr && undoneCombined && undoneCombined->pitchCurve
+                   && sample(undoneCombined->pitchCurve, 22) == 290.0f,
+               "reset_all_undo_wrote_outside_crossing_manual_curve"))
+        return false;
+    const auto* redoneAction = history.redo();
+    const auto redoneCombined = processor.getContentSnapshot(key);
+    if (!check(redoneAction == resetAllAction && redoneCombined && redoneCombined->pitchCurve
+                   && sample(redoneCombined->pitchCurve, 22) == 290.0f,
+               "reset_all_redo_wrote_outside_crossing_manual_curve"))
+        return false;
     history.undo();
+    std::puts("Reset All, undo and redo leave the outside part of a crossing hand-drawn curve untouched.");
     if (!controller.applyNotesToModification(key, {edited, adjacent}))
         return false;
     PianoRollComponentTestProbe::refresh(roll);
