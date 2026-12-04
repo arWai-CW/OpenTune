@@ -61,6 +61,7 @@ SelectedNoteResetPlan planSelectedNoteReset(const EditableContentSnapshot& snaps
         if (note.pitch == sungPitch && note.pitchOffset == 0.0f && note.pitchDriftScale == defaults.pitchDriftScale
             && note.retuneSpeed == defaults.retuneSpeed && note.vibratoDepth == defaults.vibratoDepth
             && note.vibratoRate == defaults.vibratoRate && !note.eq
+            && note.flexTuneCents == defaults.flexTuneCents && note.humanize == defaults.humanize
             && !curve.hasCorrectionInRange(start, end))
             continue;
 
@@ -73,6 +74,8 @@ SelectedNoteResetPlan planSelectedNoteReset(const EditableContentSnapshot& snaps
         reset.retuneSpeed = defaults.retuneSpeed;
         reset.vibratoDepth = defaults.vibratoDepth;
         reset.vibratoRate = defaults.vibratoRate;
+        reset.flexTuneCents = defaults.flexTuneCents;
+        reset.humanize = defaults.humanize;
         reset.eq.reset();
         reset.dirty = true;
         plan.noteRanges.push_back({note.startTime, note.endTime});
@@ -261,6 +264,10 @@ ContentNoteValueEditPlan ContentEditCommands::planNoteValueEdit(
                 changed = setParameter(note.vibratoDepth, depth, stored) || changed;
                 changed = setParameter(note.vibratoRate, rate, stored) || changed;
                 changed = setParameter(note.pitchDriftScale, edit.pitchDriftScale, stored) || changed;
+                if (edit.flexTuneCents)
+                    changed = setParameter(note.flexTuneCents, Note::normalizeFlexTune(*edit.flexTuneCents), stored) || changed;
+                if (edit.humanize)
+                    changed = setParameter(note.humanize, Note::normalizeHumanize(*edit.humanize), stored) || changed;
                 break;
             }
         }
@@ -298,7 +305,8 @@ std::optional<ContentCorrectionRangesPlan> ContentEditCommands::planNoteCorrecti
     const std::vector<Note>& notes,
     const std::vector<F0FrameRange>& ranges,
     std::vector<NoteRangeSeconds> noteRanges,
-    const NoteGeneratorParams& params, bool preserveManualOutsideEdits)
+    const NoteGeneratorParams& params, bool preserveManualOutsideEdits,
+    const std::vector<F0FrameRange>* manualReplacementRanges)
 {
     if (before.pitchCurve == nullptr)
         return std::nullopt;
@@ -322,19 +330,18 @@ std::optional<ContentCorrectionRangesPlan> ContentEditCommands::planNoteCorrecti
     const float pitchRatio = static_cast<float>(before.pitchShiftSettings.getPitchRatio());
     ContentCorrectionRangesPlan plan;
     plan.noteRanges = std::move(noteRanges);
-    std::vector<F0FrameRange> writes;
-    for (const auto& range : mergeable) {
-        const auto write = expandRangeToCoverWholeManualSegments(curve.getCorrectionSegments(), range);
-        if (write.isEmpty())
-            continue;
-        writes.push_back(write);
+    if (preserveManualOutsideEdits && manualReplacementRanges != nullptr) {
+        plan.writes = mergeable;
+    } else {
+        std::vector<F0FrameRange> writes;
+        for (const auto& range : mergeable)
+            writes.push_back(expandRangeToCoverWholeManualSegments(curve.getCorrectionSegments(), range));
+        plan.writes = mergeFrameRanges(std::move(writes));
     }
-    if (writes.empty())
-        return std::nullopt;
-    plan.writes = mergeFrameRanges(std::move(writes));
     const auto rendered = scratch->applyCorrectionToRanges(
         notes, plan.writes, pitchRatio, params.retuneSpeed, params.vibratoDepth, params.vibratoRate,
-        1.0f, preserveManualOutsideEdits ? &requested : nullptr);
+        1.0f, preserveManualOutsideEdits
+            ? (manualReplacementRanges != nullptr ? manualReplacementRanges : &requested) : nullptr);
     // 段与重接边界按合并后的写区各取一次，同一段不会被重复写入。
     for (const auto& write : plan.writes)
         for (auto piece : clipSegmentsToFrameRange(rendered->getCorrectionSegments(),

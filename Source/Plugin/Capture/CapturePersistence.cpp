@@ -157,8 +157,19 @@ juce::MemoryBlock CapturePersistence::serialize(const CaptureSession& session)
             const auto snapshot = seg->content->snapshotContent();
             records.emplace_back(seg, snapshot);
             juce::ValueTree transitions("NoteTransitions");
+            juce::ValueTree pitchControls("NotePitchControls");
             for (size_t i = 0; i < snapshot->notes.size(); ++i) {
-                const double seconds = snapshot->notes[i].outgoingTransitionSeconds;
+                const auto& note = snapshot->notes[i];
+                if (note.flexTuneCents > 0.0f || note.humanize > 0.0f) {
+                    juce::ValueTree controls("PitchControls");
+                    controls.setProperty("noteIndex", static_cast<juce::int64>(i), nullptr);
+                    if (note.flexTuneCents > 0.0f)
+                        controls.setProperty("flexTuneCents", note.flexTuneCents, nullptr);
+                    if (note.humanize > 0.0f)
+                        controls.setProperty("humanize", note.humanize, nullptr);
+                    pitchControls.appendChild(controls, nullptr);
+                }
+                const double seconds = note.outgoingTransitionSeconds;
                 if (!std::isfinite(seconds) || seconds < 0.0)
                     continue;
                 juce::ValueTree transition("Transition");
@@ -168,6 +179,8 @@ juce::MemoryBlock CapturePersistence::serialize(const CaptureSession& session)
             }
             if (transitions.getNumChildren() != 0)
                 segNode.appendChild(transitions, nullptr);
+            if (pitchControls.getNumChildren() != 0)
+                segNode.appendChild(pitchControls, nullptr);
             root.appendChild(segNode, nullptr);
             ++persistedCount;
         }
@@ -450,6 +463,14 @@ bool CapturePersistence::deserialize(CaptureSession& session, const juce::Memory
             const double seconds = transition.getProperty("seconds", -1.0);
             if (index >= 0 && index < noteCount && std::isfinite(seconds) && seconds >= 0.0)
                 p.notes[static_cast<size_t>(index)].outgoingTransitionSeconds = seconds;
+        }
+        for (const auto& controls : segNode.getChildWithName("NotePitchControls")) {
+            const int index = controls.getProperty("noteIndex", -1);
+            if (!controls.hasType("PitchControls") || index < 0 || index >= noteCount)
+                continue;
+            auto& note = p.notes[static_cast<size_t>(index)];
+            note.flexTuneCents = Note::normalizeFlexTune(controls.getProperty("flexTuneCents", 0.0));
+            note.humanize = Note::normalizeHumanize(controls.getProperty("humanize", 0.0));
         }
         p.noteTopologyInitialized = segNode.hasProperty("noteTopologyInitialized")
             ? static_cast<int>(segNode.getProperty("noteTopologyInitialized", 0)) != 0

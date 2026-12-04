@@ -77,6 +77,8 @@ public:
         virtual void vibratoDepthChanged(float value) = 0;
         virtual void vibratoRateChanged(float value) = 0;
         virtual void noteSplitChanged(float value) = 0;
+        virtual void flexTuneChanged(float value) = 0;
+        virtual void humanizeChanged(float value) = 0;
         virtual void toolSelected(int toolId) = 0;
         virtual void autoTuneRequested() {}
         virtual void pitchShiftRequested() {}
@@ -108,6 +110,7 @@ public:
     void setRetuneSpeed(float speed);
     void setVibratoDepth(float value);
     void setVibratoRate(float value);
+    void setNotePitchControls(bool enabled, float flexTuneCents, float humanize);
     void setPitchShiftIndicator(int semitone, int cents);
     void commitPendingEdits();
     void cancelPendingEdits();
@@ -213,6 +216,8 @@ private:
     juce::Label pitchCorrectionHeader_;
     juce::Label retuneSpeedLabel_;
     a11y::AccessibleKnob retuneSpeedSlider_;
+    juce::Label flexTuneLabel_, humanizeLabel_;
+    a11y::AccessibleKnob flexTuneSlider_, humanizeSlider_;
     
     juce::Label vibratoDepthLabel_;
     a11y::AccessibleKnob vibratoDepthSlider_;

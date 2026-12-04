@@ -84,11 +84,15 @@ void testOkResultRoundTrip()
     snapshot.notes[0].endTime = snapshot.notes[1].startTime = 0.01;
     snapshot.notes[1].endTime = 0.02;
     snapshot.notes[0].outgoingTransitionSeconds = 0.125;
+    snapshot.notes[0].flexTuneCents = 75.0f;
+    snapshot.notes[0].humanize = 0.375f;
     check(ExternalEditSession::writeSession(directory, testKey(), snapshot),
           "session written");
 
     const auto seed = ExternalEditSession::readDocument(directory);
     check(seed && seed->notes.size() == 2 && seed->notes[0].outgoingTransitionSeconds == 0.125
+          && seed->notes[0].flexTuneCents == 75.0f && seed->notes[0].humanize == 0.375f
+          && seed->notes[1].flexTuneCents == 0.0f && seed->notes[1].humanize == 0.0f
           && seed->notes[1].outgoingTransitionSeconds == -1.0, "external edit seed lost transition or Auto");
     auto returned = snapshot;
     returned.notes[0].outgoingTransitionSeconds = 0.0;
@@ -102,6 +106,8 @@ void testOkResultRoundTrip()
     check(checkResult.document.sourceKey == testKey(), "source key preserved");
     const auto& notes = checkResult.document.notes;
     check(notes.size() == 2 && notes[0].outgoingTransitionSeconds == 0.0
+          && notes[0].flexTuneCents == 75.0f && notes[0].humanize == 0.375f
+          && notes[1].flexTuneCents == 0.0f && notes[1].humanize == 0.0f
           && notes[1].outgoingTransitionSeconds == -1.0, "external edit return lost zero transition or Auto");
     check(checkResult.document.pitchCurve != nullptr, "curve present");
     if (checkResult.document.pitchCurve != nullptr) {
