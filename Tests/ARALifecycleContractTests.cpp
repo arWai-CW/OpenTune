@@ -14,7 +14,9 @@
 #include "../Source/Runtime/ProcessF0Runtime.h"
 #include "../Source/Runtime/ProcessRenderRuntime.h"
 #include "../Source/Standalone/UI/PianoRoll/PianoRollRenderer.h"
+#include "../Source/Standalone/UI/PianoRollComponent.h"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -25,6 +27,33 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
+
+namespace OpenTune {
+struct PianoRollComponentTestProbe
+{
+    static juce::Point<int> noteCentre(const PianoRollComponent& roll, int index)
+    {
+        const auto& notes = roll.getCommittedNotes();
+        return static_cast<std::size_t>(index) < notes.size()
+            ? roll.getNoteBounds(notes[static_cast<std::size_t>(index)]).getCentre() : juce::Point<int>{};
+    }
+
+    static void select(PianoRollComponent& roll, int index)
+    {
+        roll.interactionState_.noteSelection.setSingle(index, static_cast<int>(roll.getCommittedNotes().size()));
+    }
+
+    static void refresh(PianoRollComponent& roll) { roll.refreshEditedContentNotes(); }
+    static bool resetTargetsLaterNote(const PianoRollComponent& roll)
+    {
+        const auto& notes = roll.getCommittedNotes();
+        if (notes.size() != 2)
+            return false;
+        const auto edge = juce::Point<int>{roll.sourceTimeToX(notes[1].startTime), noteCentre(roll, 1).y};
+        return roll.noteResetTarget(edge).positions == std::vector<std::size_t>{1};
+    }
+};
+}
 #include "LifecycleTestTrace.h"
 #include "LifecycleWatchdog.h"
 
@@ -327,6 +356,287 @@ void pumpMessageQueue()
     juce::MessageManager::getInstance()->runDispatchLoop();
 }
 
+bool verifyNoteResetMenu(OpenTune::OpenTuneAudioProcessor& processor,
+                         OpenTune::OpenTuneDocumentController& controller,
+                         OpenTune::ContentKey key,
+                         const OpenTune::ContentTimelineProjection& projection)
+{
+    using namespace OpenTune;
+    const auto previous = processor.getContentSnapshot(key);
+    if (!previous || !previous->timeGrid)
+        return false;
+    Note edited;
+    edited.startTime = 0.2;
+    edited.endTime = 0.35;
+    edited.pitch = 220.0f;
+    edited.originalPitch = 220.0f;
+    edited.pitchOffset = 3.0f;
+    edited.retuneSpeed = 0.85f;
+    edited.pitchDriftScale = 0.3f;
+    edited.vibratoDepth = 42.0f;
+    edited.outgoingTransitionSeconds = 0.12;
+    Note other = edited;
+    other.startTime = edited.endTime;
+    other.endTime = 0.75;
+    other.pitch = other.originalPitch = 330.0f;
+    auto curve = std::make_shared<PitchCurve>();
+    curve->replaceOriginalAnalysis(std::vector<float>(100, 220.0f), {}, 160, 16000.0);
+    const auto grid = TimeGridSnapshot::makeFromHandles({
+        {1, 0.0, 0.0, HandleKind::ClipStart},
+        {2, 0.2, 0.24, HandleKind::NoteBoundary},
+        {3, 0.35, 0.39, HandleKind::NoteBoundary},
+        {4, 0.5, 0.53, HandleKind::UserAdded},
+        {5, 0.6, 0.63, HandleKind::NoteBoundary},
+        {6, 1.0, 1.0, HandleKind::ClipEnd}
+    });
+    if (!grid || !controller.applyNotesToModification(key, {edited, other})
+        || !controller.applyOriginalF0ToModification(key, curve)
+        || !controller.applyTimeGridToModification(key, grid))
+        return false;
+    const auto before = processor.getContentSnapshot(key);
+    if (!before || !before->pitchCurve)
+        return false;
+    auto& history = processor.getUndoManager();
+    PianoRollComponent roll(processor.getPlayHeadState(), history, {}, false);
+    roll.setSize(1000, 600);
+    roll.setAudioEditingScheme(AudioEditingScheme::Scheme::NotesPrimary);
+    roll.setProcessor(&processor);
+    roll.setContentCommands(processor.getContentCommands());
+    roll.setReadContentSnapshot([&processor](ContentKey content) { return processor.getContentSnapshot(content); });
+    roll.setEditedContentAndProjection(key, before->pitchCurve, before->audioBuffer,
+                                       before->audioSampleRate, projection);
+    roll.fitToAllNotes();
+    const auto event = [](juce::Component& component, juce::Point<int> position, juce::Point<int> press) {
+        const auto now = juce::Time::getCurrentTime();
+        return juce::MouseEvent(juce::Desktop::getInstance().getMainMouseSource(), position.toFloat(),
+            juce::ModifierKeys(juce::ModifierKeys::rightButtonModifier), 0, 0, 0, 0, 0, &component,
+            &component, now, press.toFloat(), now, 1, position != press);
+    };
+    const auto matches = [](const Note& actual, const Note& expected) {
+        return actual.startTime == expected.startTime && actual.endTime == expected.endTime
+            && actual.pitch == expected.pitch && actual.originalPitch == expected.originalPitch
+            && actual.pitchOffset == expected.pitchOffset && actual.retuneSpeed == expected.retuneSpeed
+            && actual.pitchDriftScale == expected.pitchDriftScale && actual.vibratoDepth == expected.vibratoDepth
+            && actual.vibratoRate == expected.vibratoRate && actual.eq == expected.eq
+            && actual.outgoingTransitionSeconds == expected.outgoingTransitionSeconds;
+    };
+    const Note defaults;
+    const std::array<const char*, 6> labels{"Reset Pitch", "Reset Modulation", "Reset Drift",
+                                           "Reset Timing", "Reset Transition", "Reset All"};
+    const auto cursor = history.cursor();
+    juce::Component& component = roll;
+    const auto chooseReset = [&](const char* label, juce::Point<int> press) {
+        component.mouseDown(event(component, press, press));
+        auto* popup = roll.findChildWithID("pianoRollToolSelectionBar");
+        juce::Button* reset = nullptr;
+        if (popup) {
+            for (auto* child : popup->getChildren())
+                if (child->getName() == label)
+                    reset = dynamic_cast<juce::Button*>(child);
+        }
+        if (!check(reset != nullptr, "note_reset_button_missing")) {
+            std::fprintf(stderr, "Missing %s at (%d, %d)\n", label, press.x, press.y);
+            return false;
+        }
+        const auto release = roll.getLocalPoint(reset, reset->getLocalBounds().getCentre());
+        component.mouseDrag(event(component, release, press));
+        component.mouseUp(event(component, release, press));
+        return true;
+    };
+    for (std::size_t i = 0; i < labels.size(); ++i) {
+        PianoRollComponentTestProbe::refresh(roll);
+        if (i != 0)
+            PianoRollComponentTestProbe::select(roll, 0);
+        if (!chooseReset(labels[i], PianoRollComponentTestProbe::noteCentre(roll, i == 0 ? 0 : 1)))
+            return false;
+        const auto actual = processor.getContentSnapshot(key);
+        auto expected = edited;
+        const bool resetAll = i == labels.size() - 1;
+        if (i == 0 || resetAll)
+            expected.pitchOffset = 0.0f;
+        if (i == 1 || resetAll)
+            expected.retuneSpeed = defaults.retuneSpeed;
+        if (i == 2 || resetAll)
+            expected.pitchDriftScale = defaults.pitchDriftScale;
+        if (i == 4 || resetAll)
+            expected.outgoingTransitionSeconds = defaults.outgoingTransitionSeconds;
+        const auto gridMatches = [&](const auto& snapshot) {
+            if (i != 3 && !resetAll)
+                return snapshot->timeGrid == grid;
+            const auto& handles = snapshot->timeGrid->handles();
+            return handles.size() == 5 && handles[1].id == 3 && handles[1].output_seconds == 0.39
+                && handles[2].id == 4 && handles[2].output_seconds == 0.53
+                && handles[3].id == 5 && handles[3].output_seconds == 0.63
+                && snapshot->timeGrid->tauForward(other.startTime) == grid->tauForward(other.startTime);
+        };
+        if (!check(actual && actual->notes.size() == 2 && matches(actual->notes[0], expected)
+                       && matches(actual->notes[1], other) && gridMatches(actual)
+                       && history.cursor() == cursor + 1, "note_reset_scope_or_history_incorrect")) {
+            std::fprintf(stderr, "Incorrect %s result\n", labels[i]);
+            return false;
+        }
+        if (resetAll) {
+            const auto conflicting = TimeGridSnapshot::makeIdentity(1.0);
+            const auto* pending = history.peekUndo();
+            if (!check(controller.applyTimeGridToModification(key, conflicting), "reset_undo_conflict_setup_failed"))
+                return false;
+            const auto* rejected = history.undo();
+            const auto unchanged = processor.getContentSnapshot(key);
+            if (!check(rejected == nullptr && history.peekUndo() == pending && history.cursor() == cursor + 1
+                           && unchanged && unchanged->timeGrid == conflicting && unchanged->notes.size() == 2
+                           && matches(unchanged->notes[0], expected),
+                       "reset_all_undo_partially_applied_despite_timing_conflict"))
+                return false;
+            if (!check(controller.applyTimeGridToModification(key, actual->timeGrid), "reset_undo_retry_setup_failed"))
+                return false;
+        }
+        if (i == 4) {
+            PianoRollComponentTestProbe::refresh(roll);
+            PianoRollComponentTestProbe::select(roll, 0);
+            if (!chooseReset(labels[i], PianoRollComponentTestProbe::noteCentre(roll, 1))
+                || !check(history.cursor() == cursor + 1, "reset_auto_transition_added_undo"))
+                return false;
+        }
+        const auto* action = history.undo();
+        const auto undone = processor.getContentSnapshot(key);
+        if (!check(action != nullptr && history.cursor() == cursor && undone && undone->notes.size() == 2
+                       && matches(undone->notes[0], edited) && matches(undone->notes[1], other)
+                       && undone->timeGrid == grid, "note_reset_undo_failed"))
+            return false;
+    }
+    std::puts("Note reset menu: pitch, modulation, drift, timing, transition and all isolate their scope and undo in one step.");
+
+    auto adjacent = other;
+    adjacent.pitch = adjacent.originalPitch = edited.pitch;
+    if (!controller.applyNotesToModification(key, {edited, adjacent}))
+        return false;
+    PianoRollComponentTestProbe::refresh(roll);
+    if (!check(PianoRollComponentTestProbe::resetTargetsLaterNote(roll),
+               "reset_clicked_padded_earlier_note_instead_of_later_note"))
+        return false;
+    std::puts("Right-click at a shared pixel targets the later note.");
+
+    auto third = other;
+    third.startTime = other.endTime;
+    third.endTime = 0.95;
+    const PitchCorrectionSegment manual(73, 77, std::vector<float>(4, 280.0f),
+                                        PitchCorrectionSegment::Source::HandDraw);
+    curve->replaceCorrectionSegments({manual});
+    if (!controller.applyNotesToModification(key, {edited, other, third})
+        || !controller.applyOriginalF0ToModification(key, curve))
+        return false;
+    roll.setProcessor(nullptr);
+    roll.setAudioEditingScheme(AudioEditingScheme::Scheme::NotesPrimary, true);
+    roll.setProcessor(&processor);
+    PianoRollComponentTestProbe::refresh(roll);
+    PianoRollComponentTestProbe::select(roll, 0);
+    if (!chooseReset("Reset Transition", PianoRollComponentTestProbe::noteCentre(roll, 0)))
+        return false;
+    const auto resetTransition = processor.getContentSnapshot(key);
+    if (!check(resetTransition && resetTransition->pitchCurve
+                   && resetTransition->notes[0].outgoingTransitionSeconds == defaults.outgoingTransitionSeconds
+                   && std::any_of(resetTransition->pitchCurve->getCorrectionSegments().begin(),
+                                  resetTransition->pitchCurve->getCorrectionSegments().end(),
+                                  [&](const auto& piece) {
+                                      return piece.source == manual.source && piece.startFrame == manual.startFrame
+                                          && piece.endFrame == manual.endFrame && piece.f0Data == manual.f0Data;
+                                  }),
+               "reset_transition_overwrote_neighbor_hand_draw"))
+        return false;
+    std::puts("Reset Transition preserves hand-drawn correction on the unchanged neighboring transition.");
+    history.undo();
+    auto combinedNotes = std::vector<Note>{edited, other, third};
+    combinedNotes[0].outgoingTransitionSeconds = -1.0;
+    combinedNotes[0].retuneSpeed = 0.15f;
+    combinedNotes[1].retuneSpeed = 0.15f;
+    combinedNotes[1].pitchOffset = 8.0f;
+    const PitchCorrectionSegment incomingManual(22, 33, std::vector<float>(11, 280.0f),
+                                                PitchCorrectionSegment::Source::HandDraw);
+    auto combinedCurve = PitchCurve::fromSnapshot(curve->getSnapshot());
+    combinedCurve->replaceCorrectionSegments({});
+    combinedCurve->applyCorrectionToRange(combinedNotes, 0, 100, 1.0f, roll.getCurrentAutoTuneParams().retuneSpeed);
+    combinedCurve->setManualCorrectionRange(incomingManual.startFrame, incomingManual.endFrame,
+                                            incomingManual.f0Data, incomingManual.source);
+    if (!controller.applyNotesToModification(key, combinedNotes)
+        || !controller.applyOriginalF0ToModification(key, combinedCurve))
+        return false;
+    const auto sample = [](const auto& pitch, int frame) {
+        float result = 0.0f;
+        pitch->forEachEffectiveF0Span(frame, frame + 1, 1.0f,
+            [&](int, const float* values, int, float ratio) { result = *values * ratio; });
+        return result;
+    };
+    const float oldIncoming = sample(combinedCurve->getSnapshot(), 34);
+    PianoRollComponentTestProbe::refresh(roll);
+    PianoRollComponentTestProbe::select(roll, 1);
+    if (!chooseReset("Reset All", PianoRollComponentTestProbe::noteCentre(roll, 1)))
+        return false;
+    const auto combined = processor.getContentSnapshot(key);
+    auto expectedNotes = combinedNotes;
+    expectedNotes[1].pitchOffset = 0.0f;
+    expectedNotes[1].retuneSpeed = defaults.retuneSpeed;
+    expectedNotes[1].pitchDriftScale = defaults.pitchDriftScale;
+    expectedNotes[1].outgoingTransitionSeconds = defaults.outgoingTransitionSeconds;
+    const auto expected = combinedCurve->applyCorrectionToRange(
+        expectedNotes, 0, 100, 1.0f, roll.getCurrentAutoTuneParams().retuneSpeed);
+    if (!check(combined && combined->pitchCurve
+                   && std::abs(sample(expected, 34) - oldIncoming) > 1.0f
+                   && sample(combined->pitchCurve, 34) == sample(expected, 34)
+                   && sample(combined->pitchCurve, 32) == 280.0f
+                   && sample(combined->pitchCurve, 22) == 280.0f,
+               "reset_all_incoming_transition_stale_or_overwrote_manual"))
+        return false;
+    std::puts("Reset All refreshes the incoming blend while preserving manual correction on the previous note.");
+    auto concurrentCurve = PitchCurve::fromSnapshot(combined->pitchCurve);
+    concurrentCurve->setManualCorrectionRange(22, 23, {290.0f}, incomingManual.source);
+    if (!controller.applyOriginalF0ToModification(key, concurrentCurve))
+        return false;
+    const auto* resetAllAction = history.undo();
+    const auto undoneCombined = processor.getContentSnapshot(key);
+    if (!check(resetAllAction != nullptr && undoneCombined && undoneCombined->pitchCurve
+                   && sample(undoneCombined->pitchCurve, 22) == 290.0f,
+               "reset_all_undo_wrote_outside_crossing_manual_curve"))
+        return false;
+    const auto* redoneAction = history.redo();
+    const auto redoneCombined = processor.getContentSnapshot(key);
+    if (!check(redoneAction == resetAllAction && redoneCombined && redoneCombined->pitchCurve
+                   && sample(redoneCombined->pitchCurve, 22) == 290.0f,
+               "reset_all_redo_wrote_outside_crossing_manual_curve"))
+        return false;
+    history.undo();
+    std::puts("Reset All, undo and redo leave the outside part of a crossing hand-drawn curve untouched.");
+    if (!controller.applyNotesToModification(key, {edited, adjacent}))
+        return false;
+    PianoRollComponentTestProbe::refresh(roll);
+    auto shortCurve = std::make_shared<PitchCurve>();
+    shortCurve->replaceOriginalAnalysis(std::vector<float>(5, 220.0f), {}, 160, 16000.0);
+    if (!controller.applyOriginalF0ToModification(key, shortCurve))
+        return false;
+    struct EditListener final : PianoRollComponent::Listener {
+        int edits = 0;
+        void contentEdited() override { ++edits; }
+        bool playheadPositionChangeRequested(double) override { return false; }
+        void playPauseToggleRequested() override {}
+        void stopPlaybackRequested() override {}
+    } listener;
+    roll.addListener(&listener);
+    const bool picked = chooseReset("Reset Modulation", PianoRollComponentTestProbe::noteCentre(roll, 0));
+    roll.removeListener(&listener);
+    const auto noteOnly = processor.getContentSnapshot(key);
+    const bool notesOnlyNotified = check(picked && noteOnly && noteOnly->notes.size() == 2
+            && noteOnly->notes[0].retuneSpeed == defaults.retuneSpeed && listener.edits == 1,
+        "note_only_reset_did_not_notify_project_edit");
+    if (picked && history.cursor() == cursor + 1)
+        history.undo();
+    history.clearRedo();
+    roll.setProcessor(nullptr);
+    if (!controller.applyTimeGridToModification(key, previous->timeGrid))
+        return false;
+    if (notesOnlyNotified)
+        std::puts("Note-only reset notifies the project editor.");
+    return notesOnlyNotified;
+}
+
 bool runPlaybackRendererLifecycleRegression(ARA::ARADocumentControllerRef documentControllerRef,
                                             ARA::Host::DocumentController& hostDocumentController,
                                             ARA::ARAAudioSourceRef audioSource,
@@ -561,6 +871,9 @@ bool runPlaybackRendererLifecycleRegression(ARA::ARADocumentControllerRef docume
                     "second_timing_target_not_ready"))
             return false;
         const auto secondKey = secondRegions.front().contentKey;
+        if (!expect(verifyNoteResetMenu(*firstProcessor, *controller, secondKey,
+                                      secondRegions.front().contentProjection), "note_reset_menu_failed"))
+            return false;
         const auto secondBefore = controller->readContentSnapshot(secondKey);
         if (!expect(secondKey != key && secondBefore && secondBefore->timeGrid,
                     "second_timing_grid_missing"))
@@ -617,16 +930,41 @@ bool runPlaybackRendererLifecycleRegression(ARA::ARADocumentControllerRef docume
         if (!expect(beforeDelete && earlier && hasGrid(key, laterWarp) && hasGrid(secondKey, warp),
                     "delete_fixture_alignment_failed"))
             return false;
+        const auto beforeReset = firstProcessor->getContentSnapshot(secondKey);
+        if (!expect(beforeReset && !beforeReset->notes.empty() && beforeReset->pitchCurve,
+                    "delete_fixture_reset_all_missing_content"))
+            return false;
+        auto resetNotes = beforeReset->notes;
+        resetNotes.front().retuneSpeed *= 0.5f;
+        const auto resetRanges = ContentEditCommands::noteFrameRanges(*beforeReset->pitchCurve, resetNotes, {0});
+        const auto reset = firstProcessor->commitNoteBasedCorrectionDraft(
+            secondKey, beforeReset->notesRevision, resetNotes, resetRanges, {}, "Reset All", false,
+            secondBefore->timeGrid);
+        if (!expect(reset.status == OpenTuneAudioProcessor::NoteDraftCommitStatus::Applied,
+                    "delete_fixture_reset_all_failed"))
+            return false;
+        const auto* deletedReset = history.peekUndo();
         hostDocumentController.beginEditing();
         hostDocumentController.destroyPlaybackRegion(secondTargetRef);
         secondTargetRef = nullptr;
         hostDocumentController.destroyAudioModification(secondModificationRef);
         secondModificationRef = nullptr;
         hostDocumentController.endEditing();
+        if (!expect(!controller->readContentSnapshot(secondKey) && history.undo() == deletedReset,
+                    "deleted_target_reset_all_blocked_undo"))
+            return false;
         expect(!controller->readContentSnapshot(secondKey)
                    && history.undo() == beforeDelete && hasGrid(key, warp)
                    && history.undo() == earlier && hasGrid(key, before->timeGrid),
                "deleted_target_blocked_remaining_timing_history");
+        if (!expect(history.redo() == earlier && history.redo() == beforeDelete
+                       && history.redo() == deletedReset && hasGrid(key, laterWarp),
+                   "deleted_target_reset_all_blocked_redo"))
+            return false;
+        history.undo();
+        history.undo();
+        history.undo();
+        std::puts("Deleted ARA Reset All target does not block earlier undo or later redo.");
     }
 
     auto* route = controller->getAuditionRoute();

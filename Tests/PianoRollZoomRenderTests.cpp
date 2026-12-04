@@ -104,6 +104,11 @@ struct PianoRollComponentTestProbe
     static void toolbarMouseUp(PianoRollComponent& roll, const juce::MouseEvent& event) { roll.mouseUp(event); }
     static bool toolbarEscape(PianoRollComponent& roll) { return roll.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)); }
     static ToolId selectedTool(const PianoRollComponent& roll) { return roll.currentTool_; }
+    static bool hasMenuTool(const PianoRollComponent& roll, ToolId tool)
+    {
+        const auto entries = roll.toolMenuEntries();
+        return std::any_of(entries.begin(), entries.end(), [tool](const auto& entry) { return entry.tool == tool; });
+    }
 
     static PianoRollToolHandler::Context toolContext(PianoRollComponent& roll)
     {
@@ -523,9 +528,9 @@ bool verifyToolSelectionBar()
     };
     auto* modulation = buttonAt(*bar, 2);
     auto* drift = buttonAt(*bar, 3);
-    auto* transition = buttonAt(*bar, 4);
-    if (modulation == nullptr || drift == nullptr || transition == nullptr
-        || transition->getTooltip() != "Pitch transition")
+    auto* topLevelTransition = buttonAt(*bar, 4);
+    if (modulation == nullptr || drift == nullptr || topLevelTransition == nullptr
+        || topLevelTransition->getTooltip() != "Pitch transition")
         return fail("modulation, drift and transition are not top-level buttons");
     const auto pointOver = [&](juce::Button& button) {
         return roll.getLocalPoint(&button, button.getLocalBounds().getCentre());
@@ -570,6 +575,17 @@ bool verifyToolSelectionBar()
     Probe::toolbarMouseUp(roll, outsideClick);
     if (popup() != nullptr)
         return fail("clicking outside did not dismiss");
+
+    Probe::toolbarMouseDown(roll, event(roll, start, start, right));
+    auto* transition = popup() != nullptr ? buttonAt(*popup(), 4) : nullptr;
+    if (!Probe::hasMenuTool(roll, ToolId::PitchTransition) || transition == nullptr
+        || transition->getTooltip() != "Pitch transition")
+        return fail("Pitch Transition is missing from the shared tool menu");
+    position = pointOver(*transition);
+    Probe::toolbarMouseDrag(roll, event(roll, position, start, right));
+    Probe::toolbarMouseUp(roll, event(roll, position, start, right));
+    if (popup() != nullptr || Probe::selectedTool(roll) != ToolId::PitchTransition)
+        return fail("right release did not select Pitch Transition");
     std::puts("Tool selection bar: flat OpenDyne order, right-drag highlight and release, left-click, Escape and outside dismissal.");
     return true;
 }

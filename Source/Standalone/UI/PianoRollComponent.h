@@ -685,6 +685,19 @@ private:
         juce::String name;
         KeyShortcutConfig::ShortcutId shortcut;
     };
+    enum class NoteReset { Pitch, Modulation, Drift, Transition, Timing, All };
+    struct NoteResetEntry {
+        NoteReset action;
+        juce::String label;
+    };
+    struct NoteResetTarget {
+        ContentKey key;
+        uint64_t notesRevision;
+        std::vector<std::size_t> positions;
+    };
+    static std::vector<NoteResetEntry> noteResetEntries();
+    NoteResetTarget noteResetTarget(std::optional<juce::Point<int>> position = std::nullopt) const;
+    void resetNotes(const NoteResetTarget& target, const NoteResetEntry& entry);
     std::unique_ptr<ToolSelectionBar> toolSelectionBar_;
     std::optional<int> toolSelectionDragSource_;
     std::vector<ToolMenuEntry> toolMenuEntries() const;

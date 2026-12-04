@@ -48,28 +48,43 @@ PianoRollEditAction::PianoRollEditAction(std::shared_ptr<ContentEditCommands> co
 
 void PianoRollEditAction::undo()
 {
-    if (!beforeOriginalF0_.empty() || hasErasedRangePatch_)
-        commands_->commitNotesAndSegmentsWithOriginalF0(
-            contentKey_, beforeNotes_, beforeSegments_, writes_.front(), beforeNoteRanges_,
-            beforeOriginalF0_, beforeErasedRanges_, beforeJoinAt_);
-    else
-        commands_->commitNotesAndSegmentsInRanges(
-            contentKey_, beforeNotes_, beforeSegments_, writes_, beforeNoteRanges_, beforeJoinAt_);
-    if (volumeEnvelopePatch_)
-        commands_->commitVolumeEnvelope(contentKey_, volumeEnvelopePatch_->first);
+    tryReplay(true);
 }
 
 void PianoRollEditAction::redo()
 {
-    if (!afterOriginalF0_.empty() || hasErasedRangePatch_)
-        commands_->commitNotesAndSegmentsWithOriginalF0(
-            contentKey_, afterNotes_, afterSegments_, writes_.front(), afterNoteRanges_,
-            afterOriginalF0_, afterErasedRanges_, afterJoinAt_);
-    else
-        commands_->commitNotesAndSegmentsInRanges(
-            contentKey_, afterNotes_, afterSegments_, writes_, afterNoteRanges_, afterJoinAt_);
+    tryReplay(false);
+}
+
+bool PianoRollEditAction::tryReplay(bool isUndo)
+{
+    const auto replaceGrid = [&](bool undo) {
+        const auto& [before, after] = *timeGridPatch_;
+        return commands_->replaceTimeGridIfCurrent(contentKey_, undo ? after : before, undo ? before : after);
+    };
+    if (timeGridPatch_) {
+        const auto result = replaceGrid(isUndo);
+        if (result != TimeGridReplayResult::Applied)
+            return result == TimeGridReplayResult::Missing;
+    }
+
+    const auto& notes = isUndo ? beforeNotes_ : afterNotes_;
+    const auto& segments = isUndo ? beforeSegments_ : afterSegments_;
+    const auto& ranges = isUndo ? beforeNoteRanges_ : afterNoteRanges_;
+    const auto& originalF0 = isUndo ? beforeOriginalF0_ : afterOriginalF0_;
+    const auto& erased = isUndo ? beforeErasedRanges_ : afterErasedRanges_;
+    const auto& joins = isUndo ? beforeJoinAt_ : afterJoinAt_;
+    const auto edited = !originalF0.empty() || hasErasedRangePatch_
+        ? commands_->commitNotesAndSegmentsWithOriginalF0(
+            contentKey_, notes, segments, writes_.front(), ranges, originalF0, erased, joins)
+        : commands_->commitNotesAndSegmentsInRanges(contentKey_, notes, segments, writes_, ranges, joins);
+    if (timeGridPatch_ && !edited) {
+        replaceGrid(!isUndo);
+        return false;
+    }
     if (volumeEnvelopePatch_)
-        commands_->commitVolumeEnvelope(contentKey_, volumeEnvelopePatch_->second);
+        commands_->commitVolumeEnvelope(contentKey_, isUndo ? volumeEnvelopePatch_->first : volumeEnvelopePatch_->second);
+    return true;
 }
 
 } // namespace OpenTune
