@@ -212,7 +212,7 @@ public:
         std::function<void(const juce::MouseCursor&)> setMouseCursor;
         std::function<void()> grabKeyboardFocus;
         std::function<void(ToolId)> setCurrentTool;
-        std::function<void()> showToolSelectionMenu;
+        std::function<void(const juce::MouseEvent&)> showToolSelectionMenu;
         // timeSeconds, commit. commit == false is a scrub preview.
         std::function<void(double, bool)> notifyPlayheadChange;
         std::function<void(int, int)> notifyPitchCurveEdited;
@@ -403,7 +403,6 @@ private:
     void handleDrawCurveUp(const juce::MouseEvent& e);
     void handleDrawNoteUp(const juce::MouseEvent& e);
 
-    void showToolContextMenu(const juce::MouseEvent& e);
 
     bool isEmptySpaceMouseDown(const juce::MouseEvent& e);
     bool hitsNoteBodyOrResizeEdge(const juce::MouseEvent& e);

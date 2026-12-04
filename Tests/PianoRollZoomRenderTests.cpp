@@ -95,6 +95,12 @@ private:
 
 struct PianoRollComponentTestProbe
 {
+    static void toolbarMouseDown(PianoRollComponent& roll, const juce::MouseEvent& event) { roll.mouseDown(event); }
+    static void toolbarMouseDrag(PianoRollComponent& roll, const juce::MouseEvent& event) { roll.mouseDrag(event); }
+    static void toolbarMouseUp(PianoRollComponent& roll, const juce::MouseEvent& event) { roll.mouseUp(event); }
+    static bool toolbarEscape(PianoRollComponent& roll) { return roll.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)); }
+    static ToolId selectedTool(const PianoRollComponent& roll) { return roll.currentTool_; }
+
     static PianoRollToolHandler::Context toolContext(PianoRollComponent& roll)
     {
         return roll.buildToolHandlerContext();
@@ -479,6 +485,89 @@ bool verifyZoom(const std::shared_ptr<const EditableContentSnapshot>& snapshot,
     reference.restoreViewportState(detail);
     return check(samePixels(Probe::capture(live, scale), Probe::capture(reference, scale)),
                  "deep zoom pan differs from a fresh current-camera render");
+}
+
+bool verifyToolSelectionBar()
+{
+    const auto fail = [](const char* message) {
+        std::fprintf(stderr, "Tool selection bar: %s\n", message);
+        return false;
+    };
+    PlayHeadState playhead;
+    UndoManager undo;
+    PianoRollComponent roll(playhead, undo, {}, false);
+    roll.setSize(1000, 600);
+    roll.setAudioEditingScheme(AudioEditingScheme::Scheme::NotesPrimary, true);
+    roll.setExperimentalFeaturesEnabled(true);
+    const auto popup = [&] { return roll.findChildWithID("pianoRollToolSelectionBar"); };
+    const auto event = [](juce::Component& target, juce::Point<int> position, juce::Point<int> down,
+                          int modifiers) {
+        const auto now = juce::Time::getCurrentTime();
+        return juce::MouseEvent(juce::Desktop::getInstance().getMainMouseSource(), position.toFloat(),
+            juce::ModifierKeys(modifiers), 0, 0, 0, 0, 0, &target, &target, now, down.toFloat(), now, 1,
+            position != down);
+    };
+    constexpr auto right = juce::ModifierKeys::rightButtonModifier;
+    constexpr auto left = juce::ModifierKeys::leftButtonModifier;
+    const juce::Point<int> start{200, 200};
+    Probe::toolbarMouseDown(roll, event(roll, start, start, right));
+    auto* bar = popup();
+    if (bar == nullptr || bar->getPosition() != start || bar->getNumChildComponents() != 13)
+        return fail("right press did not open a flat OpenDyne tool row at the cursor");
+    const auto buttonAt = [](juce::Component& bar, int index) {
+        return dynamic_cast<juce::Button*>(bar.getChildComponent(index));
+    };
+    auto* modulation = buttonAt(*bar, 2);
+    auto* drift = buttonAt(*bar, 3);
+    auto* transition = buttonAt(*bar, 4);
+    if (modulation == nullptr || drift == nullptr || transition == nullptr
+        || transition->getTooltip() != "Pitch transition")
+        return fail("modulation, drift and transition are not top-level buttons");
+    const auto pointOver = [&](juce::Button& button) {
+        return roll.getLocalPoint(&button, button.getLocalBounds().getCentre());
+    };
+    auto position = pointOver(*modulation);
+    Probe::toolbarMouseDrag(roll, event(roll, position, start, right));
+    if (modulation->getState() != juce::Button::buttonOver || Probe::selectedTool(roll) != ToolId::Select)
+        return fail("right drag did not highlight without selecting");
+    position = pointOver(*drift);
+    Probe::toolbarMouseDrag(roll, event(roll, position, start, right));
+    if (drift->getState() != juce::Button::buttonOver || modulation->getState() == juce::Button::buttonOver)
+        return fail("highlight did not follow the right drag");
+    Probe::toolbarMouseUp(roll, event(roll, position, start, right));
+    if (popup() != nullptr || Probe::selectedTool(roll) != ToolId::PitchDrift)
+        return fail("right release did not select drift and close the bar");
+
+    const juce::Point<int> edge{982, 577};
+    Probe::toolbarMouseDown(roll, event(roll, edge, edge, right));
+    Probe::toolbarMouseUp(roll, event(roll, edge, edge, right));
+    if (popup() == nullptr || Probe::selectedTool(roll) != ToolId::PitchDrift)
+        return fail("stationary right-click selected a button under the clamped popup");
+    modulation = buttonAt(*popup(), 2);
+    const auto centre = modulation->getLocalBounds().getCentre();
+    const auto click = event(*modulation, centre, centre, left);
+    juce::Component& button = *modulation;
+    button.mouseDown(click);
+    button.mouseUp(click);
+    if (popup() != nullptr || Probe::selectedTool(roll) != ToolId::PitchModulation)
+        return fail("left-click did not select modulation after the quick right-click");
+
+    const juce::Point<int> outside{100, 140};
+    Probe::toolbarMouseDown(roll, event(roll, start, start, right));
+    Probe::toolbarMouseDrag(roll, event(roll, outside, start, right));
+    Probe::toolbarMouseUp(roll, event(roll, outside, start, right));
+    if (popup() == nullptr || Probe::selectedTool(roll) != ToolId::PitchModulation || !Probe::toolbarEscape(roll)
+        || popup() != nullptr)
+        return fail("outside release did not leave the bar open until Escape");
+    Probe::toolbarMouseDown(roll, event(roll, start, start, right));
+    Probe::toolbarMouseUp(roll, event(roll, start, start, right));
+    const auto outsideClick = event(roll, outside, outside, left);
+    Probe::toolbarMouseDown(roll, outsideClick);
+    Probe::toolbarMouseUp(roll, outsideClick);
+    if (popup() != nullptr)
+        return fail("clicking outside did not dismiss");
+    std::puts("Tool selection bar: flat OpenDyne order, right-drag highlight and release, left-click, Escape and outside dismissal.");
+    return true;
 }
 
 bool verifyPitchTransitionGesture(const std::shared_ptr<const EditableContentSnapshot>& snapshot)
@@ -1530,6 +1619,8 @@ int main()
     if (!verifyPlayheadSeekDisplay())
         return 1;
     if (!verifyEqPopupLayout())
+        return 1;
+    if (!verifyToolSelectionBar())
         return 1;
     const auto snapshot = makeSnapshot();
     if (!verifyResizeWithDisjointTransition())

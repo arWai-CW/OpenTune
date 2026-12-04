@@ -625,11 +625,7 @@ PianoRollToolHandler::Context PianoRollComponent::buildToolHandlerContext() {
     toolCtx.openEqFromKeyboard = [this](int primaryIndex) { openEqPopupForSelection(primaryIndex, true); };
     toolCtx.getEditCursorSourceTime = [this]() { return stoppedEditCursorSourceTime(); };
     toolCtx.eqCursor = eqCursor_;
-    toolCtx.showToolSelectionMenu = [this]() {
-        // 在当前鼠标屏幕位置弹出纵向图标工具栏
-        auto mousePos = juce::Desktop::getInstance().getMousePosition();
-        showToolSelectionBar(mousePos);
-    };
+    toolCtx.showToolSelectionMenu = [this](const juce::MouseEvent& e) { showToolSelectionBar(e); };
     toolCtx.notifyAutoTuneRequested = [this]() { listeners_.call([](Listener& l) { l.autoTuneRequested(); }); };
     toolCtx.notifyPlayPauseToggle = [this]() { listeners_.call([](Listener& l) { l.playPauseToggleRequested(); }); };
     toolCtx.notifyStopPlayback = [this]() { listeners_.call([](Listener& l) { l.stopPlaybackRequested(); }); };
@@ -807,13 +803,6 @@ bool PianoRollComponent::commitTimeGrid(std::shared_ptr<const TimeGridSnapshot> 
 
 namespace {
 
-struct ToolBarItem {
-    ToolId id;
-    juce::String name;
-    juce::String shortcut;
-    std::function<juce::Path()> iconFactory;
-};
-
 juce::Path makeToolIcon(ToolId id) {
     switch (id) {
         case ToolId::Select:          return ToolbarIcons::getSelectIcon();
@@ -825,6 +814,9 @@ juce::Path makeToolIcon(ToolId id) {
         case ToolId::TimeTool:        return ToolbarIcons::getTimeToolIcon();
         case ToolId::Scissors:        return ToolbarIcons::getScissorsToolIcon();
         case ToolId::Eq:              return ToolbarIcons::getEqIcon();
+        case ToolId::DrawNote:       return ToolbarIcons::getDrawNoteIcon();
+        case ToolId::LineAnchor:     return ToolbarIcons::getLineAnchorIcon();
+        case ToolId::HandDraw:       return ToolbarIcons::getHandDrawIcon();
         case ToolId::Eraser:          return ToolbarIcons::getEraseIcon();
         default:                      return {};
     }
@@ -842,14 +834,10 @@ bool PianoRollComponent::keyStateChanged(bool isKeyDown)
     return juce::Component::keyStateChanged(isKeyDown);
 }
 
-// Keyboard twin of the right-click tool bar (showToolSelectionBar): a standard PopupMenu,
-// which JUCE makes navigable with arrows and readable by screen readers. The tool list
-// follows showToolSelectionBar; keep both in sync.
-void PianoRollComponent::showToolMenuFromKeyboard()
+std::vector<PianoRollComponent::ToolMenuEntry> PianoRollComponent::toolMenuEntries() const
 {
     using Id = KeyShortcutConfig::ShortcutId;
-    struct Entry { ToolId tool; juce::String name; Id shortcut; };
-    std::vector<Entry> entries;
+    std::vector<ToolMenuEntry> entries;
     if (isOpenDyne()) {
         entries = {
             { ToolId::Select, LOC(kToolODSelect), Id::ToolODSelect },
@@ -857,17 +845,17 @@ void PianoRollComponent::showToolMenuFromKeyboard()
             { ToolId::PitchModulation, LOC(kToolODPitchModulation), Id::ToolODPitchModulation },
             { ToolId::PitchDrift, LOC(kToolODPitchDrift), Id::ToolODPitchDrift },
             { ToolId::PitchTransition, LOC_RAW("Pitch transition"), Id::Count },
-            { ToolId::HandDraw, LOC(kToolHandDraw), Id::ToolHandDraw },
-            { ToolId::Eraser, LOC(kEraser), Id::Count },
             { ToolId::VolumeEnvelope, LOC(kToolODVolumeEnvelope), Id::ToolODVolumeEnvelope },
         };
+        if (experimentalFeaturesEnabled_)
+            entries.push_back({ ToolId::TimeTool, LOC(kTime), Id::ToolTimeTool });
+        entries.push_back({ ToolId::Scissors, LOC(kToolODScissors), Id::ToolODScissors });
         if (allowsTuneDrawingTools()) {
             entries.push_back({ ToolId::DrawNote, LOC(kToolDrawNote), Id::ToolMixDrawNote });
             entries.push_back({ ToolId::LineAnchor, LOC(kToolLineAnchor), Id::ToolMixLineAnchor });
         }
-        if (experimentalFeaturesEnabled_)
-            entries.push_back({ ToolId::TimeTool, LOC(kTime), Id::ToolTimeTool });
-        entries.push_back({ ToolId::Scissors, LOC(kToolODScissors), Id::ToolODScissors });
+        entries.push_back({ ToolId::HandDraw, LOC(kToolHandDraw), Id::ToolHandDraw });
+        entries.push_back({ ToolId::Eraser, LOC(kEraser), Id::Count });
         entries.push_back({ ToolId::Eq, LOC(kToolEq), Id::Eq });
     } else {
         entries = {
@@ -881,15 +869,25 @@ void PianoRollComponent::showToolMenuFromKeyboard()
             entries.push_back({ ToolId::TimeTool, LOC(kTime), Id::ToolTimeTool });
     }
 
+    return entries;
+}
+
+juce::String PianoRollComponent::toolMenuShortcut(const ToolMenuEntry& entry) const
+{
+    return entry.shortcut == KeyShortcutConfig::ShortcutId::Count ? juce::String{}
+        : KeyShortcutConfig::getShortcutBinding(shortcutSettings_, entry.shortcut).getDisplayNames();
+}
+
+void PianoRollComponent::showToolMenuFromKeyboard()
+{
+    dismissToolPopup();
+    const auto entries = toolMenuEntries();
     juce::PopupMenu menu;
     for (const auto& entry : entries) {
         juce::PopupMenu::Item item(entry.name);
         item.itemID = static_cast<int>(entry.tool) + 1;   // 0 means "cancelled"
         item.isTicked = currentTool_ == entry.tool;
-        // The real binding, so a user's own shortcut is shown, not the default.
-        if (entry.shortcut != Id::Count)
-            item.shortcutKeyDescription = KeyShortcutConfig::getShortcutBinding(shortcutSettings_, entry.shortcut)
-                                              .getDisplayNames();
+        item.shortcutKeyDescription = toolMenuShortcut(entry);
         menu.addItem(std::move(item));
     }
 
@@ -897,7 +895,7 @@ void PianoRollComponent::showToolMenuFromKeyboard()
     // ignores the first Enter although NVDA already reads an item).
     auto options = juce::PopupMenu::Options().withTargetComponent(this);
     const bool currentListed = std::any_of(entries.begin(), entries.end(),
-                                           [this](const Entry& entry) { return entry.tool == currentTool_; });
+                                           [this](const ToolMenuEntry& entry) { return entry.tool == currentTool_; });
     if (currentListed)
         options = options.withInitiallySelectedItem(static_cast<int>(currentTool_) + 1);
     else if (const int firstId = a11y::firstSelectableItemId(menu); firstId != 0)
@@ -918,90 +916,97 @@ void PianoRollComponent::showToolMenuFromKeyboard()
                        });
 }
 
-void PianoRollComponent::showToolSelectionBar(juce::Point<int> screenPos)
-{
-    dismissToolPopup();
-
-    const bool isDyne = isOpenDyne();
-
-    struct MainItem {
-        ToolBarItem tool;
-        bool hasDropdown = false;
-    };
-
-    std::vector<MainItem> mainItems;
-    std::vector<ToolBarItem> subItems;
-
-    if (isDyne) {
-        mainItems = {
-            { { ToolId::Select,    LOC(kToolODSelect),   "F1",  []{ return makeToolIcon(ToolId::Select); } } },
-            { { ToolId::Pitch,     LOC(kToolODPitch),    "F2",  []{ return makeToolIcon(ToolId::Pitch); } }, true },
-            { { ToolId::HandDraw,  LOC(kToolHandDraw), "5",   []{ return ToolbarIcons::getHandDrawIcon(); } } },
-            { { ToolId::Eraser,    LOC(kEraser),   "",    []{ return ToolbarIcons::getEraseIcon(); } } },
-            { { ToolId::VolumeEnvelope, LOC(kToolODVolumeEnvelope), "F4", []{ return makeToolIcon(ToolId::VolumeEnvelope); } } },
-        };
-        if (allowsTuneDrawingTools()) {
-            using Id = KeyShortcutConfig::ShortcutId;
-            const auto shortcut = [this](Id id) {
-                return KeyShortcutConfig::getShortcutBinding(shortcutSettings_, id).getDisplayNames();
-            };
-            mainItems.push_back({ { ToolId::DrawNote, LOC(kToolDrawNote), shortcut(Id::ToolMixDrawNote),
-                                    []{ return ToolbarIcons::getDrawNoteIcon(); } } });
-            mainItems.push_back({ { ToolId::LineAnchor, LOC(kToolLineAnchor), shortcut(Id::ToolMixLineAnchor),
-                                    []{ return ToolbarIcons::getLineAnchorIcon(); } } });
+class PianoRollComponent::ToolSelectionBar final : public juce::Component {
+public:
+    ToolSelectionBar(PianoRollComponent& owner, const std::vector<ToolMenuEntry>& entries)
+        : owner_(owner)
+    {
+        setComponentID("pianoRollToolSelectionBar");
+        const int columns = std::clamp((owner.getWidth() - 2 * pad + gap) / (size + gap),
+                                       1, static_cast<int>(entries.size()));
+        for (int i = 0; i < static_cast<int>(entries.size()); ++i) {
+            const auto& entry = entries[static_cast<size_t>(i)];
+            auto tooltip = entry.name;
+            if (const auto shortcut = owner.toolMenuShortcut(entry); shortcut.isNotEmpty())
+                tooltip += "\n" + shortcut;
+            auto button = std::make_unique<IconButton>(entry.tool, tooltip);
+            button->setToggleState(owner.currentTool_ == entry.tool, juce::dontSendNotification);
+            button->setBounds(pad + (i % columns) * (size + gap),
+                              pad + (i / columns) * (size + gap), size, size);
+            button->onClick = [this, tool = entry.tool] { choose(tool); };
+            addAndMakeVisible(*button);
+            buttons_.push_back(std::move(button));
         }
-        if (experimentalFeaturesEnabled_)
-            mainItems.push_back({ { ToolId::TimeTool, LOC(kTime), "T", []{ return makeToolIcon(ToolId::TimeTool); } } });
-        mainItems.push_back({ { ToolId::Scissors, LOC(kToolODScissors), "F6", []{ return makeToolIcon(ToolId::Scissors); } } });
-        mainItems.push_back({ { ToolId::Eq, LOC(kToolEq), "E", []{ return makeToolIcon(ToolId::Eq); } } });
-        subItems = {
-            { ToolId::PitchModulation, LOC(kToolODPitchModulation), "", []{ return makeToolIcon(ToolId::PitchModulation); } },
-            { ToolId::PitchDrift,      LOC(kToolODPitchDrift), "", []{ return makeToolIcon(ToolId::PitchDrift); } },
-            { ToolId::PitchTransition, LOC_RAW("Pitch transition"), "", []{ return makeToolIcon(ToolId::PitchTransition); } },
-        };
-    } else {
-        mainItems = {
-            { { ToolId::Select,     LOC(kToolSelect),      "3", []{ return makeToolIcon(ToolId::Select); } } },
-            { { ToolId::DrawNote,   LOC(kToolDrawNote),   "2", []{ return ToolbarIcons::getDrawNoteIcon(); } } },
-            { { ToolId::LineAnchor, LOC(kToolLineAnchor), "4", []{ return ToolbarIcons::getLineAnchorIcon(); } } },
-            { { ToolId::HandDraw,   LOC(kToolHandDraw),   "5", []{ return ToolbarIcons::getHandDrawIcon(); } } },
-            { { ToolId::Eraser,     LOC(kEraser),       "",  []{ return ToolbarIcons::getEraseIcon(); } } },
-        };
-        // Time 与侧栏一致：两种模式均仅在 experimental 开启时可选
-        if (experimentalFeaturesEnabled_)
-            mainItems.push_back({ { ToolId::TimeTool, LOC(kTime), "T", []{ return makeToolIcon(ToolId::TimeTool); } } });
+        const int rows = (static_cast<int>(entries.size()) + columns - 1) / columns;
+        setSize(2 * pad + columns * (size + gap) - gap, 2 * pad + rows * (size + gap) - gap);
+        juce::Desktop::getInstance().addGlobalMouseListener(this);
     }
 
-    // 布局常量
-    const int btnSize = 32;
-    const int gap = 4;
-    const int pad = 6;
-    const int pitchExtraW = 10;
+    ~ToolSelectionBar() override
+    {
+        juce::Desktop::getInstance().removeGlobalMouseListener(this);
+    }
 
-    // ── 自绘图标按钮 ──────────────────────────────────────────────
-    class ToolIconButton : public juce::Button {
+    void mouseDown(const juce::MouseEvent& e) override
+    {
+        if (e.eventComponent == &owner_ && e.mods.isPopupMenu())
+            return;
+        if (e.eventComponent != this && !isParentOf(e.eventComponent))
+            owner_.dismissToolPopup();
+    }
+
+    void drag(juce::Point<int> position, bool moved)
+    {
+        moved_ |= moved;
+        highlight(position);
+    }
+
+    void release(juce::Point<int> position, bool moved)
+    {
+        if (auto* button = moved_ || moved ? buttonAt(position) : nullptr)
+            choose(button->tool());
+        else
+            highlight(position);
+    }
+
+    void paint(juce::Graphics& g) override
+    {
+        const auto bounds = getLocalBounds().toFloat();
+        const auto& style = UIColors::currentThemeStyle();
+        const auto radius = style.controlRadius;
+        g.setColour(juce::Colours::black.withAlpha(style.shadowAlpha * 0.5f));
+        g.fillRoundedRectangle(bounds.translated(0, 2).expanded(0, 2), radius + 2.0f);
+        if (UIColors::currentThemeId() == ThemeId::Overdose) {
+            g.setGradientFill(juce::ColourGradient(
+                UIColors::backgroundDark.brighter(0.06f), bounds.getX(), bounds.getY(),
+                UIColors::backgroundDark.darker(0.08f), bounds.getX(), bounds.getBottom(), false));
+        } else {
+            g.setColour(UIColors::backgroundDark);
+        }
+        g.fillRoundedRectangle(bounds, radius);
+        g.setColour(UIColors::panelBorder.withAlpha(0.1f));
+        g.drawLine(bounds.getX() + radius, bounds.getY() + 0.5f,
+                   bounds.getRight() - radius, bounds.getY() + 0.5f, 1.0f);
+    }
+
+private:
+    class IconButton final : public juce::Button {
     public:
-        ToolIconButton(PianoRollComponent& owner, ToolId tid,
-                       juce::Path iconPath, const juce::String& tooltip,
-                       bool showArrow = false)
-            : juce::Button(tooltip), owner_(owner), tid_(tid),
-              iconPath_(std::move(iconPath)), showArrow_(showArrow) {
+        IconButton(ToolId tool, const juce::String& tooltip)
+            : juce::Button(tooltip), tool_(tool), icon_(makeToolIcon(tool))
+        {
             setTooltip(tooltip);
             setClickingTogglesState(false);
-            setToggleState(owner_.currentTool_ == tid_, juce::dontSendNotification);
-            setColour(juce::ToggleButton::textColourId, juce::Colours::white);
-            onClick = [this]() {
-                owner_.setCurrentTool(tid_);
-                owner_.dismissToolPopup();
-            };
         }
 
-        void paintButton(juce::Graphics& g, bool highlighted, bool) override {
-            auto bounds = getLocalBounds().toFloat().reduced(1.0f);
+        ToolId tool() const { return tool_; }
+
+        void paintButton(juce::Graphics& g, bool highlighted, bool) override
+        {
+            const auto bounds = getLocalBounds().toFloat().reduced(1.0f);
             const bool active = getToggleState();
             const auto themeId = UIColors::currentThemeId();
             const auto radius = UIColors::currentThemeStyle().controlRadius;
-
             if (active) {
                 if (themeId == ThemeId::Overdose) {
                     juce::ColourGradient fill(juce::Colour(0xFFFFFAFE), bounds.getX(), bounds.getY(),
@@ -1012,241 +1017,75 @@ void PianoRollComponent::showToolSelectionBar(juce::Point<int> screenPos)
                     g.setColour(UIColors::accent.withAlpha(0.85f));
                 }
                 g.fillRoundedRectangle(bounds, radius);
-            } else if (highlighted) {
+            }
+            if (highlighted) {
                 g.setColour(juce::Colours::white.withAlpha(0.22f));
                 g.fillRoundedRectangle(bounds, radius);
             }
 
-            if (!iconPath_.isEmpty()) {
-                auto iconColor = active ? juce::Colours::white : UIColors::textPrimary;
-                if (themeId == ThemeId::Overdose)
-                    iconColor = active ? juce::Colours::white
-                                       : juce::Colour(Overdose::Colors::PrimaryPink).withAlpha(0.85f);
-                if (tid_ == ToolId::Eraser) {
-                    const auto size = bounds.getWidth() * 0.55f;
-                    ToolbarIcons::drawIcon(g, iconPath_, bounds.withSizeKeepingCentre(size, size), iconColor);
-                } else {
-                    ToolbarIcons::drawToolButtonIcon(g, iconPath_, getLocalBounds().toFloat(), iconColor);
-                }
-            }
-
-            // Pitch 下拉小三角
-            if (showArrow_) {
-                const float arrowSz = 5.0f;
-                auto arrowBounds = juce::Rectangle<float>(
-                    bounds.getRight() - arrowSz - 1.0f,
-                    bounds.getBottom() - arrowSz - 1.0f,
-                    arrowSz, arrowSz);
-                juce::Path arrow;
-                arrow.addTriangle(arrowBounds.getX(), arrowBounds.getY(),
-                                  arrowBounds.getRight(), arrowBounds.getY(),
-                                  arrowBounds.getCentreX(), arrowBounds.getBottom());
-                auto arrowColor = active ? juce::Colours::white : UIColors::textPrimary;
-                g.setColour(arrowColor.withAlpha(0.7f));
-                g.fillPath(arrow);
+            auto iconColor = active ? juce::Colours::white : UIColors::textPrimary;
+            if (themeId == ThemeId::Overdose && !active)
+                iconColor = juce::Colour(Overdose::Colors::PrimaryPink).withAlpha(0.85f);
+            if (tool_ == ToolId::Eraser) {
+                const auto iconSize = bounds.getWidth() * 0.55f;
+                ToolbarIcons::drawIcon(g, icon_, bounds.withSizeKeepingCentre(iconSize, iconSize), iconColor);
+            } else {
+                ToolbarIcons::drawToolButtonIcon(g, icon_, getLocalBounds().toFloat(), iconColor);
             }
         }
 
     private:
-        PianoRollComponent& owner_;
-        ToolId tid_;
-        juce::Path iconPath_;
-        bool showArrow_;
+        ToolId tool_;
+        juce::Path icon_;
     };
 
-    // ── 弹出条容器 ────────────────────────────────────────────────
-    class ToolBarPopup : public juce::Component {
-    public:
-        ToolBarPopup(PianoRollComponent& owner,
-                     const std::vector<MainItem>& mainItems,
-                     const std::vector<ToolBarItem>& subItems,
-                     bool isDyne,
-                     int btnSize, int gap, int pad,
-                     int pitchExtraW)
-            : owner_(owner), isDyne_(isDyne),
-              btnSize_(btnSize), gap_(gap), pad_(pad), pitchExtraW_(pitchExtraW),
-              subExpanded_(false)
-        {
-            int pitchIdx = -1;
-            for (int i = 0; i < static_cast<int>(mainItems.size()); ++i) {
-                const auto& mi = mainItems[i];
-                int w = mi.hasDropdown ? btnSize + pitchExtraW : btnSize;
-                auto btn = std::make_unique<ToolIconButton>(
-                    owner_, mi.tool.id, mi.tool.iconFactory(),
-                    juce::String(mi.tool.name) + "\n" + mi.tool.shortcut,
-                    mi.hasDropdown);
-                addAndMakeVisible(*btn);
+    IconButton* buttonAt(juce::Point<int> position) const
+    {
+        for (const auto& button : buttons_)
+            if (button->getBounds().contains(position))
+                return button.get();
+        return nullptr;
+    }
 
-                if (mi.hasDropdown) {
-                    pitchIdx = i;
-                    btn->onClick = [this, tid = mi.tool.id]() {
-                        if (subExpanded_) {
-                            // 已展开：选中 Pitch 工具并关闭
-                            owner_.setCurrentTool(tid);
-                            owner_.dismissToolPopup();
-                        } else {
-                            // 未展开：展开子行
-                            subExpanded_ = true;
-                            updateLayout();
-                        }
-                    };
-                }
+    void highlight(juce::Point<int> position)
+    {
+        auto* hovered = buttonAt(position);
+        for (const auto& button : buttons_)
+            button->setState(button.get() == hovered ? juce::Button::buttonOver : juce::Button::buttonNormal);
+    }
 
-                mainButtons_.push_back(std::move(btn));
-                mainWidths_.push_back(w);
-            }
-            pitchButtonIdx_ = pitchIdx;
+    void choose(ToolId tool)
+    {
+        auto& owner = owner_;
+        owner.dismissToolPopup();
+        owner.setCurrentTool(tool);
+    }
 
-            for (const auto& si : subItems) {
-                auto btn = std::make_unique<ToolIconButton>(
-                    owner_, si.id, si.iconFactory(),
-                    juce::String(si.name) + "\n" + si.shortcut);
-                addAndMakeVisible(*btn);
-                btn->setVisible(false);
-                subButtons_.push_back(std::move(btn));
-            }
+    static constexpr int size = 32;
+    static constexpr int gap = 4;
+    static constexpr int pad = 6;
+    PianoRollComponent& owner_;
+    std::vector<std::unique_ptr<IconButton>> buttons_;
+    bool moved_ = false;
+};
 
-            updateLayout();
-        }
-
-        void updateLayout()
-        {
-            const bool showSub = isDyne_ && subExpanded_ && !subButtons_.empty();
-            const int subH = showSub ? (btnSize_ * static_cast<int>(subButtons_.size()) + gap_ * (static_cast<int>(subButtons_.size()) - 1)) : 0;
-            const int totalH = pad_ + btnSize_ + subH + pad_;
-
-            // 一级菜单（横向工具列）始终完整显示；Pitch 子项在下方展开
-            int x = pad_;
-            for (int i = 0; i < static_cast<int>(mainButtons_.size()); ++i) {
-                mainButtons_[i]->setVisible(true);
-                mainButtons_[i]->setBounds(x, pad_, mainWidths_[i], btnSize_);
-                x += mainWidths_[i] + gap_;
-            }
-
-            if (showSub) {
-                int sx;
-                if (pitchButtonIdx_ >= 0) {
-                    const int pitchBtnW = mainWidths_[pitchButtonIdx_];
-                    sx = mainButtons_[pitchButtonIdx_]->getX() + (pitchBtnW - btnSize_) / 2;
-                } else {
-                    sx = pad_;
-                }
-                int sy = pad_ + btnSize_ + gap_;
-                for (auto& sb : subButtons_) {
-                    sb->setBounds(sx, sy, btnSize_, btnSize_);
-                    sb->setVisible(true);
-                    sy += btnSize_ + gap_;
-                }
-            } else {
-                for (auto& sb : subButtons_)
-                    sb->setVisible(false);
-            }
-
-            // 弹窗宽度始终等于全部一级按钮总宽；高度随二级菜单展开而增加
-            int totalW = pad_ * 2;
-            for (int i = 0; i < static_cast<int>(mainButtons_.size()); ++i)
-                totalW += mainWidths_[i] + gap_;
-            if (!mainButtons_.empty()) totalW -= gap_;
-
-            setSize(totalW, totalH);
-
-            // 展开后弹窗尺寸增大，重新约束在父组件边界内
-            if (auto* parent = getParentComponent()) {
-                const int px = juce::jlimit(0, juce::jmax(0, parent->getWidth() - totalW), getX());
-                const int py = juce::jlimit(0, juce::jmax(0, parent->getHeight() - totalH), getY());
-                setTopLeftPosition(px, py);
-            }
-        }
-
-        void paint(juce::Graphics& g) override {
-            auto bounds = getLocalBounds().toFloat();
-            const auto radius = UIColors::currentThemeStyle().controlRadius;
-            const auto themeId = UIColors::currentThemeId();
-            const bool showSub = isDyne_ && subExpanded_ && !subButtons_.empty();
-
-            // 对指定矩形区域绘制 阴影 + 背景 + 顶部边缘线
-            auto paintBg = [&](const juce::Rectangle<float>& r) {
-                {
-                    const auto& style = UIColors::currentThemeStyle();
-                    g.setColour(juce::Colours::black.withAlpha(style.shadowAlpha * 0.5f));
-                    g.fillRoundedRectangle(r.translated(0, 2).expanded(0, 2), radius + 2.0f);
-                }
-                if (themeId == ThemeId::Overdose) {
-                    juce::ColourGradient bg(
-                        UIColors::backgroundDark.brighter(0.06f), r.getX(), r.getY(),
-                        UIColors::backgroundDark.darker(0.08f), r.getX(), r.getBottom(), false);
-                    g.setGradientFill(bg);
-                } else {
-                    g.setColour(UIColors::backgroundDark);
-                }
-                g.fillRoundedRectangle(r, radius);
-                g.setColour(UIColors::panelBorder.withAlpha(0.1f));
-                g.drawLine(r.getX() + radius, r.getY() + 0.5f,
-                           r.getRight() - radius, r.getY() + 0.5f, 1.0f);
-            };
-
-            if (showSub) {
-                // 上方：全宽一级菜单背景
-                const float topH = static_cast<float>(pad_ + btnSize_ + pad_);
-                paintBg({ 0.0f, 0.0f, bounds.getWidth(), topH });
-
-                // 下方：仅 Pitch 图标列宽的二级菜单背景
-                auto* firstSub = subButtons_.front().get();
-                const float subX = static_cast<float>(firstSub->getX() - pad_);
-                const float subW = static_cast<float>(btnSize_) + static_cast<float>(pad_) * 2.0f;
-                const float subY = static_cast<float>(pad_ + btnSize_);
-                const float subH = bounds.getBottom() - subY;
-                paintBg({ subX, subY, subW, subH });
-            } else {
-                paintBg(bounds);
-            }
-        }
-
-        void mouseExit(const juce::MouseEvent&) override {
-            juce::Timer::callAfterDelay(180, [weak = juce::Component::SafePointer<ToolBarPopup>(this)]() {
-                if (weak != nullptr && !weak->getLocalBounds().contains(weak->getMouseXYRelative())) {
-                    weak->owner_.dismissToolPopup();
-                }
-            });
-        }
-
-    private:
-        PianoRollComponent& owner_;
-        bool isDyne_;
-        int btnSize_, gap_, pad_, pitchExtraW_;
-        int pitchButtonIdx_ = -1;
-        bool subExpanded_;
-
-        std::vector<std::unique_ptr<ToolIconButton>> mainButtons_;
-        std::vector<int> mainWidths_;
-        std::vector<std::unique_ptr<ToolIconButton>> subButtons_;
-    };
-
-    auto popup = std::make_unique<ToolBarPopup>(
-        *this, mainItems, subItems, isDyne, btnSize, gap, pad, pitchExtraW);
-
-    // 定位到鼠标处，确保不超出组件边界
-    auto localPos = getLocalPoint(nullptr, screenPos);
-    int pw = popup->getWidth();
-    int ph = popup->getHeight();
-    int px = localPos.x;
-    int py = localPos.y;
-    px = juce::jlimit(0, getWidth() - pw, px);
-    py = juce::jlimit(0, getHeight() - ph, py);
-    popup->setBounds(px, py, pw, ph);
-
-    addAndMakeVisible(popup.get());
-    popup->setVisible(true);
-    popup->toFront(true);
+void PianoRollComponent::showToolSelectionBar(const juce::MouseEvent& e)
+{
+    dismissToolPopup();
+    auto popup = std::make_unique<ToolSelectionBar>(*this, toolMenuEntries());
+    const auto position = e.getEventRelativeTo(this).getPosition();
+    popup->setTopLeftPosition(juce::jlimit(0, std::max(0, getWidth() - popup->getWidth()), position.x),
+                              juce::jlimit(0, std::max(0, getHeight() - popup->getHeight()), position.y));
+    addAndMakeVisible(*popup);
+    popup->toFront(false);
     toolSelectionBar_ = std::move(popup);
+    if (e.mods.isRightButtonDown())
+        toolSelectionDragSource_ = e.source.getIndex();
 }
 
 void PianoRollComponent::dismissToolPopup()
 {
-    if (toolSelectionBar_) {
-        toolSelectionBar_->setVisible(false);
-        toolSelectionBar_.reset();
-    }
+    toolSelectionBar_.reset();
 }
 
 void PianoRollComponent::initializeToolHandler() {
@@ -5145,18 +4984,32 @@ void PianoRollComponent::mouseDoubleClick(const juce::MouseEvent& e) {
 }
 
 void PianoRollComponent::mouseDown(const juce::MouseEvent& e) {
+    dismissToolPopup();
     if (TouchInput::isFingerPress(e) && beginFingerPress(e))
         return;
     dispatchMouseDown(e);
 }
 
 void PianoRollComponent::mouseDrag(const juce::MouseEvent& e) {
+    if (toolSelectionDragSource_ == e.source.getIndex()) {
+        if (toolSelectionBar_)
+            toolSelectionBar_->drag(toolSelectionBar_->getLocalPoint(this, e.getPosition()),
+                                    e.position != e.mouseDownPosition);
+        return;
+    }
     if (continueFingerDrag(e))
         return;
     dispatchMouseDrag(e);
 }
 
 void PianoRollComponent::mouseUp(const juce::MouseEvent& e) {
+    if (toolSelectionDragSource_ == e.source.getIndex()) {
+        toolSelectionDragSource_.reset();
+        if (toolSelectionBar_)
+            toolSelectionBar_->release(toolSelectionBar_->getLocalPoint(this, e.getPosition()),
+                                       e.position != e.mouseDownPosition);
+        return;
+    }
     if (endFingerPress(e))
         return;
     dispatchMouseUp(e);
@@ -5388,6 +5241,10 @@ void PianoRollComponent::dispatchMouseDown(const juce::MouseEvent& e) {
     if (e.mods.isForwardButtonDown()
         && handlePointerShortcut({ KeyShortcutConfig::BindingType::MouseForward, e.mods }))
         return;
+    if (e.mods.isRightButtonDown()) {
+        toolHandler_->mouseDown(e);
+        return;
+    }
 
     // ── OpenDyne：Command+Alt+拖拽 = 同时缩放两轴；Command+Shift+拖拽 = 平移视区 ──
     if (isOpenDyne()) {
@@ -6245,6 +6102,10 @@ bool PianoRollComponent::handlePointerShortcut(const KeyShortcutConfig::KeyBindi
 }
 
 bool PianoRollComponent::keyPressed(const juce::KeyPress& key) {
+    if (toolSelectionBar_ && key.getKeyCode() == juce::KeyPress::escapeKey) {
+        dismissToolPopup();
+        return true;
+    }
     // Shift+F10 opens what the right-click opens: the tool menu.
     if (accessibilityModeEnabled() && a11y::isContextMenuKey(key)) {
         showToolMenuFromKeyboard();

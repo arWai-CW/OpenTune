@@ -678,8 +678,17 @@ private:
     ToolId currentTool_ = ToolId::Select;
 
     // OpenDyne 右键工具选择弹出条
-    std::unique_ptr<juce::Component> toolSelectionBar_;
-    void showToolSelectionBar(juce::Point<int> screenPos);
+    class ToolSelectionBar;
+    struct ToolMenuEntry {
+        ToolId tool;
+        juce::String name;
+        KeyShortcutConfig::ShortcutId shortcut;
+    };
+    std::unique_ptr<ToolSelectionBar> toolSelectionBar_;
+    std::optional<int> toolSelectionDragSource_;
+    std::vector<ToolMenuEntry> toolMenuEntries() const;
+    juce::String toolMenuShortcut(const ToolMenuEntry& entry) const;
+    void showToolSelectionBar(const juce::MouseEvent& e);
     void showToolMenuFromKeyboard();
     a11y::ApplicationsKeyWatcher applicationsKey_;
     void dismissToolPopup();
