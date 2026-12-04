@@ -401,6 +401,79 @@ bool checkVoicedGapTransitionEntry()
     return true;
 }
 
+bool checkGapWithoutPitchControls()
+{
+    PitchCurve curve;
+    curve.replaceOriginalAnalysis(std::vector<float>(100, 220.0f), {}, 1, 100.0);
+    std::vector<Note> notes(2);
+    notes[0].endTime = 0.4;
+    notes[1].startTime = 0.48;
+    notes[1].endTime = 1.0;
+    for (auto& note : notes) {
+        note.originalPitch = 220.0f;
+        note.pitch = 330.0f;
+    }
+    notes[0].retuneSpeed = 0.75f;
+    notes[1].retuneSpeed = 0.0f;
+    const auto raw = curve.getSnapshot();
+    EditableContentSnapshot before;
+    before.notes = notes;
+    before.pitchCurve = curve.applyCorrectionToRange(notes, 0, 100, 1.0f, 0.15f);
+    notes[0].outgoingTransitionSeconds = 0.0;
+    const auto timeline = F0Timeline::forCurve(curve);
+    const auto full = renderedFrames(curve.applyCorrectionToRange(notes, 0, 100, 1.0f, 0.15f));
+    const auto ranges = PitchCurve::outgoingTransitionEditRanges(before.notes, notes, timeline, 0.15f);
+    const auto local = ContentEditCommands::planNoteCorrectionInRanges(before, notes, ranges, {}, {}, false);
+    if (!local || renderedFrames(local->curve) != full)
+        return false;
+    const auto beforeFull = renderedFrames(before.pitchCurve);
+    constexpr int frameBeforeTransition = 41;
+    std::cout << "Controls-off voiced gap: raw " << renderedFrames(raw)[frameBeforeTransition]
+              << " Hz, full-before " << beforeFull[frameBeforeTransition] << " Hz, full-after "
+              << full[frameBeforeTransition] << " Hz, local-after "
+              << renderedFrames(local->curve)[frameBeforeTransition] << " Hz\n";
+    return std::abs(full[frameBeforeTransition] - 330.0f) < 0.01f
+        && full[frameBeforeTransition] == beforeFull[frameBeforeTransition];
+}
+
+bool checkCombinedCorrectionKeepsIncomingManualFrames()
+{
+    PitchCurve curve;
+    curve.replaceOriginalAnalysis(std::vector<float>(100, 220.0f), {}, 1, 100.0);
+    EditableContentSnapshot before;
+    before.notes.resize(3);
+    before.notes[0].endTime = before.notes[1].startTime = 0.35;
+    before.notes[1].endTime = before.notes[2].startTime = 0.70;
+    before.notes[2].endTime = 1.0;
+    for (auto& note : before.notes) {
+        note.pitch = note.originalPitch = 220.0f;
+        note.retuneSpeed = 0.15f;
+    }
+    before.notes[1].pitchOffset = 8.0f;
+    before.notes[1].outgoingTransitionSeconds = 0.12;
+    curve.applyCorrectionToRange(before.notes, 0, 100, 1.0f, 0.15f);
+    before.pitchCurve = curve.setManualCorrectionRange(
+        31, 33, {280.0f, 280.0f}, PitchCorrectionSegment::Source::HandDraw);
+    auto after = before.notes;
+    after[1].pitchOffset = 0.0f;
+    after[1].outgoingTransitionSeconds = -1.0;
+    const auto body = ContentEditCommands::noteFrameRanges(*before.pitchCurve, after, {1});
+    auto ranges = PitchCurve::outgoingTransitionEditRanges(
+        before.notes, after, F0Timeline::forCurve(curve), 0.15f);
+    ranges.insert(ranges.end(), body.begin(), body.end());
+    const auto plan = ContentEditCommands::planNoteCorrectionInRanges(
+        before, after, ranges, {}, {}, true, &body);
+    if (!plan)
+        return false;
+    const auto frames = renderedFrames(plan->curve);
+    const auto old = renderedFrames(before.pitchCurve);
+    if (frames[32] != 280.0f || std::abs(frames[34] - 220.0f) > 0.01f
+        || std::abs(old[34] - frames[34]) < 1.0f)
+        return false;
+    std::cout << "Incoming generated blend refreshes without replacing manual frames on the previous note.\n";
+    return true;
+}
+
 bool checkLocalCorrectionMatchesFullClip()
 {
     constexpr int frameCount = 400;
@@ -443,7 +516,11 @@ bool checkLocalCorrectionMatchesFullClip()
             notes[index].outgoingTransitionSeconds = -1.0;
             notes[index].retuneSpeed = 0.75f;
             notes[index + 1].retuneSpeed = 0.0f;
-            notes[index].flexTuneCents = 40.0f;
+            const bool controlsOn = iteration < 390;
+            notes[index].flexTuneCents = controlsOn ? 40.0f : 0.0f;
+            notes[index + 1].flexTuneCents = 0.0f;
+            notes[index].humanize = controlsOn && iteration != 360 ? 0.75f : 0.0f;
+            notes[index + 1].humanize = 0.0f;
             before.notes = notes;
             before.pitchCurve = renderFull();
             notes[index].outgoingTransitionSeconds = iteration == 360 || iteration % 2 == 0
@@ -874,6 +951,10 @@ int main()
     std::cout << "Third-note retune refreshes the preceding Auto transition.\n";
     if (!checkVoicedGapTransitionEntry())
         return 1;
+    if (!checkGapWithoutPitchControls())
+        return 1;
+    if (!checkCombinedCorrectionKeepsIncomingManualFrames())
+        return 1;
     if (!checkPitchControlsAcrossTransition())
         return 1;
     if (!checkNotePitchControls()) {
@@ -890,7 +971,7 @@ int main()
         std::cerr << "A later disjoint correction range flattened the earlier slide tail\n";
     if (!remoteBoundary || !fullClip || !disjoint)
         return 1;
-    std::cout << "Local correction matches a full render frame for frame across 420 edits, including 60 voiced-gap transition changes and 60 combined pitch/transition resets.\n";
+    std::cout << "Local correction matches a full render frame for frame across 480 edits, including 60 voiced-gap transition changes (30 with controls on, 30 off) and 60 combined pitch/transition resets.\n";
     if (!checkResizeUpdatesSlideClippedByZeroTransition()) {
         std::cerr << "Resizing next to a zero-width transition left the previous slide stale\n";
         return 1;
