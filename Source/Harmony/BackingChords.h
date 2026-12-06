@@ -87,13 +87,14 @@ inline std::optional<Chord> matchTriad(const std::array<double, 12>& chroma)
 
 } // namespace Detail
 
-// Read fills each window at kChordSampleRate on the arrangement sample grid.
+// Read fills separate left and right windows at kChordSampleRate on the arrangement sample grid.
 template <typename Read>
 std::vector<ChordSpan> detectBackingChords(std::int64_t first, std::int64_t end, double tuningHz,
                                           Read&& read)
 {
     using namespace Detail;
-    std::array<float, kChordWindow> samples{};
+    std::array<float, kChordWindow> left{};
+    std::array<float, kChordWindow> right{};
     std::array<double, kChordWindow> hann{};
     std::array<std::complex<double>, kChordWindow> spectrum{};
     std::array<std::complex<double>, kChordWindow / 2> twiddles{};
@@ -105,14 +106,18 @@ std::vector<ChordSpan> detectBackingChords(std::int64_t first, std::int64_t end,
     for (int i = 0; i < kChordWindow / 2; ++i)
         twiddles[i] = std::polar(1.0, -2.0 * kChordPi * i / kChordWindow);
 
+    const auto powerAt = [&](int i) {
+        const double l = left[i], r = right[i];
+        return 0.5 * (l * l + r * r);
+    };
     const auto analyze = [&](std::int64_t center) -> std::optional<Chord> {
-        samples.fill(0.0f);
-        read(center - kChordWindow / 2, samples.data(), kChordWindow);
+        left.fill(0.0f);
+        right.fill(0.0f);
+        read(center - kChordWindow / 2, left.data(), right.data(), kChordWindow);
         double energy = 0.0;
         for (int i = 0; i < kChordWindow; ++i) {
-            const double sample = samples[i] * hann[i];
-            energy += sample * sample;
-            spectrum[reversed[i]] = sample;
+            spectrum[reversed[i]] = std::complex<double>{left[i], right[i]} * hann[i];
+            energy += powerAt(i) * hann[i] * hann[i];
         }
         if (energy < kChordSilencePower * kChordWindow)
             return std::nullopt;
@@ -130,10 +135,16 @@ std::vector<ChordSpan> detectBackingChords(std::int64_t first, std::int64_t end,
 
         std::array<double, 12> chroma{};
         constexpr double hzPerBin = double(kChordSampleRate) / kChordWindow;
-        double previous = std::abs(spectrum[14]);
-        double peak = std::abs(spectrum[15]);
+        // Recover the two real-input magnitudes from one packed complex FFT.
+        const auto magnitude = [&](int bin) {
+            const auto positive = spectrum[bin];
+            const auto reflected = std::conj(spectrum[kChordWindow - bin]);
+            return 0.5 * (std::abs(positive + reflected) + std::abs(positive - reflected));
+        };
+        double previous = magnitude(14);
+        double peak = magnitude(15);
         for (int bin = 15; bin * hzPerBin <= 1500.0; ++bin) {
-            const double next = std::abs(spectrum[bin + 1]);
+            const double next = magnitude(bin + 1);
             if (peak > previous && peak > next) {
                 const double fraction = 0.5 * (previous - next) / (previous - 2.0 * peak + next);
                 const double frequency = (bin + fraction) * hzPerBin;
@@ -174,10 +185,8 @@ std::vector<ChordSpan> detectBackingChords(std::int64_t first, std::int64_t end,
             if (begin == finish)
                 continue;
             double power = 0.0;
-            for (int i = begin; i < finish; ++i) {
-                const double sample = samples[firstInHop + i];
-                power += sample * sample;
-            }
+            for (int i = begin; i < finish; ++i)
+                power += powerAt(firstInHop + i);
             update(power >= kChordSilencePower * (finish - begin) ? chord : std::nullopt, start + begin);
         }
     }

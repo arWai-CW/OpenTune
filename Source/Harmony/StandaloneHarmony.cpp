@@ -67,7 +67,7 @@ std::vector<ChordSpan> chordsForPlacement(
         return {};
 
     juce::AudioBuffer<float> audio;
-    return detectBackingChords(first, end, tuningHz, [&](std::int64_t start, float* samples, int count) {
+    return detectBackingChords(first, end, tuningHz, [&](std::int64_t start, float* left, float* right, int count) {
         const auto windowStart = start * decimation;
         for (const auto* clip : overlaps) {
             const auto& geometry = clip->sampleGeometry;
@@ -85,8 +85,10 @@ std::vector<ChordSpan> chordsForPlacement(
             for (int i = 0; i < read; ++i) {
                 const float fade = placementFadeGain(offset + TimeCoordinate::samplesToSeconds(i, rate),
                     clip->durationSeconds, clip->fadeInDuration, clip->fadeOutDuration);
-                samples[(begin - windowStart + i) / decimation] +=
-                    (audio.getSample(0, i) + audio.getSample(1, i)) * clip->gain * fade / (2 * decimation);
+                const auto sample = (begin - windowStart + i) / decimation;
+                const float gain = clip->gain * fade / decimation;
+                left[sample] += audio.getSample(0, i) * gain;
+                right[sample] += audio.getSample(1, i) * gain;
             }
         }
     });

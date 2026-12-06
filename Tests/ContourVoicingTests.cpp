@@ -24,7 +24,7 @@ void testBackingChords()
     const Chord fMinor{5, true};
     constexpr float tuningHz = 415.0f;
     const auto progress = detectBackingChords(2 * kChordSampleRate, 6 * kChordSampleRate, tuningHz,
-        [](std::int64_t start, float* samples, int count) {
+        [](std::int64_t start, float* samples, float*, int count) {
             for (int i = 0; i < count; ++i) {
                 const double time = double(start + i) / kChordSampleRate;
                 const auto tone = [time](int midi) {
@@ -65,7 +65,7 @@ void testBackingChordDuration()
 {
     const auto detectBurst = [](double onset, double release) {
         return detectBackingChords(0, kChordSampleRate, 440.0,
-            [=](std::int64_t start, float* samples, int count) {
+            [=](std::int64_t start, float* samples, float*, int count) {
                 for (int i = 0; i < count; ++i) {
                     const double time = double(start + i) / kChordSampleRate;
                     if (time < onset || time >= release)
@@ -85,12 +85,28 @@ void testBackingChordDuration()
             "Silent backing on either side of a chord must not affect voicing");
 }
 
+void testPhaseInvertedBacking()
+{
+    const auto harmony = detectBackingChords(0, kChordSampleRate, 440.0,
+        [](std::int64_t start, float* left, float* right, int count) {
+            for (int i = 0; i < count; ++i) {
+                const double time = double(start + i) / kChordSampleRate;
+                for (const int midi : {62, 66, 69})
+                    left[i] += 0.15f * std::sin(2.0 * 3.141592653589793 * PitchUtils::midiToFreq(midi) * time);
+                right[i] = -left[i];
+            }
+        });
+    require(chordForSpan(harmony, 0.2, 0.8) == Chord{2, false},
+            "Equal and opposite stereo channels should still yield their chord");
+}
+
 } // namespace
 
 int main()
 {
     testBackingChords();
     testBackingChordDuration();
+    testPhaseInvertedBacking();
     const auto scale = buildPitchClassMask(ScaleMode::Major, 0);
     const std::vector<MelodyNote> melody{
         {0.0, 0.25, 60}, {0.25, 0.5, 62}, {0.5, 0.75, 64}, {0.75, 1.0, 67},
