@@ -11,6 +11,7 @@
 #include "Utils/PlaybackAudioReader.h"
 #include "Utils/PitchUtils.h"
 #include "Utils/ScaleUiMapping.h"
+#include "Utils/TimeCoordinate.h"
 #include "Utils/TuningConfig.h"
 
 namespace OpenTune::Harmony {
@@ -52,11 +53,30 @@ std::vector<ChordSpan> chordsForPlacement(
     constexpr auto rate = TimeCoordinate::kRenderSampleRate;
     constexpr int decimation = static_cast<int>(rate) / kChordSampleRate;
     static_assert(rate == kChordSampleRate * decimation);
-    constexpr double context = 0.4;
-    const auto first = TimeCoordinate::secondsToSamplesNearest(
-        lead.timelineStartSeconds - context, kChordSampleRate);
-    const auto end = TimeCoordinate::secondsToSamplesNearest(
-        lead.timelineEndSeconds() + context, kChordSampleRate);
+    std::optional<ChordAnalysisRange> available;
+    for (const auto& clip : backing) {
+        const auto& geo = clip.sampleGeometry;
+        if (geo.playbackBeginSample >= geo.playbackEndSample)
+            continue;
+        const auto first = TimeCoordinate::secondsToSamplesFloor(
+            TimeCoordinate::samplesToSeconds(geo.playbackBeginSample, rate), kChordSampleRate);
+        const auto end = TimeCoordinate::secondsToSamplesCeil(
+            TimeCoordinate::samplesToSeconds(geo.playbackEndSample, rate), kChordSampleRate);
+        if (available) {
+            available->first = std::min(available->first, first);
+            available->end = std::max(available->end, end);
+        } else {
+            available = ChordAnalysisRange{first, end};
+        }
+    }
+    if (!available)
+        return {};
+
+    const auto [first, end] = backingChordAnalysisRange({
+        TimeCoordinate::secondsToSamplesFloor(lead.timelineStartSeconds, kChordSampleRate),
+        TimeCoordinate::secondsToSamplesCeil(lead.timelineEndSeconds(), kChordSampleRate)}, *available);
+    if (first >= end)
+        return {};
 
     std::vector<const StandaloneArrangement::PlaybackPlacement*> overlaps;
     for (const auto& clip : backing)

@@ -48,10 +48,18 @@ inline std::optional<Chord> chordForSpan(const std::vector<ChordSpan>& chords, d
 
 inline constexpr int kChordSampleRate = 11025;
 
+struct ChordAnalysisRange {
+    std::int64_t first;
+    std::int64_t end;
+};
+
 namespace Detail {
 
 inline constexpr int kChordWindow = 4096;
 inline constexpr int kChordHop = kChordSampleRate / 5;
+inline constexpr int kChordBlocksPerHop = 20;
+inline constexpr int kMinChordSamples = 2 * kChordHop;
+inline constexpr int kMaxChordSilentGap = 3 * kChordSampleRate / 10;
 inline constexpr double kChordPi = 3.14159265358979323846;
 inline constexpr double kChordSilencePower = 1.0e-7;
 
@@ -89,6 +97,17 @@ inline std::optional<Chord> matchTriad(const std::array<double, 12>& chroma)
 }
 
 } // namespace Detail
+
+inline ChordAnalysisRange backingChordAnalysisRange(ChordAnalysisRange lead, ChordAnalysisRange backing)
+{
+    using namespace Detail;
+    constexpr int minBlock = kChordHop / kChordBlocksPerHop;
+    constexpr int maxGaps = (kMinChordSamples + minBlock - 1) / minBlock;
+    // Allow even one active block per hit, with the longest permitted pause between hits.
+    constexpr int context = kMinChordSamples + maxGaps * kMaxChordSilentGap + kChordWindow / 2;
+    return {std::max(lead.first - context, backing.first),
+            std::min(lead.end + context, backing.end)};
+}
 
 // Read fills separate left and right windows at kChordSampleRate on the arrangement sample grid.
 template <typename Read>
@@ -164,9 +183,8 @@ std::vector<ChordSpan> detectBackingChords(std::int64_t first, std::int64_t end,
     std::vector<ChordSpan> pending;
     std::int64_t activeSamples = 0;
     std::int64_t lastActiveEnd = first;
-    constexpr int maxSilentGap = 3 * kChordSampleRate / 10;
     const auto flush = [&] {
-        if (activeSamples >= 2 * kChordHop)
+        if (activeSamples >= kMinChordSamples)
             spans.insert(spans.end(), pending.begin(), pending.end());
         pending.clear();
         activeSamples = 0;
@@ -177,10 +195,9 @@ std::vector<ChordSpan> detectBackingChords(std::int64_t first, std::int64_t end,
 
         const int firstInHop = kChordWindow / 2 - size / 2;
         // The FFT uses context outside this hop; only active audio inside it supports the chord.
-        constexpr int blocksPerHop = 20;
-        for (int block = 0; block < blocksPerHop; ++block) {
-            const int begin = block * size / blocksPerHop;
-            const int finish = (block + 1) * size / blocksPerHop;
+        for (int block = 0; block < kChordBlocksPerHop; ++block) {
+            const int begin = block * size / kChordBlocksPerHop;
+            const int finish = (block + 1) * size / kChordBlocksPerHop;
             if (begin == finish)
                 continue;
             double power = 0.0;
@@ -194,7 +211,7 @@ std::vector<ChordSpan> detectBackingChords(std::int64_t first, std::int64_t end,
                 flush();
                 continue;
             }
-            if (!pending.empty() && (blockStart - lastActiveEnd > maxSilentGap
+            if (!pending.empty() && (blockStart - lastActiveEnd > kMaxChordSilentGap
                                      || !(pending.back().chord == *chord)))
                 flush();
 

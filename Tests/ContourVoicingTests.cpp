@@ -114,6 +114,29 @@ void testPhaseInvertedBacking()
             "Equal and opposite stereo channels should still yield their chord");
 }
 
+void testTrimmedLeadChordContext()
+{
+    const auto sampleAt = [](double time) { return std::llround(time * kChordSampleRate); };
+    const ChordAnalysisRange backing{sampleAt(0.0), sampleAt(1.2)};
+    const auto read = [](std::int64_t start, float* samples, float*, int count) {
+        for (int i = 0; i < count; ++i) {
+            const double time = double(start + i) / kChordSampleRate;
+            if (time < 0.075 || (time >= 0.325 && time < 0.525) || time >= 0.775)
+                continue;
+            for (const int midi : {60, 64, 67})
+                samples[i] += 0.15f * std::sin(2.0 * 3.141592653589793 * PitchUtils::midiToFreq(midi) * time);
+        }
+    };
+    for (const double edge : {0.09, 0.68}) {
+        const auto range = backingChordAnalysisRange({sampleAt(edge), sampleAt(edge + 0.08)}, backing);
+        const auto chords = detectBackingChords(range.first, range.end, 440.0, read);
+        require(chordForSpan(chords, edge, edge + 0.08) == Chord{0, false},
+                "A short trimmed vocal clip should get chord evidence from backing hits outside the clip");
+        require(range.first == backing.first && range.end == backing.end,
+                "The widened analysis range should stop at the available backing");
+    }
+}
+
 } // namespace
 
 int main()
@@ -121,6 +144,7 @@ int main()
     testBackingChords();
     testBackingChordDuration();
     testPhaseInvertedBacking();
+    testTrimmedLeadChordContext();
     const auto scale = buildPitchClassMask(ScaleMode::Major, 0);
     const std::vector<MelodyNote> melody{
         {0.0, 0.25, 60}, {0.25, 0.5, 62}, {0.5, 0.75, 64}, {0.75, 1.0, 67},
