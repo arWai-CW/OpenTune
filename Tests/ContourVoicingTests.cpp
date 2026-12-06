@@ -42,11 +42,39 @@ int main()
     require(variedLower && variedUpper, "Voices used a fixed transposition");
     require(voices[3].upper - voices[3].lower > voices[0].upper - voices[0].lower,
             "The voicing should open up at the melody peak");
+    require(voices[0].upper - voices[0].lower <= 12
+                && voices[3].upper - voices[3].lower > 12,
+            "Use close voicing in the low register and open voicing at the peak");
+    bool holdsCommonTone = false;
+    for (std::size_t i = 1; i < voices.size(); ++i) {
+        const std::array<int, 3> from{voices[i - 1].lower, melody[i - 1].midi, voices[i - 1].upper};
+        const std::array<int, 3> to{voices[i].lower, melody[i].midi, voices[i].upper};
+        holdsCommonTone |= from[0] == to[0] || from[2] == to[2];
+        for (std::size_t a = 0; a < from.size(); ++a) {
+            for (std::size_t b = a + 1; b < from.size(); ++b) {
+                const auto interval = (to[b] - to[a]) % 12;
+                const auto sameDirection = (to[a] - from[a]) * (to[b] - from[b]) > 0;
+                require(!(sameDirection && (interval == 0 || interval == 7)
+                              && interval == (from[b] - from[a]) % 12),
+                        "Parallel fifth or octave between two parts");
+            }
+        }
+    }
+    require(holdsCommonTone, "A backing part should hold a common tone as the lead moves");
     const auto afterRest = voiceMelody({{0.0, 0.3, 67}, {1.0, 1.3, 60}}, scale);
     const auto alone = voiceMelody({{1.0, 1.3, 60}}, scale);
     require(afterRest.back().lower == alone.front().lower
                 && afterRest.back().upper == alone.front().upper,
             "A rest should reset the phrase context");
+    std::array<int, 3> pcs{alone.front().lower % 12, 0, alone.front().upper % 12};
+    std::sort(pcs.begin(), pcs.end());
+    require(pcs == std::array<int, 3>{0, 4, 7} || pcs == std::array<int, 3>{0, 4, 9}
+                || pcs == std::array<int, 3>{0, 5, 9},
+            "A held diatonic lead should prefer a complete major or minor triad");
+    const std::array<bool, 12> singlePitchClass{true};
+    const auto unavoidable = voiceMelody({{0.0, 0.3, 60}, {0.3, 0.6, 72}}, singlePitchClass);
+    require(unavoidable.size() == 2 && unavoidable[0].lower == 48 && unavoidable[1].upper == 84,
+            "If the available scale forces parallel octaves, still voice both notes");
     require(voiceMelody({}, scale).empty(), "Empty melody produced voices");
     const auto transposedScale = buildPitchClassMask(ScaleMode::Major, transposedPitchClass(0, 2.0));
     auto shiftedMelody = melody;

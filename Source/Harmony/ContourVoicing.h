@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <tuple>
 #include <vector>
 
 namespace OpenTune::Harmony {
@@ -39,18 +40,43 @@ inline double intervalCost(int semitones)
     return costs[static_cast<std::size_t>(pitchClass(semitones))];
 }
 
+inline bool formsTriad(int lower, int lead, int upper)
+{
+    const auto isRoot = [](int root, int a, int b) {
+        const auto third = std::min(pitchClass(a - root), pitchClass(b - root));
+        const auto fifth = std::max(pitchClass(a - root), pitchClass(b - root));
+        return (third == 3 && (fifth == 6 || fifth == 7))
+            || (third == 4 && (fifth == 7 || fifth == 8));
+    };
+    return isRoot(lower, lead, upper) || isRoot(lead, lower, upper) || isRoot(upper, lower, lead);
+}
+
+inline bool movesInParallelPerfectInterval(int fromLow, int fromHigh, int toLow, int toHigh)
+{
+    const int interval = pitchClass(toHigh - toLow);
+    const bool similar = (toLow > fromLow && toHigh > fromHigh)
+                      || (toLow < fromLow && toHigh < fromHigh);
+    return similar && (interval == 0 || interval == 7)
+        && pitchClass(fromHigh - fromLow) == interval;
+}
+
+inline int parallelCount(Voicing from, int previousLead, Voicing to, int lead)
+{
+    return movesInParallelPerfectInterval(from.lower, previousLead, to.lower, lead)
+         + movesInParallelPerfectInterval(previousLead, from.upper, lead, to.upper)
+         + movesInParallelPerfectInterval(from.lower, from.upper, to.lower, to.upper);
+}
+
 inline double motionCost(int previousVoice, int voice, int previousLead, int lead)
 {
     const int movement = voice - previousVoice;
     const int leadMovement = lead - previousLead;
-    const int leap = std::max(0, std::abs(movement) - 2);
+    const int leap = std::max(0, std::abs(movement) - 4);
     double cost = 0.18 * std::abs(movement) + 0.11 * leap * leap;
-    if (movement == leadMovement && movement != 0) {
-        const int interval = pitchClass(std::abs(voice - lead));
-        cost += interval == 0 || interval == 7 ? 4.0 : 0.6;
-    }
-    if (std::abs(leadMovement) >= 4 && movement * leadMovement > 0)
-        cost += 0.4;
+    if (movement == 0 && leadMovement != 0)
+        cost -= 0.6;
+    if (movement * leadMovement > 0)
+        cost += movement == leadMovement ? 0.6 : 0.25;
     return cost;
 }
 
@@ -62,6 +88,7 @@ inline std::vector<Voicing> voiceMelody(const std::vector<MelodyNote>& melody,
 {
     struct Choice {
         Voicing pitch;
+        int parallels;
         double cost;
         std::size_t previous;
     };
@@ -95,21 +122,29 @@ inline std::vector<Voicing> voiceMelody(const std::vector<MelodyNote>& melody,
                     if (!scale[Detail::pitchClass(lead + above)])
                         continue;
                     const Voicing pitch{lead - below, lead + above};
+                    const double spacing = width * (std::max(0, 7 - below) + std::max(0, 7 - above))
+                        + (1.0 - width) * (std::max(0, below - 5) + std::max(0, above - 5));
                     const double local = 0.65 * (std::abs(below - lowerTarget)
                                                  + std::abs(above - upperTarget))
+                        + 0.35 * spacing
+                        + (Detail::formsTriad(pitch.lower, lead, pitch.upper) ? 0.0 : 2.0)
                         + Detail::intervalCost(below) + Detail::intervalCost(above)
                         + 0.65 * Detail::intervalCost(below + above);
-                    Choice best{pitch, local, 0};
+                    Choice best{pitch, 0, local, 0};
                     if (i > first) {
+                        best.parallels = std::numeric_limits<int>::max();
                         best.cost = std::numeric_limits<double>::infinity();
                         const auto& previous = phrase[i - first - 1];
+                        const int previousLead = melody[i - 1].midi;
                         for (std::size_t j = 0; j < previous.size(); ++j) {
                             const auto from = previous[j].pitch;
-                            const int previousLead = melody[i - 1].midi;
+                            const int parallels = previous[j].parallels
+                                + Detail::parallelCount(from, previousLead, pitch, lead);
                             const double cost = previous[j].cost + local
                                 + Detail::motionCost(from.lower, pitch.lower, previousLead, lead)
                                 + Detail::motionCost(from.upper, pitch.upper, previousLead, lead);
-                            if (cost < best.cost) {
+                            if (std::tie(parallels, cost) < std::tie(best.parallels, best.cost)) {
+                                best.parallels = parallels;
                                 best.cost = cost;
                                 best.previous = j;
                             }
@@ -122,7 +157,9 @@ inline std::vector<Voicing> voiceMelody(const std::vector<MelodyNote>& melody,
 
         const auto& last = phrase.back();
         auto choice = static_cast<std::size_t>(std::min_element(last.begin(), last.end(),
-            [](const Choice& a, const Choice& b) { return a.cost < b.cost; }) - last.begin());
+            [](const Choice& a, const Choice& b) {
+                return std::tie(a.parallels, a.cost) < std::tie(b.parallels, b.cost);
+            }) - last.begin());
         for (auto i = end; i-- > first;) {
             const auto& step = phrase[i - first][choice];
             result[i] = step.pitch;
