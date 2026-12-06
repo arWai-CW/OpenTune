@@ -47,8 +47,14 @@ std::vector<Note> melodyForPlacement(const EditableContentSnapshot& source,
 
 DetectedKey resolveKey(const EditableContentSnapshot& source, const std::vector<Note>& notes)
 {
-    if (source.detectedKey.origin != Origin::Unset)
-        return source.detectedKey;
+    auto key = source.detectedKey;
+    if (key.origin == Origin::Automatic) {
+        key.root = static_cast<Key>(transposedPitchClass(
+            static_cast<int>(key.root), source.pitchShiftSettings.getTotalCents() / 100.0));
+        return key;
+    }
+    if (key.origin == Origin::Manual)
+        return key;
     std::vector<float> pitches;
     std::vector<float> weights;
     for (const auto& note : notes) {
@@ -74,7 +80,6 @@ std::array<EditableContentSnapshot, kVoiceCount> makeVoices(
     std::array<EditableContentSnapshot, kVoiceCount> voices{source, source};
     for (int part = 0; part < kVoiceCount; ++part) {
         auto& voice = voices[part];
-        voice.detectedKey = key;
         voice.notes = notes;
         voice.noteTopologyInitialized = true;
         voice.referenceFeatures = {};

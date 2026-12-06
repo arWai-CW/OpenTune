@@ -47,5 +47,16 @@ int main()
                 && afterRest.back().upper == alone.front().upper,
             "A rest should reset the phrase context");
     require(voiceMelody({}, scale).empty(), "Empty melody produced voices");
+    const auto transposedScale = buildPitchClassMask(ScaleMode::Major, transposedPitchClass(0, 2.0));
+    auto shiftedMelody = melody;
+    for (auto& note : shiftedMelody)
+        note.midi += 2;
+    const auto shiftedVoices = voiceMelody(shiftedMelody, transposedScale);
+    for (std::size_t i = 0; i < voices.size(); ++i)
+        require(shiftedVoices[i].lower == voices[i].lower + 2
+                && shiftedVoices[i].upper == voices[i].upper + 2,
+                "A transposed lead and key should transpose both voices");
+    require(transposedPitchClass(0, -1.6) == 10 && transposedPitchClass(11, 2.0) == 1,
+            "Transposed scale roots should wrap in either direction");
     std::cout << "ContourVoicingTests passed\n";
 }

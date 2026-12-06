@@ -19,6 +19,12 @@ struct Voicing {
     int upper;
 };
 
+inline int transposedPitchClass(int root, double semitones)
+{
+    const auto pitch = root + static_cast<int>(std::lround(semitones));
+    return (pitch % 12 + 12) % 12;
+}
+
 namespace Detail {
 
 inline int pitchClass(int semitones)
