@@ -63,12 +63,14 @@ void testBackingChords()
 
 void testBackingChordDuration()
 {
-    const auto detectBurst = [](double onset, double release) {
-        return detectBackingChords(0, kChordSampleRate, 440.0,
+    const auto detectBurst = [](double onset, double release, double nextOnset = 0.0,
+                                double nextRelease = 0.0) {
+        return detectBackingChords(0, 2 * kChordSampleRate, 440.0,
             [=](std::int64_t start, float* samples, float*, int count) {
                 for (int i = 0; i < count; ++i) {
                     const double time = double(start + i) / kChordSampleRate;
-                    if (time < onset || time >= release)
+                    if (!(time >= onset && time < release)
+                        && !(time >= nextOnset && time < nextRelease))
                         continue;
                     for (const int midi : {60, 64, 67})
                         samples[i] += 0.15f * std::sin(2.0 * 3.141592653589793
@@ -83,6 +85,18 @@ void testBackingChordDuration()
             "Retain the sustained portion of the chord");
     require(!chordForSpan(sustained, 0.025, 0.1) && !chordForSpan(sustained, 0.9, 0.975),
             "Silent backing on either side of a chord must not affect voicing");
+    const auto staccato = detectBurst(0.075, 0.325, 0.525, 0.775);
+    require(chordForSpan(staccato, 0.1, 0.3) == Chord{0, false}
+                && chordForSpan(staccato, 0.55, 0.75) == Chord{0, false},
+            "Repeated short hits of the same chord should qualify together");
+    require(chordForSpan(staccato, 0.1, 0.75) == Chord{0, false},
+            "A vocal note spanning both hits should count both sounding portions");
+    require(!chordForSpan(staccato, 0.35, 0.5),
+            "A vocal note entirely in the gap should still use melody-only voicing");
+    require(detectBurst(0.075, 0.325, 0.925, 1.175).empty(),
+            "Long silence must not connect short hits");
+    require(detectBurst(0.075, 0.225, 0.425, 0.575).empty(),
+            "Silence itself must not count toward the minimum chord duration");
 }
 
 void testPhaseInvertedBacking()

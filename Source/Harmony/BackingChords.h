@@ -33,11 +33,14 @@ inline std::optional<Chord> chordForSpan(const std::vector<ChordSpan>& chords, d
 {
     if (!(start < end))
         return std::nullopt;
-    auto it = std::lower_bound(chords.begin(), chords.end(), start,
-        [](const ChordSpan& span, double time) { return span.end <= time; });
+    std::array<double, 24> coverage{};
+    auto it = std::upper_bound(chords.begin(), chords.end(), start,
+        [](double time, const ChordSpan& span) { return time < span.end; });
     for (; it != chords.end() && it->start < end; ++it) {
         const double overlap = std::min(it->end, end) - std::max(it->start, start);
-        if (overlap > (end - start) * 0.5)
+        auto& covered = coverage[2 * it->chord.root + it->chord.minor];
+        covered += overlap;
+        if (covered > (end - start) * 0.5)
             return it->chord;
     }
     return std::nullopt;
@@ -158,23 +161,19 @@ std::vector<ChordSpan> detectBackingChords(std::int64_t first, std::int64_t end,
     };
 
     std::vector<ChordSpan> spans;
-    std::optional<Chord> previous;
-    std::int64_t runStart = first;
-    const auto update = [&](std::optional<Chord> chord, std::int64_t start) {
-        if (chord == previous)
-            return;
-        if (previous && start - runStart >= 2 * kChordHop)
-            spans.push_back({double(runStart) / kChordSampleRate, double(start) / kChordSampleRate, *previous});
-        previous = chord;
-        runStart = start;
+    std::vector<ChordSpan> pending;
+    std::int64_t activeSamples = 0;
+    std::int64_t lastActiveEnd = first;
+    constexpr int maxSilentGap = 3 * kChordSampleRate / 10;
+    const auto flush = [&] {
+        if (activeSamples >= 2 * kChordHop)
+            spans.insert(spans.end(), pending.begin(), pending.end());
+        pending.clear();
+        activeSamples = 0;
     };
     for (auto start = first; start < end; start += kChordHop) {
         const auto size = static_cast<int>(std::min<std::int64_t>(kChordHop, end - start));
         const auto chord = analyze(start + size / 2);
-        if (!chord) {
-            update(std::nullopt, start);
-            continue;
-        }
 
         const int firstInHop = kChordWindow / 2 - size / 2;
         // The FFT uses context outside this hop; only active audio inside it supports the chord.
@@ -187,10 +186,29 @@ std::vector<ChordSpan> detectBackingChords(std::int64_t first, std::int64_t end,
             double power = 0.0;
             for (int i = begin; i < finish; ++i)
                 power += powerAt(firstInHop + i);
-            update(power >= kChordSilencePower * (finish - begin) ? chord : std::nullopt, start + begin);
+            const auto blockStart = start + begin;
+            const auto blockEnd = start + finish;
+            if (power < kChordSilencePower * (finish - begin))
+                continue;
+            if (!chord) {
+                flush();
+                continue;
+            }
+            if (!pending.empty() && (blockStart - lastActiveEnd > maxSilentGap
+                                     || !(pending.back().chord == *chord)))
+                flush();
+
+            // Share confidence across nearby hits without labeling the silence between them.
+            const double blockEndSeconds = double(blockEnd) / kChordSampleRate;
+            if (!pending.empty() && blockStart == lastActiveEnd)
+                pending.back().end = blockEndSeconds;
+            else
+                pending.push_back({double(blockStart) / kChordSampleRate, blockEndSeconds, *chord});
+            activeSamples += finish - begin;
+            lastActiveEnd = blockEnd;
         }
     }
-    update(std::nullopt, end);
+    flush();
     return spans;
 }
 
