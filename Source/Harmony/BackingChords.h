@@ -50,6 +50,7 @@ namespace Detail {
 inline constexpr int kChordWindow = 4096;
 inline constexpr int kChordHop = kChordSampleRate / 5;
 inline constexpr double kChordPi = 3.14159265358979323846;
+inline constexpr double kChordSilencePower = 1.0e-7;
 
 inline std::optional<Chord> matchTriad(const std::array<double, 12>& chroma)
 {
@@ -113,7 +114,7 @@ std::vector<ChordSpan> detectBackingChords(std::int64_t first, std::int64_t end,
             energy += sample * sample;
             spectrum[reversed[i]] = sample;
         }
-        if (energy < 1.0e-7 * kChordWindow)
+        if (energy < kChordSilencePower * kChordWindow)
             return std::nullopt;
 
         for (int size = 2; size <= kChordWindow; size *= 2) {
@@ -148,17 +149,39 @@ std::vector<ChordSpan> detectBackingChords(std::int64_t first, std::int64_t end,
     std::vector<ChordSpan> spans;
     std::optional<Chord> previous;
     std::int64_t runStart = first;
-    for (auto start = first; start < end; start += kChordHop) {
-        const auto chord = analyze(start + (std::min(end, start + kChordHop) - start) / 2);
+    const auto update = [&](std::optional<Chord> chord, std::int64_t start) {
         if (chord == previous)
-            continue;
+            return;
         if (previous && start - runStart >= 2 * kChordHop)
             spans.push_back({double(runStart) / kChordSampleRate, double(start) / kChordSampleRate, *previous});
         previous = chord;
         runStart = start;
+    };
+    for (auto start = first; start < end; start += kChordHop) {
+        const auto size = static_cast<int>(std::min<std::int64_t>(kChordHop, end - start));
+        const auto chord = analyze(start + size / 2);
+        if (!chord) {
+            update(std::nullopt, start);
+            continue;
+        }
+
+        const int firstInHop = kChordWindow / 2 - size / 2;
+        // The FFT uses context outside this hop; only active audio inside it supports the chord.
+        constexpr int blocksPerHop = 20;
+        for (int block = 0; block < blocksPerHop; ++block) {
+            const int begin = block * size / blocksPerHop;
+            const int finish = (block + 1) * size / blocksPerHop;
+            if (begin == finish)
+                continue;
+            double power = 0.0;
+            for (int i = begin; i < finish; ++i) {
+                const double sample = samples[firstInHop + i];
+                power += sample * sample;
+            }
+            update(power >= kChordSilencePower * (finish - begin) ? chord : std::nullopt, start + begin);
+        }
     }
-    if (previous && end - runStart >= 2 * kChordHop)
-        spans.push_back({double(runStart) / kChordSampleRate, double(end) / kChordSampleRate, *previous});
+    update(std::nullopt, end);
     return spans;
 }
 

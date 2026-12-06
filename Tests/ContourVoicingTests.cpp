@@ -61,11 +61,36 @@ void testBackingChords()
             "No confident backing chord should preserve melody-only voicing");
 }
 
+void testBackingChordDuration()
+{
+    const auto detectBurst = [](double onset, double release) {
+        return detectBackingChords(0, kChordSampleRate, 440.0,
+            [=](std::int64_t start, float* samples, int count) {
+                for (int i = 0; i < count; ++i) {
+                    const double time = double(start + i) / kChordSampleRate;
+                    if (time < onset || time >= release)
+                        continue;
+                    for (const int midi : {60, 64, 67})
+                        samples[i] += 0.15f * std::sin(2.0 * 3.141592653589793
+                                                      * PitchUtils::midiToFreq(midi) * time);
+                }
+            });
+    };
+    require(detectBurst(0.075, 0.325).empty(),
+            "A chord shorter than two hops must not gain duration from overlapping windows");
+    const auto sustained = detectBurst(0.125, 0.875);
+    require(chordForSpan(sustained, 0.2, 0.8) == Chord{0, false},
+            "Retain the sustained portion of the chord");
+    require(!chordForSpan(sustained, 0.025, 0.1) && !chordForSpan(sustained, 0.9, 0.975),
+            "Silent backing on either side of a chord must not affect voicing");
+}
+
 } // namespace
 
 int main()
 {
     testBackingChords();
+    testBackingChordDuration();
     const auto scale = buildPitchClassMask(ScaleMode::Major, 0);
     const std::vector<MelodyNote> melody{
         {0.0, 0.25, 60}, {0.25, 0.5, 62}, {0.5, 0.75, 64}, {0.75, 1.0, 67},
