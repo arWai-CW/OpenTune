@@ -1,4 +1,5 @@
 #include "Harmony/ContourVoicing.h"
+#include "Harmony/EffectiveMelodyPitch.h"
 #include "Utils/NoteGeneratorTypes.h"
 
 #include <cstdlib>
@@ -58,5 +59,25 @@ int main()
                 "A transposed lead and key should transpose both voices");
     require(transposedPitchClass(0, -1.6) == 10 && transposedPitchClass(11, 2.0) == 1,
             "Transposed scale roots should wrap in either direction");
+    const F0Timeline timeline{1, 100.0, 6, 0.5};
+    const auto rawHz = PitchUtils::midiToFreq(60);
+    const std::array<float, 4> corrected{0.0f, PitchUtils::midiToFreq(72),
+        PitchUtils::midiToFreq(72), PitchUtils::midiToFreq(85)};
+    const auto correctedMidi = representativeMidi(timeline, 0.505, timeline.timeAtFrame(6), rawHz,
+        [&](int first, int last, auto&& sink) {
+            require(first == 1 && last == 6, "Pitch sampling escaped the clipped note span");
+            sink(first, corrected.data(), 4, 1.0f);
+            sink(first + 4, &rawHz, 1, 2.0f);
+        });
+    const auto correctedVoices = voiceMelody({{0.505, 0.56, correctedMidi}}, scale);
+    require(correctedMidi == 72 && correctedVoices.front().upper > 72
+                && correctedVoices.front().lower < 72,
+            "Both parts should surround the corrected lead rather than the stored note target");
+    require(representativeMidi(timeline, 0.51, 0.52, rawHz,
+                [](int, int, auto&&) {}) == 60,
+            "A span without voiced pitch should fall back to the note target");
+    require(representativeMidi(timeline, timeline.timeAtFrame(5), timeline.timeAtFrame(6), rawHz,
+                [&](int first, int, auto&& sink) { sink(first, &rawHz, 1, 2.0f); }) == 72,
+            "Uncorrected F0 frames must include the clip transposition");
     std::cout << "ContourVoicingTests passed\n";
 }

@@ -1,5 +1,6 @@
 #include "StandaloneHarmony.h"
 #include "ContourVoicing.h"
+#include "EffectiveMelodyPitch.h"
 #include "Content/ContentEditCommands.h"
 #include "Content/StandaloneContentRepository.h"
 #include "DSP/F0KeyDetector.h"
@@ -45,7 +46,7 @@ std::vector<Note> melodyForPlacement(const EditableContentSnapshot& source,
     return notes;
 }
 
-DetectedKey resolveKey(const EditableContentSnapshot& source, const std::vector<Note>& notes)
+DetectedKey resolveKey(const EditableContentSnapshot& source, const std::vector<MelodyNote>& melody)
 {
     auto key = source.detectedKey;
     if (key.origin == Origin::Automatic) {
@@ -57,9 +58,9 @@ DetectedKey resolveKey(const EditableContentSnapshot& source, const std::vector<
         return key;
     std::vector<float> pitches;
     std::vector<float> weights;
-    for (const auto& note : notes) {
-        pitches.push_back(note.getAdjustedPitch());
-        const auto duration = static_cast<float>(std::min(1.0, note.getDuration()));
+    for (const auto& note : melody) {
+        pitches.push_back(PitchUtils::midiToFreq(note.midi));
+        const auto duration = static_cast<float>(std::min(1.0, note.end - note.start));
         weights.push_back(duration * duration);
     }
     return F0KeyDetector{}.detect(pitches, weights);
@@ -68,13 +69,18 @@ DetectedKey resolveKey(const EditableContentSnapshot& source, const std::vector<
 std::array<EditableContentSnapshot, kVoiceCount> makeVoices(
     const EditableContentSnapshot& source, const std::vector<Note>& notes)
 {
-    const auto key = resolveKey(source, notes);
-    const auto scale = buildInScalePitchClasses(scaleToUiScaleType(key.scale), static_cast<int>(key.root));
+    const auto timeline = F0Timeline::forCurve(*source.pitchCurve);
     std::vector<MelodyNote> melody;
     melody.reserve(notes.size());
-    for (const auto& note : notes)
-        melody.push_back({note.startTime, note.endTime,
-                          static_cast<int>(std::lround(PitchUtils::freqToMidi(note.getAdjustedPitch())))});
+    for (const auto& note : notes) {
+        const int midi = representativeMidi(timeline, note.startTime, note.endTime,
+            note.getAdjustedPitch(), [&source](int first, int last, auto&& sink) {
+                source.forEachEffectiveF0Span(first, last, sink);
+            });
+        melody.push_back({note.startTime, note.endTime, midi});
+    }
+    const auto key = resolveKey(source, melody);
+    const auto scale = buildInScalePitchClasses(scaleToUiScaleType(key.scale), static_cast<int>(key.root));
     const auto harmony = voiceMelody(melody, scale);
 
     std::array<EditableContentSnapshot, kVoiceCount> voices{source, source};
