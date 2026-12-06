@@ -219,6 +219,12 @@ constexpr const char* kTrackColorsRandom = "Random Colors";
 constexpr const char* kTrackColorsCustom = "Custom Colors";
 constexpr const char* kAddTrack = "Add Track";
 constexpr const char* kDuplicateTrack = "Duplicate Track";
+constexpr const char* kGenerateHarmony = "Generate Harmony Tracks";
+constexpr const char* kHarmonyUpper = "Upper Harmony";
+constexpr const char* kHarmonyLower = "Lower Harmony";
+constexpr const char* kHarmonyTrackLimit = "Harmony generation requires two free track slots.";
+constexpr const char* kHarmonyNoMelody = "No analyzed vocal melody was found on this track.";
+constexpr const char* kHarmonyFailed = "Could not create the harmony tracks.";
 constexpr const char* kCustomColor = "Custom Color...";
 constexpr const char* kRandomColor = "Random Color";
 constexpr const char* kTrackColor = "Track Color";
@@ -608,6 +614,12 @@ inline juce::String get(Language lang, const char* key)
         { Keys::kTrackColorsCustom, "Custom Colors", "自定义颜色", "カスタム色", "Пользовательский", "Color personalizado" },
         { Keys::kAddTrack, "Add Track", "新建轨道", "トラックを追加", "Добавить дорожку", "Añadir pista" },
         { Keys::kDuplicateTrack, "Duplicate Track", "复制轨道", "トラックを複製", "Дублировать дорожку", "Duplicar pista" },
+        { Keys::kGenerateHarmony, "Generate Harmony Tracks", "生成和声轨道", "ハーモニートラックを生成", "Создать дорожки гармонии", "Generar pistas de armonía" },
+        { Keys::kHarmonyUpper, "Upper Harmony", "上方和声", "上声ハーモニー", "Верхняя гармония", "Armonía superior" },
+        { Keys::kHarmonyLower, "Lower Harmony", "下方和声", "下声ハーモニー", "Нижняя гармония", "Armonía inferior" },
+        { Keys::kHarmonyTrackLimit, "Harmony generation requires two free track slots.", "生成和声需要两个空闲轨道。", "ハーモニーの生成には空きトラックが2つ必要です。", "Для гармонии нужны две свободные дорожки.", "Se necesitan dos pistas libres para generar la armonía." },
+        { Keys::kHarmonyNoMelody, "No analyzed vocal melody was found on this track.", "此轨道上没有找到已分析的人声旋律。", "このトラックに解析済みのボーカルメロディーがありません。", "На этой дорожке нет проанализированной вокальной мелодии.", "No se encontró una melodía vocal analizada en esta pista." },
+        { Keys::kHarmonyFailed, "Could not create the harmony tracks.", "无法创建和声轨道。", "ハーモニートラックを作成できませんでした。", "Не удалось создать дорожки гармонии.", "No se pudieron crear las pistas de armonía." },
         { Keys::kCustomColor, "Custom Color...", "自定义颜色...", "カスタム色...", "Свой цвет...", "Color personalizado..." },
         { Keys::kRandomColor, "Random Color", "随机颜色", "ランダム色", "Случайный цвет", "Color aleatorio" },
         { Keys::kTrackColor, "Track Color", "轨道颜色", "トラック色", "Цвет дорожки", "Color pista" },

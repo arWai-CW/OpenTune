@@ -1092,6 +1092,7 @@ set(OPENTUNE_STANDALONE_APP_SOURCES
     Source/Standalone/EditorFactoryStandalone.cpp
     Source/Standalone/PluginEditor.cpp
     Source/Standalone/PluginEditor.h
+    Source/Harmony/StandaloneHarmony.cpp
     Source/Standalone/StandaloneAudioDeviceSync.cpp
     Source/Standalone/StandaloneAudioDeviceSync.h
     Source/Editor/Preferences/StandalonePreferencePages.cpp
@@ -1905,6 +1906,13 @@ if(OPENTUNE_BUILD_TESTS)
         target_compile_options(OpenTuneAutoTuneTests PRIVATE /utf-8 /EHsc)
     endif()
     add_test(NAME AutoTunePitchShifterTests COMMAND OpenTuneAutoTuneTests)
+
+    add_executable(OpenTuneContourVoicingTests Tests/ContourVoicingTests.cpp)
+    target_include_directories(OpenTuneContourVoicingTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/Source)
+    if(MSVC)
+        target_compile_options(OpenTuneContourVoicingTests PRIVATE /utf-8 /EHsc)
+    endif()
+    add_test(NAME ContourVoicingTests COMMAND OpenTuneContourVoicingTests)
 
     add_executable(OpenTunePhaseVocoderTests
         Tests/PhaseVocoderPitchShifterTests.cpp
