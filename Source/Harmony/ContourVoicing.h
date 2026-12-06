@@ -1,5 +1,7 @@
 #pragma once
 
+#include "BackingChords.h"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -13,6 +15,7 @@ struct MelodyNote {
     double start;
     double end;
     int midi;
+    std::optional<Chord> chord{};
 };
 
 struct Voicing {
@@ -108,6 +111,10 @@ inline std::vector<Voicing> voiceMelody(const std::vector<MelodyNote>& melody,
         std::vector<std::vector<Choice>> phrase(end - first);
         for (auto i = first; i < end; ++i) {
             const int lead = melody[i].midi;
+            const auto& chord = melody[i].chord;
+            const auto isCandidate = [&](int midi) {
+                return chord ? chord->contains(midi) : scale[Detail::pitchClass(midi)];
+            };
             const double height = high == low ? 0.0 : double(lead - low) / double(high - low);
             const bool peak = i > first && i + 1 < end
                            && lead > melody[i - 1].midi && lead > melody[i + 1].midi;
@@ -116,19 +123,22 @@ inline std::vector<Voicing> voiceMelody(const std::vector<MelodyNote>& melody,
             const double upperTarget = 3.5 + 4.5 * width;
 
             for (int below = 1; below <= 12; ++below) {
-                if (!scale[Detail::pitchClass(lead - below)])
+                if (!isCandidate(lead - below))
                     continue;
                 for (int above = 1; above <= 12; ++above) {
-                    if (!scale[Detail::pitchClass(lead + above)])
+                    if (!isCandidate(lead + above))
                         continue;
                     const Voicing pitch{lead - below, lead + above};
                     const double spacing = width * (std::max(0, 7 - below) + std::max(0, 7 - above))
                         + (1.0 - width) * (std::max(0, below - 5) + std::max(0, above - 5));
+                    const bool complete = Detail::formsTriad(pitch.lower, lead, pitch.upper);
+                    const double leadWeight = chord && !chord->contains(lead) ? 0.25 : 1.0;
                     const double local = 0.65 * (std::abs(below - lowerTarget)
                                                  + std::abs(above - upperTarget))
                         + 0.35 * spacing
-                        + (Detail::formsTriad(pitch.lower, lead, pitch.upper) ? 0.0 : 2.0)
-                        + Detail::intervalCost(below) + Detail::intervalCost(above)
+                        + (complete ? 0.0 : 2.0) * leadWeight
+                        + (chord && Detail::pitchClass(below + above) == 0 ? 2.0 : 0.0)
+                        + leadWeight * (Detail::intervalCost(below) + Detail::intervalCost(above))
                         + 0.65 * Detail::intervalCost(below + above);
                     Choice best{pitch, 0, local, 0};
                     if (i > first) {

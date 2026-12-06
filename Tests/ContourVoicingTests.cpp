@@ -18,10 +18,53 @@ void require(bool condition, const char* message)
     }
 }
 
+void testBackingChords()
+{
+    const Chord cMajor{0, false};
+    const Chord fMinor{5, true};
+    const auto progress = detectBackingChords(2 * kChordSampleRate, 6 * kChordSampleRate,
+        [](std::int64_t start, float* samples, int count) {
+            for (int i = 0; i < count; ++i) {
+                const double time = double(start + i) / kChordSampleRate;
+                const auto tone = [time](int midi) {
+                    return 0.15 * std::sin(2.0 * 3.141592653589793 * PitchUtils::midiToFreq(midi) * time);
+                };
+                if (time >= 2.0 && time < 3.4)
+                    samples[i] = tone(55) + tone(60) + tone(64); // Inverted C major
+                else if (time >= 3.4 && time < 4.8)
+                    samples[i] = tone(53) + tone(56) + tone(60);
+                else if (time >= 5.0 && time < 5.3)
+                    samples[i] = tone(55) + tone(60) + tone(64); // Too short to label
+                else if (time >= 5.4)
+                    samples[i] = tone(55) + tone(60); // No third
+            }
+        });
+    require(progress.size() == 2, "Ignore silence, brief chords and ambiguous fifths");
+    require(chordForSpan(progress, 2.3, 2.6) == cMajor, "Detect inverted C major at its timeline offset");
+    require(chordForSpan(progress, 3.9, 4.2) == fMinor, "Detect F minor after the chord change");
+    require(!chordForSpan(progress, 4.9, 5.0), "Do not extend a chord into a gap");
+    require(!chordForSpan({{0.0, 1.0, cMajor}, {1.0, 2.0, fMinor}}, 0.5, 1.5),
+            "A note evenly split across chords has no dominant backing chord");
+
+    const auto scale = buildPitchClassMask(ScaleMode::Major, 0);
+    const auto voices = voiceMelody({{0.0, 0.2, 62, cMajor}, {0.2, 0.4, 62, fMinor}}, scale);
+    require(cMajor.contains(voices[0].lower) && cMajor.contains(voices[0].upper)
+                && fMinor.contains(voices[1].lower) && fMinor.contains(voices[1].upper),
+            "An unchanged passing-note lead should get backing tones from each chord, even outside its key");
+    require(voices[0].lower < 62 && voices[0].upper > 62
+                && voices[1].lower < 62 && voices[1].upper > 62,
+            "Backing-aware parts should still surround the lead");
+    const auto fallback = voiceMelody({{0.0, 0.2, 62}}, scale);
+    const auto noChord = voiceMelody({{0.0, 0.2, 62, chordForSpan(progress, 0.0, 0.2)}}, scale);
+    require(fallback[0].lower == noChord[0].lower && fallback[0].upper == noChord[0].upper,
+            "No confident backing chord should preserve melody-only voicing");
+}
+
 } // namespace
 
 int main()
 {
+    testBackingChords();
     const auto scale = buildPitchClassMask(ScaleMode::Major, 0);
     const std::vector<MelodyNote> melody{
         {0.0, 0.25, 60}, {0.25, 0.5, 62}, {0.5, 0.75, 64}, {0.75, 1.0, 67},

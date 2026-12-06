@@ -149,7 +149,7 @@ public:
     void trackColorChangeRequested(int trackId) override;
     void trackAddRequested() override;
     void trackDuplicateRequested(int trackId) override;
-    void trackHarmonyRequested(int trackId) override;
+    void trackHarmonyRequested(int trackId, int backingTrackId) override;
     void trackDeleteRequested(int trackId) override;
     void trackColorRandomizeRequested(int trackId) override;
     void visibleTrackCountChanged(int newCount) override;

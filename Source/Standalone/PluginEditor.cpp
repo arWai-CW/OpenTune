@@ -4270,10 +4270,10 @@ void OpenTuneAudioProcessorEditor::trackDuplicateRequested(int trackId)
     duplicateTrack(trackId, true);
 }
 
-void OpenTuneAudioProcessorEditor::trackHarmonyRequested(int trackId)
+void OpenTuneAudioProcessorEditor::trackHarmonyRequested(int trackId, int backingTrackId)
 {
     const int visibleCount = trackPanel_.getVisibleTrackCount();
-    const auto result = Harmony::generateTracks(processorRef_, trackId, visibleCount);
+    const auto result = Harmony::generateTracks(processorRef_, trackId, visibleCount, backingTrackId);
     switch (result) {
         case Harmony::TrackResult::Applied:
             trackPanel_.setVisibleTrackCount(visibleCount + Harmony::kVoiceCount);

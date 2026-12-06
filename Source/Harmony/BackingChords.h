@@ -1,0 +1,164 @@
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <complex>
+#include <cstdint>
+#include <optional>
+#include <vector>
+
+namespace OpenTune::Harmony {
+
+struct Chord {
+    int root;
+    bool minor;
+
+    bool operator==(const Chord& other) const { return root == other.root && minor == other.minor; }
+
+    bool contains(int midi) const
+    {
+        const int interval = ((midi - root) % 12 + 12) % 12;
+        return interval == 0 || interval == (minor ? 3 : 4) || interval == 7;
+    }
+};
+
+struct ChordSpan {
+    double start;
+    double end;
+    Chord chord;
+};
+
+inline std::optional<Chord> chordForSpan(const std::vector<ChordSpan>& chords, double start, double end)
+{
+    if (!(start < end))
+        return std::nullopt;
+    auto it = std::lower_bound(chords.begin(), chords.end(), start,
+        [](const ChordSpan& span, double time) { return span.end <= time; });
+    for (; it != chords.end() && it->start < end; ++it) {
+        const double overlap = std::min(it->end, end) - std::max(it->start, start);
+        if (overlap > (end - start) * 0.5)
+            return it->chord;
+    }
+    return std::nullopt;
+}
+
+inline constexpr int kChordSampleRate = 11025;
+
+namespace Detail {
+
+inline constexpr int kChordWindow = 4096;
+inline constexpr int kChordHop = kChordSampleRate / 5;
+inline constexpr double kChordPi = 3.14159265358979323846;
+
+inline std::optional<Chord> matchTriad(const std::array<double, 12>& chroma)
+{
+    double total = 0.0;
+    for (const auto value : chroma)
+        total += value;
+    if (total <= 0.0)
+        return std::nullopt;
+
+    Chord best{0, false};
+    double bestScore = -1.0;
+    double secondScore = -1.0;
+    double weakestTone = 0.0;
+    for (int root = 0; root < 12; ++root) {
+        for (const bool minor : {false, true}) {
+            const double first = chroma[root];
+            const double third = chroma[(root + (minor ? 3 : 4)) % 12];
+            const double fifth = chroma[(root + 7) % 12];
+            const double score = (first + third + fifth) / total;
+            if (score > bestScore) {
+                secondScore = bestScore;
+                bestScore = score;
+                weakestTone = std::min({first, third, fifth}) / total;
+                best = {root, minor};
+            } else {
+                secondScore = std::max(score, secondScore);
+            }
+        }
+    }
+    if (bestScore < 0.64 || weakestTone < 0.10 || bestScore - secondScore < 0.07)
+        return std::nullopt;
+    return best;
+}
+
+} // namespace Detail
+
+// Read fills each window at kChordSampleRate on the arrangement sample grid.
+template <typename Read>
+std::vector<ChordSpan> detectBackingChords(std::int64_t first, std::int64_t end, Read&& read)
+{
+    using namespace Detail;
+    std::array<float, kChordWindow> samples{};
+    std::array<double, kChordWindow> hann{};
+    std::array<std::complex<double>, kChordWindow> spectrum{};
+    std::array<std::complex<double>, kChordWindow / 2> twiddles{};
+    std::array<int, kChordWindow> reversed{};
+    for (int i = 0; i < kChordWindow; ++i) {
+        hann[i] = 0.5 - 0.5 * std::cos(2.0 * kChordPi * i / (kChordWindow - 1));
+        reversed[i] = (reversed[i / 2] >> 1) | ((i & 1) * (kChordWindow / 2));
+    }
+    for (int i = 0; i < kChordWindow / 2; ++i)
+        twiddles[i] = std::polar(1.0, -2.0 * kChordPi * i / kChordWindow);
+
+    const auto analyze = [&](std::int64_t center) -> std::optional<Chord> {
+        samples.fill(0.0f);
+        read(center - kChordWindow / 2, samples.data(), kChordWindow);
+        double energy = 0.0;
+        for (int i = 0; i < kChordWindow; ++i) {
+            const double sample = samples[i] * hann[i];
+            energy += sample * sample;
+            spectrum[reversed[i]] = sample;
+        }
+        if (energy < 1.0e-7 * kChordWindow)
+            return std::nullopt;
+
+        for (int size = 2; size <= kChordWindow; size *= 2) {
+            for (int offset = 0; offset < kChordWindow; offset += size) {
+                for (int j = 0; j < size / 2; ++j) {
+                    const auto even = spectrum[offset + j];
+                    const auto odd = spectrum[offset + j + size / 2] * twiddles[j * (kChordWindow / size)];
+                    spectrum[offset + j] = even + odd;
+                    spectrum[offset + j + size / 2] = even - odd;
+                }
+            }
+        }
+
+        std::array<double, 12> chroma{};
+        constexpr double hzPerBin = double(kChordSampleRate) / kChordWindow;
+        double previous = std::abs(spectrum[14]);
+        double peak = std::abs(spectrum[15]);
+        for (int bin = 15; bin * hzPerBin <= 1500.0; ++bin) {
+            const double next = std::abs(spectrum[bin + 1]);
+            if (peak > previous && peak > next) {
+                const double fraction = 0.5 * (previous - next) / (previous - 2.0 * peak + next);
+                const double frequency = (bin + fraction) * hzPerBin;
+                const auto midi = std::lround(69.0 + 12.0 * std::log2(frequency / 440.0));
+                chroma[midi % 12] += peak / std::sqrt(frequency);
+            }
+            previous = peak;
+            peak = next;
+        }
+        return matchTriad(chroma);
+    };
+
+    std::vector<ChordSpan> spans;
+    std::optional<Chord> previous;
+    std::int64_t runStart = first;
+    for (auto start = first; start < end; start += kChordHop) {
+        const auto chord = analyze(start + (std::min(end, start + kChordHop) - start) / 2);
+        if (chord == previous)
+            continue;
+        if (previous && start - runStart >= 2 * kChordHop)
+            spans.push_back({double(runStart) / kChordSampleRate, double(start) / kChordSampleRate, *previous});
+        previous = chord;
+        runStart = start;
+    }
+    if (previous && end - runStart >= 2 * kChordHop)
+        spans.push_back({double(runStart) / kChordSampleRate, double(end) / kChordSampleRate, *previous});
+    return spans;
+}
+
+} // namespace OpenTune::Harmony
