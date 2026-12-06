@@ -6831,6 +6831,15 @@ ContentKey OpenTuneAudioProcessor::cloneContent(ContentKey sourceContentKey,
                                                         std::move(payload));
     return newKey;
 }
+
+ContentKey OpenTuneAudioProcessor::createStandaloneClipFromSnapshot(
+    const EditableContentSnapshot& snapshot)
+{
+    if (!snapshot.audioBuffer || snapshot.audioBuffer->getNumSamples() == 0)
+        return {};
+    return createStandaloneClipOwner(*standaloneContentRepository_, *contentRenderService_,
+                                     contentStateFromSnapshot(snapshot));
+}
 #endif // JucePlugin_Build_Standalone
 
 // ============================================================================

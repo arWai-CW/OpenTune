@@ -1,0 +1,51 @@
+#include "Harmony/ContourVoicing.h"
+#include "Utils/NoteGeneratorTypes.h"
+
+#include <cstdlib>
+#include <iostream>
+
+using namespace OpenTune;
+using namespace OpenTune::Harmony;
+
+namespace {
+
+void require(bool condition, const char* message)
+{
+    if (!condition) {
+        std::cerr << message << '\n';
+        std::exit(EXIT_FAILURE);
+    }
+}
+
+} // namespace
+
+int main()
+{
+    const auto scale = buildPitchClassMask(ScaleMode::Major, 0);
+    const std::vector<MelodyNote> melody{
+        {0.0, 0.25, 60}, {0.25, 0.5, 62}, {0.5, 0.75, 64}, {0.75, 1.0, 67},
+        {1.0, 1.25, 64}, {1.25, 1.5, 61}, {1.5, 1.75, 60}};
+    const auto voices = voiceMelody(melody, scale);
+    require(voices.size() == melody.size(), "Expected one voicing per melody note");
+    bool variedLower = false;
+    bool variedUpper = false;
+    const auto repeat = voiceMelody(melody, scale);
+    for (std::size_t i = 0; i < voices.size(); ++i) {
+        const auto v = voices[i];
+        require(v.lower < melody[i].midi && v.upper > melody[i].midi, "Crossed lead vocal");
+        require(scale[v.lower % 12] && scale[v.upper % 12], "Harmony left selected scale");
+        require(v.lower == repeat[i].lower && v.upper == repeat[i].upper, "Not deterministic");
+        variedLower |= melody[i].midi - v.lower != melody.front().midi - voices.front().lower;
+        variedUpper |= v.upper - melody[i].midi != voices.front().upper - melody.front().midi;
+    }
+    require(variedLower && variedUpper, "Voices used a fixed transposition");
+    require(voices[3].upper - voices[3].lower > voices[0].upper - voices[0].lower,
+            "The voicing should open up at the melody peak");
+    const auto afterRest = voiceMelody({{0.0, 0.3, 67}, {1.0, 1.3, 60}}, scale);
+    const auto alone = voiceMelody({{1.0, 1.3, 60}}, scale);
+    require(afterRest.back().lower == alone.front().lower
+                && afterRest.back().upper == alone.front().upper,
+            "A rest should reset the phrase context");
+    require(voiceMelody({}, scale).empty(), "Empty melody produced voices");
+    std::cout << "ContourVoicingTests passed\n";
+}

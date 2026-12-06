@@ -344,6 +344,7 @@ public:
     // Creates a new content from a range of an existing one.
     ContentKey cloneContent(ContentKey sourceContentKey,
                             const juce::String& newName = {});
+    ContentKey createStandaloneClipFromSnapshot(const EditableContentSnapshot& snapshot);
 
     ContentKey copyContentRange(ContentKey sourceContentKey,
                                 double offsetSeconds,

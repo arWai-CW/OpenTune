@@ -17,6 +17,7 @@
 #include "Editor/Preferences/TabbedPreferencesDialog.h"
 #include "Audio/AudioFormatRegistry.h"
 #include "StandaloneArrangementHelpers.h"
+#include "Harmony/StandaloneHarmony.h"
 #include "Utils/ProjectSession.h"
 #include "Utils/PlatformFileDialogs.h"
 #include "Utils/IosFormFactor.h"
@@ -4267,6 +4268,29 @@ void OpenTuneAudioProcessorEditor::trackAddRequested()
 void OpenTuneAudioProcessorEditor::trackDuplicateRequested(int trackId)
 {
     duplicateTrack(trackId, true);
+}
+
+void OpenTuneAudioProcessorEditor::trackHarmonyRequested(int trackId)
+{
+    const int visibleCount = trackPanel_.getVisibleTrackCount();
+    const auto result = Harmony::generateTracks(processorRef_, trackId, visibleCount);
+    switch (result) {
+        case Harmony::TrackResult::Applied:
+            trackPanel_.setVisibleTrackCount(visibleCount + Harmony::kVoiceCount);
+            return;
+        case Harmony::TrackResult::TrackLimit:
+            ConfirmDialogContent::showMessage(&contentRoot_, LOC(kGenerateHarmony),
+                                              LOC(kHarmonyTrackLimit));
+            return;
+        case Harmony::TrackResult::NoMelody:
+            ConfirmDialogContent::showMessage(&contentRoot_, LOC(kGenerateHarmony),
+                                              LOC(kHarmonyNoMelody));
+            return;
+        case Harmony::TrackResult::Failed:
+            ConfirmDialogContent::showMessage(&contentRoot_, LOC(kGenerateHarmony),
+                                              LOC(kHarmonyFailed));
+            return;
+    }
 }
 
 void OpenTuneAudioProcessorEditor::trackDeleteRequested(int trackId)

@@ -603,6 +603,7 @@ void TrackPanelComponent::showTrackMenu(int trackIndex, const juce::PopupMenu::O
     juce::PopupMenu menu;
     menu.addItem(1, LOC(kAddTrack));
     menu.addItem(2, LOC(kDuplicateTrack));
+    menu.addItem(6, LOC(kGenerateHarmony));
     menu.addSeparator();
 
     juce::PopupMenu colorSub;
@@ -623,6 +624,7 @@ void TrackPanelComponent::showTrackMenu(int trackIndex, const juce::PopupMenu::O
                 case 3: safeThis->listeners_.call([trackIndex](Listener& l) { l.trackColorChangeRequested(trackIndex); }); break;
                 case 4: safeThis->listeners_.call([trackIndex](Listener& l) { l.trackColorRandomizeRequested(trackIndex); }); break;
                 case 5: safeThis->listeners_.call([trackIndex](Listener& l) { l.trackDeleteRequested(trackIndex); }); break;
+                case 6: safeThis->listeners_.call([trackIndex](Listener& l) { l.trackHarmonyRequested(trackIndex); }); break;
                 default: break;
             }
         });
