@@ -22,12 +22,13 @@ void testBackingChords()
 {
     const Chord cMajor{0, false};
     const Chord fMinor{5, true};
-    const auto progress = detectBackingChords(2 * kChordSampleRate, 6 * kChordSampleRate,
+    constexpr float tuningHz = 415.0f;
+    const auto progress = detectBackingChords(2 * kChordSampleRate, 6 * kChordSampleRate, tuningHz,
         [](std::int64_t start, float* samples, int count) {
             for (int i = 0; i < count; ++i) {
                 const double time = double(start + i) / kChordSampleRate;
                 const auto tone = [time](int midi) {
-                    return 0.15 * std::sin(2.0 * 3.141592653589793 * PitchUtils::midiToFreq(midi) * time);
+                    return 0.15 * std::sin(2.0 * 3.141592653589793 * PitchUtils::midiToFreq(midi, tuningHz) * time);
                 };
                 if (time >= 2.0 && time < 3.4)
                     samples[i] = tone(55) + tone(60) + tone(64); // Inverted C major

@@ -88,7 +88,8 @@ inline std::optional<Chord> matchTriad(const std::array<double, 12>& chroma)
 
 // Read fills each window at kChordSampleRate on the arrangement sample grid.
 template <typename Read>
-std::vector<ChordSpan> detectBackingChords(std::int64_t first, std::int64_t end, Read&& read)
+std::vector<ChordSpan> detectBackingChords(std::int64_t first, std::int64_t end, double tuningHz,
+                                          Read&& read)
 {
     using namespace Detail;
     std::array<float, kChordWindow> samples{};
@@ -135,7 +136,7 @@ std::vector<ChordSpan> detectBackingChords(std::int64_t first, std::int64_t end,
             if (peak > previous && peak > next) {
                 const double fraction = 0.5 * (previous - next) / (previous - 2.0 * peak + next);
                 const double frequency = (bin + fraction) * hzPerBin;
-                const auto midi = std::lround(69.0 + 12.0 * std::log2(frequency / 440.0));
+                const auto midi = std::lround(69.0 + 12.0 * std::log2(frequency / tuningHz));
                 chroma[midi % 12] += peak / std::sqrt(frequency);
             }
             previous = peak;

@@ -11,6 +11,7 @@
 #include "Utils/PlaybackAudioReader.h"
 #include "Utils/PitchUtils.h"
 #include "Utils/ScaleUiMapping.h"
+#include "Utils/TuningConfig.h"
 
 namespace OpenTune::Harmony {
 namespace {
@@ -46,7 +47,7 @@ std::vector<StandaloneArrangement::PlaybackPlacement> backingPlacements(
 
 std::vector<ChordSpan> chordsForPlacement(
     const std::vector<StandaloneArrangement::PlaybackPlacement>& backing,
-    const StandaloneArrangement::Placement& lead)
+    const StandaloneArrangement::Placement& lead, float tuningHz)
 {
     constexpr auto rate = TimeCoordinate::kRenderSampleRate;
     constexpr int decimation = static_cast<int>(rate) / kChordSampleRate;
@@ -66,7 +67,7 @@ std::vector<ChordSpan> chordsForPlacement(
         return {};
 
     juce::AudioBuffer<float> audio;
-    return detectBackingChords(first, end, [&](std::int64_t start, float* samples, int count) {
+    return detectBackingChords(first, end, tuningHz, [&](std::int64_t start, float* samples, int count) {
         const auto windowStart = start * decimation;
         for (const auto* clip : overlaps) {
             const auto& geometry = clip->sampleGeometry;
@@ -226,6 +227,7 @@ TrackResult generateTracks(OpenTuneAudioProcessor& processor, int sourceTrack, i
     const auto backing = backingTrack >= 0 && backingTrack < visibleCount && backingTrack != sourceTrack
         ? backingPlacements(processor, *arrangement, backingTrack)
         : std::vector<StandaloneArrangement::PlaybackPlacement>{};
+    const auto tuningHz = TuningConfig::currentTuningHz();
     const auto count = arrangement->getNumPlacements(sourceTrack);
     for (int index = 0; index < count; ++index) {
         Placement lead;
@@ -238,7 +240,7 @@ TrackResult generateTracks(OpenTuneAudioProcessor& processor, int sourceTrack, i
         if (notes.empty())
             continue;
 
-        const auto voices = makeVoices(*source, notes, lead, chordsForPlacement(backing, lead));
+        const auto voices = makeVoices(*source, notes, lead, chordsForPlacement(backing, lead, tuningHz));
         if (std::any_of(voices.begin(), voices.end(), [](const auto& voice) {
                 return voice.pitchCurve->getCorrectionSegments().empty();
             }))
