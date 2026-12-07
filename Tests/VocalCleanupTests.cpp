@@ -105,7 +105,7 @@ void preserveFadesThroughClipSplits()
         for (const double cut : {0.126, 0.1875, 0.249}) {
             const auto left = slice(original, 0.0, cut);
             const auto right = slice(original, cut, 0.375);
-            expect(mergeContiguous(left, right, cut) == original, "rejoining removes the split marker");
+            expect(mergeContiguous(left, right, cut, rate) == original, "rejoining removes the split marker");
             for (const double time : {0.1255, cut - 0.0001, cut, cut + 0.0001, 0.2495}) {
                 const auto& region = time < cut ? left.front() : right.front();
                 const auto localTime = time < cut ? time : time - cut;
@@ -149,12 +149,12 @@ void editedSplitHasNoGainJump()
         const Regions original{{0.125, 0.25, kind, -10.0f}};
         const auto left = slice(original, 0.0, cut);
         auto right = slice(original, cut, 0.375);
-        expect(continuesAt(left.front(), right.front(), cut),
+        expect(continuesAt(left.front(), right.front(), cut, rate),
                "unedited pieces retain the original envelope across the split");
         right.front().gainDb = -24.0f;
-        expect(!continuesAt(left.front(), right.front(), cut),
+        expect(!continuesAt(left.front(), right.front(), cut, rate),
                "changing one piece breaks the inherited gain continuity");
-        const auto merged = mergeContiguous(left, right, cut);
+        const auto merged = mergeContiguous(left, right, cut, rate);
         expect(merged.size() == 2 && ramp(merged.front(), cut - step) < 0.01f
                && ramp(merged.back(), cut) == 0.0f,
                "rejoining split regions with different gains brings both sides smoothly to dry at the seam");

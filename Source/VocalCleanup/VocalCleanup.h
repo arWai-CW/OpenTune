@@ -12,7 +12,10 @@ enum class Kind { Breath, Sibilant };
 
 inline constexpr float defaultGain(Kind kind) { return kind == Kind::Breath ? -10.0f : -6.0f; }
 inline constexpr double fadeSeconds = 0.004;
-inline constexpr double seamToleranceSeconds = 1e-9;
+inline bool atSameSeam(double a, double b, double sampleRate)
+{
+    return std::abs(a - b) * sampleRate < 0.5;
+}
 
 struct Region {
     double begin = 0.0;
@@ -72,21 +75,22 @@ inline Regions slice(const Regions& regions, double begin, double end)
     return result;
 }
 
-inline bool continuesAt(const Region& left, const Region& right, double offset)
+inline bool continuesAt(const Region& left, const Region& right, double offset, double sampleRate)
 {
     return left.kind == right.kind && left.gainDb == right.gainDb
         && left.fadeOutOffset > 0.0 && right.fadeInOffset > 0.0
-        && std::abs(left.end - (right.begin + offset)) < seamToleranceSeconds
-        && std::abs(left.fadeOutOffset
-            - std::min(fadeSeconds, right.end - right.begin + right.fadeOutOffset)) < seamToleranceSeconds
-        && std::abs(right.fadeInOffset
-            - std::min(fadeSeconds, left.end - left.begin + left.fadeInOffset)) < seamToleranceSeconds;
+        && atSameSeam(left.end, right.begin + offset, sampleRate)
+        && atSameSeam(left.fadeOutOffset,
+            std::min(fadeSeconds, right.end - right.begin + right.fadeOutOffset), sampleRate)
+        && atSameSeam(right.fadeInOffset,
+            std::min(fadeSeconds, left.end - left.begin + left.fadeInOffset), sampleRate);
 }
 
-inline Regions mergeContiguous(Regions left, const Regions& right, double offset)
+inline Regions mergeContiguous(Regions left, const Regions& right, double offset, double sampleRate)
 {
-    const bool join = !left.empty() && !right.empty() && continuesAt(left.back(), right.front(), offset);
-    if (!join && !left.empty() && std::abs(left.back().end - offset) < seamToleranceSeconds)
+    const bool join = !left.empty() && !right.empty()
+        && continuesAt(left.back(), right.front(), offset, sampleRate);
+    if (!join && !left.empty() && atSameSeam(left.back().end, offset, sampleRate))
         left.back().fadeOutOffset = 0.0;
     for (size_t i = 0; i < right.size(); ++i) {
         auto region = right[i];
@@ -95,7 +99,7 @@ inline Regions mergeContiguous(Regions left, const Regions& right, double offset
             left.back().fadeOutOffset = region.fadeOutOffset;
             continue;
         }
-        if (i == 0 && std::abs(region.begin) < seamToleranceSeconds)
+        if (i == 0 && atSameSeam(region.begin, 0.0, sampleRate))
             region.fadeInOffset = 0.0;
         region.begin += offset;
         region.end += offset;
