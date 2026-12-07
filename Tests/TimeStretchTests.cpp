@@ -387,9 +387,10 @@ bool testVocalAlignmentTrimAndGuideResolution()
     const auto sibling = standaloneTimingProjection(*grid, 16.0, 3.5, 1.0);
     const auto guidePlacement = standaloneTimingProjection(*grid, 8.0, 0.2, 2.8);
     const std::vector<ContentTimelineProjection> guides{ {}, {7.3, 1.3, 0.0, 1.3}, guidePlacement, sibling };
-    if (bestTimingGuide(targetPlacement, guides, maximumVocalAnalysisSeconds) != 2
-        || bestTimingGuide(sibling, guides, maximumVocalAnalysisSeconds) != 3
-        || bestTimingGuide({30.0, 1.0, 0.0, 1.0}, guides, maximumVocalAnalysisSeconds))
+    const auto accept = [](size_t) { return true; };
+    if (firstMatchingTimingGuide(targetPlacement, guides, maximumVocalAnalysisSeconds, accept) != 2
+        || firstMatchingTimingGuide(sibling, guides, maximumVocalAnalysisSeconds, accept) != 3
+        || firstMatchingTimingGuide({30.0, 1.0, 0.0, 1.0}, guides, maximumVocalAnalysisSeconds, accept))
         return false;
 
     const auto target = vocalFixture(5.0, 200.0, {
@@ -409,6 +410,28 @@ bool testVocalAlignmentTrimAndGuideResolution()
         && !blocked.grid && blocked.affectsProtectedTiming
         && projection.contentStartSeconds == 0.6 && projection.contentDurationSeconds == 2.8
         && projection.timelineStartSeconds == 8.0 && projection.timelineDurationSeconds == 2.8;
+}
+
+bool testFallbackToShorterOverlappingVocalGuide()
+{
+    const auto grid = TimeGridSnapshot::makeIdentity(5.0);
+    const ContentTimelineProjection placement{0.0, 5.0, 0.0, 5.0};
+    const ContentTimelineProjection shortGuide{0.0, 4.0, 0.0, 4.0};
+    const auto target = vocalFixture(5.0, 200.0, {
+        {0.6, 0.73, 1.1, 1.3, 0.5}, {1.6, 1.82, 2.30, 2.50, 0.40}, {2.78, 2.92, 3.30, 3.51, 0.43}});
+    const auto guide = vocalFixture(5.0, 250.0, {
+        {0.72, 0.85, 1.22, 1.42, 0.5}, {1.72, 1.94, 2.42, 2.62, 0.40}, {2.90, 3.04, 3.42, 3.63, 0.43}});
+    juce::AudioBuffer<float> silence(1, 5 * sampleRate);
+    silence.clear();
+    std::vector<size_t> tried;
+    const std::vector<ContentTimelineProjection> guides{shortGuide, placement};
+    const auto chosen = firstMatchingTimingGuide(placement, guides, maximumVocalAnalysisSeconds, [&](size_t i) {
+        tried.push_back(i);
+        const auto analysis = analyzeVocalAlignment({target, sampleRate, *grid, placement},
+                                                    {i == 0 ? guide : silence, sampleRate, *grid, guides[i]});
+        return planVocalAlignment(analysis, *grid, placement, 1.0).grid != nullptr;
+    });
+    return chosen == 0 && tried == std::vector<size_t>{1, 0};
 }
 
 bool testReferenceAlignment()
@@ -1010,6 +1033,10 @@ bool testTrimmedStereoTimeStretchRead()
 
 int main()
 {
+    if (!testFallbackToShorterOverlappingVocalGuide()) {
+        std::fputs("FAIL: vocal alignment did not fall back to the shorter matching guide\n", stderr);
+        return 1;
+    }
     if (!testVocalSequenceAlignment()) {
         std::fputs("FAIL: vocal alignment of doubles, harmonies, wide offsets or strengths\n", stderr);
         return 1;

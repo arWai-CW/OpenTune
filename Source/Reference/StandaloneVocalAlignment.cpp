@@ -107,7 +107,7 @@ VocalAlignmentInput featuresFor(const Clip& clip)
 struct Target
 {
     Clip clip;
-    size_t guide;
+    size_t guide = 0;
     std::vector<TimingOutputRange> protectedRanges;
     TimingCorrespondences analysis;
     std::array<TimingAlignment, 10> probes;
@@ -152,14 +152,8 @@ void StandaloneVocalAlignment::align(int targetTrack, int guideTrack)
 
     std::vector<Target> targets;
     for (auto& clip : clips) {
-        std::vector<ContentTimelineProjection> projections;
-        for (const auto& guide : guides)
-            projections.push_back(guide.placement.contentKey == clip.placement.contentKey
-                ? ContentTimelineProjection{} : guide.projection);
-        if (const auto guide = bestTimingGuide(clip.projection, projections, maximumVocalAnalysisSeconds)) {
-            auto ranges = protectSiblings(processor_, clip, *clip.snapshot->timeGrid);
-            targets.push_back({std::move(clip), *guide, std::move(ranges), {}, {}});
-        }
+        auto ranges = protectSiblings(processor_, clip, *clip.snapshot->timeGrid);
+        targets.push_back({std::move(clip), 0, std::move(ranges), {}, {}});
     }
 
     if (!worker_)
@@ -171,15 +165,29 @@ void StandaloneVocalAlignment::align(int targetTrack, int guideTrack)
         size_t aligned = 0;
         try {
             for (auto& target : targets) {
-                target.analysis = analyzeVocalAlignment(featuresFor(target.clip), featuresFor(guides[target.guide]));
-                for (size_t i = 0; i < target.probes.size(); ++i)
-                    target.probes[i] = target.plan(*target.clip.snapshot->timeGrid,
-                        static_cast<double>(i + 1) / target.probes.size(), target.protectedRanges);
-                const auto& tight = target.probes.back();
-                if (tight.alreadyAligned)
-                    ++aligned;
-                else if (tight.rejection)
-                    diagnostics.add(target.clip.placement.name + ": " + tight.rejection);
+                std::vector<ContentTimelineProjection> projections;
+                for (const auto& guide : guides)
+                    projections.push_back(guide.placement.contentKey == target.clip.placement.contentKey
+                        ? ContentTimelineProjection{} : guide.projection);
+                const char* rejection = nullptr;
+                const auto chosen = firstMatchingTimingGuide(target.clip.projection, projections,
+                    maximumVocalAnalysisSeconds, [&](size_t guide) {
+                        target.analysis = analyzeVocalAlignment(featuresFor(target.clip), featuresFor(guides[guide]));
+                        for (size_t i = 0; i < target.probes.size(); ++i)
+                            target.probes[i] = target.plan(*target.clip.snapshot->timeGrid,
+                                static_cast<double>(i + 1) / target.probes.size(), target.protectedRanges);
+                        const auto& tight = target.probes.back();
+                        if (tight.alreadyAligned)
+                            ++aligned;
+                        if (!rejection)
+                            rejection = tight.rejection;
+                        return tight.alreadyAligned || std::any_of(target.probes.begin(), target.probes.end(),
+                            [](const auto& plan) { return plan.grid != nullptr; });
+                    });
+                if (chosen)
+                    target.guide = *chosen;
+                else if (rejection)
+                    diagnostics.add(target.clip.placement.name + ": " + rejection);
             }
         } catch (const std::exception& error) {
             AppLogger::warn("Timing alignment: " + juce::String(error.what()));

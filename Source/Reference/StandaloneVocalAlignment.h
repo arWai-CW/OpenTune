@@ -19,22 +19,25 @@ inline ContentTimelineProjection standaloneTimingProjection(const TimeGridSnapsh
     return {timelineStart, duration, grid.tauForward(sourceTrim), duration};
 }
 
-inline std::optional<size_t> bestTimingGuide(const ContentTimelineProjection& target,
-    const std::vector<ContentTimelineProjection>& guides, double maximumOverlap)
+template <typename Accept>
+std::optional<size_t> firstMatchingTimingGuide(const ContentTimelineProjection& target,
+    const std::vector<ContentTimelineProjection>& guides, double maximumOverlap, Accept accept)
 {
-    std::optional<size_t> best;
-    double bestLength = 0.0;
+    std::vector<std::pair<double, size_t>> ranked;
     for (size_t i = 0; i < guides.size(); ++i) {
         if (!guides[i].isValid())
             continue;
         const auto length = std::min(target.timelineEndSeconds(), guides[i].timelineEndSeconds())
             - std::max(target.timelineStartSeconds, guides[i].timelineStartSeconds);
-        if (length >= minimumTimingOverlapSeconds && length <= maximumOverlap && length > bestLength) {
-            best = i;
-            bestLength = length;
-        }
+        if (length >= minimumTimingOverlapSeconds && length <= maximumOverlap)
+            ranked.emplace_back(length, i);
     }
-    return best;
+    std::stable_sort(ranked.begin(), ranked.end(),
+        [](const auto& left, const auto& right) { return left.first > right.first; });
+    for (const auto& entry : ranked)
+        if (accept(entry.second))
+            return entry.second;
+    return std::nullopt;
 }
 
 class StandaloneVocalAlignment
