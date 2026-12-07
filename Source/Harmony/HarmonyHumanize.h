@@ -80,10 +80,15 @@ struct TrackedVibrato {
         return start == note.startTime && end == note.endTime && voiced == note.isVoiced;
     }
 
+    bool matchesLast(const Note& note) const
+    {
+        return matches(note) && last == Vibrato{note.vibratoDepth, note.vibratoRate};
+    }
+
     bool apply(Note& note, const std::optional<HumanizeRoll>& roll, double duration,
                std::uint64_t clip, std::uint64_t index)
     {
-        if (!voiced || !matches(note) || !(last == Vibrato{note.vibratoDepth, note.vibratoRate}))
+        if (!voiced || !matchesLast(note))
             return false;
         const auto next = humanizedVibrato(baseline, roll, duration, clip, index);
         if (next == last)
@@ -108,7 +113,7 @@ inline bool replayVibrato(std::vector<Note>& notes, const std::vector<Note>& exp
         return false;
     for (std::size_t i = 0; i < notes.size(); ++i) {
         const TrackedVibrato tracked(expected[i]);
-        if (!tracked.matches(notes[i]) || !(tracked.last == Vibrato{notes[i].vibratoDepth, notes[i].vibratoRate}))
+        if (!tracked.matchesLast(notes[i]))
             return false;
     }
     for (std::size_t i = 0; i < notes.size(); ++i) {

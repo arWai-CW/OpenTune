@@ -2481,6 +2481,7 @@ if(OPENTUNE_BUILD_TESTS)
     add_executable(OpenTuneStandaloneArrangementMoveTests
         Tests/StandaloneArrangementMoveTests.cpp
         Tests/HeadlessEditorFactory.cpp
+        Source/Harmony/StandaloneHarmonyHumanize.cpp
     )
     target_include_directories(OpenTuneStandaloneArrangementMoveTests
         PRIVATE

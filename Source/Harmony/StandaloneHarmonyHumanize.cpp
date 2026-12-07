@@ -40,7 +40,7 @@ std::map<ContentKey, int> contentUses(const StandaloneArrangement& arrangement)
 
 std::optional<PitchShiftEditState> rollPitch(const EditableContentSnapshot& live, const Placement& placement,
     std::vector<TrackedVibrato>& tracked,
-    const std::optional<HumanizeRoll>& roll)
+    const std::optional<HumanizeRoll>& roll, const PitchCurveSnapshot* resetCurve)
 {
     if (live.notes.size() != tracked.size())
         return std::nullopt;
@@ -58,6 +58,11 @@ std::optional<PitchShiftEditState> rollPitch(const EditableContentSnapshot& live
     }
     if (!changed)
         return std::nullopt;
+
+    if (resetCurve) {
+        pitch.segments = resetCurve->getCorrectionSegments();
+        return pitch;
+    }
 
     using Parameters = std::tuple<float, float, float, float>;
     std::map<Parameters, std::vector<F0FrameRange>> ranges;
@@ -91,6 +96,7 @@ public:
         std::optional<Baseline> afterBaseline;
         std::optional<PitchShiftEditState> beforePitch;
         std::optional<PitchShiftEditState> afterPitch;
+        bool exactCurveReset;
     };
 
     EditAction(OpenTuneAudioProcessor& processor, StandaloneArrangement::TrackIdentity track,
@@ -182,11 +188,20 @@ public:
 
         if (const auto baselines = baselines_.lock())
             for (const auto& change : changes_) {
-                const auto& baseline = undo ? change.beforeBaseline : change.afterBaseline;
-                if (baseline)
-                    baselines->insert_or_assign(change.id, *baseline);
-                else
+                auto baseline = undo ? change.beforeBaseline : change.afterBaseline;
+                if (!baseline) {
                     baselines->erase(change.id);
+                    continue;
+                }
+                if (change.afterPitch) {
+                    baseline->lastCurve.reset();
+                    if (change.exactCurveReset)
+                        if (const auto live = processor_.getContentSnapshot(change.key))
+                            baseline->lastCurve = live->pitchCurve;
+                } else if (const auto entry = baselines->find(change.id); entry != baselines->end()) {
+                    baseline->lastCurve = entry->second.lastCurve;
+                }
+                baselines->insert_or_assign(change.id, std::move(*baseline));
             }
         return true;
     }
@@ -258,7 +273,7 @@ bool StandaloneHarmonyHumanize::apply(int track, bool reset)
             if (reset || uses.at(placement.contentKey) != 1 || !snapshot || !isTuned(*snapshot))
                 return;
             after = Baseline{placement.contentKey, placement.timelineStartSeconds, placement.timelineStartSeconds,
-                {snapshot->notes.begin(), snapshot->notes.end()}};
+                {snapshot->notes.begin(), snapshot->notes.end()}, snapshot->pitchCurve, snapshot->pitchCurve};
         } else {
             if (entry->second.key != placement.contentKey)
                 return;
@@ -271,11 +286,19 @@ bool StandaloneHarmonyHumanize::apply(int track, bool reset)
         if (placement.timelineStartSeconds == baseline.lastStart)
             timing.push_back({changes.size(), baseline.start, placement.durationSeconds});
 
+        const bool exactCurveReset = snapshot && baseline.curve
+            && snapshot->pitchCurve == baseline.lastCurve.lock()
+            && snapshot->notes.size() == baseline.vibrato.size()
+            && std::equal(snapshot->notes.begin(), snapshot->notes.end(), baseline.vibrato.begin(),
+                [](const Note& note, const TrackedVibrato& tracked) {
+                    return tracked.matchesLast(note);
+                });
         EditAction::Change change{placement.placementId, placement.contentKey,
             placement.timelineStartSeconds, placement.timelineStartSeconds,
-            std::move(before), std::nullopt, std::nullopt, std::nullopt};
+            std::move(before), std::nullopt, std::nullopt, std::nullopt, exactCurveReset};
         if (uses.at(placement.contentKey) == 1 && snapshot && snapshot->pitchCurve) {
-            change.afterPitch = rollPitch(*snapshot, placement, baseline.vibrato, roll);
+            change.afterPitch = rollPitch(*snapshot, placement, baseline.vibrato, roll,
+                reset && exactCurveReset ? baseline.curve.get() : nullptr);
             if (change.afterPitch)
                 change.beforePitch = PitchShiftEditState{snapshot->pitchShiftSettings, snapshot->notes,
                     snapshot->pitchCurve->getCorrectionSegments()};

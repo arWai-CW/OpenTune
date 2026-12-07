@@ -9,6 +9,7 @@
 namespace OpenTune {
 
 class OpenTuneAudioProcessor;
+class PitchCurveSnapshot;
 namespace Harmony {
 
 class StandaloneHarmonyHumanize {
@@ -26,6 +27,8 @@ private:
         double start;
         double lastStart;
         std::vector<TrackedVibrato> vibrato;
+        std::shared_ptr<const PitchCurveSnapshot> curve;
+        std::weak_ptr<const PitchCurveSnapshot> lastCurve;
     };
     using Baselines = std::map<std::uint64_t, Baseline>;
     class EditAction;
