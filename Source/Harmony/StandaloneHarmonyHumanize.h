@@ -18,7 +18,7 @@ public:
     bool canApply(int track) const;
     bool canReset(int track) const;
     bool apply(int track, bool reset);
-    void clear() { tracks_.clear(); }
+    void clear() { baselines_.clear(); }
 
 private:
     struct Baseline {
@@ -29,7 +29,7 @@ private:
     };
 
     OpenTuneAudioProcessor& processor_;
-    std::map<std::uint64_t, std::map<std::uint64_t, Baseline>> tracks_;
+    std::map<std::uint64_t, Baseline> baselines_;
 };
 
 } // namespace Harmony

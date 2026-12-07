@@ -101,13 +101,10 @@ bool StandaloneHarmonyHumanize::canReset(int track) const
     const auto* arrangement = processor_.getStandaloneArrangement();
     if (!arrangement)
         return false;
-    const auto found = tracks_.find(arrangement->getTrackIdentity(track));
-    if (found == tracks_.end())
-        return false;
     bool available = false;
     forEachPlacement(*arrangement, track, [&](const Placement& placement) {
-        const auto entry = found->second.find(placement.placementId);
-        available |= entry != found->second.end() && entry->second.key == placement.contentKey;
+        const auto entry = baselines_.find(placement.placementId);
+        available |= entry != baselines_.end() && entry->second.key == placement.contentKey;
     });
     return available;
 }
@@ -117,12 +114,10 @@ bool StandaloneHarmonyHumanize::apply(int track, bool reset)
     auto* arrangement = processor_.getStandaloneArrangement();
     if (!arrangement)
         return false;
-    const auto identity = arrangement->getTrackIdentity(track);
-    if (identity == 0 || (reset && tracks_.count(identity) == 0))
+    if (arrangement->getTrackIdentity(track) == 0)
         return false;
 
     const auto uses = contentUses(*arrangement);
-    auto& saved = tracks_[identity];
     std::optional<HumanizeRoll> roll;
     if (!reset)
         roll.emplace(static_cast<std::uint64_t>(juce::Random::getSystemRandom().nextInt64()));
@@ -132,21 +127,26 @@ bool StandaloneHarmonyHumanize::apply(int track, bool reset)
         Baseline* baseline;
     };
     std::vector<Timing> timing;
+    std::vector<std::uint64_t> resetIds;
     bool pitchChanged = false;
     forEachPlacement(*arrangement, track, [&](const Placement& placement) {
         const auto snapshot = processor_.getContentSnapshot(placement.contentKey);
-        auto entry = saved.find(placement.placementId);
-        if (entry == saved.end()) {
+        auto entry = baselines_.find(placement.placementId);
+        if (entry == baselines_.end()) {
             if (reset || uses.at(placement.contentKey) != 1 || !snapshot || !isTuned(*snapshot))
                 return;
             const std::vector<TrackedVibrato> vibrato(snapshot->notes.begin(), snapshot->notes.end());
-            entry = saved.emplace(placement.placementId, Baseline{placement.contentKey,
+            entry = baselines_.emplace(placement.placementId, Baseline{placement.contentKey,
                 placement.timelineStartSeconds, placement.timelineStartSeconds, vibrato}).first;
         }
         auto& baseline = entry->second;
         if (baseline.key != placement.contentKey)
             return;
 
+        if (reset)
+            resetIds.push_back(placement.placementId);
+        else if (placement.timelineStartSeconds != baseline.lastStart)
+            baseline.start = baseline.lastStart = placement.timelineStartSeconds;
         if (placement.timelineStartSeconds == baseline.lastStart)
             timing.push_back({placement, &baseline});
 
@@ -181,8 +181,8 @@ bool StandaloneHarmonyHumanize::apply(int track, bool reset)
     if (moved == StandaloneArrangement::PlacementMoveResult::Applied)
         for (std::size_t i = 0; i < moves.size(); ++i)
             timing[i].baseline->lastStart = moves[i].newTimelineStartSeconds;
-    if (reset || saved.empty())
-        tracks_.erase(identity);
+    for (auto id : resetIds)
+        baselines_.erase(id);
     if (pitchChanged || moved == StandaloneArrangement::PlacementMoveResult::Applied) {
         processor_.getUndoManager().clearRedo();
         processor_.notifyPlacementChanged();
