@@ -265,23 +265,12 @@ TimingCorrespondences analyzeVocalAlignment(const VocalAlignmentInput& target,
     if (evidence.shared < 8.0 || evidence.shared < 0.58 * evidence.active || evidence.score() > 0.33)
         return reject("no reliable shared vocal phrase");
 
-    std::vector<int> unmatchedStarts;
-    for (const auto onset : targetStarts) {
-        const int mapped = path[static_cast<size_t>(onset)];
-        const auto guideOnset = std::lower_bound(guideStarts.begin(), guideStarts.end(), mapped - 6);
-        if (guideOnset == guideStarts.end() || *guideOnset > mapped + 6)
-            unmatchedStarts.push_back(onset);
-    }
-
     struct Candidate { int frame; int guide; float score; };
     std::vector<Candidate> candidates;
     for (int i = 3; i + 3 < count; ++i) {
         const auto& frame = a[static_cast<size_t>(i)];
         const auto strength = salience(frame);
         if (strength < 0.065f)
-            continue;
-        const auto unmatched = std::lower_bound(unmatchedStarts.begin(), unmatchedStarts.end(), i - 6);
-        if (unmatched != unmatchedStarts.end() && *unmatched <= i + 6)
             continue;
         bool peak = true;
         for (int neighbor = i - 3; neighbor <= i + 3; ++neighbor)
@@ -307,6 +296,28 @@ TimingCorrespondences analyzeVocalAlignment(const VocalAlignmentInput& target,
         if (match >= 0)
             candidates.push_back({i, match, matchScore});
     }
+
+    std::vector<int> unmatchedStarts;
+    for (const auto onset : targetStarts) {
+        const int mapped = path[static_cast<size_t>(onset)];
+        const auto guideOnset = std::lower_bound(guideStarts.begin(), guideStarts.end(), mapped - 6);
+        if (guideOnset != guideStarts.end() && *guideOnset <= mapped + 6)
+            continue;
+        const auto nearby = std::lower_bound(candidates.begin(), candidates.end(), onset - 6,
+            [](const auto& candidate, int time) { return candidate.frame < time; });
+        const auto after = std::upper_bound(nearby, candidates.end(), onset + 6,
+            [](int time, const auto& candidate) { return time < candidate.frame; });
+        const bool matchedAttack = std::any_of(nearby, after, [&](const auto& candidate) {
+            return a[static_cast<size_t>(candidate.frame)].edge > 0.0f
+                && b[static_cast<size_t>(candidate.guide)].edge > 0.0f;
+        });
+        if (!matchedAttack)
+            unmatchedStarts.push_back(onset);
+    }
+    candidates.erase(std::remove_if(candidates.begin(), candidates.end(), [&](const auto& candidate) {
+        const auto unmatched = std::lower_bound(unmatchedStarts.begin(), unmatchedStarts.end(), candidate.frame - 6);
+        return unmatched != unmatchedStarts.end() && *unmatched <= candidate.frame + 6;
+    }), candidates.end());
     if (candidates.size() < 2 || candidates.back().frame - candidates.front().frame < 18)
         return reject("too few distinctive vocal transitions");
 

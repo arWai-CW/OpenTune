@@ -311,6 +311,23 @@ bool testUnmatchedVocalSyllableStaysFixed()
         && std::abs(plan.grid->tauForward(3.48) - 3.56) < 0.06;
 }
 
+bool testVocalAttackAlignmentAboveGuideNoiseFloor()
+{
+    const auto grid = TimeGridSnapshot::makeIdentity(4.0);
+    const ContentTimelineProjection placement{0.0, 4.0, 0.0, 4.0};
+    const auto target = vocalFixture(4.0, 188.0, {
+        {0.65, 0.84, 1.16, 1.32, 0.40}, {1.61, 1.78, 2.17, 2.30, 0.44}, {2.70, 2.84, 3.19, 3.36, 0.35}});
+    auto guide = vocalFixture(4.0, 220.0, {
+        {0.77, 0.84, 1.16, 1.32, 0.40}, {1.73, 1.85, 2.17, 2.30, 0.44}, {2.82, 2.94, 3.19, 3.36, 0.35}});
+    for (int i = 0; i < guide.getNumSamples(); ++i)
+        guide.addSample(0, i, static_cast<float>(0.018 * std::sin(2.0 * pi * 113.0 * i / sampleRate)));
+    const auto analysis = analyzeVocalAlignment({target, sampleRate, *grid, placement},
+                                                {guide, sampleRate, *grid, placement});
+    const auto plan = planVocalAlignment(analysis, *grid, placement, 1.0);
+    return plan.grid && std::abs(plan.grid->tauForward(1.61) - 1.73) < 0.06
+        && std::abs(plan.grid->tauForward(2.70) - 2.82) < 0.06;
+}
+
 bool testVocalAlignmentKeepsWarpCrossingOverlapBoundary()
 {
     const auto grid = TimeGridSnapshot::makeFromHandles({
@@ -1047,6 +1064,10 @@ int main()
     }
     if (!testUnmatchedVocalSyllableStaysFixed()) {
         std::fputs("FAIL: vocal alignment moved an unmatched syllable or lost independent edits\n", stderr);
+        return 1;
+    }
+    if (!testVocalAttackAlignmentAboveGuideNoiseFloor()) {
+        std::fputs("FAIL: the guide noise floor hid correctly matched vocal attacks\n", stderr);
         return 1;
     }
     if (!testVocalAlignmentKeepsWarpCrossingOverlapBoundary()) {
