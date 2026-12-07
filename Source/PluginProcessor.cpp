@@ -2491,9 +2491,10 @@ void OpenTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
                 const double fadeInSeconds = placement.fadeInDuration;
                 const double fadeOutSeconds = placement.fadeOutDuration;
 
-                const ::OpenTune::PlaybackReadRequest readRequest(
+                ::OpenTune::PlaybackReadRequest readRequest(
                     placement.source, readStartSample, deviceSampleRate,
                     samplesToCopy, outputStartSeconds);
+                readRequest.cleanupEdgeFades = placement.cleanupEdgeFades;
 
                 clipReadScratch_.clear();
                 const int availableReadSamples = readPlaybackAudio(readRequest, clipReadScratch_, 0);

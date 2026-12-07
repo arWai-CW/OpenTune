@@ -99,8 +99,9 @@ std::vector<ChordSpan> chordsForPlacement(
             const auto size = static_cast<int>(finish - begin);
             const double offset = TimeCoordinate::samplesToSeconds(begin - geometry.playbackBeginSample, rate);
             audio.setSize(2, size, false, false, true);
-            const PlaybackReadRequest request(clip->source, begin - geometry.offsetSamples, rate,
-                                              size, clip->outputAnchorSeconds + offset);
+            PlaybackReadRequest request(clip->source, begin - geometry.offsetSamples, rate,
+                                        size, clip->outputAnchorSeconds + offset);
+            request.cleanupEdgeFades = clip->cleanupEdgeFades;
             const int read = readExportPlaybackAudio(request, audio, 0);
             for (int i = 0; i < read; ++i) {
                 const float fade = placementFadeGain(offset + TimeCoordinate::samplesToSeconds(i, rate),

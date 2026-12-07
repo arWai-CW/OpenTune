@@ -9,7 +9,7 @@ namespace OpenTune::VocalCleanup {
 template <typename SourceAt, typename ReadDry>
 void applyPlayback(const Regions& regions, double sampleRate,
                    juce::AudioBuffer<float>& destination, int start, int count,
-                   SourceAt&& sourceAt, ReadDry&& readDry)
+                   SourceAt&& sourceAt, ReadDry&& readDry, EdgeFades edges = {})
 {
     if (regions.empty() || count <= 0)
         return;
@@ -63,7 +63,9 @@ void applyPlayback(const Regions& regions, double sampleRate,
             }
             if (region == regions.end() || region->begin > time || depth == 0.0f)
                 continue;
-            const float attenuation = ramp(*region, time) * depth;
+            const float attenuation = ramp(*region, time, {
+                edges.fadeIn && region == regions.begin(),
+                edges.fadeOut && region == regions.end() - 1}) * depth;
             for (int ch = 0; ch < channels; ++ch) {
                 float* sample = destination.getWritePointer(ch, start + offset + i);
                 if (region->kind == Kind::Breath)

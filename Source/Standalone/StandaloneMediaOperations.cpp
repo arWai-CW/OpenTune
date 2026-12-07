@@ -609,6 +609,8 @@ bool sameExportClip(const ExportClip& lhs, const ExportClip& rhs)
     return lhs.trackId == rhs.trackId && lhs.placementId == rhs.placementId && lhs.trackVolume == rhs.trackVolume
            && a.contentKey == b.contentKey && a.timelineStartSeconds == b.timelineStartSeconds
            && a.durationSeconds == b.durationSeconds && a.clipInSeconds == b.clipInSeconds && a.gain == b.gain
+           && a.cleanupEdgeFades.fadeIn == b.cleanupEdgeFades.fadeIn
+           && a.cleanupEdgeFades.fadeOut == b.cleanupEdgeFades.fadeOut
            && a.fadeInDuration == b.fadeInDuration && a.fadeOutDuration == b.fadeOutDuration;
 }
 
@@ -652,8 +654,9 @@ void renderExportPlacement(const StandaloneArrangement::PlaybackPlacement& place
     juce::AudioBuffer<float> placementAudio(output.getNumChannels(), samplesToRender);
     placementAudio.clear();
     const std::int64_t readStart = geometry.playbackBeginSample - geometry.offsetSamples;
-    const PlaybackReadRequest request(placement.source, readStart, sampleRate, samplesToRender,
-                                      placement.outputAnchorSeconds);
+    PlaybackReadRequest request(placement.source, readStart, sampleRate, samplesToRender,
+                                placement.outputAnchorSeconds);
+    request.cleanupEdgeFades = placement.cleanupEdgeFades;
     const int rendered = readExportPlaybackAudio(request, placementAudio, 0);
     if (rendered <= 0)
         return;

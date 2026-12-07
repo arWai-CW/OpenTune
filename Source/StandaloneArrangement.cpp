@@ -1005,6 +1005,7 @@ void StandaloneArrangement::buildPlaybackGeometry(std::vector<PlaybackPlacement>
     for (auto& placement : placements) {
         placement.sampleGeometry = PlaybackSampleGeometry::Placement{};
         placement.outputAnchorSeconds = 0.0;
+        placement.cleanupEdgeFades = {true, true};
         if (sampleRate <= 0.0 || !placement.hasPlayableSource())
             continue;
 
@@ -1047,7 +1048,7 @@ void StandaloneArrangement::buildPlaybackGeometry(std::vector<PlaybackPlacement>
             continue;
 
         for (size_t candidate = i; candidate-- > 0;) {
-            const auto& predecessor = placements[order[candidate]];
+            auto& predecessor = placements[order[candidate]];
             if (!predecessor.hasPlayableView()
                 || predecessor.sampleGeometry.playbackRate != current.sampleGeometry.playbackRate
                 || !sameContinuityProvenance(predecessor.source, current.source)
@@ -1059,6 +1060,20 @@ void StandaloneArrangement::buildPlaybackGeometry(std::vector<PlaybackPlacement>
                 predecessor.sampleGeometry,
                 current.timelineStartSeconds,
                 current.timelineStartSeconds + current.durationSeconds);
+            const auto& before = *predecessor.source.contentSnapshot;
+            const auto& after = *current.source.contentSnapshot;
+            if (predecessor.contentKey != current.contentKey
+                && !before.vocalCleanup.empty() && !after.vocalCleanup.empty()
+                && std::abs(before.vocalCleanup.back().end
+                    - predecessor.clipInSeconds - predecessor.durationSeconds)
+                    < VocalCleanup::seamToleranceSeconds
+                && std::abs(after.vocalCleanup.front().begin - current.clipInSeconds)
+                    < VocalCleanup::seamToleranceSeconds
+                && VocalCleanup::continuesAt(before.vocalCleanup.back(), after.vocalCleanup.front(),
+                    after.sourceWindow.sourceStartSeconds - before.sourceWindow.sourceStartSeconds)) {
+                predecessor.cleanupEdgeFades.fadeOut = false;
+                current.cleanupEdgeFades.fadeIn = false;
+            }
             break;
         }
     }

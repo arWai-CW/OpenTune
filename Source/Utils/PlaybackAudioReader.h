@@ -20,6 +20,7 @@ struct PlaybackReadRequest {
     int numSamples{0};
     double outputStartSeconds{0.0};
     bool forceUnwarped{false};
+    VocalCleanup::EdgeFades cleanupEdgeFades;
 
     PlaybackReadRequest(const PlaybackReadSource& src, int64_t startSample, double rate,
                         int samples, double outputTime, bool unwarped = false)
@@ -143,7 +144,7 @@ inline int readWithGain(const PlaybackReadRequest& request,
             span.readStartSample += offset;
             span.numSamples = count;
             readDry(span, padded, 0);
-        });
+        }, request.cleanupEdgeFades);
     applyAutomationGain(destination, start, wrote, snapshot,
                         request.outputStartSeconds, request.targetSampleRate, request.forceUnwarped);
     return wrote;

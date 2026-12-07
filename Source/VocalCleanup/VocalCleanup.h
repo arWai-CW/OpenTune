@@ -12,6 +12,7 @@ enum class Kind { Breath, Sibilant };
 
 inline constexpr float defaultGain(Kind kind) { return kind == Kind::Breath ? -10.0f : -6.0f; }
 inline constexpr double fadeSeconds = 0.004;
+inline constexpr double seamToleranceSeconds = 1e-9;
 
 struct Region {
     double begin = 0.0;
@@ -71,26 +72,33 @@ inline Regions slice(const Regions& regions, double begin, double end)
     return result;
 }
 
+inline bool continuesAt(const Region& left, const Region& right, double offset)
+{
+    return left.kind == right.kind && left.gainDb == right.gainDb
+        && left.fadeOutOffset > 0.0 && right.fadeInOffset > 0.0
+        && std::abs(left.end - (right.begin + offset)) < seamToleranceSeconds
+        && std::abs(left.fadeOutOffset
+            - std::min(fadeSeconds, right.end - right.begin + right.fadeOutOffset)) < seamToleranceSeconds
+        && std::abs(right.fadeInOffset
+            - std::min(fadeSeconds, left.end - left.begin + left.fadeInOffset)) < seamToleranceSeconds;
+}
+
 inline Regions mergeContiguous(Regions left, const Regions& right, double offset)
 {
-    constexpr double tolerance = 1e-9;
-    for (auto region : right) {
+    const bool join = !left.empty() && !right.empty() && continuesAt(left.back(), right.front(), offset);
+    if (!join && !left.empty() && std::abs(left.back().end - offset) < seamToleranceSeconds)
+        left.back().fadeOutOffset = 0.0;
+    for (size_t i = 0; i < right.size(); ++i) {
+        auto region = right[i];
+        if (i == 0 && join) {
+            left.back().end = region.end + offset;
+            left.back().fadeOutOffset = region.fadeOutOffset;
+            continue;
+        }
+        if (i == 0 && std::abs(region.begin) < seamToleranceSeconds)
+            region.fadeInOffset = 0.0;
         region.begin += offset;
         region.end += offset;
-        if (!left.empty()) {
-            auto& previous = left.back();
-            if (previous.kind == region.kind && previous.gainDb == region.gainDb
-                && previous.fadeOutOffset > 0.0 && region.fadeInOffset > 0.0
-                && std::abs(previous.end - region.begin) < tolerance
-                && std::abs(previous.fadeOutOffset
-                    - std::min(fadeSeconds, region.end - region.begin + region.fadeOutOffset)) < tolerance
-                && std::abs(region.fadeInOffset
-                    - std::min(fadeSeconds, previous.end - previous.begin + previous.fadeInOffset)) < tolerance) {
-                previous.end = region.end;
-                previous.fadeOutOffset = region.fadeOutOffset;
-                continue;
-            }
-        }
         left.push_back(region);
     }
     return left;
@@ -231,11 +239,17 @@ inline LowPass makeLowPass(double sampleRate)
 
 inline float linearGain(float db) { return std::exp(db * 0.11512925465f); }
 
-inline float ramp(const Region& region, double sourceTime)
+struct EdgeFades {
+    bool fadeIn = false;
+    bool fadeOut = false;
+};
+
+inline float ramp(const Region& region, double sourceTime, EdgeFades edges = {})
 {
     return static_cast<float>(std::clamp(
-        std::min(sourceTime - region.begin + region.fadeInOffset,
-                 region.end - sourceTime + region.fadeOutOffset) / fadeSeconds, 0.0, 1.0));
+        std::min(sourceTime - region.begin + (edges.fadeIn ? 0.0 : region.fadeInOffset),
+                 region.end - sourceTime + (edges.fadeOut ? 0.0 : region.fadeOutOffset))
+            / fadeSeconds, 0.0, 1.0));
 }
 
 inline float applyBreath(float sample, float attenuation)

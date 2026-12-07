@@ -140,6 +140,40 @@ void highSampleRateSibilance()
     expect(std::abs(wet.getRMSLevel(0, 1200, 2400) / dry.getRMSLevel(0, 1200, 2400) - 1.0f) < 0.002f,
            "192 kHz sibilant reduction preserves the low band");
 }
+
+void editedSplitHasNoGainJump()
+{
+    constexpr double cut = 0.1875;
+    constexpr double step = 1.0 / rate;
+    for (const auto kind : {Kind::Breath, Kind::Sibilant}) {
+        const Regions original{{0.125, 0.25, kind, -10.0f}};
+        const auto left = slice(original, 0.0, cut);
+        auto right = slice(original, cut, 0.375);
+        expect(continuesAt(left.front(), right.front(), cut),
+               "unedited pieces retain the original envelope across the split");
+        right.front().gainDb = -24.0f;
+        expect(!continuesAt(left.front(), right.front(), cut),
+               "changing one piece breaks the inherited gain continuity");
+        const auto merged = mergeContiguous(left, right, cut);
+        expect(merged.size() == 2 && ramp(merged.front(), cut - step) < 0.01f
+               && ramp(merged.back(), cut) == 0.0f,
+               "rejoining split regions with different gains brings both sides smoothly to dry at the seam");
+        const auto render = [](const Regions& regions, double anchor, EdgeFades edges) {
+            juce::AudioBuffer<float> audio(1, 1);
+            audio.setSample(0, 0, 1.0f);
+            applyPlayback(regions, rate, audio, 0, 1, [anchor](int) { return anchor; },
+                [](int offset, int count, juce::AudioBuffer<float>& padded) {
+                    for (int i = 0; i < count; ++i)
+                        padded.setSample(0, i, std::cos(2.0 * pi * 10000.0 * (offset + i) / rate));
+                }, edges);
+            return audio.getSample(0, 0);
+        };
+        expect(render(left, cut - step, {false, true}) > 0.99f
+            && render(right, 0.0, {true, false}) == 1.0f
+            && render(right, fadeSeconds, {true, false}) < 0.1f,
+            "separate playback fades both sides to dry and retains the edited gain away from the seam");
+    }
+}
 }
 
 int main()
@@ -148,5 +182,6 @@ int main()
     cleanupGainAndReadBoundaries();
     preserveFadesThroughClipSplits();
     highSampleRateSibilance();
+    editedSplitHasNoGainJump();
     std::puts("VocalCleanupTests: detection, broadband breath gain, high-band sibilant gain and block continuity passed.");
 }
