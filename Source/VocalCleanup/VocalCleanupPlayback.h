@@ -19,10 +19,10 @@ void applyPlayback(const Regions& regions, double sampleRate,
         return;
 
     constexpr int chunkSize = 256;
-    constexpr int paddedSize = chunkSize + 2 * filterRadius;
+    constexpr int maxPaddedSize = chunkSize + 2 * maxFilterRadius;
     const int channels = destination.getNumChannels();
     // Host buses are mono/stereo. The wider path is for offline buffers.
-    float left[paddedSize], right[paddedSize];
+    float left[maxPaddedSize], right[maxPaddedSize];
     float* storage[] = {left, right};
     juce::AudioBuffer<float> padded;
     std::optional<LowPass> low;
@@ -44,13 +44,14 @@ void applyPlayback(const Regions& regions, double sampleRate,
                 continue;
             if (!low) {
                 low = makeLowPass(sampleRate);
+                const int paddedSize = chunkSize + 2 * low->radius;
                 if (channels <= 2)
                     padded.setDataToReferTo(storage, channels, paddedSize);
                 else
                     padded.setSize(channels, paddedSize);
             }
             padded.clear();
-            readDry(offset - filterRadius, block + 2 * filterRadius, padded);
+            readDry(offset - low->radius, block + 2 * low->radius, padded);
             break;
         }
         for (int i = 0; i < block; ++i) {
@@ -68,8 +69,8 @@ void applyPlayback(const Regions& regions, double sampleRate,
                 if (region->kind == Kind::Breath)
                     *sample = applyBreath(*sample, attenuation);
                 else
-                    *sample += applySibilant(padded.getReadPointer(ch, i + filterRadius), *low, attenuation)
-                        - padded.getSample(ch, i + filterRadius);
+                    *sample += applySibilant(padded.getReadPointer(ch, i + low->radius), *low, attenuation)
+                        - padded.getSample(ch, i + low->radius);
             }
         }
     }

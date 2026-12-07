@@ -197,24 +197,35 @@ Regions detect(int count, double sampleRate, ReadSample&& sample, Cancel cancell
     return regions;
 }
 
-inline constexpr int filterRadius = 12;
-using LowPass = std::array<float, 2 * filterRadius + 1>;
+inline constexpr double referenceFilterRate = 44100.0;
+inline constexpr int referenceFilterRadius = 12;
+inline constexpr double maxSampleRate = 768000.0;
+inline constexpr int maxFilterRadius =
+    static_cast<int>(referenceFilterRadius * maxSampleRate / referenceFilterRate) + 1;
+
+struct LowPass {
+    int radius = 0;
+    std::array<float, 2 * maxFilterRadius + 1> taps{};
+};
 
 inline LowPass makeLowPass(double sampleRate)
 {
     constexpr double pi = 3.141592653589793;
     const double cutoff = std::min(4600.0 / sampleRate, 0.45);
     LowPass low{};
+    low.radius = std::max(1, static_cast<int>(std::ceil(
+        referenceFilterRadius * std::min(sampleRate, maxSampleRate) / referenceFilterRate)));
     float sum = 0.0f;
-    for (int i = -filterRadius; i <= filterRadius; ++i) {
-        const double phase = pi * i / filterRadius;
+    for (int i = -low.radius; i <= low.radius; ++i) {
+        const double phase = pi * i / low.radius;
         const double window = 0.42 + 0.5 * std::cos(phase) + 0.08 * std::cos(2.0 * phase);
         const double sinc = i == 0 ? 2.0 * cutoff : std::sin(2.0 * pi * cutoff * i) / (pi * i);
-        low[static_cast<size_t>(i + filterRadius)] = static_cast<float>(window * sinc);
-        sum += low[static_cast<size_t>(i + filterRadius)];
+        auto& tap = low.taps[static_cast<size_t>(i + low.radius)];
+        tap = static_cast<float>(window * sinc);
+        sum += tap;
     }
-    for (auto& tap : low)
-        tap /= sum;
+    for (int i = 0; i <= 2 * low.radius; ++i)
+        low.taps[static_cast<size_t>(i)] /= sum;
     return low;
 }
 
@@ -235,8 +246,8 @@ inline float applyBreath(float sample, float attenuation)
 inline float applySibilant(const float* center, const LowPass& low, float attenuation)
 {
     float high = 0.0f;
-    for (int i = -filterRadius; i <= filterRadius; ++i)
-        high += low[static_cast<size_t>(i + filterRadius)] * (*center - center[i]);
+    for (int i = -low.radius; i <= low.radius; ++i)
+        high += low.taps[static_cast<size_t>(i + low.radius)] * (*center - center[i]);
     return *center - attenuation * high;
 }
 

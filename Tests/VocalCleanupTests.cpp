@@ -115,6 +115,31 @@ void preserveFadesThroughClipSplits()
         }
     }
 }
+
+void highSampleRateSibilance()
+{
+    constexpr double sampleRate = 192000.0;
+    constexpr int count = 4800;
+    juce::AudioBuffer<float> dry(2, count), wet(2, count);
+    for (int i = 0; i < count; ++i) {
+        dry.setSample(0, i, std::sin(2.0 * pi * 440.0 * i / sampleRate));
+        dry.setSample(1, i, std::sin(2.0 * pi * 10000.0 * i / sampleRate));
+    }
+    wet.makeCopyOf(dry);
+    applyPlayback({{0.0, count / sampleRate, Kind::Sibilant, -36.0f}}, sampleRate, wet, 0, count,
+        [](int i) { return i / sampleRate; },
+        [&](int offset, int length, juce::AudioBuffer<float>& padded) {
+            const int begin = std::max(0, offset);
+            const int end = std::min(count, offset + length);
+            for (int ch = 0; ch < 2; ++ch)
+                padded.copyFrom(ch, begin - offset, dry, ch, begin, end - begin);
+        });
+    const auto highGain = wet.getRMSLevel(1, 1200, 2400) / dry.getRMSLevel(1, 1200, 2400);
+    expect(std::abs(20.0f * std::log10(highGain) + 36.0f) < 2.0f,
+           "192 kHz sibilant reduction should deliver the edited dB at 10 kHz");
+    expect(std::abs(wet.getRMSLevel(0, 1200, 2400) / dry.getRMSLevel(0, 1200, 2400) - 1.0f) < 0.002f,
+           "192 kHz sibilant reduction preserves the low band");
+}
 }
 
 int main()
@@ -122,5 +147,6 @@ int main()
     detectUnvoicedAudio();
     cleanupGainAndReadBoundaries();
     preserveFadesThroughClipSplits();
+    highSampleRateSibilance();
     std::puts("VocalCleanupTests: detection, broadband breath gain, high-band sibilant gain and block continuity passed.");
 }
