@@ -134,7 +134,6 @@ public:
         };
         std::vector<PitchChange> pitches;
         std::vector<StandaloneArrangement::PlacementMove> moves;
-        const auto uses = contentUses(*arrangement);
         for (const auto& change : changes_) {
             const double expectedStart = undo ? change.afterStart : change.beforeStart;
             const double targetStart = undo ? change.beforeStart : change.afterStart;
@@ -152,8 +151,7 @@ public:
             if (!targetPitch)
                 continue;
             const auto live = processor_.getContentSnapshot(change.key);
-            if (uses.at(change.key) != 1 || !live || !live->pitchCurve
-                || live->pitchShiftSettings != expectedPitch->settings)
+            if (!live || !live->pitchCurve || live->pitchShiftSettings != expectedPitch->settings)
                 return false;
             auto notes = live->notes;
             if (!replayVibrato(notes, expectedPitch->notes, targetPitch->notes))
