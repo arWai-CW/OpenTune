@@ -131,6 +131,16 @@ void testHarmonyMotion()
     require(std::abs(wide[1].lower - wide[0].lower) <= 7
                 && std::abs(wide[1].upper - wide[0].upper) <= 7,
             "Harmony motion should stay within a fifth when the phrase permits it");
+
+    const auto pentatonic = buildPitchClassMask(ScaleMode::PentatonicMajor, 0);
+    require(OpenTune::Harmony::Detail::stepMotionExcess(69, 72, pentatonic) == 0
+                && OpenTune::Harmony::Detail::stepMotionExcess(72, 69, pentatonic) == 0
+                && OpenTune::Harmony::Detail::stepMotionExcess(64, 69, pentatonic) > 0,
+            "Adjacent pentatonic degrees can span a minor third, but skipping a degree is a leap");
+    const auto gapped = voiceMelody({{0.0, 0.2, 64}, {0.2, 0.4, 67}}, pentatonic);
+    require(std::abs(gapped[1].upper - gapped[0].upper) <= 3
+                && std::abs(gapped[1].lower - gapped[0].lower) <= 3,
+            "E4 to G4 is a step in C major pentatonic and both harmony parts should hold or step");
 }
 
 void testTrimmedLeadChordContext()

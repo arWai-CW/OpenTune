@@ -74,6 +74,19 @@ inline constexpr int kWholeStep = 2;
 inline constexpr int kPerfectFourth = 5;
 inline constexpr int kPerfectFifth = 7;
 
+inline int stepMotionExcess(int from, int to, const std::array<bool, 12>& scale)
+{
+    if (from == to)
+        return 0;
+    if (!scale[pitchClass(from)] || !scale[pitchClass(to)])
+        return std::max(0, std::abs(to - from) - kWholeStep);
+    const int direction = to > from ? 1 : -1;
+    for (int next = from + direction; next != to; next += direction)
+        if (scale[pitchClass(next)])
+            return std::abs(to - next);
+    return 0;
+}
+
 inline double motionCost(int previousVoice, int voice, int previousLead, int lead)
 {
     const int movement = voice - previousVoice;
@@ -139,8 +152,7 @@ inline std::vector<Voicing> voiceMelody(const std::vector<MelodyNote>& melody,
             const double lowerTarget = 3.5 + 5.0 * width;
             const double upperTarget = 3.5 + 4.5 * width;
             const int previousLead = i > first ? melody[i - 1].midi : lead;
-            const int motionLimit = std::abs(lead - previousLead) <= Detail::kWholeStep
-                ? Detail::kWholeStep : Detail::kPerfectFifth;
+            const bool leadSteps = Detail::stepMotionExcess(previousLead, lead, scale) == 0;
 
             for (int below = 1; below <= 12; ++below) {
                 if (!isCandidate(lead - below))
@@ -174,8 +186,12 @@ inline std::vector<Voicing> voiceMelody(const std::vector<MelodyNote>& melody,
                             auto score = previous[j].score;
                             score.leapsOverFifth += (lowerMotion > Detail::kPerfectFifth)
                                                  + (upperMotion > Detail::kPerfectFifth);
-                            score.excessMotion += std::max(0, lowerMotion - motionLimit)
-                                                + std::max(0, upperMotion - motionLimit);
+                            if (leadSteps)
+                                score.excessMotion += Detail::stepMotionExcess(from.lower, pitch.lower, scale)
+                                                    + Detail::stepMotionExcess(from.upper, pitch.upper, scale);
+                            else
+                                score.excessMotion += std::max(0, lowerMotion - Detail::kPerfectFifth)
+                                                    + std::max(0, upperMotion - Detail::kPerfectFifth);
                             score.parallels += Detail::parallelCount(from, previousLead, pitch, lead);
                             score.offChord += offChord;
                             score.style += local
