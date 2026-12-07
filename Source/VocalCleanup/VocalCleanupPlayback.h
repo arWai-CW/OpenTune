@@ -15,7 +15,7 @@ void applyPlayback(const Regions& regions, double sampleRate,
         return;
     const auto first = std::lower_bound(regions.begin(), regions.end(), sourceAt(0),
         [](const Region& r, double time) { return r.end <= time; });
-    if (first == regions.end() || first->begin >= sourceAt(count - 1))
+    if (first == regions.end() || first->begin > sourceAt(count - 1))
         return;
 
     constexpr int chunkSize = 256;
@@ -37,9 +37,9 @@ void applyPlayback(const Regions& regions, double sampleRate,
             if (region != regions.end())
                 depth = 1.0f - linearGain(region->gainDb);
         }
-        if (region == regions.end() || region->begin >= lastTime)
+        if (region == regions.end() || region->begin > lastTime)
             continue;
-        for (auto r = region; r != regions.end() && r->begin < lastTime; ++r) {
+        for (auto r = region; r != regions.end() && r->begin <= lastTime; ++r) {
             if (r->kind != Kind::Sibilant || r->gainDb == 0.0f)
                 continue;
             if (!low) {
@@ -60,7 +60,7 @@ void applyPlayback(const Regions& regions, double sampleRate,
                 if (region != regions.end())
                     depth = 1.0f - linearGain(region->gainDb);
             }
-            if (region == regions.end() || region->begin >= time || depth == 0.0f)
+            if (region == regions.end() || region->begin > time || depth == 0.0f)
                 continue;
             const float attenuation = ramp(*region, time) * depth;
             for (int ch = 0; ch < channels; ++ch) {

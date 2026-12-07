@@ -50,7 +50,7 @@ int main()
     juce::TemporaryFile file(".otproj");
     auto withAnchors = loaded.value();
     using OpenTune::VocalCleanup::Kind;
-    withAnchors.contents.front().vocalCleanup = {{0.075, 0.15, Kind::Breath, -12.5f},
+    withAnchors.contents.front().vocalCleanup = {{0.075, 0.15, Kind::Breath, -12.5f, 0.001, 0.002},
                                                  {0.16, 0.19, Kind::Sibilant, -6.0f}};
     using OpenTune::HandleKind;
     withAnchors.contents.front().timeGrid.handles = {

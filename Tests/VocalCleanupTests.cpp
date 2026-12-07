@@ -97,11 +97,30 @@ void cleanupGainAndReadBoundaries()
     expect(ratio(0, 7600, 8192) == 1.0f && ratio(1, 7600, 8192) == 1.0f,
            "outside cleanup regions audio stays untouched");
 }
+
+void preserveFadesThroughClipSplits()
+{
+    for (const auto kind : {Kind::Breath, Kind::Sibilant}) {
+        const Regions original{{0.125, 0.25, kind, -10.0f}};
+        for (const double cut : {0.126, 0.1875, 0.249}) {
+            const auto left = slice(original, 0.0, cut);
+            const auto right = slice(original, cut, 0.375);
+            expect(mergeContiguous(left, right, cut) == original, "rejoining removes the split marker");
+            for (const double time : {0.1255, cut - 0.0001, cut, cut + 0.0001, 0.2495}) {
+                const auto& region = time < cut ? left.front() : right.front();
+                const auto localTime = time < cut ? time : time - cut;
+                expect(std::abs(ramp(region, localTime) - ramp(original.front(), time)) < 1e-6f,
+                       "splitting during a cleanup region preserves gain at and around the cut");
+            }
+        }
+    }
+}
 }
 
 int main()
 {
     detectUnvoicedAudio();
     cleanupGainAndReadBoundaries();
+    preserveFadesThroughClipSplits();
     std::puts("VocalCleanupTests: detection, broadband breath gain, high-band sibilant gain and block continuity passed.");
 }

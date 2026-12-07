@@ -11,16 +11,20 @@ namespace OpenTune::VocalCleanup {
 enum class Kind { Breath, Sibilant };
 
 inline constexpr float defaultGain(Kind kind) { return kind == Kind::Breath ? -10.0f : -6.0f; }
+inline constexpr double fadeSeconds = 0.004;
 
 struct Region {
     double begin = 0.0;
     double end = 0.0;
     Kind kind = Kind::Breath;
     float gainDb = defaultGain(Kind::Breath);
+    double fadeInOffset = 0.0;
+    double fadeOutOffset = 0.0;
 
     bool operator==(const Region& other) const
     {
-        return begin == other.begin && end == other.end && kind == other.kind && gainDb == other.gainDb;
+        return begin == other.begin && end == other.end && kind == other.kind && gainDb == other.gainDb
+            && fadeInOffset == other.fadeInOffset && fadeOutOffset == other.fadeOutOffset;
     }
 };
 using Regions = std::vector<Region>;
@@ -30,16 +34,20 @@ inline Regions normalize(Regions regions)
     Regions result;
     regions.erase(std::remove_if(regions.begin(), regions.end(), [](const Region& r) {
         return !std::isfinite(r.begin) || !std::isfinite(r.end) || !std::isfinite(r.gainDb)
+            || !std::isfinite(r.fadeInOffset) || !std::isfinite(r.fadeOutOffset)
             || r.begin < 0.0 || r.end <= r.begin;
     }), regions.end());
     std::stable_sort(regions.begin(), regions.end(), [](const Region& a, const Region& b) {
         return a.begin < b.begin;
     });
     for (auto r : regions) {
+        const double originalBegin = r.begin;
         if (!result.empty())
             r.begin = std::max(r.begin, result.back().end);
         if (r.end > r.begin) {
             r.gainDb = std::clamp(r.gainDb, -36.0f, 0.0f);
+            r.fadeInOffset = std::clamp(r.fadeInOffset + (r.begin - originalBegin), 0.0, fadeSeconds);
+            r.fadeOutOffset = std::clamp(r.fadeOutOffset, 0.0, fadeSeconds);
             result.push_back(r);
         }
     }
@@ -50,15 +58,42 @@ inline Regions slice(const Regions& regions, double begin, double end)
 {
     Regions result;
     for (auto r : regions) {
-        r.begin = std::max(r.begin, begin);
-        r.end = std::min(r.end, end);
-        if (r.end > r.begin) {
-            r.begin -= begin;
-            r.end -= begin;
+        const double clippedBegin = std::max(r.begin, begin);
+        const double clippedEnd = std::min(r.end, end);
+        if (clippedEnd > clippedBegin) {
+            r.fadeInOffset = std::min(fadeSeconds, r.fadeInOffset + (clippedBegin - r.begin));
+            r.fadeOutOffset = std::min(fadeSeconds, r.fadeOutOffset + (r.end - clippedEnd));
+            r.begin = clippedBegin - begin;
+            r.end = clippedEnd - begin;
             result.push_back(r);
         }
     }
     return result;
+}
+
+inline Regions mergeContiguous(Regions left, const Regions& right, double offset)
+{
+    constexpr double tolerance = 1e-9;
+    for (auto region : right) {
+        region.begin += offset;
+        region.end += offset;
+        if (!left.empty()) {
+            auto& previous = left.back();
+            if (previous.kind == region.kind && previous.gainDb == region.gainDb
+                && previous.fadeOutOffset > 0.0 && region.fadeInOffset > 0.0
+                && std::abs(previous.end - region.begin) < tolerance
+                && std::abs(previous.fadeOutOffset
+                    - std::min(fadeSeconds, region.end - region.begin + region.fadeOutOffset)) < tolerance
+                && std::abs(region.fadeInOffset
+                    - std::min(fadeSeconds, previous.end - previous.begin + previous.fadeInOffset)) < tolerance) {
+                previous.end = region.end;
+                previous.fadeOutOffset = region.fadeOutOffset;
+                continue;
+            }
+        }
+        left.push_back(region);
+    }
+    return left;
 }
 
 template <typename ReadSample, typename Cancel = bool (*)()>
@@ -188,7 +223,8 @@ inline float linearGain(float db) { return std::exp(db * 0.11512925465f); }
 inline float ramp(const Region& region, double sourceTime)
 {
     return static_cast<float>(std::clamp(
-        std::min(sourceTime - region.begin, region.end - sourceTime) / 0.004, 0.0, 1.0));
+        std::min(sourceTime - region.begin + region.fadeInOffset,
+                 region.end - sourceTime + region.fadeOutOffset) / fadeSeconds, 0.0, 1.0));
 }
 
 inline float applyBreath(float sample, float attenuation)

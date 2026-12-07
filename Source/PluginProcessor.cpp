@@ -3282,12 +3282,8 @@ std::optional<MergeOutcome> OpenTuneAudioProcessor::mergePlacements(int trackId,
     mergedPayload.pitchShiftSettings = leadingSnapshot->pitchShiftSettings;
     mergedPayload.volumeEnvelope = AutomationLane::mergeContiguous(
         leadingSnapshot->volumeEnvelope, trailingSnapshot->volumeEnvelope, leadingDurationSeconds);
-    mergedPayload.vocalCleanup = leadingSnapshot->vocalCleanup;
-    for (auto region : trailingSnapshot->vocalCleanup) {
-        region.begin += leadingDurationSeconds;
-        region.end += leadingDurationSeconds;
-        mergedPayload.vocalCleanup.push_back(region);
-    }
+    mergedPayload.vocalCleanup = VocalCleanup::mergeContiguous(
+        leadingSnapshot->vocalCleanup, trailingSnapshot->vocalCleanup, leadingDurationSeconds);
 
     const ContentKey mergedKey = createStandaloneClipOwner(*standaloneContentRepository_,
                                                            *contentRenderService_,
