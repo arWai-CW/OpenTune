@@ -1,5 +1,4 @@
 #include "StandaloneHarmonyHumanize.h"
-#include "HarmonyHumanize.h"
 #include "PluginProcessor.h"
 #include "StandaloneArrangement.h"
 
@@ -40,43 +39,36 @@ std::map<ContentKey, int> contentUses(const StandaloneArrangement& arrangement)
 }
 
 std::optional<PitchShiftEditState> rollPitch(const EditableContentSnapshot& live, const Placement& placement,
-    const std::vector<Note>& baseline, const std::shared_ptr<const PitchCurveSnapshot>& baselineCurve,
+    std::vector<TrackedVibrato>& tracked,
     const std::optional<HumanizeRoll>& roll)
 {
-    PitchShiftEditState pitch{live.pitchShiftSettings, baseline, {}};
+    if (live.notes.size() != tracked.size())
+        return std::nullopt;
+    PitchShiftEditState pitch{live.pitchShiftSettings, live.notes, {}};
     const auto& grid = *live.timeGrid;
     const double clipStart = grid.tauForward(placement.clipInSeconds);
     const double clipEnd = clipStart + placement.durationSeconds;
     bool changed = false;
     for (std::size_t index = 0; index < pitch.notes.size(); ++index) {
         auto& note = pitch.notes[index];
-        if (!note.isVoiced)
-            continue;
         const double outputDuration = std::min(clipEnd, grid.tauForward(note.endTime))
             - std::max(clipStart, grid.tauForward(note.startTime));
-        const auto vibrato = humanizedVibrato({note.vibratoDepth, note.vibratoRate}, roll,
+        changed |= tracked[index].apply(note, roll,
             std::min(note.endTime - note.startTime, outputDuration), placement.placementId, index);
-        changed |= vibrato.depth != note.vibratoDepth || vibrato.rate != note.vibratoRate;
-        note.vibratoDepth = vibrato.depth;
-        note.vibratoRate = vibrato.rate;
     }
-    if (!changed) {
-        if (live.pitchCurve == baselineCurve)
-            return std::nullopt;
-        pitch.segments = baselineCurve->getCorrectionSegments();
-        return pitch;
-    }
+    if (!changed)
+        return std::nullopt;
 
     using Parameters = std::tuple<float, float, float, float>;
     std::map<Parameters, std::vector<F0FrameRange>> ranges;
-    for (const auto& segment : baselineCurve->getCorrectionSegments()) {
+    for (const auto& segment : live.pitchCurve->getCorrectionSegments()) {
         if (segment.source != Segment::Source::NoteBased)
             continue;
         const auto& p = segment.parameterSnapshot;
         ranges[{p.retuneSpeed, p.vibratoDepth, p.vibratoRate, p.pitchDriftScale}]
             .push_back({segment.startFrame, segment.endFrame});
     }
-    auto curve = PitchCurve::fromSnapshot(baselineCurve);
+    auto curve = PitchCurve::fromSnapshot(live.pitchCurve);
     for (const auto& [params, spans] : ranges) {
         const auto [retune, depth, rate, drift] = params;
         curve->applyCorrectionToRanges(pitch.notes, spans, static_cast<float>(pitch.settings.getPitchRatio()),
@@ -147,9 +139,9 @@ bool StandaloneHarmonyHumanize::apply(int track, bool reset)
         if (entry == saved.end()) {
             if (reset || uses.at(placement.contentKey) != 1 || !snapshot || !isTuned(*snapshot))
                 return;
+            const std::vector<TrackedVibrato> vibrato(snapshot->notes.begin(), snapshot->notes.end());
             entry = saved.emplace(placement.placementId, Baseline{placement.contentKey,
-                placement.timelineStartSeconds, placement.timelineStartSeconds, snapshot->notes,
-                snapshot->pitchCurve, snapshot->pitchCurve, snapshot->notesRevision}).first;
+                placement.timelineStartSeconds, placement.timelineStartSeconds, vibrato}).first;
         }
         auto& baseline = entry->second;
         if (baseline.key != placement.contentKey)
@@ -158,15 +150,12 @@ bool StandaloneHarmonyHumanize::apply(int track, bool reset)
         if (placement.timelineStartSeconds == baseline.lastStart)
             timing.push_back({placement, &baseline});
 
-        if (uses.at(placement.contentKey) != 1 || !snapshot || !snapshot->pitchCurve
-            || snapshot->notesRevision != baseline.lastNotesRevision
-            || snapshot->pitchCurve != baseline.lastCurve.lock())
+        if (uses.at(placement.contentKey) != 1 || !snapshot || !snapshot->pitchCurve)
             return;
-        const auto pitch = rollPitch(*snapshot, placement, baseline.notes, baseline.curve, roll);
+        auto tracked = baseline.vibrato;
+        const auto pitch = rollPitch(*snapshot, placement, tracked, roll);
         if (pitch && processor_.applyContentPitchShiftState(placement.contentKey, *pitch)) {
-            const auto updated = processor_.getContentSnapshot(placement.contentKey);
-            baseline.lastNotesRevision = updated->notesRevision;
-            baseline.lastCurve = updated->pitchCurve;
+            baseline.vibrato = std::move(tracked);
             pitchChanged = true;
         }
     });

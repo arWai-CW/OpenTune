@@ -99,6 +99,30 @@ void testTimingAtProjectStart()
     }
 }
 
+void testResetPreservesOtherNoteEdits()
+{
+    OpenTune::Note note;
+    note.endTime = 1.0;
+    note.vibratoDepth = 4.0f;
+    TrackedVibrato tracked(note);
+    require(tracked.apply(note, HumanizeRoll{12}, 1.0, 10, 0), "Expected an initial vibrato roll");
+    note.eq.emplace().active = false;
+    note.outputGainDb = -6.0f;
+    note.pitchOffset = 0.4f;
+    require(tracked.apply(note, HumanizeRoll{34}, 1.0, 10, 0)
+        && tracked.apply(note, std::nullopt, 1.0, 10, 0), "Non-vibrato edits must not block reroll or reset");
+    require(note.vibratoDepth == 4.0f && note.vibratoRate == 7.5f && note.eq && !note.eq->active
+        && note.outputGainDb == -6.0f && note.pitchOffset == 0.4f, "Reset must only restore vibrato fields");
+
+    require(tracked.apply(note, HumanizeRoll{12}, 1.0, 10, 0), "Expected another vibrato roll");
+    auto resized = note;
+    resized.endTime = 0.9;
+    require(!tracked.apply(resized, std::nullopt, 0.9, 10, 0), "Do not reset a different note");
+    note.vibratoDepth = 30.0f;
+    require(!tracked.apply(note, std::nullopt, 1.0, 10, 0) && note.vibratoDepth == 30.0f,
+        "Reset must not overwrite authored vibrato");
+}
+
 } // namespace
 
 int main()
@@ -106,5 +130,6 @@ int main()
     testRerollAndReset();
     testVibratoCharacter();
     testTimingAtProjectStart();
+    testResetPreservesOtherNoteEdits();
     std::cout << "HarmonyHumanizeTests passed\n";
 }

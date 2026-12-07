@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Utils/Note.h"
+
 #include <algorithm>
 #include <cstdint>
 #include <optional>
@@ -9,6 +11,8 @@ namespace OpenTune::Harmony {
 struct Vibrato {
     float depth;
     float rate;
+
+    bool operator==(Vibrato other) const { return depth == other.depth && rate == other.rate; }
 };
 
 class HumanizeRoll {
@@ -65,5 +69,36 @@ inline Vibrato humanizedVibrato(Vibrato baseline, const std::optional<HumanizeRo
 {
     return roll ? roll->vibrato(baseline, duration, clip, note) : baseline;
 }
+
+struct TrackedVibrato {
+    explicit TrackedVibrato(const Note& note)
+        : start(note.startTime), end(note.endTime), voiced(note.isVoiced),
+          baseline{note.vibratoDepth, note.vibratoRate}, last(baseline) {}
+
+    bool matches(const Note& note) const
+    {
+        return start == note.startTime && end == note.endTime && voiced == note.isVoiced;
+    }
+
+    bool apply(Note& note, const std::optional<HumanizeRoll>& roll, double duration,
+               std::uint64_t clip, std::uint64_t index)
+    {
+        if (!voiced || !matches(note) || !(last == Vibrato{note.vibratoDepth, note.vibratoRate}))
+            return false;
+        const auto next = humanizedVibrato(baseline, roll, duration, clip, index);
+        if (next == last)
+            return false;
+        note.vibratoDepth = next.depth;
+        note.vibratoRate = next.rate;
+        last = next;
+        return true;
+    }
+
+    double start;
+    double end;
+    bool voiced;
+    Vibrato baseline;
+    Vibrato last;
+};
 
 } // namespace OpenTune::Harmony

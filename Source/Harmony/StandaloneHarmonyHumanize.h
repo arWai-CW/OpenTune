@@ -1,7 +1,7 @@
 #pragma once
 
 #include "Content/ContentKey.h"
-#include "Utils/Note.h"
+#include "HarmonyHumanize.h"
 
 #include <map>
 #include <memory>
@@ -9,8 +9,6 @@
 namespace OpenTune {
 
 class OpenTuneAudioProcessor;
-class PitchCurveSnapshot;
-
 namespace Harmony {
 
 class StandaloneHarmonyHumanize {
@@ -27,10 +25,7 @@ private:
         ContentKey key;
         double start;
         double lastStart;
-        std::vector<Note> notes;
-        std::shared_ptr<const PitchCurveSnapshot> curve;
-        std::weak_ptr<const PitchCurveSnapshot> lastCurve;
-        std::uint64_t lastNotesRevision;
+        std::vector<TrackedVibrato> vibrato;
     };
 
     OpenTuneAudioProcessor& processor_;
