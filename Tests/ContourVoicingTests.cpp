@@ -18,10 +18,133 @@ void require(bool condition, const char* message)
     }
 }
 
+void testBackingChords()
+{
+    const Chord cMajor{0, false};
+    const Chord fMinor{5, true};
+    constexpr float tuningHz = 415.0f;
+    const auto progress = detectBackingChords(2 * kChordSampleRate, 6 * kChordSampleRate, tuningHz,
+        [](std::int64_t start, float* samples, float*, int count) {
+            for (int i = 0; i < count; ++i) {
+                const double time = double(start + i) / kChordSampleRate;
+                const auto tone = [time](int midi) {
+                    return 0.15 * std::sin(2.0 * 3.141592653589793 * PitchUtils::midiToFreq(midi, tuningHz) * time);
+                };
+                if (time >= 2.0 && time < 3.4)
+                    samples[i] = tone(55) + tone(60) + tone(64); // Inverted C major
+                else if (time >= 3.4 && time < 4.8)
+                    samples[i] = tone(53) + tone(56) + tone(60);
+                else if (time >= 5.0 && time < 5.3)
+                    samples[i] = tone(55) + tone(60) + tone(64); // Too short to label
+                else if (time >= 5.4)
+                    samples[i] = tone(55) + tone(60); // No third
+            }
+        });
+    require(progress.size() == 2, "Ignore silence, brief chords and ambiguous fifths");
+    require(chordForSpan(progress, 2.3, 2.6) == cMajor, "Detect inverted C major at its timeline offset");
+    require(chordForSpan(progress, 3.9, 4.2) == fMinor, "Detect F minor after the chord change");
+    require(!chordForSpan(progress, 4.9, 5.0), "Do not extend a chord into a gap");
+    require(!chordForSpan({{0.0, 1.0, cMajor}, {1.0, 2.0, fMinor}}, 0.5, 1.5),
+            "A note evenly split across chords has no dominant backing chord");
+
+    const auto scale = buildPitchClassMask(ScaleMode::Major, 0);
+    const auto voices = voiceMelody({{0.0, 0.2, 62, cMajor}, {0.2, 0.4, 62, fMinor}}, scale);
+    require(cMajor.contains(voices[0].lower) && cMajor.contains(voices[0].upper)
+                && fMinor.contains(voices[1].lower) && fMinor.contains(voices[1].upper),
+            "An unchanged passing-note lead should get backing tones from each chord, even outside its key");
+    require(voices[0].lower < 62 && voices[0].upper > 62
+                && voices[1].lower < 62 && voices[1].upper > 62,
+            "Backing-aware parts should still surround the lead");
+    const auto fallback = voiceMelody({{0.0, 0.2, 62}}, scale);
+    const auto noChord = voiceMelody({{0.0, 0.2, 62, chordForSpan(progress, 0.0, 0.2)}}, scale);
+    require(fallback[0].lower == noChord[0].lower && fallback[0].upper == noChord[0].upper,
+            "No confident backing chord should preserve melody-only voicing");
+}
+
+void testBackingChordDuration()
+{
+    const auto detectBurst = [](double onset, double release, double nextOnset = 0.0,
+                                double nextRelease = 0.0) {
+        return detectBackingChords(0, 2 * kChordSampleRate, 440.0,
+            [=](std::int64_t start, float* samples, float*, int count) {
+                for (int i = 0; i < count; ++i) {
+                    const double time = double(start + i) / kChordSampleRate;
+                    if (!(time >= onset && time < release)
+                        && !(time >= nextOnset && time < nextRelease))
+                        continue;
+                    for (const int midi : {60, 64, 67})
+                        samples[i] += 0.15f * std::sin(2.0 * 3.141592653589793
+                                                      * PitchUtils::midiToFreq(midi) * time);
+                }
+            });
+    };
+    require(detectBurst(0.075, 0.325).empty(),
+            "A chord shorter than two hops must not gain duration from overlapping windows");
+    const auto sustained = detectBurst(0.125, 0.875);
+    require(chordForSpan(sustained, 0.2, 0.8) == Chord{0, false},
+            "Retain the sustained portion of the chord");
+    require(!chordForSpan(sustained, 0.025, 0.1) && !chordForSpan(sustained, 0.9, 0.975),
+            "Silent backing on either side of a chord must not affect voicing");
+    const auto staccato = detectBurst(0.075, 0.325, 0.525, 0.775);
+    require(chordForSpan(staccato, 0.1, 0.3) == Chord{0, false}
+                && chordForSpan(staccato, 0.55, 0.75) == Chord{0, false},
+            "Repeated short hits of the same chord should qualify together");
+    require(chordForSpan(staccato, 0.1, 0.75) == Chord{0, false},
+            "A vocal note spanning both hits should count both sounding portions");
+    require(!chordForSpan(staccato, 0.35, 0.5),
+            "A vocal note entirely in the gap should still use melody-only voicing");
+    require(detectBurst(0.075, 0.325, 0.925, 1.175).empty(),
+            "Long silence must not connect short hits");
+    require(detectBurst(0.075, 0.225, 0.425, 0.575).empty(),
+            "Silence itself must not count toward the minimum chord duration");
+}
+
+void testPhaseInvertedBacking()
+{
+    const auto harmony = detectBackingChords(0, kChordSampleRate, 440.0,
+        [](std::int64_t start, float* left, float* right, int count) {
+            for (int i = 0; i < count; ++i) {
+                const double time = double(start + i) / kChordSampleRate;
+                for (const int midi : {62, 66, 69})
+                    left[i] += 0.15f * std::sin(2.0 * 3.141592653589793 * PitchUtils::midiToFreq(midi) * time);
+                right[i] = -left[i];
+            }
+        });
+    require(chordForSpan(harmony, 0.2, 0.8) == Chord{2, false},
+            "Equal and opposite stereo channels should still yield their chord");
+}
+
+void testTrimmedLeadChordContext()
+{
+    const auto sampleAt = [](double time) { return std::llround(time * kChordSampleRate); };
+    const ChordAnalysisRange backing{sampleAt(0.0), sampleAt(1.2)};
+    const auto read = [](std::int64_t start, float* samples, float*, int count) {
+        for (int i = 0; i < count; ++i) {
+            const double time = double(start + i) / kChordSampleRate;
+            if (time < 0.075 || (time >= 0.325 && time < 0.525) || time >= 0.775)
+                continue;
+            for (const int midi : {60, 64, 67})
+                samples[i] += 0.15f * std::sin(2.0 * 3.141592653589793 * PitchUtils::midiToFreq(midi) * time);
+        }
+    };
+    for (const double edge : {0.09, 0.68}) {
+        const auto range = backingChordAnalysisRange({sampleAt(edge), sampleAt(edge + 0.08)}, backing);
+        const auto chords = detectBackingChords(range.first, range.end, 440.0, read);
+        require(chordForSpan(chords, edge, edge + 0.08) == Chord{0, false},
+                "A short trimmed vocal clip should get chord evidence from backing hits outside the clip");
+        require(range.first == backing.first && range.end == backing.end,
+                "The widened analysis range should stop at the available backing");
+    }
+}
+
 } // namespace
 
 int main()
 {
+    testBackingChords();
+    testBackingChordDuration();
+    testPhaseInvertedBacking();
+    testTrimmedLeadChordContext();
     const auto scale = buildPitchClassMask(ScaleMode::Major, 0);
     const std::vector<MelodyNote> melody{
         {0.0, 0.25, 60}, {0.25, 0.5, 62}, {0.5, 0.75, 64}, {0.75, 1.0, 67},

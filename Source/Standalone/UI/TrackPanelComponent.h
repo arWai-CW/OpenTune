@@ -510,7 +510,10 @@ public:
         // 轨道上下文菜单操作回调
         virtual void trackAddRequested() {}
         virtual void trackDuplicateRequested(int trackId) { juce::ignoreUnused(trackId); }
-        virtual void trackHarmonyRequested(int trackId) { juce::ignoreUnused(trackId); }
+        virtual void trackHarmonyRequested(int trackId, int backingTrackId)
+        {
+            juce::ignoreUnused(trackId, backingTrackId);
+        }
         virtual void trackDeleteRequested(int trackId) { juce::ignoreUnused(trackId); }
         virtual void trackColorRandomizeRequested(int trackId) { juce::ignoreUnused(trackId); }
         // 可见轨道数量变化回调（用于同步ArrangementView滚动边界）

@@ -7,11 +7,112 @@
 #include "PluginProcessor.h"
 #include "StandaloneArrangement.h"
 #include "Utils/LocalizationManager.h"
+#include "Utils/PlacementFade.h"
+#include "Utils/PlaybackAudioReader.h"
 #include "Utils/PitchUtils.h"
 #include "Utils/ScaleUiMapping.h"
+#include "Utils/TimeCoordinate.h"
+#include "Utils/TuningConfig.h"
 
 namespace OpenTune::Harmony {
 namespace {
+
+std::vector<StandaloneArrangement::PlaybackPlacement> backingPlacements(
+    const OpenTuneAudioProcessor& processor, const StandaloneArrangement& arrangement, int trackId)
+{
+    std::vector<StandaloneArrangement::PlaybackPlacement> backing;
+    const auto* service = processor.getContentRenderService();
+    if (trackId < 0 || !service)
+        return backing;
+    const int count = arrangement.getNumPlacements(trackId);
+    for (int index = 0; index < count; ++index) {
+        StandaloneArrangement::Placement clip;
+        if (!arrangement.getPlacementByIndex(trackId, index, clip))
+            continue;
+        StandaloneArrangement::PlaybackPlacement playback;
+        if (!service->getPlaybackReadSource(clip.contentKey, playback.source)
+            || !playback.hasPlayableSource())
+            continue;
+        playback.contentKey = clip.contentKey;
+        playback.timelineStartSeconds = clip.timelineStartSeconds;
+        playback.durationSeconds = clip.durationSeconds;
+        playback.clipInSeconds = clip.clipInSeconds;
+        playback.gain = clip.gain;
+        playback.fadeInDuration = clip.fadeInDuration;
+        playback.fadeOutDuration = clip.fadeOutDuration;
+        backing.push_back(std::move(playback));
+    }
+    StandaloneArrangement::buildPlaybackGeometry(backing, TimeCoordinate::kRenderSampleRate);
+    return backing;
+}
+
+std::vector<ChordSpan> chordsForPlacement(
+    const std::vector<StandaloneArrangement::PlaybackPlacement>& backing,
+    const StandaloneArrangement::Placement& lead, float tuningHz)
+{
+    constexpr auto rate = TimeCoordinate::kRenderSampleRate;
+    constexpr int decimation = static_cast<int>(rate) / kChordSampleRate;
+    static_assert(rate == kChordSampleRate * decimation);
+    std::optional<ChordAnalysisRange> available;
+    for (const auto& clip : backing) {
+        const auto& geo = clip.sampleGeometry;
+        if (geo.playbackBeginSample >= geo.playbackEndSample)
+            continue;
+        const auto first = TimeCoordinate::secondsToSamplesFloor(
+            TimeCoordinate::samplesToSeconds(geo.playbackBeginSample, rate), kChordSampleRate);
+        const auto end = TimeCoordinate::secondsToSamplesCeil(
+            TimeCoordinate::samplesToSeconds(geo.playbackEndSample, rate), kChordSampleRate);
+        if (available) {
+            available->first = std::min(available->first, first);
+            available->end = std::max(available->end, end);
+        } else {
+            available = ChordAnalysisRange{first, end};
+        }
+    }
+    if (!available)
+        return {};
+
+    const auto [first, end] = backingChordAnalysisRange({
+        TimeCoordinate::secondsToSamplesFloor(lead.timelineStartSeconds, kChordSampleRate),
+        TimeCoordinate::secondsToSamplesCeil(lead.timelineEndSeconds(), kChordSampleRate)}, *available);
+    if (first >= end)
+        return {};
+
+    std::vector<const StandaloneArrangement::PlaybackPlacement*> overlaps;
+    for (const auto& clip : backing)
+        if (clip.sampleGeometry.playbackBeginSample < end * decimation
+            && clip.sampleGeometry.playbackEndSample > first * decimation)
+            overlaps.push_back(&clip);
+    if (overlaps.empty())
+        return {};
+
+    juce::AudioBuffer<float> audio;
+    return detectBackingChords(first, end, tuningHz, [&](std::int64_t start, float* left, float* right, int count) {
+        const auto windowStart = start * decimation;
+        for (const auto* clip : overlaps) {
+            const auto& geometry = clip->sampleGeometry;
+            const auto begin = std::max(windowStart, geometry.playbackBeginSample);
+            const auto finish = std::min(windowStart + count * decimation, geometry.playbackEndSample);
+            if (begin >= finish)
+                continue;
+
+            const auto size = static_cast<int>(finish - begin);
+            const double offset = TimeCoordinate::samplesToSeconds(begin - geometry.playbackBeginSample, rate);
+            audio.setSize(2, size, false, false, true);
+            const PlaybackReadRequest request(clip->source, begin - geometry.offsetSamples, rate,
+                                              size, clip->outputAnchorSeconds + offset);
+            const int read = readExportPlaybackAudio(request, audio, 0);
+            for (int i = 0; i < read; ++i) {
+                const float fade = placementFadeGain(offset + TimeCoordinate::samplesToSeconds(i, rate),
+                    clip->durationSeconds, clip->fadeInDuration, clip->fadeOutDuration);
+                const auto sample = (begin - windowStart + i) / decimation;
+                const float gain = clip->gain * fade / decimation;
+                left[sample] += audio.getSample(0, i) * gain;
+                right[sample] += audio.getSample(1, i) * gain;
+            }
+        }
+    });
+}
 
 std::vector<Note> melodyForPlacement(const EditableContentSnapshot& source,
                                      const StandaloneArrangement::Placement& placement)
@@ -67,9 +168,12 @@ DetectedKey resolveKey(const EditableContentSnapshot& source, const std::vector<
 }
 
 std::array<EditableContentSnapshot, kVoiceCount> makeVoices(
-    const EditableContentSnapshot& source, const std::vector<Note>& notes)
+    const EditableContentSnapshot& source, const std::vector<Note>& notes,
+    const StandaloneArrangement::Placement& placement, const std::vector<ChordSpan>& chords)
 {
     const auto timeline = F0Timeline::forCurve(*source.pitchCurve);
+    const auto& grid = *source.timeGrid;
+    const double timelineOffset = placement.timelineStartSeconds - grid.tauForward(placement.clipInSeconds);
     std::vector<MelodyNote> melody;
     melody.reserve(notes.size());
     for (const auto& note : notes) {
@@ -77,7 +181,9 @@ std::array<EditableContentSnapshot, kVoiceCount> makeVoices(
             note.getAdjustedPitch(), [&source](int first, int last, auto&& sink) {
                 source.forEachEffectiveF0Span(first, last, sink);
             });
-        melody.push_back({note.startTime, note.endTime, midi});
+        const auto chord = chordForSpan(chords, timelineOffset + grid.tauForward(note.startTime),
+                                       timelineOffset + grid.tauForward(note.endTime));
+        melody.push_back({note.startTime, note.endTime, midi, chord});
     }
     const auto key = resolveKey(source, melody);
     const auto scale = buildInScalePitchClasses(scaleToUiScaleType(key.scale), static_cast<int>(key.root));
@@ -112,7 +218,8 @@ std::array<EditableContentSnapshot, kVoiceCount> makeVoices(
 
 } // namespace
 
-TrackResult generateTracks(OpenTuneAudioProcessor& processor, int sourceTrack, int visibleCount)
+TrackResult generateTracks(OpenTuneAudioProcessor& processor, int sourceTrack, int visibleCount,
+                           int backingTrack)
 {
     auto* arrangement = processor.getStandaloneArrangement();
     auto* repository = processor.getStandaloneContentRepository();
@@ -139,6 +246,10 @@ TrackResult generateTracks(OpenTuneAudioProcessor& processor, int sourceTrack, i
         if (arrangement->getNumPlacements(visibleCount + part) != 0)
             return TrackResult::TrackLimit;
 
+    const auto backing = backingTrack >= 0 && backingTrack < visibleCount && backingTrack != sourceTrack
+        ? backingPlacements(processor, *arrangement, backingTrack)
+        : std::vector<StandaloneArrangement::PlaybackPlacement>{};
+    const auto tuningHz = TuningConfig::currentTuningHz();
     const auto count = arrangement->getNumPlacements(sourceTrack);
     for (int index = 0; index < count; ++index) {
         Placement lead;
@@ -151,7 +262,7 @@ TrackResult generateTracks(OpenTuneAudioProcessor& processor, int sourceTrack, i
         if (notes.empty())
             continue;
 
-        const auto voices = makeVoices(*source, notes);
+        const auto voices = makeVoices(*source, notes, lead, chordsForPlacement(backing, lead, tuningHz));
         if (std::any_of(voices.begin(), voices.end(), [](const auto& voice) {
                 return voice.pitchCurve->getCorrectionSegments().empty();
             }))

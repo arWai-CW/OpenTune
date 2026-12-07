@@ -603,7 +603,19 @@ void TrackPanelComponent::showTrackMenu(int trackIndex, const juce::PopupMenu::O
     juce::PopupMenu menu;
     menu.addItem(1, LOC(kAddTrack));
     menu.addItem(2, LOC(kDuplicateTrack));
-    menu.addItem(6, LOC(kGenerateHarmony));
+    constexpr int melodyOnly = 6;
+    constexpr int backingBase = melodyOnly + 1;
+    if (visibleTrackCount_ > 1) {
+        juce::PopupMenu harmony;
+        for (int track = 0; track < visibleTrackCount_; ++track)
+            if (track != trackIndex)
+                harmony.addItem(backingBase + track, LOC(kHarmonyWithBacking) + juce::String(track + 1));
+        harmony.addSeparator();
+        harmony.addItem(melodyOnly, LOC(kHarmonyMelodyOnly));
+        menu.addSubMenu(LOC(kGenerateHarmony), harmony);
+    } else {
+        menu.addItem(melodyOnly, LOC(kGenerateHarmony));
+    }
     menu.addSeparator();
 
     juce::PopupMenu colorSub;
@@ -618,13 +630,19 @@ void TrackPanelComponent::showTrackMenu(int trackIndex, const juce::PopupMenu::O
         [safeThis = juce::Component::SafePointer<TrackPanelComponent>(this), trackIndex](int result) {
             if (safeThis == nullptr)
                 return;
+            if (result >= melodyOnly) {
+                const int backing = result == melodyOnly ? -1 : result - backingBase;
+                safeThis->listeners_.call([trackIndex, backing](Listener& listener) {
+                    listener.trackHarmonyRequested(trackIndex, backing);
+                });
+                return;
+            }
             switch (result) {
                 case 1: safeThis->listeners_.call([](Listener& l) { l.trackAddRequested(); }); break;
                 case 2: safeThis->listeners_.call([trackIndex](Listener& l) { l.trackDuplicateRequested(trackIndex); }); break;
                 case 3: safeThis->listeners_.call([trackIndex](Listener& l) { l.trackColorChangeRequested(trackIndex); }); break;
                 case 4: safeThis->listeners_.call([trackIndex](Listener& l) { l.trackColorRandomizeRequested(trackIndex); }); break;
                 case 5: safeThis->listeners_.call([trackIndex](Listener& l) { l.trackDeleteRequested(trackIndex); }); break;
-                case 6: safeThis->listeners_.call([trackIndex](Listener& l) { l.trackHarmonyRequested(trackIndex); }); break;
                 default: break;
             }
         });

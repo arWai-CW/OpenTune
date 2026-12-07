@@ -39,6 +39,8 @@
     { Keys::kAddTrack, "新建軌道" },
     { Keys::kDuplicateTrack, "複製軌道" },
     { Keys::kGenerateHarmony, "產生和聲軌道" },
+    { Keys::kHarmonyWithBacking, "使用伴奏軌道 " },
+    { Keys::kHarmonyMelodyOnly, "無伴奏（僅使用旋律）" },
     { Keys::kHarmonyUpper, "高音和聲" },
     { Keys::kHarmonyLower, "低音和聲" },
     { Keys::kHarmonyTrackLimit, "產生和聲需要兩個空置軌道。" },
