@@ -6157,6 +6157,7 @@ bool OpenTuneAudioProcessor::commitVocalCleanup(ContentKey key, VocalCleanup::Re
             }, key, before->vocalCleanup, std::move(regions)));
     }
     notifyContentChanged(key);
+    notifyContentEditCompleted(key);
     return true;
 }
 

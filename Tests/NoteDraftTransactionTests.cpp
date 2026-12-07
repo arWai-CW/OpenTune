@@ -288,6 +288,30 @@ bool runMixParameterUndoRestoresLineBase()
                   "Undo must restore the drawing's base frequency at its original frame");
 }
 
+bool runVocalCleanupEditNotification()
+{
+    using namespace VocalCleanup;
+    OpenTuneAudioProcessor processor;
+    processor.prepareToPlay(44100.0, 512);
+    auto& repository = *processor.getStandaloneContentRepository();
+    const auto key = repository.createClip();
+    auto audio = std::make_shared<juce::AudioBuffer<float>>(1, 44100);
+    audio->clear();
+    repository.findClip(key)->applyAudioBuffer(audio, 44100.0);
+    std::vector<ContentKey> completed;
+    processor.setContentEditCompletedCallback([&](ContentKey edited) { completed.push_back(edited); });
+
+    Regions regions{{0.1, 0.2, Kind::Breath, -10.0f}};
+    const auto commands = processor.getContentCommands();
+    const auto scan = commands->commitVocalCleanup(key, regions);
+    regions.front().gainDb = -15.0f;
+    const auto gainEdit = commands->commitVocalCleanup(key, regions);
+    const auto noChange = commands->commitVocalCleanup(key, regions);
+    processor.setContentEditCompletedCallback({});
+    return expect(scan && gainEdit && !noChange && completed == std::vector<ContentKey>{key, key},
+                  "Standalone cleanup scan and gain edit must notify project dirty state; no-op must not");
+}
+
 } // namespace
 
 int main()
@@ -295,5 +319,6 @@ int main()
     juce::ScopedJuceInitialiser_GUI juceInitialiser;
     return runTransactions() && runCorrectionDraftTransaction() && runInsertionAndDeletionTransactions()
         && runMixAutoSnapScope() && runMixParameterUndoRestoresLineBase()
+        && runVocalCleanupEditNotification()
         ? 0 : 1;
 }
