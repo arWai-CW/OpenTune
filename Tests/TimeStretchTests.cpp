@@ -325,6 +325,23 @@ bool testVocalAlignmentKeepsWarpCrossingOverlapBoundary()
         && preservesTimingAudioInRange(*grid, *plan.grid, {3.3, 4.0});
 }
 
+bool testVocalAlignmentUpdatesPreviousAlignment()
+{
+    const auto grid = TimeGridSnapshot::makeIdentity(4.0);
+    const ContentTimelineProjection placement{0.0, 4.0, 0.0, 4.0};
+    const TimingCorrespondences first{{0.5, 3.5}, {{{1.0, false}, 1.15}, {{1.8, false}, 1.8}, {{2.5, false}, 2.65}}};
+    const auto initial = planVocalAlignment(first, *grid, placement, 1.0);
+    if (!initial.grid)
+        return false;
+    const TimingCorrespondences second{{0.5, 3.5}, {{{1.0, false}, 1.25}, {{1.8, false}, 1.8}, {{2.5, false}, 2.55}}};
+    const auto adjusted = planVocalAlignment(second, *initial.grid, placement, 0.5, {{2.35, 3.2}});
+    return adjusted.grid && adjusted.movedAnchors == 1
+        && adjusted.grid->handles().size() == initial.grid->handles().size()
+        && std::abs(adjusted.grid->tauForward(1.0) - 1.20) < 1e-9
+        && preservesTimingAudioInRange(*initial.grid, *adjusted.grid, {2.35, 3.2})
+        && preservesTimingAudioInRange(*grid, *adjusted.grid, {0.0, 0.5});
+}
+
 bool testUnreliableVocalAlignment()
 {
     const auto grid = TimeGridSnapshot::makeIdentity(4.0);
@@ -1007,6 +1024,10 @@ int main()
     }
     if (!testVocalAlignmentKeepsWarpCrossingOverlapBoundary()) {
         std::fputs("FAIL: a warp crossing the overlap boundary blocked independent edits\n", stderr);
+        return 1;
+    }
+    if (!testVocalAlignmentUpdatesPreviousAlignment()) {
+        std::fputs("FAIL: repeat alignment did not update an existing alignment anchor safely\n", stderr);
         return 1;
     }
     if (!testUnreliableVocalAlignment()) {

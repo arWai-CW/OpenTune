@@ -387,6 +387,7 @@ TimingAlignment planAlignment(const std::vector<ProjectedOnset>& targets,
     }
 
     const auto lastLockedId = id;
+    std::vector<TimeHandle> updatedAnchors;
     bool skippedProtectedMove = false;
     for (size_t i = 0; i < targets.size(); ++i) {
         const double time = targets[i].timeline;
@@ -396,10 +397,43 @@ TimingAlignment planAlignment(const std::vector<ProjectedOnset>& targets,
         if (move == 0.0)
             continue;
 
-        // Keep manual handles intact and avoid extreme stretches between anchors.
         const double output = targetPlacement.projectTimelineTimeToContent(time + move);
         if (oldOutput <= *firstLock || oldOutput >= *lastLock || output <= *firstLock || output >= *lastLock)
             continue;
+        const auto intersectsProtected = [&](double begin, double end) {
+            return std::any_of(protectedRanges.begin(), protectedRanges.end(), [&](const auto& range) {
+                return std::min(range.end, end) - std::max(range.begin, begin) > boundaryEpsilon;
+            });
+        };
+        if (continuousStrength) {
+            constexpr double landmarkTolerance = 0.06;
+            auto existing = std::lower_bound(handles.begin(), handles.end(), source,
+                [](const auto& handle, double position) { return handle.source_seconds < position; });
+            if (existing == handles.end()
+                || (existing != handles.begin() && source - (existing - 1)->source_seconds < existing->source_seconds - source))
+                --existing;
+            if (!existing->isEndpoint() && existing->confidence == Confidence::High
+                && std::abs(existing->source_seconds - source) <= landmarkTolerance
+                && existing->output_seconds > *firstLock && existing->output_seconds < *lastLock) {
+                if (existing->id > lastLockedId
+                    || std::any_of(updatedAnchors.begin(), updatedAnchors.end(),
+                        [&](const auto& original) { return original.id == existing->id; }))
+                    continue;
+                const auto mappedOutput = existing->output_seconds + output - oldOutput;
+                auto changed = *existing;
+                changed.output_seconds = mappedOutput;
+                if (mappedOutput <= *firstLock || mappedOutput >= *lastLock
+                    || !validSpan(*(existing - 1), changed) || !validSpan(changed, *(existing + 1)))
+                    continue;
+                if (intersectsProtected((existing - 1)->output_seconds, (existing + 1)->output_seconds)) {
+                    skippedProtectedMove = true;
+                    continue;
+                }
+                updatedAnchors.push_back(*existing);
+                *existing = changed;
+                continue;
+            }
+        }
         const auto kind = targets[i].onset.highFrequencyDominant ? HandleKind::OnsetSibilant : HandleKind::OnsetVoiced;
         const TimeHandle anchor{++id, source, output, kind, Confidence::High};
         const auto after = anchorInsertionPoint(handles, anchor);
@@ -407,16 +441,16 @@ TimingAlignment planAlignment(const std::vector<ProjectedOnset>& targets,
             continue;
 
         // Adding a moving anchor changes both halves of its stretch span.
-        const auto& left = *(after - 1);
-        if (std::any_of(protectedRanges.begin(), protectedRanges.end(), [&](const auto& range) {
-                return std::min(range.end, after->output_seconds)
-                    - std::max(range.begin, left.output_seconds) > boundaryEpsilon;
-            })) {
+        if (intersectsProtected((after - 1)->output_seconds, after->output_seconds)) {
             skippedProtectedMove = true;
             continue;
         }
         handles.insert(after, anchor);
     }
+    const auto originalAnchor = [&](uint64_t anchorId) {
+        return std::find_if(updatedAnchors.begin(), updatedAnchors.end(),
+            [anchorId](const auto& original) { return original.id == anchorId; });
+    };
 
     const auto unsafeMove = [&](size_t i, double output) -> const char* {
         const double after = targetPlacement.projectContentTimeToTimeline(output);
@@ -450,8 +484,21 @@ TimingAlignment planAlignment(const std::vector<ProjectedOnset>& targets,
             const auto left = right - 1;
             const bool canDropLeft = source < right->source_seconds && left->id > lastLockedId;
             const bool canDropRight = right->id > lastLockedId;
-            if (!canDropLeft && !canDropRight)
-                return reject(rejection);
+            if (!canDropLeft && !canDropRight) {
+                const auto originalLeft = originalAnchor(left->id);
+                const auto originalRight = originalAnchor(right->id);
+                if (source < right->source_seconds && originalLeft != updatedAnchors.end()) {
+                    *left = *originalLeft;
+                    updatedAnchors.erase(originalLeft);
+                } else if (originalRight != updatedAnchors.end()) {
+                    *right = *originalRight;
+                    updatedAnchors.erase(originalRight);
+                } else {
+                    return reject(rejection);
+                }
+                removed = true;
+                break;
+            }
             const auto spanIsSafe = [&](const TimeHandle& a, const TimeHandle& b) {
                 const double ratio = (source - a.source_seconds) / (b.source_seconds - a.source_seconds);
                 const double output = a.output_seconds + ratio * (b.output_seconds - a.output_seconds);
@@ -474,7 +521,7 @@ TimingAlignment planAlignment(const std::vector<ProjectedOnset>& targets,
             break;
     }
     for (const auto& handle : handles) {
-        if (handle.id <= lastLockedId)
+        if (handle.id <= lastLockedId && originalAnchor(handle.id) == updatedAnchors.end())
             continue;
         ++result.movedAnchors;
         result.maxMoveSeconds = std::max(result.maxMoveSeconds,
