@@ -291,16 +291,18 @@ std::shared_ptr<const TimeGridSnapshot> restoreOriginalTimingInRange(
     return restored;
 }
 
-TimingAlignment alignTimingToReference(const std::vector<TimingOnset>& target,
-                                       const TimeGridSnapshot& targetGrid,
-                                       const ContentTimelineProjection& targetPlacement,
-                                       const std::vector<TimingOnset>& guide,
-                                       const TimeGridSnapshot& guideGrid,
-                                       const ContentTimelineProjection& guidePlacement,
-                                       double strength,
-                                       const std::vector<TimingOutputRange>& protectedRanges)
+namespace {
+
+TimingAlignment planAlignment(const std::vector<ProjectedOnset>& targets,
+                              const std::vector<std::optional<double>>& referenceTimes,
+                              const TimeGridSnapshot& targetGrid,
+                              const ContentTimelineProjection& targetPlacement,
+                              TimingOutputRange overlap,
+                              double strength,
+                              const std::vector<TimingOutputRange>& protectedRanges,
+                              TimingAlignment result,
+                              bool continuousStrength)
 {
-    TimingAlignment result;
     const auto reject = [&](const char* stage) {
         result.grid.reset();
         result.movedAnchors = 0;
@@ -309,58 +311,9 @@ TimingAlignment alignTimingToReference(const std::vector<TimingOnset>& target,
         return result;
     };
 
-    if (targetGrid.empty() || guideGrid.empty() || !targetPlacement.isValid()
-        || !guidePlacement.isValid() || !(strength > 0.0 && strength <= 1.0))
-        return reject("invalid timing grid or placement");
-    const double begin = std::max(targetPlacement.timelineStartSeconds, guidePlacement.timelineStartSeconds);
-    const double end = std::min(targetPlacement.timelineEndSeconds(), guidePlacement.timelineEndSeconds());
-    if (end - begin < minimumTimingOverlapSeconds)
-        return reject("insufficient overlap");
-
-    const auto targets = projectOnsets(target, targetGrid, targetPlacement, begin, end);
-    const auto guides = projectOnsets(guide, guideGrid, guidePlacement, begin, end);
-    result.targetAttacks = targets.size();
-    result.referenceAttacks = guides.size();
-    if (targets.size() < 3 || guides.size() < 3)
-        return reject("too few detected attacks (need 3 on each clip)");
-    std::vector<int> matches(targets.size(), -1);
-    int previous = -1;
-    for (size_t i = 0; i < targets.size(); ++i) {
-        const int index = uniqueMatch(targets[i], guides);
-        if (index <= previous || uniqueMatch(guides[static_cast<size_t>(index)], targets) != static_cast<int>(i))
-            continue;
-        matches[i] = previous = index;
-    }
-    // An isolated coincidence after a break isn't evidence of the same phrase.
-    std::vector<bool> corroborated(targets.size());
-    size_t lastMatch = targets.size();
-    for (size_t i = 0; i < matches.size(); ++i) {
-        if (matches[i] < 0)
-            continue;
-        if (lastMatch != targets.size()) {
-            const double targetGap = targets[i].timeline - targets[lastMatch].timeline;
-            const double guideGap = guides[matches[i]].timeline - guides[matches[lastMatch]].timeline;
-            if (std::max(targetGap, guideGap) <= 1.0 && std::abs(targetGap - guideGap) <= 0.12)
-                corroborated[lastMatch] = corroborated[i] = true;
-        }
-        lastMatch = i;
-    }
-    size_t matched = 0;
-    for (size_t i = 0; i < matches.size(); ++i) {
-        if (!corroborated[i])
-            matches[i] = -1;
-        else
-            ++matched;
-    }
-    result.matchedAttacks = matched;
-    if (matched < 3 || matched * 2 < targets.size())
-        return reject("too few reliable matches (need 3 and at least half of target attacks)");
-    if (hasCompetingSyllablePhase(targets, guides, matches, matched))
-        return reject("ambiguous syllable matches");
-
     constexpr double minMove = 0.012;
     const auto offsetFor = [&](size_t i) {
-        return matches[i] < 0 ? 0.0 : guides[static_cast<size_t>(matches[i])].timeline - targets[i].timeline;
+        return referenceTimes[i].value_or(targets[i].timeline) - targets[i].timeline;
     };
     bool alreadyAligned = true;
     for (size_t i = 0; i < targets.size(); ++i)
@@ -371,8 +324,24 @@ TimingAlignment alignTimingToReference(const std::vector<TimingOnset>& target,
     }
 
     auto handles = targetGrid.handles();
-    const double firstOutput = std::max(0.0, targetPlacement.projectTimelineTimeToContent(begin));
-    const double lastOutput = std::min(targetGrid.totalDurationSeconds(), targetPlacement.projectTimelineTimeToContent(end));
+    double firstOutput = std::max(0.0, targetPlacement.projectTimelineTimeToContent(overlap.begin));
+    double lastOutput = std::min(targetGrid.totalDurationSeconds(), targetPlacement.projectTimelineTimeToContent(overlap.end));
+    if (continuousStrength) {
+        const auto keepCrossingSpan = [&](double output, bool start) {
+            const auto right = std::lower_bound(handles.begin(), handles.end(), output,
+                [](const auto& handle, double time) { return handle.output_seconds < time; });
+            if (right == handles.begin() || right == handles.end()
+                || right->output_seconds - output <= boundaryEpsilon)
+                return output;
+            const auto& left = *(right - 1);
+            if (output - left.output_seconds <= boundaryEpsilon
+                || (left.source_seconds == left.output_seconds && right->source_seconds == right->output_seconds))
+                return output;
+            return start ? right->output_seconds : left.output_seconds;
+        };
+        firstOutput = keepCrossingSpan(firstOutput, true);
+        lastOutput = keepCrossingSpan(lastOutput, false);
+    }
     // Opening the time tool can seed an untouched identity grid. Those seeds
     // aren't manual edits and shouldn't block detected attacks in the overlap.
     if (targetGrid.isIdentityInOutputRange(firstOutput, lastOutput)) {
@@ -407,26 +376,64 @@ TimingAlignment alignTimingToReference(const std::vector<TimingOnset>& target,
     if (!firstLock || !lastLock || *firstLock >= *lastLock)
         return reject("could not lock overlap boundaries");
     const auto moveFor = [&](size_t i) {
-        return offsetFor(i) * strength;
+        const double offset = offsetFor(i);
+        const double move = offset * strength;
+        return std::abs(continuousStrength ? offset : move) < minMove ? 0.0 : move;
     };
-    for (size_t i = 0; i < targets.size(); ++i)
-        if (std::abs(moveFor(i)) < minMove)
-            lockTime(targetGrid.tauForward(targets[i].onset.sourceSeconds));
+    for (size_t i = 0; i < targets.size(); ++i) {
+        const double output = targetGrid.tauForward(targets[i].onset.sourceSeconds);
+        if (moveFor(i) == 0.0 && (!continuousStrength || (output > *firstLock && output < *lastLock)))
+            lockTime(output);
+    }
 
     const auto lastLockedId = id;
+    std::vector<TimeHandle> updatedAnchors;
     bool skippedProtectedMove = false;
     for (size_t i = 0; i < targets.size(); ++i) {
         const double time = targets[i].timeline;
         const double source = targets[i].onset.sourceSeconds;
         const double oldOutput = targetGrid.tauForward(source);
         const double move = moveFor(i);
-        if (std::abs(move) < minMove)
+        if (move == 0.0)
             continue;
 
-        // Keep manual handles intact and avoid extreme stretches between anchors.
         const double output = targetPlacement.projectTimelineTimeToContent(time + move);
         if (oldOutput <= *firstLock || oldOutput >= *lastLock || output <= *firstLock || output >= *lastLock)
             continue;
+        const auto intersectsProtected = [&](double begin, double end) {
+            return std::any_of(protectedRanges.begin(), protectedRanges.end(), [&](const auto& range) {
+                return std::min(range.end, end) - std::max(range.begin, begin) > boundaryEpsilon;
+            });
+        };
+        if (continuousStrength) {
+            constexpr double landmarkTolerance = 0.06;
+            auto existing = std::lower_bound(handles.begin(), handles.end(), source,
+                [](const auto& handle, double position) { return handle.source_seconds < position; });
+            if (existing == handles.end()
+                || (existing != handles.begin() && source - (existing - 1)->source_seconds < existing->source_seconds - source))
+                --existing;
+            if (!existing->isEndpoint() && existing->confidence == Confidence::High
+                && std::abs(existing->source_seconds - source) <= landmarkTolerance
+                && existing->output_seconds > *firstLock && existing->output_seconds < *lastLock) {
+                if (existing->id > lastLockedId
+                    || std::any_of(updatedAnchors.begin(), updatedAnchors.end(),
+                        [&](const auto& original) { return original.id == existing->id; }))
+                    continue;
+                const auto mappedOutput = existing->output_seconds + output - oldOutput;
+                auto changed = *existing;
+                changed.output_seconds = mappedOutput;
+                if (mappedOutput <= *firstLock || mappedOutput >= *lastLock
+                    || !validSpan(*(existing - 1), changed) || !validSpan(changed, *(existing + 1)))
+                    continue;
+                if (intersectsProtected((existing - 1)->output_seconds, (existing + 1)->output_seconds)) {
+                    skippedProtectedMove = true;
+                    continue;
+                }
+                updatedAnchors.push_back(*existing);
+                *existing = changed;
+                continue;
+            }
+        }
         const auto kind = targets[i].onset.highFrequencyDominant ? HandleKind::OnsetSibilant : HandleKind::OnsetVoiced;
         const TimeHandle anchor{++id, source, output, kind, Confidence::High};
         const auto after = anchorInsertionPoint(handles, anchor);
@@ -434,24 +441,32 @@ TimingAlignment alignTimingToReference(const std::vector<TimingOnset>& target,
             continue;
 
         // Adding a moving anchor changes both halves of its stretch span.
-        const auto& left = *(after - 1);
-        if (std::any_of(protectedRanges.begin(), protectedRanges.end(), [&](const auto& range) {
-                return std::min(range.end, after->output_seconds)
-                    - std::max(range.begin, left.output_seconds) > boundaryEpsilon;
-            })) {
+        if (intersectsProtected((after - 1)->output_seconds, after->output_seconds)) {
             skippedProtectedMove = true;
             continue;
         }
         handles.insert(after, anchor);
     }
+    const auto originalAnchor = [&](uint64_t anchorId) {
+        return std::find_if(updatedAnchors.begin(), updatedAnchors.end(),
+            [anchorId](const auto& original) { return original.id == anchorId; });
+    };
+    const auto restoreAnchor = [&](TimeHandle& handle) {
+        const auto original = originalAnchor(handle.id);
+        if (original == updatedAnchors.end())
+            return false;
+        handle = *original;
+        updatedAnchors.erase(original);
+        return true;
+    };
 
     const auto unsafeMove = [&](size_t i, double output) -> const char* {
         const double after = targetPlacement.projectContentTimeToTimeline(output);
         const double before = targets[i].timeline;
         const double reference = before + offsetFor(i);
-        if (std::abs(moveFor(i)) < minMove && std::abs(after - before) > 0.008)
+        if (moveFor(i) == 0.0 && std::abs(after - before) > 0.008)
             return "stretch would move an unedited attack";
-        if (matches[i] >= 0 && std::abs(after - reference) > std::abs(before - reference) + 1e-6)
+        if (referenceTimes[i] && std::abs(after - reference) > std::abs(before - reference) + 1e-6)
             return "stretch would worsen a reliable match";
         return nullptr;
     };
@@ -460,6 +475,15 @@ TimingAlignment alignTimingToReference(const std::vector<TimingOnset>& target,
     // the span made by removing either neighbor before discarding them both.
     const char* rejection = "no anchors can move within the timing limits";
     for (;;) {
+        const auto invalid = std::adjacent_find(handles.begin(), handles.end(), [](const auto& left, const auto& right) {
+            return !TimeGridSnapshot::supportsStretchRatio(
+                right.source_seconds - left.source_seconds, right.output_seconds - left.output_seconds);
+        });
+        if (invalid != handles.end()) {
+            if (restoreAnchor(*invalid) || restoreAnchor(*(invalid + 1)))
+                continue;
+            return reject("stretch would exceed the timing limits");
+        }
         result.grid = TimeGridSnapshot::makeFromHandles(handles);
         if (!result.grid)
             return reject("stretch would create an invalid timing grid");
@@ -477,8 +501,12 @@ TimingAlignment alignTimingToReference(const std::vector<TimingOnset>& target,
             const auto left = right - 1;
             const bool canDropLeft = source < right->source_seconds && left->id > lastLockedId;
             const bool canDropRight = right->id > lastLockedId;
-            if (!canDropLeft && !canDropRight)
-                return reject(rejection);
+            if (!canDropLeft && !canDropRight) {
+                if (!(source < right->source_seconds && restoreAnchor(*left)) && !restoreAnchor(*right))
+                    return reject(rejection);
+                removed = true;
+                break;
+            }
             const auto spanIsSafe = [&](const TimeHandle& a, const TimeHandle& b) {
                 const double ratio = (source - a.source_seconds) / (b.source_seconds - a.source_seconds);
                 const double output = a.output_seconds + ratio * (b.output_seconds - a.output_seconds);
@@ -501,7 +529,7 @@ TimingAlignment alignTimingToReference(const std::vector<TimingOnset>& target,
             break;
     }
     for (const auto& handle : handles) {
-        if (handle.id <= lastLockedId)
+        if (handle.id <= lastLockedId && originalAnchor(handle.id) == updatedAnchors.end())
             continue;
         ++result.movedAnchors;
         result.maxMoveSeconds = std::max(result.maxMoveSeconds,
@@ -513,8 +541,8 @@ TimingAlignment alignTimingToReference(const std::vector<TimingOnset>& target,
     };
     if (result.movedAnchors == 0) {
         if (skippedProtectedMove) {
-            const auto unpooled = alignTimingToReference(target, targetGrid, targetPlacement,
-                guide, guideGrid, guidePlacement, strength, {});
+            const auto unpooled = planAlignment(targets, referenceTimes, targetGrid, targetPlacement,
+                overlap, strength, {}, result, continuousStrength);
             if (unpooled.grid)
                 return rejectProtectedTiming();
             if (unpooled.rejection)
@@ -526,6 +554,121 @@ TimingAlignment alignTimingToReference(const std::vector<TimingOnset>& target,
             return !preservesTimingAudioInRange(targetGrid, *result.grid, range);
         }))
         return rejectProtectedTiming();
+    return result;
+}
+
+} // namespace
+
+TimingAlignment alignTimingToReference(const std::vector<TimingOnset>& target,
+                                       const TimeGridSnapshot& targetGrid,
+                                       const ContentTimelineProjection& targetPlacement,
+                                       const std::vector<TimingOnset>& guide,
+                                       const TimeGridSnapshot& guideGrid,
+                                       const ContentTimelineProjection& guidePlacement,
+                                       double strength,
+                                       const std::vector<TimingOutputRange>& protectedRanges)
+{
+    TimingAlignment result;
+    const auto reject = [&](const char* reason) {
+        result.rejection = reason;
+        return result;
+    };
+    if (targetGrid.empty() || guideGrid.empty() || !targetPlacement.isValid()
+        || !guidePlacement.isValid() || !(strength > 0.0 && strength <= 1.0))
+        return reject("invalid timing grid or placement");
+    const TimingOutputRange overlap{
+        std::max(targetPlacement.timelineStartSeconds, guidePlacement.timelineStartSeconds),
+        std::min(targetPlacement.timelineEndSeconds(), guidePlacement.timelineEndSeconds())};
+    if (overlap.end - overlap.begin < minimumTimingOverlapSeconds)
+        return reject("insufficient overlap");
+
+    const auto targets = projectOnsets(target, targetGrid, targetPlacement, overlap.begin, overlap.end);
+    const auto guides = projectOnsets(guide, guideGrid, guidePlacement, overlap.begin, overlap.end);
+    result.targetAttacks = targets.size();
+    result.referenceAttacks = guides.size();
+    if (targets.size() < 3 || guides.size() < 3)
+        return reject("too few detected attacks (need 3 on each clip)");
+
+    std::vector<int> matches(targets.size(), -1);
+    int previous = -1;
+    for (size_t i = 0; i < targets.size(); ++i) {
+        const int index = uniqueMatch(targets[i], guides);
+        if (index <= previous || uniqueMatch(guides[static_cast<size_t>(index)], targets) != static_cast<int>(i))
+            continue;
+        matches[i] = previous = index;
+    }
+    std::vector<bool> corroborated(targets.size());
+    size_t lastMatch = targets.size();
+    for (size_t i = 0; i < matches.size(); ++i) {
+        if (matches[i] < 0)
+            continue;
+        if (lastMatch != targets.size()) {
+            const double targetGap = targets[i].timeline - targets[lastMatch].timeline;
+            const double guideGap = guides[matches[i]].timeline - guides[matches[lastMatch]].timeline;
+            if (std::max(targetGap, guideGap) <= 1.0 && std::abs(targetGap - guideGap) <= 0.12)
+                corroborated[lastMatch] = corroborated[i] = true;
+        }
+        lastMatch = i;
+    }
+    std::vector<std::optional<double>> referenceTimes(targets.size());
+    for (size_t i = 0; i < matches.size(); ++i) {
+        if (!corroborated[i])
+            matches[i] = -1;
+        else {
+            ++result.matchedAttacks;
+            referenceTimes[i] = guides[static_cast<size_t>(matches[i])].timeline;
+        }
+    }
+    if (result.matchedAttacks < 3 || result.matchedAttacks * 2 < targets.size())
+        return reject("too few reliable matches (need 3 and at least half of target attacks)");
+    if (hasCompetingSyllablePhase(targets, guides, matches, result.matchedAttacks))
+        return reject("ambiguous syllable matches");
+
+    return planAlignment(targets, referenceTimes, targetGrid, targetPlacement, overlap,
+                         strength, protectedRanges, result, false);
+}
+
+TimingAlignment planVocalAlignment(const TimingCorrespondences& analysis,
+                                  const TimeGridSnapshot& targetGrid,
+                                  const ContentTimelineProjection& targetPlacement,
+                                  double strength,
+                                  const std::vector<TimingOutputRange>& protectedRanges)
+{
+    TimingAlignment result;
+    if (analysis.rejection || strength == 0.0) {
+        result.rejection = analysis.rejection;
+        return result;
+    }
+    if (targetGrid.empty() || !targetPlacement.isValid() || !(strength > 0.0 && strength <= 1.0)
+        || analysis.landmarks.empty()) {
+        result.rejection = "invalid timing grid or landmarks";
+        return result;
+    }
+
+    std::vector<ProjectedOnset> targets;
+    std::vector<std::optional<double>> referenceTimes;
+    for (const auto& landmark : analysis.landmarks) {
+        const double source = landmark.target.sourceSeconds;
+        if (!(source > 0.0 && source < targetGrid.handles().back().source_seconds))
+            continue;
+        targets.push_back({landmark.target,
+            targetPlacement.projectContentTimeToTimeline(targetGrid.tauForward(source))});
+        referenceTimes.push_back(landmark.referenceTimelineSeconds);
+    }
+    result.matchedAttacks = static_cast<size_t>(std::count_if(referenceTimes.begin(), referenceTimes.end(),
+        [](const auto& time) { return time.has_value(); }));
+    result = planAlignment(targets, referenceTimes, targetGrid, targetPlacement, analysis.overlap,
+                           strength, protectedRanges, result, true);
+    if (result.grid) {
+        const double start = targetPlacement.projectTimelineTimeToContent(analysis.overlap.begin);
+        const double end = targetPlacement.projectTimelineTimeToContent(analysis.overlap.end);
+        const double duration = targetGrid.totalDurationSeconds();
+        if ((start > 0.0 && !preservesTimingAudioInRange(targetGrid, *result.grid, {0.0, start}))
+            || (end < duration && !preservesTimingAudioInRange(targetGrid, *result.grid, {end, duration}))) {
+            result = {};
+            result.rejection = "alignment would alter audio outside the overlap";
+        }
+    }
     return result;
 }
 

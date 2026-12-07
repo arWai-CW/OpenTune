@@ -18,6 +18,7 @@
 #include "Audio/AudioFormatRegistry.h"
 #include "StandaloneArrangementHelpers.h"
 #include "Harmony/StandaloneHarmony.h"
+#include "Reference/StandaloneVocalAlignment.h"
 #include "Utils/ProjectSession.h"
 #include "Utils/PlatformFileDialogs.h"
 #include "Utils/IosFormFactor.h"
@@ -788,6 +789,7 @@ OpenTuneAudioProcessorEditor::OpenTuneAudioProcessorEditor(OpenTuneAudioProcesso
     topBar_.setSidePanelsVisible(isTrackPanelVisible_, isParameterPanelVisible_);
 
     trackPanel_.addListener(this);
+    vocalAlignment_ = std::make_unique<StandaloneVocalAlignment>(processorRef_, contentRoot_);
     trackPanel_.setActiveTrack(getStandaloneActiveTrack(processorRef_));
 // Initialize track heights (synced with ArrangementView)
     trackPanel_.setTrackHeight(processorRef_.getTrackHeight());
@@ -1053,6 +1055,7 @@ OpenTuneAudioProcessorEditor::OpenTuneAudioProcessorEditor(OpenTuneAudioProcesso
 
 OpenTuneAudioProcessorEditor::~OpenTuneAudioProcessorEditor()
 {
+    vocalAlignment_.reset();
     // Withdraw the editor's side of the control API before releasing editor state.
     uiControlBridge_.reset();
     appPreferences_.setOnRecentProjectsChanged({});
@@ -4268,6 +4271,23 @@ void OpenTuneAudioProcessorEditor::trackAddRequested()
 void OpenTuneAudioProcessorEditor::trackDuplicateRequested(int trackId)
 {
     duplicateTrack(trackId, true);
+}
+
+bool OpenTuneAudioProcessorEditor::trackHasTimingAudio(int trackId) const
+{
+    return vocalAlignment_ && vocalAlignment_->hasAudio(trackId);
+}
+
+void OpenTuneAudioProcessorEditor::trackAlignmentRequested(int trackId, int guideTrackId)
+{
+    parameterPanel_.commitPendingEdits();
+    vocalAlignment_->align(trackId, guideTrackId);
+}
+
+void OpenTuneAudioProcessorEditor::trackTimingRestoreRequested(int trackId)
+{
+    parameterPanel_.commitPendingEdits();
+    vocalAlignment_->restore(trackId);
 }
 
 void OpenTuneAudioProcessorEditor::trackHarmonyRequested(int trackId, int backingTrackId)

@@ -970,6 +970,11 @@ set(OPENTUNE_COMMON_SOURCES
         Source/Reference/PitchReferenceSnapshot.cpp
         Source/Reference/PitchReferenceEdit.cpp
         Source/Reference/TimingAlignment.cpp
+        Source/Reference/TimingAlignment.h
+        Source/Reference/TimingAlignmentPreview.cpp
+        Source/Reference/TimingAlignmentPreview.h
+        Source/Reference/VocalAlignmentFeatures.cpp
+        Source/Reference/VocalAlignmentFeatures.h
         Source/Content/DomainContentOwner.h
         Source/Content/AnalysisState.h
         Source/Content/ContentState.h
@@ -1093,6 +1098,8 @@ set(OPENTUNE_STANDALONE_APP_SOURCES
     Source/Standalone/PluginEditor.cpp
     Source/Standalone/PluginEditor.h
     Source/Harmony/StandaloneHarmony.cpp
+    Source/Reference/StandaloneVocalAlignment.cpp
+    Source/Reference/StandaloneVocalAlignment.h
     Source/Standalone/StandaloneAudioDeviceSync.cpp
     Source/Standalone/StandaloneAudioDeviceSync.h
     Source/Editor/Preferences/StandalonePreferencePages.cpp
@@ -2127,6 +2134,8 @@ if(OPENTUNE_BUILD_TESTS)
         Tests/TimeStretchTests.cpp
         Source/DSP/ResamplingManager.cpp
         Source/Reference/TimingAlignment.cpp
+        Source/Reference/VocalAlignmentFeatures.cpp
+        Source/Reference/VocalAlignmentFeatures.h
         Source/Inference/RenderCache.cpp
         Source/Inference/SoundTouchStretcher.cpp
         Source/Inference/TimeStretchCache.cpp

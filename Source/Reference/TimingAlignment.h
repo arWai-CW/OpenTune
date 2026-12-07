@@ -3,6 +3,7 @@
 #include "../Utils/ContentTimelineProjection.h"
 #include "../Utils/TimeGrid.h"
 #include <juce_audio_basics/juce_audio_basics.h>
+#include <optional>
 
 namespace OpenTune {
 
@@ -32,6 +33,25 @@ struct TimingOutputRange
     double begin;
     double end;
 };
+
+struct TimingLandmark
+{
+    TimingOnset target;
+    std::optional<double> referenceTimelineSeconds;
+};
+
+struct TimingCorrespondences
+{
+    TimingOutputRange overlap{};
+    std::vector<TimingLandmark> landmarks;
+    const char* rejection = nullptr;
+};
+
+TimingAlignment planVocalAlignment(const TimingCorrespondences& analysis,
+                                  const TimeGridSnapshot& targetGrid,
+                                  const ContentTimelineProjection& targetPlacement,
+                                  double strength,
+                                  const std::vector<TimingOutputRange>& protectedRanges = {});
 
 bool preservesTimingAudioInRange(const TimeGridSnapshot& before, const TimeGridSnapshot& after,
                                  TimingOutputRange range) noexcept;

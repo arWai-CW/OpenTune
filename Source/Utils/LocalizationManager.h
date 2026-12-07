@@ -241,6 +241,11 @@ constexpr const char* kOff = "Off";
 constexpr const char* kReferenceTrack = "Pitch Reference Track";
 constexpr const char* kTuneToPitchReference = "Tune to Pitch Reference";
 constexpr const char* kAlignTimingToReference = "Align Timing to Reference";
+constexpr const char* kAlignTimingTo = "Align Timing to…";
+constexpr const char* kRestoreOriginalTiming = "Restore Original Timing";
+constexpr const char* kTimingAlreadyAligned = "The clips are already aligned. No timing change was applied.";
+constexpr const char* kNoTimingClips = "No eligible target or reference clips.";
+constexpr const char* kNoTimingRestore = "No safe timing changes to restore.";
 constexpr const char* kReferenceToolbarLabel = "Guide";
 constexpr const char* kTuneReferenceToolbarLabel = "Tune";
 constexpr const char* kAlignReferenceToolbarLabel = "Align";
@@ -636,6 +641,11 @@ inline juce::String get(Language lang, const char* key)
         { Keys::kReferenceTrack, "Pitch Reference Track", "音高参考轨", "ピッチ参照トラック", "Дорожка-ориентир высоты тона", "Pista de referencia tonal" },
         { Keys::kTuneToPitchReference, "Tune to Pitch Reference", "按音高参考轨修音", "参照トラックに合わせて補正", "Коррекция по опорной дорожке", "Afinar según la pista de referencia" },
         { Keys::kAlignTimingToReference, "Align Timing to Reference", "按参考轨对齐时序", "参照トラックにタイミングを合わせる", "Выровнять по опорной дорожке", "Alinear con la pista de referencia" },
+        { Keys::kAlignTimingTo, "Align Timing to…", "对齐时序到…", "タイミングの参照先…", "Выровнять по…", "Alinear con…" },
+        { Keys::kRestoreOriginalTiming, "Restore Original Timing", "恢复原始时序", "元のタイミングに戻す", "Восстановить исходный ритм", "Restaurar el ritmo original" },
+        { Keys::kTimingAlreadyAligned, "The clips are already aligned. No timing change was applied.", "片段已对齐，未更改时序。", "クリップはすでに整列しています。変更はありません。", "Клипы уже выровнены. Изменений нет.", "Los clips ya están alineados. No se aplicaron cambios." },
+        { Keys::kNoTimingClips, "No eligible target or reference clips.", "没有符合条件的目标或参考片段。", "対象または参照に使えるクリップがありません。", "Нет подходящих целевых или опорных клипов.", "No hay clips de destino o referencia adecuados." },
+        { Keys::kNoTimingRestore, "No safe timing changes to restore.", "没有可安全恢复的时序更改。", "安全に元に戻せるタイミング変更がありません。", "Нет изменений ритма, которые можно безопасно отменить.", "No hay cambios de ritmo que se puedan restaurar de forma segura." },
         { Keys::kReferenceToolbarLabel, "Guide", "参考轨", "参照", "Опора", "Guía" },
         { Keys::kTuneReferenceToolbarLabel, "Tune", "修音", "補正", "Тон", "Afinar" },
         { Keys::kAlignReferenceToolbarLabel, "Align", "对齐", "同期", "Ритм", "Alinear" },

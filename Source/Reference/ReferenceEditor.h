@@ -11,6 +11,7 @@ namespace OpenTune {
 class ParameterPanel;
 class PianoRollComponent;
 class TopBarComponent;
+class TimingAlignmentPreview;
 
 namespace PluginUI {
 
@@ -59,7 +60,7 @@ private:
     UnifiedToolbarButton referenceTrackButton_, tuneToReferenceButton_, alignTimingButton_;
     juce::ARARegionSequence* pitchReferenceTrack_ = nullptr;
     std::unique_ptr<juce::ThreadPool> timingAlignmentWorker_;
-    std::unique_ptr<juce::AlertWindow> timingAlignmentPreview_;
+    std::unique_ptr<TimingAlignmentPreview> timingAlignmentPreview_;
     std::optional<int> lastTimingAlignmentStrength_;
     bool timingAlignmentRunning_ = false;
 

@@ -605,6 +605,8 @@ void TrackPanelComponent::showTrackMenu(int trackIndex, const juce::PopupMenu::O
     menu.addItem(2, LOC(kDuplicateTrack));
     constexpr int melodyOnly = 6;
     constexpr int backingBase = melodyOnly + 1;
+    constexpr int restoreTiming = backingBase + MAX_TRACKS;
+    constexpr int alignmentBase = restoreTiming + 1;
     if (visibleTrackCount_ > 1) {
         juce::PopupMenu harmony;
         for (int track = 0; track < visibleTrackCount_; ++track)
@@ -616,6 +618,20 @@ void TrackPanelComponent::showTrackMenu(int trackIndex, const juce::PopupMenu::O
     } else {
         menu.addItem(melodyOnly, LOC(kGenerateHarmony));
     }
+    const auto hasAudio = [this](int track) {
+        bool result = false;
+        listeners_.call([&](Listener& listener) { result |= listener.trackHasTimingAudio(track); });
+        return result;
+    };
+    const bool hasTarget = hasAudio(trackIndex);
+    juce::PopupMenu alignment;
+    if (hasTarget) {
+        for (int track = 0; track < visibleTrackCount_; ++track)
+            if (track != trackIndex && hasAudio(track))
+                alignment.addItem(alignmentBase + track, Loc::format(LOC(kTrackTarget), juce::String(track + 1)));
+    }
+    menu.addSubMenu(LOC(kAlignTimingTo), alignment, alignment.getNumItems() > 0);
+    menu.addItem(restoreTiming, LOC(kRestoreOriginalTiming), hasTarget);
     menu.addSeparator();
 
     juce::PopupMenu colorSub;
@@ -630,6 +646,18 @@ void TrackPanelComponent::showTrackMenu(int trackIndex, const juce::PopupMenu::O
         [safeThis = juce::Component::SafePointer<TrackPanelComponent>(this), trackIndex](int result) {
             if (safeThis == nullptr)
                 return;
+            if (result >= alignmentBase) {
+                safeThis->listeners_.call([=](Listener& listener) {
+                    listener.trackAlignmentRequested(trackIndex, result - alignmentBase);
+                });
+                return;
+            }
+            if (result == restoreTiming) {
+                safeThis->listeners_.call([trackIndex](Listener& listener) {
+                    listener.trackTimingRestoreRequested(trackIndex);
+                });
+                return;
+            }
             if (result >= melodyOnly) {
                 const int backing = result == melodyOnly ? -1 : result - backingBase;
                 safeThis->listeners_.call([trackIndex, backing](Listener& listener) {

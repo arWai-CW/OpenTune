@@ -514,6 +514,9 @@ public:
         {
             juce::ignoreUnused(trackId, backingTrackId);
         }
+        virtual bool trackHasTimingAudio(int) const { return false; }
+        virtual void trackAlignmentRequested(int, int) {}
+        virtual void trackTimingRestoreRequested(int) {}
         virtual void trackDeleteRequested(int trackId) { juce::ignoreUnused(trackId); }
         virtual void trackColorRandomizeRequested(int trackId) { juce::ignoreUnused(trackId); }
         // 可见轨道数量变化回调（用于同步ArrangementView滚动边界）

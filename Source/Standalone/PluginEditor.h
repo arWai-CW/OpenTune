@@ -55,6 +55,7 @@ class OnboardingVisibilityWatcher;
 class OnboardingModalWatcher;
 
 class ProjectSession;
+class StandaloneVocalAlignment;
 
 // ============================================================================
 // Import Drop Target — resolved by the Standalone editor from drag-drop geometry
@@ -150,6 +151,9 @@ public:
     void trackAddRequested() override;
     void trackDuplicateRequested(int trackId) override;
     void trackHarmonyRequested(int trackId, int backingTrackId) override;
+    bool trackHasTimingAudio(int trackId) const override;
+    void trackAlignmentRequested(int trackId, int guideTrackId) override;
+    void trackTimingRestoreRequested(int trackId) override;
     void trackDeleteRequested(int trackId) override;
     void trackColorRandomizeRequested(int trackId) override;
     void visibleTrackCountChanged(int newCount) override;
@@ -313,6 +317,7 @@ private:
     ParameterPanel parameterPanel_;
     TopBarComponent topBar_;
     TrackPanelComponent trackPanel_;
+    std::unique_ptr<StandaloneVocalAlignment> vocalAlignment_;
     ArrangementViewComponent arrangementView_;
     PianoRollComponent pianoRoll_;
     TimelineOverviewComponent overviewStrip_;
