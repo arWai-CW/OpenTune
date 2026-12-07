@@ -311,6 +311,20 @@ bool testUnmatchedVocalSyllableStaysFixed()
         && std::abs(plan.grid->tauForward(3.48) - 3.56) < 0.06;
 }
 
+bool testVocalAlignmentKeepsWarpCrossingOverlapBoundary()
+{
+    const auto grid = TimeGridSnapshot::makeFromHandles({
+        {1, 0.0, 0.0, HandleKind::ClipStart}, {2, 1.0, 1.2}, {3, 1.8, 1.8},
+        {4, 3.2, 3.3}, {5, 4.0, 4.0, HandleKind::ClipEnd}});
+    const ContentTimelineProjection placement{0.0, 4.0, 0.0, 4.0};
+    const TimingCorrespondences analysis{{0.6, 3.6},
+        {{{0.72, false}, 0.95}, {{2.45, false}, 2.58}, {{3.45, false}, 3.55}}};
+    const auto plan = planVocalAlignment(analysis, *grid, placement, 1.0);
+    return plan.grid && plan.movedAnchors == 1 && std::abs(plan.grid->tauForward(2.45) - 2.58) < 1e-9
+        && preservesTimingAudioInRange(*grid, *plan.grid, {0.0, 1.2})
+        && preservesTimingAudioInRange(*grid, *plan.grid, {3.3, 4.0});
+}
+
 bool testUnreliableVocalAlignment()
 {
     const auto grid = TimeGridSnapshot::makeIdentity(4.0);
@@ -989,6 +1003,10 @@ int main()
     }
     if (!testUnmatchedVocalSyllableStaysFixed()) {
         std::fputs("FAIL: vocal alignment moved an unmatched syllable or lost independent edits\n", stderr);
+        return 1;
+    }
+    if (!testVocalAlignmentKeepsWarpCrossingOverlapBoundary()) {
+        std::fputs("FAIL: a warp crossing the overlap boundary blocked independent edits\n", stderr);
         return 1;
     }
     if (!testUnreliableVocalAlignment()) {

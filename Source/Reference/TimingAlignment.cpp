@@ -324,8 +324,24 @@ TimingAlignment planAlignment(const std::vector<ProjectedOnset>& targets,
     }
 
     auto handles = targetGrid.handles();
-    const double firstOutput = std::max(0.0, targetPlacement.projectTimelineTimeToContent(overlap.begin));
-    const double lastOutput = std::min(targetGrid.totalDurationSeconds(), targetPlacement.projectTimelineTimeToContent(overlap.end));
+    double firstOutput = std::max(0.0, targetPlacement.projectTimelineTimeToContent(overlap.begin));
+    double lastOutput = std::min(targetGrid.totalDurationSeconds(), targetPlacement.projectTimelineTimeToContent(overlap.end));
+    if (continuousStrength) {
+        const auto keepCrossingSpan = [&](double output, bool start) {
+            const auto right = std::lower_bound(handles.begin(), handles.end(), output,
+                [](const auto& handle, double time) { return handle.output_seconds < time; });
+            if (right == handles.begin() || right == handles.end()
+                || right->output_seconds - output <= boundaryEpsilon)
+                return output;
+            const auto& left = *(right - 1);
+            if (output - left.output_seconds <= boundaryEpsilon
+                || (left.source_seconds == left.output_seconds && right->source_seconds == right->output_seconds))
+                return output;
+            return start ? right->output_seconds : left.output_seconds;
+        };
+        firstOutput = keepCrossingSpan(firstOutput, true);
+        lastOutput = keepCrossingSpan(lastOutput, false);
+    }
     // Opening the time tool can seed an untouched identity grid. Those seeds
     // aren't manual edits and shouldn't block detected attacks in the overlap.
     if (targetGrid.isIdentityInOutputRange(firstOutput, lastOutput)) {
@@ -364,9 +380,11 @@ TimingAlignment planAlignment(const std::vector<ProjectedOnset>& targets,
         const double move = offset * strength;
         return std::abs(continuousStrength ? offset : move) < minMove ? 0.0 : move;
     };
-    for (size_t i = 0; i < targets.size(); ++i)
-        if (moveFor(i) == 0.0)
-            lockTime(targetGrid.tauForward(targets[i].onset.sourceSeconds));
+    for (size_t i = 0; i < targets.size(); ++i) {
+        const double output = targetGrid.tauForward(targets[i].onset.sourceSeconds);
+        if (moveFor(i) == 0.0 && (!continuousStrength || (output > *firstLock && output < *lastLock)))
+            lockTime(output);
+    }
 
     const auto lastLockedId = id;
     bool skippedProtectedMove = false;
