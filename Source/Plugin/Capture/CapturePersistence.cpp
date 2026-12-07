@@ -157,8 +157,6 @@ juce::MemoryBlock CapturePersistence::serialize(const CaptureSession& session)
                                 seg->content->content().noteTopologyInitialized ? 1 : 0, nullptr);
             const auto snapshot = seg->content->snapshotContent();
             records.emplace_back(seg, snapshot);
-            if (!snapshot->vocalCleanup.empty())
-                segNode.appendChild(juce::ValueTree::fromXml(*VocalCleanup::toXml(snapshot->vocalCleanup)), nullptr);
             juce::ValueTree transitions("NoteTransitions");
             juce::ValueTree pitchControls("NotePitchControls");
             for (size_t i = 0; i < snapshot->notes.size(); ++i) {
@@ -279,6 +277,15 @@ juce::MemoryBlock CapturePersistence::serialize(const CaptureSession& session)
             }
             stream.writeInt(snap->pitchShiftSettings.semitone);
             stream.writeInt(snap->pitchShiftSettings.cents);
+            stream.writeInt(static_cast<int>(snap->vocalCleanup.size()));
+            for (const auto& region : snap->vocalCleanup) {
+                stream.writeDouble(region.begin);
+                stream.writeDouble(region.end);
+                stream.writeInt(region.kind == VocalCleanup::Kind::Sibilant ? 1 : 0);
+                stream.writeFloat(region.gainDb);
+                stream.writeDouble(region.fadeInOffset);
+                stream.writeDouble(region.fadeOutOffset);
+            }
         }
     }
 
@@ -491,9 +498,29 @@ bool CapturePersistence::deserialize(CaptureSession& session, const juce::Memory
             envelopePoints.push_back(point);
         }
         p.volumeEnvelope = AutomationLane::fromSnapshot(envelopePoints);
-        p.vocalCleanup = VocalCleanup::fromXml(segNode.getChildWithName(VocalCleanup::archiveTag).createXml().get());
         p.pitchShiftSettings.semitone = stream.readInt();
         p.pitchShiftSettings.cents = stream.readInt();
+        if (fileVersion >= 17) {
+            constexpr int regionBytes = 4 * sizeof(double) + sizeof(int32_t) + sizeof(float);
+            const int regionCount = stream.readInt();
+            if (regionCount < 0 || regionCount > stream.getNumBytesRemaining() / regionBytes)
+                return false;
+            p.vocalCleanup.reserve(static_cast<size_t>(regionCount));
+            for (int i = 0; i < regionCount; ++i) {
+                const double begin = stream.readDouble();
+                const double end = stream.readDouble();
+                const int kind = stream.readInt();
+                if (kind != 0 && kind != 1)
+                    return false;
+                p.vocalCleanup.push_back({begin, end,
+                    kind == 1 ? VocalCleanup::Kind::Sibilant : VocalCleanup::Kind::Breath,
+                    stream.readFloat(), stream.readDouble(), stream.readDouble()});
+            }
+            p.vocalCleanup = VocalCleanup::normalize(std::move(p.vocalCleanup));
+        } else {
+            p.vocalCleanup = VocalCleanup::fromXml(
+                segNode.getChildWithName(VocalCleanup::archiveTag).createXml().get());
+        }
         if (p.pitchCurve == nullptr
             && (!p.notes.empty() || !p.pitchShiftSettings.isIdentity()))
             return false;
