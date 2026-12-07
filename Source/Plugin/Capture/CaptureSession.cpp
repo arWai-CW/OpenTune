@@ -652,6 +652,16 @@ bool CaptureSession::applyVolumeEnvelope(ContentKey segmentContentKey, Automatio
     return true;
 }
 
+bool CaptureSession::applyVocalCleanup(ContentKey key, VocalCleanup::Regions regions)
+{
+    std::lock_guard<std::mutex> lock(mutableMutex_);
+    auto* seg = findMutableSegmentByContentKey(mutableSegments_, key);
+    if (seg == nullptr || !seg->content)
+        return false;
+    seg->content->applyVocalCleanup(std::move(regions));
+    return true;
+}
+
 bool CaptureSession::applyPitchCurve(ContentKey segmentContentKey, std::shared_ptr<PitchCurve> pitchCurve)
 {
     std::lock_guard<std::mutex> lock(mutableMutex_);

@@ -1,0 +1,107 @@
+#include "VocalCleanup/VocalCleanupPlayback.h"
+#include <cstdio>
+#include <cstdlib>
+#include <random>
+
+using namespace OpenTune::VocalCleanup;
+
+namespace {
+constexpr double rate = 44100.0;
+constexpr double pi = 3.141592653589793;
+
+void expect(bool condition, const char* message)
+{
+    if (!condition) {
+        std::fprintf(stderr, "FAIL: %s\n", message);
+        std::exit(1);
+    }
+}
+
+float tone(double hz, int i)
+{
+    return static_cast<float>(std::sin(2.0 * pi * hz * i / rate));
+}
+
+void detectUnvoicedAudio()
+{
+    std::mt19937 random(45207);
+    std::uniform_real_distribution<float> noise(-1.0f, 1.0f);
+    float previous = 0.0f, previousDiff = 0.0f, breath = 0.0f;
+    std::vector<float> audio(static_cast<size_t>(rate));
+    for (int i = 0; i < static_cast<int>(audio.size()); ++i) {
+        const double t = i / rate;
+        const float next = noise(random);
+        breath += 0.20f * (next - breath);
+        const float diff = next - previous;
+        if (t > 0.10 && t < 0.23)
+            audio[static_cast<size_t>(i)] = 0.10f * breath;
+        else if (t > 0.50 && t < 0.56)
+            audio[static_cast<size_t>(i)] = 0.023f * (diff - previousDiff);
+        else if (t > 0.34 && t < 0.72)
+            audio[static_cast<size_t>(i)] = 0.20f * tone(200.0, i) + 0.08f * tone(1000.0, i);
+        previousDiff = diff;
+        previous = next;
+    }
+
+    const auto regions = detect(static_cast<int>(audio.size()), rate,
+                                [&](int i) { return audio[static_cast<size_t>(i)]; });
+    expect(regions.size() == 2, "detects two noise regions but not silence or voiced harmonics");
+    expect(regions[0].kind == Kind::Breath && regions[0].begin < 0.14 && regions[0].end > 0.20,
+           "identifies a breath outside a word");
+    expect(regions[0].gainDb == -10.0f, "breath defaults to -10 dB");
+    expect(regions[1].kind == Kind::Sibilant && regions[1].begin < 0.53 && regions[1].end > 0.53
+           && regions[1].end < 0.59, "detects a sibilant between voiced frames inside a word");
+}
+
+void cleanupGainAndReadBoundaries()
+{
+    constexpr int count = 8192;
+    juce::AudioBuffer<float> dry(2, count), whole(2, count), segmented(2, count);
+    for (int i = 0; i < count; ++i) {
+        dry.setSample(0, i, tone(400.0, i));
+        dry.setSample(1, i, tone(10000.0, i));
+    }
+    for (auto* audio : { &whole, &segmented })
+        for (int ch = 0; ch < 2; ++ch)
+            audio->copyFrom(ch, 0, dry, ch, 0, count);
+    // The source-time callback simulates a local 2x warp.
+    const Regions regions{{0.01, 0.072, Kind::Breath, -10.0f},
+                          {0.09, 0.34, Kind::Sibilant, -12.0f}};
+    const auto apply = [&](auto& target, int start, int length) {
+        applyPlayback(regions, rate, target, start, length,
+            [start](int offset) { return 2.0 * (start + offset) / rate; },
+            [&](int offset, int n, juce::AudioBuffer<float>& padded) {
+                const int from = std::max(0, start + offset);
+                const int to = std::min(count, start + offset + n);
+                for (int ch = 0; ch < 2 && to > from; ++ch)
+                    padded.copyFrom(ch, from - start - offset, dry, ch, from, to - from);
+            });
+    };
+    apply(whole, 0, count);
+    for (int start = 0; start < count; start += 127)
+        apply(segmented, start, std::min(127, count - start));
+    for (int ch = 0; ch < 2; ++ch)
+        for (int i = 0; i < count; ++i)
+            expect(std::abs(whole.getSample(ch, i) - segmented.getSample(ch, i)) < 1e-6f,
+                   "render gain and filter do not change with audio block boundaries");
+
+    const auto ratio = [&](int ch, int start, int end) {
+        return whole.getRMSLevel(ch, start, end - start) / dry.getRMSLevel(ch, start, end - start);
+    };
+    expect(std::abs(ratio(0, 500, 1400) - linearGain(-10.0f)) < 1e-5f
+        && std::abs(ratio(1, 500, 1400) - linearGain(-10.0f)) < 1e-5f,
+        "breath attenuation is fixed dB across both bands");
+    expect(std::abs(ratio(0, 2400, 7000) - 1.0f) < 0.002f, "sibilant processing preserves a low tone");
+    expect(std::abs(ratio(1, 2400, 7000) - linearGain(-12.0f)) < 0.015f,
+           "sibilant high band follows the edited gain");
+    expect(ratio(0, 7600, 8192) == 1.0f && ratio(1, 7600, 8192) == 1.0f,
+           "outside cleanup regions audio stays untouched");
+}
+}
+
+int main()
+{
+    detectUnvoicedAudio();
+    cleanupGainAndReadBoundaries();
+    std::puts("VocalCleanupTests: detection, broadband breath gain, high-band sibilant gain and block continuity passed.");
+}

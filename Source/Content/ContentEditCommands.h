@@ -10,6 +10,7 @@
 #include "../Utils/NoteGeneratorTypes.h"
 #include "../Utils/DetectedKey.h"
 #include "../DSP/ReferenceFeatures.h"
+#include "../VocalCleanup/VocalCleanup.h"
 #include <juce_audio_basics/juce_audio_basics.h>
 #include <memory>
 #include <optional>
@@ -141,6 +142,8 @@ class ContentEditCommands
 {
 public:
     virtual ~ContentEditCommands() = default;
+
+    virtual bool commitVocalCleanup(ContentKey key, VocalCleanup::Regions regions) = 0;
 
     virtual bool replaceContentNotesForFullMutation(ContentKey key,
                                                      std::vector<Note> notes) = 0;

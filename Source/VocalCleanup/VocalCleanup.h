@@ -1,0 +1,207 @@
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <utility>
+#include <vector>
+
+namespace OpenTune::VocalCleanup {
+
+enum class Kind { Breath, Sibilant };
+
+inline constexpr float defaultGain(Kind kind) { return kind == Kind::Breath ? -10.0f : -6.0f; }
+
+struct Region {
+    double begin = 0.0;
+    double end = 0.0;
+    Kind kind = Kind::Breath;
+    float gainDb = defaultGain(Kind::Breath);
+
+    bool operator==(const Region& other) const
+    {
+        return begin == other.begin && end == other.end && kind == other.kind && gainDb == other.gainDb;
+    }
+};
+using Regions = std::vector<Region>;
+
+inline Regions normalize(Regions regions)
+{
+    Regions result;
+    regions.erase(std::remove_if(regions.begin(), regions.end(), [](const Region& r) {
+        return !std::isfinite(r.begin) || !std::isfinite(r.end) || !std::isfinite(r.gainDb)
+            || r.begin < 0.0 || r.end <= r.begin;
+    }), regions.end());
+    std::stable_sort(regions.begin(), regions.end(), [](const Region& a, const Region& b) {
+        return a.begin < b.begin;
+    });
+    for (auto r : regions) {
+        if (!result.empty())
+            r.begin = std::max(r.begin, result.back().end);
+        if (r.end > r.begin) {
+            r.gainDb = std::clamp(r.gainDb, -36.0f, 0.0f);
+            result.push_back(r);
+        }
+    }
+    return result;
+}
+
+inline Regions slice(const Regions& regions, double begin, double end)
+{
+    Regions result;
+    for (auto r : regions) {
+        r.begin = std::max(r.begin, begin);
+        r.end = std::min(r.end, end);
+        if (r.end > r.begin) {
+            r.begin -= begin;
+            r.end -= begin;
+            result.push_back(r);
+        }
+    }
+    return result;
+}
+
+template <typename ReadSample, typename Cancel = bool (*)()>
+Regions detect(int count, double sampleRate, ReadSample&& sample, Cancel cancelled = [] { return false; })
+{
+    if (!std::isfinite(sampleRate) || sampleRate < 12000.0 || sampleRate > 768000.0)
+        return {};
+
+    constexpr double pi = 3.141592653589793;
+    const auto coefficient = [&](double hz) {
+        return static_cast<float>(1.0 - std::exp(-2.0 * pi * hz / sampleRate));
+    };
+    const float lowAlpha = coefficient(700.0);
+    const float highAlpha = coefficient(4200.0);
+    const int hop = static_cast<int>(std::round(sampleRate * 0.010));
+    const int stride = std::max(1, static_cast<int>(sampleRate / 8000.0));
+    const double reducedRate = sampleRate / stride;
+    const int lagMin = static_cast<int>(reducedRate / 650.0);
+    const int lagMax = static_cast<int>(reducedRate / 70.0);
+    std::vector<float> periodicity;
+    periodicity.reserve(static_cast<size_t>(2 * hop / stride + 1));
+
+    struct Energy { double total = 0, mid = 0, high = 0; } previous, current;
+    const float periodicAlpha = coefficient(1300.0);
+    float low = 0.0f, highLow1 = 0.0f, highLow2 = 0.0f, periodic = 0.0f;
+    struct Frame { float rms, mid, high; bool voiced; };
+    std::vector<Frame> frames;
+    float peakRms = 0.0f;
+    for (int i = 0; i < count; ++i) {
+        if (i % 4096 == 0 && cancelled())
+            return {};
+        const float x = sample(i);
+        low += lowAlpha * (x - low);
+        highLow1 += highAlpha * (x - highLow1);
+        const float upper = x - highLow1;
+        highLow2 += highAlpha * (upper - highLow2);
+        const float mid = x - low, high = upper - highLow2;
+        current.total += x * x;
+        current.mid += mid * mid;
+        current.high += high * high;
+        periodic += periodicAlpha * (x - periodic);
+        if (i % stride == 0)
+            periodicity.push_back(periodic);
+
+        if ((i + 1) % hop != 0)
+            continue;
+        if (i + 1 >= 2 * hop) {
+            const double energy = previous.total + current.total;
+            const float rms = static_cast<float>(std::sqrt(energy / (2 * hop)));
+            const float midRatio = static_cast<float>((previous.mid + current.mid) / (energy + 1e-20));
+            const float highRatio = static_cast<float>((previous.high + current.high) / (energy + 1e-20));
+            bool voiced = false;
+            if (rms >= 0.001f && midRatio >= 0.15f) {
+                const int n = static_cast<int>(periodicity.size());
+                for (int lag = lagMin; lag <= lagMax && lag + 32 < n; ++lag) {
+                    double dot = 0, aa = 0, bb = 0;
+                    for (int j = lag; j < n; ++j) {
+                        const float a = periodicity[static_cast<size_t>(j)];
+                        const float b = periodicity[static_cast<size_t>(j - lag)];
+                        dot += a * b;
+                        aa += a * a;
+                        bb += b * b;
+                    }
+                    if (dot > 0.0 && dot * dot > 0.68 * 0.68 * aa * bb) {
+                        voiced = true;
+                        break;
+                    }
+                }
+            }
+            frames.push_back({rms, midRatio, highRatio, voiced});
+            peakRms = std::max(peakRms, rms);
+            const auto firstPeriodicIndex = [stride](int index) { return (index + stride - 1) / stride; };
+            const int previousHopSamples = firstPeriodicIndex(i + 1 - hop) - firstPeriodicIndex(i + 1 - 2 * hop);
+            periodicity.erase(periodicity.begin(), periodicity.begin() + previousHopSamples);
+        }
+        previous = current;
+        current = {};
+    }
+
+    Regions regions;
+    const double step = hop / sampleRate;
+    const auto classify = [&](const Frame& f) {
+        if (f.voiced || f.mid < 0.15f || f.rms < std::max(0.001f, peakRms * 0.015f))
+            return 0;
+        return f.high >= 0.19f ? 2 : 1;
+    };
+    for (size_t i = 0; i < frames.size();) {
+        const int type = classify(frames[i]);
+        if (type == 0) {
+            ++i;
+            continue;
+        }
+        size_t end = i + 1;
+        while (end < frames.size() && classify(frames[end]) == type)
+            ++end;
+        const Kind kind = type == 1 ? Kind::Breath : Kind::Sibilant;
+        if (end - i >= (kind == Kind::Breath ? 5u : 2u))
+            regions.push_back({(i + 0.5) * step, (end + 0.5) * step, kind, defaultGain(kind)});
+        i = end;
+    }
+    return regions;
+}
+
+inline constexpr int filterRadius = 12;
+using LowPass = std::array<float, 2 * filterRadius + 1>;
+
+inline LowPass makeLowPass(double sampleRate)
+{
+    constexpr double pi = 3.141592653589793;
+    const double cutoff = std::min(4600.0 / sampleRate, 0.45);
+    LowPass low{};
+    float sum = 0.0f;
+    for (int i = -filterRadius; i <= filterRadius; ++i) {
+        const double phase = pi * i / filterRadius;
+        const double window = 0.42 + 0.5 * std::cos(phase) + 0.08 * std::cos(2.0 * phase);
+        const double sinc = i == 0 ? 2.0 * cutoff : std::sin(2.0 * pi * cutoff * i) / (pi * i);
+        low[static_cast<size_t>(i + filterRadius)] = static_cast<float>(window * sinc);
+        sum += low[static_cast<size_t>(i + filterRadius)];
+    }
+    for (auto& tap : low)
+        tap /= sum;
+    return low;
+}
+
+inline float linearGain(float db) { return std::exp(db * 0.11512925465f); }
+
+inline float ramp(const Region& region, double sourceTime)
+{
+    return static_cast<float>(std::clamp(
+        std::min(sourceTime - region.begin, region.end - sourceTime) / 0.004, 0.0, 1.0));
+}
+
+inline float applyBreath(float sample, float attenuation)
+{
+    return sample * (1.0f - attenuation);
+}
+
+inline float applySibilant(const float* center, const LowPass& low, float attenuation)
+{
+    float high = 0.0f;
+    for (int i = -filterRadius; i <= filterRadius; ++i)
+        high += low[static_cast<size_t>(i + filterRadius)] * (*center - center[i]);
+    return *center - attenuation * high;
+}
+
+} // namespace OpenTune::VocalCleanup

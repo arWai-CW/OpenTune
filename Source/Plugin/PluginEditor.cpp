@@ -1594,6 +1594,7 @@ void OpenTuneAudioProcessorEditor::undoRequested()
             markEditorLocalDiscreteDirty(OpenTuneAudioProcessor::EditorDiscrete::ActiveContent);
         pianoRoll_.onNotesRevisionChanged();
         pianoRoll_.onTimeGridRevisionChanged();
+        pianoRoll_.repaint();
         a11y::announce(pianoRoll_, Loc::format(LOC_RAW("Undone: {0}"), action->getDescription()));
     } else {
         a11y::announce(pianoRoll_, processorRef_.getUndoManager().canUndo()
@@ -1611,6 +1612,7 @@ void OpenTuneAudioProcessorEditor::redoRequested()
             markEditorLocalDiscreteDirty(OpenTuneAudioProcessor::EditorDiscrete::ActiveContent);
         pianoRoll_.onNotesRevisionChanged();
         pianoRoll_.onTimeGridRevisionChanged();
+        pianoRoll_.repaint();
         a11y::announce(pianoRoll_, Loc::format(LOC_RAW("Redone: {0}"), action->getDescription()));
     } else {
         a11y::announce(pianoRoll_, processorRef_.getUndoManager().canRedo()

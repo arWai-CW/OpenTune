@@ -181,6 +181,7 @@ ContentState sliceContentState(const ContentState& source,
     sliced.analysis.originalF0FailureReason.clear();
 
     sliced.volumeEnvelope = AutomationLane::sliceToLocalRange(source.volumeEnvelope, offsetSeconds, endSeconds);
+    sliced.vocalCleanup = VocalCleanup::slice(source.vocalCleanup, offsetSeconds, endSeconds);
 
     sliced.analysis.detectedKey = source.analysis.detectedKey;
     sliced.pitchShiftSettings = source.pitchShiftSettings;

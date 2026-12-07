@@ -3588,6 +3588,7 @@ void OpenTuneAudioProcessorEditor::afterUndoRedo()
     // product commands do, so that every consumer (dirty, redraw, API jobs) sees the settled history.
     processorRef_.notifyPlacementChanged();
     syncActiveSelectionFromProcessor();
+    pianoRoll_.repaint();
 }
 
 void OpenTuneAudioProcessorEditor::undoRequested() { performUndoRedoAction(true); }

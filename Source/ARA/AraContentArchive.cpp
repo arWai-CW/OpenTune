@@ -1,5 +1,6 @@
 #include "AraContentArchive.h"
 #include "AudioModification.h"
+#include "../VocalCleanup/VocalCleanupArchive.h"
 
 #include <algorithm>
 #include <cmath>
@@ -119,6 +120,8 @@ void serializeAudioModificationContent(const ContentState& content,
         env->addChildElement(p);
     }
     editable->addChildElement(env);
+    if (!content.vocalCleanup.empty())
+        editable->addChildElement(VocalCleanup::toXml(content.vocalCleanup).release());
 
     if (content.analysis.pitchCurve != nullptr)
     {
@@ -466,6 +469,7 @@ std::optional<RestoredModificationContent> restoreAudioModificationContent(
         }
         for (auto& note : content.notes)
             note.outputGainDb = content.volumeEnvelope.evalAt(note.startTime);
+        content.vocalCleanup = VocalCleanup::fromXml(editable->getChildByName(VocalCleanup::archiveTag));
 
         for (auto* s : editable->getChildWithTagNameIterator("PitchCorrectionSegment"))
         {

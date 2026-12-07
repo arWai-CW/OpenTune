@@ -305,6 +305,7 @@ public:
     bool applyVolumeEnvelopeToModification(const ContentKey& key, AutomationLane envelope);
     // 无渲染 republish：从最新 owner snapshot 原子发布播放源。
     // 不 enqueue render、不失效 RenderCache。
+    bool applyVocalCleanupToModification(ContentKey key, VocalCleanup::Regions regions);
     void republishPlaybackSourceForModification(ContentKey key);
     bool applyPitchCurveToModification(const ContentKey& key, std::shared_ptr<PitchCurve> curve);
     bool applyOriginalF0ToModification(const ContentKey& key, std::shared_ptr<PitchCurve> curve);

@@ -8,6 +8,7 @@
 #include "../../Utils/TimeCoordinate.h"
 #include "../../Utils/PitchCurve.h"
 #include "../../Utils/NoteEqSettings.h"
+#include "../../VocalCleanup/VocalCleanupArchive.h"
 
 #include <juce_audio_basics/juce_audio_basics.h>
 #include <juce_data_structures/juce_data_structures.h>
@@ -156,6 +157,8 @@ juce::MemoryBlock CapturePersistence::serialize(const CaptureSession& session)
                                 seg->content->content().noteTopologyInitialized ? 1 : 0, nullptr);
             const auto snapshot = seg->content->snapshotContent();
             records.emplace_back(seg, snapshot);
+            if (!snapshot->vocalCleanup.empty())
+                segNode.appendChild(juce::ValueTree::fromXml(*VocalCleanup::toXml(snapshot->vocalCleanup)), nullptr);
             juce::ValueTree transitions("NoteTransitions");
             juce::ValueTree pitchControls("NotePitchControls");
             for (size_t i = 0; i < snapshot->notes.size(); ++i) {
@@ -347,6 +350,7 @@ bool CapturePersistence::deserialize(CaptureSession& session, const juce::Memory
         std::shared_ptr<PitchCurve> pitchCurve;
         std::vector<Note> notes;
         AutomationLane volumeEnvelope;
+        VocalCleanup::Regions vocalCleanup;
         PitchShiftSettings pitchShiftSettings;
         bool noteTopologyInitialized{false};
     };
@@ -487,6 +491,7 @@ bool CapturePersistence::deserialize(CaptureSession& session, const juce::Memory
             envelopePoints.push_back(point);
         }
         p.volumeEnvelope = AutomationLane::fromSnapshot(envelopePoints);
+        p.vocalCleanup = VocalCleanup::fromXml(segNode.getChildWithName(VocalCleanup::archiveTag).createXml().get());
         p.pitchShiftSettings.semitone = stream.readInt();
         p.pitchShiftSettings.cents = stream.readInt();
         if (p.pitchCurve == nullptr
@@ -578,6 +583,7 @@ bool CapturePersistence::deserialize(CaptureSession& session, const juce::Memory
 
         // Envelope revision 不落盘，恢复端由 owner 推进新 revision。
         seg->content->applyVolumeEnvelope(std::move(p.volumeEnvelope));
+        seg->content->applyVocalCleanup(std::move(p.vocalCleanup));
 
         // 持久化的拓扑初始化标志最终覆盖恢复路径中写 notes 但未置位该标志的中间步骤（applyPitchShiftState）。
         seg->content->content().noteTopologyInitialized = p.noteTopologyInitialized;

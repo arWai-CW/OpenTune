@@ -2685,6 +2685,8 @@ void PianoRollComponent::drawOverlay(juce::Graphics& g, OverlayPassItems& pass)
     const double t0 = OpenTune::TimeCoordinate::monotonicMilliseconds();
     juce::Graphics::ScopedSaveState overlaySave(g);
 
+    drawCleanupLane(g);
+
     // 1. 播放头
     drawPlayheadOverlay(g);
 
@@ -5174,6 +5176,8 @@ void PianoRollComponent::mouseMove(const juce::MouseEvent& e) {
 }
 
 void PianoRollComponent::mouseDoubleClick(const juce::MouseEvent& e) {
+    if (cleanupGesture_)
+        return;
     if (std::exchange(fingerGesture_.suppressDoubleClick, false))
         return;
     // OpenDyne: Cmd+Alt+double-click → zoom to note / restore zoom
@@ -5196,12 +5200,17 @@ void PianoRollComponent::mouseDoubleClick(const juce::MouseEvent& e) {
 
 void PianoRollComponent::mouseDown(const juce::MouseEvent& e) {
     dismissToolPopup();
+    cleanupGesture_ = cleanupMouseDown(e);
+    if (cleanupGesture_)
+        return;
     if (TouchInput::isFingerPress(e) && beginFingerPress(e))
         return;
     dispatchMouseDown(e);
 }
 
 void PianoRollComponent::mouseDrag(const juce::MouseEvent& e) {
+    if (cleanupGesture_)
+        return;
     if (toolSelectionDragSource_ == e.source.getIndex()) {
         if (toolSelectionBar_)
             toolSelectionBar_->drag(toolSelectionBar_->getLocalPoint(this, e.getPosition()),
@@ -5214,6 +5223,8 @@ void PianoRollComponent::mouseDrag(const juce::MouseEvent& e) {
 }
 
 void PianoRollComponent::mouseUp(const juce::MouseEvent& e) {
+    if (std::exchange(cleanupGesture_, false))
+        return;
     if (toolSelectionDragSource_ == e.source.getIndex()) {
         toolSelectionDragSource_.reset();
         if (toolSelectionBar_)

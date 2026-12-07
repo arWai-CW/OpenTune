@@ -133,6 +133,7 @@ ProjectSnapshot ProjectSession::captureSnapshot(SaveTask::Mode mode) const
         entry.notes = content.notes;
         entry.noteTopologyInitialized = content.noteTopologyInitialized;
         entry.volumeEnvelope = content.volumeEnvelope;
+        entry.vocalCleanup = content.vocalCleanup;
 
         // Extract corrected segments from pitch curve
         if (content.analysis.pitchCurve) {
@@ -527,6 +528,7 @@ Result<ProjectSession::OpenedProjectFacts> ProjectSession::commitPreparedOpen(Pr
 
         // 恢复 envelope（revision 不落盘，恢复端由 owner 推进新 revision）
         clip->applyVolumeEnvelope(contentEntry.volumeEnvelope);
+        clip->applyVocalCleanup(contentEntry.vocalCleanup);
 
         // 应用 detectedKey
         clip->applyDetectedKey(contentEntry.detectedKey);

@@ -49,6 +49,9 @@ int main()
 
     juce::TemporaryFile file(".otproj");
     auto withAnchors = loaded.value();
+    using OpenTune::VocalCleanup::Kind;
+    withAnchors.contents.front().vocalCleanup = {{0.075, 0.15, Kind::Breath, -12.5f},
+                                                 {0.16, 0.19, Kind::Sibilant, -6.0f}};
     using OpenTune::HandleKind;
     withAnchors.contents.front().timeGrid.handles = {
         {1, static_cast<uint8_t>(HandleKind::ClipStart), 0.0, 0.0},
@@ -61,6 +64,12 @@ int main()
     const auto reopened = persistence.readProjectFile(file.getFile());
     if (!reopened || reopened.value().contents.size() != 1)
         return 1;
+    if (reopened.value().contents.front().vocalCleanup != withAnchors.contents.front().vocalCleanup
+        || !oldProject.value().contents.front().vocalCleanup.empty()) {
+        std::fputs("FAIL: project vocal cleanup did not round trip or changed legacy projects\n", stderr);
+        return 1;
+    }
+    std::puts("ProjectPersistence: edited breath and sibilant gains survive save/reopen.");
     const auto savedContent = persistence.toValueTree(reopened.value())
         .getChildWithName("Contents").getChild(0);
     const auto& corrections = reopened.value().contents.front().correctionSegments;

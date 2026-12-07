@@ -36,12 +36,13 @@ jobs:
           cmake --build --preset windows-ara-release
           --target OpenTune_VST3 OpenTuneAutoTuneTests OpenTunePitchReferenceTests OpenTuneTimeStretchTests ARALifecycleContractTests OpenTuneAppPreferencesEditorSizeTests OpenTuneSelectedNoteResetTests OpenTunePlayHeadStateTests
           OpenTuneDrawNoteEditTests OpenTuneSelectedNoteParameterEditTests OpenTunePlayHeadPresentationTests
+          OpenTuneVocalCleanupTests OpenTuneProjectPersistenceTests
 
       - name: Test
         run: >-
           ctest --test-dir build-ara-overlay-vs18-clean -C Release
           --output-on-failure --no-tests=error
-          -R '^(AutoTunePitchShifterTests|PitchReferenceTests|TimeStretchTests|ARALifecycleContractTests|AppPreferencesEditorSizeTests|SelectedNoteResetTests|DrawNoteEditTests|SelectedNoteParameterEditTests|PlayHeadStateTests|PlayHeadPresentationTests)$'
+          -R '^(AutoTunePitchShifterTests|PitchReferenceTests|TimeStretchTests|ARALifecycleContractTests|AppPreferencesEditorSizeTests|SelectedNoteResetTests|DrawNoteEditTests|SelectedNoteParameterEditTests|PlayHeadStateTests|PlayHeadPresentationTests|VocalCleanupTests|ProjectPersistenceTests)$'
 
   macos:
     name: macOS arm64 build

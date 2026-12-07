@@ -36,6 +36,7 @@
 #include "Utils/PitchUtils.h"
 #include "Utils/TuningConfig.h"
 #include "Utils/VolumeEnvelopeEditAction.h"
+#include "VocalCleanup/VocalCleanupUndo.h"
 #include "Utils/PianoRollNotePatchAction.h"
 #include "Utils/NoteDraftEdit.h"
 #include "Utils/ScissorsUndoAction.h"
@@ -808,6 +809,11 @@ void OpenTuneAudioProcessor::initializeRuntimeStateOnce()
         ContentCommitSnapshot commitVolumeEnvelope(ContentKey key, AutomationLane envelope) override
         {
             return proc_.commitVolumeEnvelope(key, std::move(envelope));
+        }
+
+        bool commitVocalCleanup(ContentKey key, VocalCleanup::Regions regions) override
+        {
+            return proc_.commitVocalCleanup(key, std::move(regions), true);
         }
 
         void republishPlaybackSource(ContentKey key) override
@@ -3083,6 +3089,7 @@ std::optional<SplitOutcome> OpenTuneAudioProcessor::splitPlacementAtSeconds(int 
     leadingPayload.notes = sliceNotesToLocalRange(originalSnapshot->notes, 0.0, splitSourceSeconds);
     leadingPayload.volumeEnvelope = AutomationLane::sliceToLocalRange(
         originalSnapshot->volumeEnvelope, 0.0, splitSourceSeconds);
+    leadingPayload.vocalCleanup = VocalCleanup::slice(originalSnapshot->vocalCleanup, 0.0, splitSourceSeconds);
     leadingPayload.analysis.silentGaps = sliceSilentGaps(
         originalSnapshot->silentGaps, 0, leadingCanonicalSamples);
     // 派生特征绑定父 content/父绝对窗口，无可靠 slice：清空使其失效并可重新分析。
@@ -3104,6 +3111,8 @@ std::optional<SplitOutcome> OpenTuneAudioProcessor::splitPlacementAtSeconds(int 
                                                    parentDurationSeconds);
     trailingPayload.volumeEnvelope = AutomationLane::sliceToLocalRange(
         originalSnapshot->volumeEnvelope, splitSourceSeconds, parentDurationSeconds);
+    trailingPayload.vocalCleanup = VocalCleanup::slice(
+        originalSnapshot->vocalCleanup, splitSourceSeconds, parentDurationSeconds);
     trailingPayload.analysis.silentGaps = sliceSilentGaps(
         originalSnapshot->silentGaps, leadingCanonicalSamples, totalCanonicalSamples);
     trailingPayload.analysis.referenceFeatures.reset();
@@ -3273,6 +3282,12 @@ std::optional<MergeOutcome> OpenTuneAudioProcessor::mergePlacements(int trackId,
     mergedPayload.pitchShiftSettings = leadingSnapshot->pitchShiftSettings;
     mergedPayload.volumeEnvelope = AutomationLane::mergeContiguous(
         leadingSnapshot->volumeEnvelope, trailingSnapshot->volumeEnvelope, leadingDurationSeconds);
+    mergedPayload.vocalCleanup = leadingSnapshot->vocalCleanup;
+    for (auto region : trailingSnapshot->vocalCleanup) {
+        region.begin += leadingDurationSeconds;
+        region.end += leadingDurationSeconds;
+        mergedPayload.vocalCleanup.push_back(region);
+    }
 
     const ContentKey mergedKey = createStandaloneClipOwner(*standaloneContentRepository_,
                                                            *contentRenderService_,
@@ -6094,6 +6109,57 @@ ContentCommitSnapshot OpenTuneAudioProcessor::commitVolumeEnvelope(ContentKey ke
     return getContentSnapshot(key);
 }
 
+bool OpenTuneAudioProcessor::commitVocalCleanup(ContentKey key, VocalCleanup::Regions regions, bool undoable)
+{
+    const auto before = getContentSnapshot(key);
+    if (before == nullptr || before->audioBuffer == nullptr || before->audioSampleRate <= 0.0)
+        return false;
+    const double duration = before->audioBuffer->getNumSamples() / before->audioSampleRate;
+    regions = VocalCleanup::slice(VocalCleanup::normalize(std::move(regions)), 0.0, duration);
+    if (before->vocalCleanup == regions)
+        return false;
+
+    switch (key.domainKind) {
+#if JucePlugin_Build_Standalone
+        case DomainKind::StandaloneClip: {
+            auto* clip = standaloneContentRepository_->findClip(key);
+            if (clip == nullptr)
+                return false;
+            clip->applyVocalCleanup(regions);
+            break;
+        }
+#endif
+#if JucePlugin_Enable_ARA
+        case DomainKind::ARAAudioModification: {
+            auto* dc = getDocumentController();
+            if (dc == nullptr || !dc->applyVocalCleanupToModification(key, regions))
+                return false;
+            break;
+        }
+#endif
+#if !JucePlugin_Build_Standalone
+        case DomainKind::RegularVST3Capture: {
+            auto* session = getCaptureSession();
+            if (session == nullptr || !session->applyVocalCleanup(key, regions))
+                return false;
+            break;
+        }
+#endif
+        default:
+            return false;
+    }
+
+    republishPlaybackSource(key);
+    if (undoable) {
+        undoManager_.addAction(std::make_unique<VocalCleanup::EditAction>(
+            [this](ContentKey target, VocalCleanup::Regions replacement) {
+                commitVocalCleanup(target, std::move(replacement), false);
+            }, key, before->vocalCleanup, std::move(regions)));
+    }
+    notifyContentChanged(key);
+    return true;
+}
+
 VolumeEnvelopeRegionEditResult OpenTuneAudioProcessor::commitVolumeEnvelopeRegionPlan(
     ContentKey key,
     ContentCommitSnapshot snapshot,
@@ -6799,6 +6865,7 @@ ContentKey OpenTuneAudioProcessor::copyContentRange(ContentKey sourceContentKey,
     payload.pitchShiftSettings = sourceSnap->pitchShiftSettings;
     payload.volumeEnvelope = AutomationLane::sliceToLocalRange(
         sourceSnap->volumeEnvelope, localStartSeconds, localEndSeconds);
+    payload.vocalCleanup = VocalCleanup::slice(sourceSnap->vocalCleanup, localStartSeconds, localEndSeconds);
 
     // 截断失败时按权威 local duration 建立 identity；owner 不再补造 grid。
     payload.timeGrid = sourceSnap->timeGrid->sliceToLocalRange(localStartSeconds, localEndSeconds);

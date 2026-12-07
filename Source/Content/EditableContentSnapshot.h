@@ -10,6 +10,7 @@
 #include "../Utils/SilentGapDetector.h"
 #include "../Utils/DetectedKey.h"
 #include "../DSP/ReferenceFeatures.h"
+#include "../VocalCleanup/VocalCleanup.h"
 #include <juce_audio_basics/juce_audio_basics.h>
 #include <memory>
 #include <string>
@@ -50,6 +51,7 @@ struct EditableContentSnapshot
     std::vector<SilentGap> silentGaps;
     ReferenceFeatureSet referenceFeatures;
     AutomationLane volumeEnvelope;
+    VocalCleanup::Regions vocalCleanup;
 
     uint64_t notesRevision{0};
     bool noteTopologyInitialized{false};  // 内容是否经历过至少一次音符拓扑提交（含合法空结果）

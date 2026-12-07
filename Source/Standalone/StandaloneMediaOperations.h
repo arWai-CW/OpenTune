@@ -130,6 +130,7 @@ struct ExportPlan {
     std::vector<ExportClip> clips;
     std::vector<ContentKey> contents;
     struct ContentInput {
+        VocalCleanup::Regions vocalCleanup;
         ContentKey key;
         std::uint64_t contentRevision = 0;
         std::uint64_t notesRevision = 0;
