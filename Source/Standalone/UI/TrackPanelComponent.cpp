@@ -607,6 +607,8 @@ void TrackPanelComponent::showTrackMenu(int trackIndex, const juce::PopupMenu::O
     constexpr int backingBase = melodyOnly + 1;
     constexpr int restoreTiming = backingBase + MAX_TRACKS;
     constexpr int alignmentBase = restoreTiming + 1;
+    constexpr int humanize = alignmentBase + MAX_TRACKS;
+    constexpr int resetHumanize = humanize + 1;
     if (visibleTrackCount_ > 1) {
         juce::PopupMenu harmony;
         for (int track = 0; track < visibleTrackCount_; ++track)
@@ -618,6 +620,16 @@ void TrackPanelComponent::showTrackMenu(int trackIndex, const juce::PopupMenu::O
     } else {
         menu.addItem(melodyOnly, LOC(kGenerateHarmony));
     }
+    bool canHumanize = false;
+    bool canResetHumanize = false;
+    listeners_.call([&](Listener& listener) {
+        canHumanize |= listener.trackCanHumanize(trackIndex);
+        canResetHumanize |= listener.trackCanResetHumanize(trackIndex);
+    });
+    menu.addItem(humanize, canResetHumanize ? LOC(kRerollHarmonyHumanize) : LOC(kHarmonyHumanize), canHumanize);
+    if (canResetHumanize)
+        menu.addItem(resetHumanize, LOC(kResetHarmonyHumanize));
+
     const auto hasAudio = [this](int track) {
         bool result = false;
         listeners_.call([&](Listener& listener) { result |= listener.trackHasTimingAudio(track); });
@@ -646,6 +658,12 @@ void TrackPanelComponent::showTrackMenu(int trackIndex, const juce::PopupMenu::O
         [safeThis = juce::Component::SafePointer<TrackPanelComponent>(this), trackIndex](int result) {
             if (safeThis == nullptr)
                 return;
+            if (result == humanize || result == resetHumanize) {
+                safeThis->listeners_.call([=](Listener& listener) {
+                    listener.trackHumanizeRequested(trackIndex, result == resetHumanize);
+                });
+                return;
+            }
             if (result >= alignmentBase) {
                 safeThis->listeners_.call([=](Listener& listener) {
                     listener.trackAlignmentRequested(trackIndex, result - alignmentBase);

@@ -514,6 +514,9 @@ public:
         {
             juce::ignoreUnused(trackId, backingTrackId);
         }
+        virtual bool trackCanHumanize(int) const { return false; }
+        virtual bool trackCanResetHumanize(int) const { return false; }
+        virtual void trackHumanizeRequested(int, bool) {}
         virtual bool trackHasTimingAudio(int) const { return false; }
         virtual void trackAlignmentRequested(int, int) {}
         virtual void trackTimingRestoreRequested(int) {}

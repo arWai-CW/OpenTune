@@ -18,6 +18,7 @@
 #include "Audio/AudioFormatRegistry.h"
 #include "StandaloneArrangementHelpers.h"
 #include "Harmony/StandaloneHarmony.h"
+#include "Harmony/StandaloneHarmonyHumanize.h"
 #include "Reference/StandaloneVocalAlignment.h"
 #include "Utils/ProjectSession.h"
 #include "Utils/PlatformFileDialogs.h"
@@ -790,6 +791,7 @@ OpenTuneAudioProcessorEditor::OpenTuneAudioProcessorEditor(OpenTuneAudioProcesso
 
     trackPanel_.addListener(this);
     vocalAlignment_ = std::make_unique<StandaloneVocalAlignment>(processorRef_, contentRoot_);
+    harmonyHumanize_ = std::make_unique<Harmony::StandaloneHarmonyHumanize>(processorRef_);
     trackPanel_.setActiveTrack(getStandaloneActiveTrack(processorRef_));
 // Initialize track heights (synced with ArrangementView)
     trackPanel_.setTrackHeight(processorRef_.getTrackHeight());
@@ -1177,6 +1179,7 @@ void OpenTuneAudioProcessorEditor::finishProjectSave()
 
 void OpenTuneAudioProcessorEditor::finishProjectOpen()
 {
+    harmonyHumanize_->clear();
     syncRecentProjectsToMenu();
     updateTitleWithProjectPath();
     refreshAllUIFromProject();
@@ -4311,6 +4314,26 @@ void OpenTuneAudioProcessorEditor::trackHarmonyRequested(int trackId, int backin
             ConfirmDialogContent::showMessage(&contentRoot_, LOC(kGenerateHarmony),
                                               LOC(kHarmonyFailed));
             return;
+    }
+}
+
+bool OpenTuneAudioProcessorEditor::trackCanHumanize(int trackId) const
+{
+    return harmonyHumanize_ && harmonyHumanize_->canApply(trackId);
+}
+
+bool OpenTuneAudioProcessorEditor::trackCanResetHumanize(int trackId) const
+{
+    return harmonyHumanize_ && harmonyHumanize_->canReset(trackId);
+}
+
+void OpenTuneAudioProcessorEditor::trackHumanizeRequested(int trackId, bool reset)
+{
+    parameterPanel_.commitPendingEdits();
+    if (harmonyHumanize_->apply(trackId, reset) && getStandaloneActiveTrack(processorRef_) == trackId) {
+        const int index = getStandaloneSelectedPlacementIndex(processorRef_, trackId);
+        if (index >= 0)
+            syncActiveContentFromProcessor(trackId, index, false);
     }
 }
 
