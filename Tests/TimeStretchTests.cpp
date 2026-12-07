@@ -290,6 +290,27 @@ bool testSustainedVowelAlignment()
     return matched;
 }
 
+bool testUnmatchedVocalSyllableStaysFixed()
+{
+    const auto grid = TimeGridSnapshot::makeIdentity(5.0);
+    const ContentTimelineProjection placement{0.0, 5.0, 0.0, 5.0};
+    const auto target = vocalFixture(5.0, 188.0, {
+        {0.75, 0.92, 1.21, 1.37, 0.43}, {1.72, 1.76, 1.83, 1.89, 0.23},
+        {2.31, 2.50, 2.77, 2.93, 0.50}, {3.48, 3.62, 4.05, 4.23, 0.35}});
+    const auto guide = vocalFixture(5.0, 220.0, {
+        {0.85, 1.02, 1.31, 1.47, 0.43},
+        {2.45, 2.64, 2.91, 3.07, 0.50}, {3.56, 3.70, 4.13, 4.31, 0.35}});
+    const auto analysis = analyzeVocalAlignment({target, sampleRate, *grid, placement},
+                                                {guide, sampleRate, *grid, placement});
+    const auto unmatched = std::find_if(analysis.landmarks.begin(), analysis.landmarks.end(), [](const auto& landmark) {
+        return !landmark.referenceTimelineSeconds && std::abs(landmark.target.sourceSeconds - 1.72) < 0.04;
+    });
+    const auto plan = planVocalAlignment(analysis, *grid, placement, 1.0);
+    return unmatched != analysis.landmarks.end() && plan.grid
+        && std::abs(plan.grid->tauForward(unmatched->target.sourceSeconds) - unmatched->target.sourceSeconds) < 0.008
+        && std::abs(plan.grid->tauForward(3.48) - 3.56) < 0.06;
+}
+
 bool testUnreliableVocalAlignment()
 {
     const auto grid = TimeGridSnapshot::makeIdentity(4.0);
@@ -964,6 +985,10 @@ int main()
     }
     if (!testSustainedVowelAlignment()) {
         std::fputs("FAIL: vocal alignment of sustained vowels and releases\n", stderr);
+        return 1;
+    }
+    if (!testUnmatchedVocalSyllableStaysFixed()) {
+        std::fputs("FAIL: vocal alignment moved an unmatched syllable or lost independent edits\n", stderr);
         return 1;
     }
     if (!testUnreliableVocalAlignment()) {

@@ -265,12 +265,23 @@ TimingCorrespondences analyzeVocalAlignment(const VocalAlignmentInput& target,
     if (evidence.shared < 8.0 || evidence.shared < 0.58 * evidence.active || evidence.score() > 0.33)
         return reject("no reliable shared vocal phrase");
 
+    std::vector<int> unmatchedStarts;
+    for (const auto onset : targetStarts) {
+        const int mapped = path[static_cast<size_t>(onset)];
+        const auto guideOnset = std::lower_bound(guideStarts.begin(), guideStarts.end(), mapped - 6);
+        if (guideOnset == guideStarts.end() || *guideOnset > mapped + 6)
+            unmatchedStarts.push_back(onset);
+    }
+
     struct Candidate { int frame; int guide; float score; };
     std::vector<Candidate> candidates;
     for (int i = 3; i + 3 < count; ++i) {
         const auto& frame = a[static_cast<size_t>(i)];
         const auto strength = salience(frame);
         if (strength < 0.065f)
+            continue;
+        const auto unmatched = std::lower_bound(unmatchedStarts.begin(), unmatchedStarts.end(), i - 6);
+        if (unmatched != unmatchedStarts.end() && *unmatched <= i + 6)
             continue;
         bool peak = true;
         for (int neighbor = i - 3; neighbor <= i + 3; ++neighbor)
@@ -321,6 +332,10 @@ TimingCorrespondences analyzeVocalAlignment(const VocalAlignmentInput& target,
     for (const auto& candidate : sparse)
         result.landmarks.push_back({{sourceAt(candidate.frame), a[static_cast<size_t>(candidate.frame)].balance > 0.42f},
             result.overlap.begin + (candidate.guide + 0.5) * hop});
+    for (const auto onset : unmatchedStarts)
+        result.landmarks.push_back({{sourceAt(onset), false}, std::nullopt});
+    std::sort(result.landmarks.begin(), result.landmarks.end(),
+        [](const auto& left, const auto& right) { return left.target.sourceSeconds < right.target.sourceSeconds; });
     return result;
 }
 

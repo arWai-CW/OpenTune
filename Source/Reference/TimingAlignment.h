@@ -3,6 +3,7 @@
 #include "../Utils/ContentTimelineProjection.h"
 #include "../Utils/TimeGrid.h"
 #include <juce_audio_basics/juce_audio_basics.h>
+#include <optional>
 
 namespace OpenTune {
 
@@ -36,7 +37,7 @@ struct TimingOutputRange
 struct TimingLandmark
 {
     TimingOnset target;
-    double referenceTimelineSeconds;
+    std::optional<double> referenceTimelineSeconds;
 };
 
 struct TimingCorrespondences

@@ -582,7 +582,8 @@ TimingAlignment planVocalAlignment(const TimingCorrespondences& analysis,
             targetPlacement.projectContentTimeToTimeline(targetGrid.tauForward(source))});
         referenceTimes.push_back(landmark.referenceTimelineSeconds);
     }
-    result.matchedAttacks = targets.size();
+    result.matchedAttacks = static_cast<size_t>(std::count_if(referenceTimes.begin(), referenceTimes.end(),
+        [](const auto& time) { return time.has_value(); }));
     result = planAlignment(targets, referenceTimes, targetGrid, targetPlacement, analysis.overlap,
                            strength, protectedRanges, result, true);
     if (result.grid) {
