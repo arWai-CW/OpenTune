@@ -76,14 +76,13 @@ inline constexpr int kPerfectFifth = 7;
 
 inline int stepMotionExcess(int from, int to, const std::array<bool, 12>& scale)
 {
-    if (from == to)
-        return 0;
-    if (!scale[pitchClass(from)] || !scale[pitchClass(to)])
-        return std::max(0, std::abs(to - from) - kWholeStep);
+    const int chromaticExcess = std::max(0, std::abs(to - from) - kWholeStep);
+    if (chromaticExcess == 0 || !scale[pitchClass(from)] || !scale[pitchClass(to)])
+        return chromaticExcess;
     const int direction = to > from ? 1 : -1;
     for (int next = from + direction; next != to; next += direction)
         if (scale[pitchClass(next)])
-            return std::abs(to - next);
+            return std::min(chromaticExcess, std::abs(to - next));
     return 0;
 }
 

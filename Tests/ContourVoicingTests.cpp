@@ -141,6 +141,12 @@ void testHarmonyMotion()
     require(std::abs(gapped[1].upper - gapped[0].upper) <= 3
                 && std::abs(gapped[1].lower - gapped[0].lower) <= 3,
             "E4 to G4 is a step in C major pentatonic and both harmony parts should hold or step");
+
+    const auto chromatic = buildPitchClassMask(ScaleMode::Chromatic, 0);
+    const auto wholeStep = voiceMelody({{0.0, 0.2, 60}, {0.2, 0.4, 62}}, chromatic);
+    require(std::abs(wholeStep[1].upper - wholeStep[0].upper) <= 2
+                && std::abs(wholeStep[1].lower - wholeStep[0].lower) <= 2,
+            "C4 to D4 should keep both harmony parts stepwise in the chromatic scale");
 }
 
 void testTrimmedLeadChordContext()
