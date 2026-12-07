@@ -58,6 +58,7 @@ public:
     bool commitGeneratedNotesOnly(ContentKey, ContentNoteRangePatch) override { return false; }
     bool ensureTimeToolAnchorSeed(ContentKey) override { return false; }
     ContentCommitSnapshot commitVolumeEnvelope(ContentKey, AutomationLane) override { return {}; }
+    bool commitVocalCleanup(ContentKey, VocalCleanup::Regions) override { return false; }
     void republishPlaybackSource(ContentKey) override {}
 };
 

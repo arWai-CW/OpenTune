@@ -4,6 +4,7 @@
 #include "../DSP/ResamplingManager.h"
 #include "PlaybackSampleGeometry.h"
 #include "TimeCoordinate.h"
+#include "../VocalCleanup/VocalCleanupPlayback.h"
 #include <algorithm>
 #include <cmath>
 
@@ -19,6 +20,7 @@ struct PlaybackReadRequest {
     int numSamples{0};
     double outputStartSeconds{0.0};
     bool forceUnwarped{false};
+    VocalCleanup::EdgeFades cleanupEdgeFades;
 
     PlaybackReadRequest(const PlaybackReadSource& src, int64_t startSample, double rate,
                         int samples, double outputTime, bool unwarped = false)
@@ -90,9 +92,9 @@ inline int copyPcm(const juce::AudioBuffer<float>& source, int64_t firstSourceSa
 
 } // namespace PlaybackReaderDetail
 
-/** Realtime direct copy plus edited overlay and automation. The returned extent
+/** Realtime direct copy plus edited overlay, before clip gain. The returned extent
  * includes the leading zero prefix so a negative read preserves its valid suffix. */
-inline int readPlaybackAudio(const PlaybackReadRequest& request,
+inline int readPlaybackAudioDry(const PlaybackReadRequest& request,
                              juce::AudioBuffer<float>& destination, int destinationStartSample)
 {
     const auto& snapshot = request.source.contentSnapshot;
@@ -118,10 +120,42 @@ inline int readPlaybackAudio(const PlaybackReadRequest& request,
                 destination, destinationStartSample, wrote, request.readStartSample,
                 request.targetSampleRate, snapshot->contentRevision);
     }
-    if (wrote > 0)
-        applyAutomationGain(destination, destinationStartSample, wrote, *snapshot,
-                            request.outputStartSeconds, request.targetSampleRate, request.forceUnwarped);
     return wrote;
+}
+
+namespace PlaybackReaderDetail {
+
+template <typename ReadDry>
+inline int readWithGain(const PlaybackReadRequest& request,
+                        juce::AudioBuffer<float>& destination, int start, ReadDry readDry)
+{
+    const int wrote = readDry(request, destination, start);
+    if (wrote <= 0)
+        return wrote;
+    const auto& snapshot = *request.source.contentSnapshot;
+    const auto sourceAt = [&](int offset) {
+        const double time = request.outputStartSeconds
+            + TimeCoordinate::samplesToSeconds(offset, request.targetSampleRate);
+        return request.forceUnwarped ? time : snapshot.timeGrid->tauInverse(time);
+    };
+    VocalCleanup::applyPlayback(snapshot.vocalCleanup, request.targetSampleRate, destination,
+        start, wrote, sourceAt, [&](int offset, int count, juce::AudioBuffer<float>& padded) {
+            auto span = request;
+            span.readStartSample += offset;
+            span.numSamples = count;
+            readDry(span, padded, 0);
+        }, request.cleanupEdgeFades);
+    applyAutomationGain(destination, start, wrote, snapshot,
+                        request.outputStartSeconds, request.targetSampleRate, request.forceUnwarped);
+    return wrote;
+}
+
+} // namespace PlaybackReaderDetail
+
+inline int readPlaybackAudio(const PlaybackReadRequest& request,
+                             juce::AudioBuffer<float>& destination, int destinationStartSample)
+{
+    return PlaybackReaderDetail::readWithGain(request, destination, destinationStartSample, readPlaybackAudioDry);
 }
 
 /** Stage2 reads the canonical input plus Stage1 edits in content-local indices. */
@@ -144,9 +178,9 @@ inline int readCanonicalAudio(const CanonicalReadRequest& request,
     return readSourceAudioWithStage1Overlay(request, destination, destinationStartSample);
 }
 
-/** Offline export reads native PCM on the export grid and applies canonical edits.
+/** Offline export reads native PCM on the export grid and applies canonical edits before clip gain.
  * Preparation is confined to this requested range and leaves realtime state intact. */
-inline int readExportPlaybackAudio(const PlaybackReadRequest& request,
+inline int readExportPlaybackAudioDry(const PlaybackReadRequest& request,
                                    juce::AudioBuffer<float>& destination, int destinationStartSample)
 {
     const auto& snapshot = request.source.contentSnapshot;
@@ -183,10 +217,13 @@ inline int readExportPlaybackAudio(const PlaybackReadRequest& request,
                 destination, destinationStartSample, wrote,
                 request.readStartSample - request.source.firstCanonicalSample);
     }
-    if (wrote > 0)
-        applyAutomationGain(destination, destinationStartSample, wrote, *snapshot,
-                            request.outputStartSeconds, request.targetSampleRate);
     return wrote;
+}
+
+inline int readExportPlaybackAudio(const PlaybackReadRequest& request,
+                                   juce::AudioBuffer<float>& destination, int destinationStartSample)
+{
+    return PlaybackReaderDetail::readWithGain(request, destination, destinationStartSample, readExportPlaybackAudioDry);
 }
 
 } // namespace OpenTune

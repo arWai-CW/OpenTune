@@ -54,26 +54,24 @@ bool sameContinuityProvenance(const PlaybackReadSource& lhs,
         && lhsWindow.sourceEndSeconds == rhsWindow.sourceEndSeconds;
 }
 
-// 实际读取域在时间轴边界上严格相接，不用任何容差。
-bool isExactContinuation(const StandaloneArrangement::PlaybackPlacement& previous,
-                         const StandaloneArrangement::PlaybackPlacement& current)
+bool isSampleContinuation(const StandaloneArrangement::PlaybackPlacement& previous,
+                          const StandaloneArrangement::PlaybackPlacement& current,
+                          double sampleRate)
 {
-    if (previous.timelineStartSeconds + previous.durationSeconds
-        != current.timelineStartSeconds)
+    if (previous.sampleGeometry.playbackEndSample != current.sampleGeometry.playbackBeginSample)
         return false;
 
     if (previous.source.contentSnapshot->timeGrid->isIdentity()) {
         const auto& previousWindow = previous.source.contentSnapshot->sourceWindow;
         const auto& currentWindow = current.source.contentSnapshot->sourceWindow;
-        const double previousSourceEnd = previous.durationSeconds
-                == previousWindow.durationSeconds() - previous.clipInSeconds
-            ? previousWindow.sourceEndSeconds
-            : previousWindow.sourceStartSeconds + previous.clipInSeconds + previous.durationSeconds;
-        return previousSourceEnd == currentWindow.sourceStartSeconds + current.clipInSeconds;
+        const double previousSourceEnd =
+            previousWindow.sourceStartSeconds + (previous.clipInSeconds + previous.durationSeconds);
+        return VocalCleanup::atSameSeam(previousSourceEnd,
+            currentWindow.sourceStartSeconds + current.clipInSeconds, sampleRate);
     }
 
-    return previous.outputAnchorSeconds + previous.durationSeconds
-        == current.outputAnchorSeconds;
+    return VocalCleanup::atSameSeam(previous.outputAnchorSeconds + previous.durationSeconds,
+        current.outputAnchorSeconds, sampleRate);
 }
 
 } // namespace
@@ -1005,6 +1003,7 @@ void StandaloneArrangement::buildPlaybackGeometry(std::vector<PlaybackPlacement>
     for (auto& placement : placements) {
         placement.sampleGeometry = PlaybackSampleGeometry::Placement{};
         placement.outputAnchorSeconds = 0.0;
+        placement.cleanupEdgeFades = {true, true};
         if (sampleRate <= 0.0 || !placement.hasPlayableSource())
             continue;
 
@@ -1040,18 +1039,18 @@ void StandaloneArrangement::buildPlaybackGeometry(std::vector<PlaybackPlacement>
     });
 
     // 其他放置可能重叠在连续切片之间，所以反向查找真正的前驱：来源身份
-    // 兼容且时间轴、实际读取域端点都严格相接。找不到前驱时保留独立投影。
+    // 兼容且时间轴、实际读取域端点在采样精度内相接。找不到前驱时保留独立投影。
     for (size_t i = 1; i < order.size(); ++i) {
         auto& current = placements[order[i]];
         if (!current.hasPlayableView())
             continue;
 
         for (size_t candidate = i; candidate-- > 0;) {
-            const auto& predecessor = placements[order[candidate]];
+            auto& predecessor = placements[order[candidate]];
             if (!predecessor.hasPlayableView()
                 || predecessor.sampleGeometry.playbackRate != current.sampleGeometry.playbackRate
                 || !sameContinuityProvenance(predecessor.source, current.source)
-                || !isExactContinuation(predecessor, current)) {
+                || !isSampleContinuation(predecessor, current, sampleRate)) {
                 continue;
             }
 
@@ -1059,6 +1058,20 @@ void StandaloneArrangement::buildPlaybackGeometry(std::vector<PlaybackPlacement>
                 predecessor.sampleGeometry,
                 current.timelineStartSeconds,
                 current.timelineStartSeconds + current.durationSeconds);
+            const auto& before = *predecessor.source.contentSnapshot;
+            const auto& after = *current.source.contentSnapshot;
+            if (predecessor.contentKey != current.contentKey
+                && !before.vocalCleanup.empty() && !after.vocalCleanup.empty()
+                && VocalCleanup::atSameSeam(before.vocalCleanup.back().end,
+                    predecessor.clipInSeconds + predecessor.durationSeconds, sampleRate)
+                && VocalCleanup::atSameSeam(after.vocalCleanup.front().begin,
+                    current.clipInSeconds, sampleRate)
+                && VocalCleanup::continuesAt(before.vocalCleanup.back(), after.vocalCleanup.front(),
+                    after.sourceWindow.sourceStartSeconds - before.sourceWindow.sourceStartSeconds,
+                    sampleRate)) {
+                predecessor.cleanupEdgeFades.fadeOut = false;
+                current.cleanupEdgeFades.fadeIn = false;
+            }
             break;
         }
     }

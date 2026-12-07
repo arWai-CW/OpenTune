@@ -23,6 +23,7 @@
 #include "DetectedKey.h"
 #include "../Utils/Note.h"
 #include "../Utils/AutomationLane.h"
+#include "../VocalCleanup/VocalCleanup.h"
 #include "../Utils/F0Timeline.h"
 #include "../Utils/SourceWindow.h"
 #include "../Content/ContentKey.h"
@@ -102,6 +103,7 @@ struct ProjectContentEntry {
 
     // Volume Envelope（content-local 绝对时间，dB）
     AutomationLane volumeEnvelope;
+    VocalCleanup::Regions vocalCleanup;
 
     // Corrected segments (F0 corrections)
     struct SegmentEntry {

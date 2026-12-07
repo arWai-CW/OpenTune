@@ -1,4 +1,5 @@
 #include "ProjectPersistence.h"
+#include "../VocalCleanup/VocalCleanupArchive.h"
 
 #include <juce_core/juce_core.h>
 #include <juce_data_structures/juce_data_structures.h>
@@ -417,6 +418,8 @@ juce::ValueTree ProjectPersistence::contentToValueTree(const ProjectContentEntry
     if (!mat.volumeEnvelope.empty()) {
         tree.addChild(volumeEnvelopeToValueTree(mat.volumeEnvelope), -1, nullptr);
     }
+    if (!mat.vocalCleanup.empty())
+        tree.addChild(juce::ValueTree::fromXml(*VocalCleanup::toXml(mat.vocalCleanup)), -1, nullptr);
 
     // CorrectedSegments
     if (!mat.correctionSegments.empty()) {
@@ -499,6 +502,8 @@ ProjectContentEntry ProjectPersistence::contentFromValueTree(const juce::ValueTr
                 automationPointsFromValueTree(sibilantTree)))
             : noteGainLane;
     }
+
+    m.vocalCleanup = VocalCleanup::fromXml(tree.getChildWithName(VocalCleanup::archiveTag).createXml().get());
 
     // CorrectedSegments
     m.correctionSegments = segmentsFromValueTree(tree.getChildWithName("CorrectedSegments"));

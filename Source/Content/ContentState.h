@@ -6,6 +6,7 @@
 #include "../Utils/PitchShiftSettings.h"
 #include "../Utils/Note.h"
 #include "../Utils/AutomationLane.h"
+#include "../VocalCleanup/VocalCleanup.h"
 #include <juce_audio_basics/juce_audio_basics.h>
 #include <memory>
 #include <vector>
@@ -38,6 +39,7 @@ struct ContentState
     std::shared_ptr<const TimeGridSnapshot> timeGrid{TimeGridSnapshot::bootstrapIdentity()};
     PitchShiftSettings pitchShiftSettings;
     AutomationLane volumeEnvelope;
+    VocalCleanup::Regions vocalCleanup;
 
     // ── Revisions ───────────────────────────────────────────
     uint64_t notesRevision{0};

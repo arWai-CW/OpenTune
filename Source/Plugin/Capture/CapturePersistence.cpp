@@ -8,6 +8,7 @@
 #include "../../Utils/TimeCoordinate.h"
 #include "../../Utils/PitchCurve.h"
 #include "../../Utils/NoteEqSettings.h"
+#include "../../VocalCleanup/VocalCleanupArchive.h"
 
 #include <juce_audio_basics/juce_audio_basics.h>
 #include <juce_data_structures/juce_data_structures.h>
@@ -276,6 +277,15 @@ juce::MemoryBlock CapturePersistence::serialize(const CaptureSession& session)
             }
             stream.writeInt(snap->pitchShiftSettings.semitone);
             stream.writeInt(snap->pitchShiftSettings.cents);
+            stream.writeInt(static_cast<int>(snap->vocalCleanup.size()));
+            for (const auto& region : snap->vocalCleanup) {
+                stream.writeDouble(region.begin);
+                stream.writeDouble(region.end);
+                stream.writeInt(region.kind == VocalCleanup::Kind::Sibilant ? 1 : 0);
+                stream.writeFloat(region.gainDb);
+                stream.writeDouble(region.fadeInOffset);
+                stream.writeDouble(region.fadeOutOffset);
+            }
         }
     }
 
@@ -347,6 +357,7 @@ bool CapturePersistence::deserialize(CaptureSession& session, const juce::Memory
         std::shared_ptr<PitchCurve> pitchCurve;
         std::vector<Note> notes;
         AutomationLane volumeEnvelope;
+        VocalCleanup::Regions vocalCleanup;
         PitchShiftSettings pitchShiftSettings;
         bool noteTopologyInitialized{false};
     };
@@ -489,6 +500,27 @@ bool CapturePersistence::deserialize(CaptureSession& session, const juce::Memory
         p.volumeEnvelope = AutomationLane::fromSnapshot(envelopePoints);
         p.pitchShiftSettings.semitone = stream.readInt();
         p.pitchShiftSettings.cents = stream.readInt();
+        if (fileVersion >= 17) {
+            constexpr int regionBytes = 4 * sizeof(double) + sizeof(int32_t) + sizeof(float);
+            const int regionCount = stream.readInt();
+            if (regionCount < 0 || regionCount > stream.getNumBytesRemaining() / regionBytes)
+                return false;
+            p.vocalCleanup.reserve(static_cast<size_t>(regionCount));
+            for (int i = 0; i < regionCount; ++i) {
+                const double begin = stream.readDouble();
+                const double end = stream.readDouble();
+                const int kind = stream.readInt();
+                if (kind != 0 && kind != 1)
+                    return false;
+                p.vocalCleanup.push_back({begin, end,
+                    kind == 1 ? VocalCleanup::Kind::Sibilant : VocalCleanup::Kind::Breath,
+                    stream.readFloat(), stream.readDouble(), stream.readDouble()});
+            }
+            p.vocalCleanup = VocalCleanup::normalize(std::move(p.vocalCleanup));
+        } else {
+            p.vocalCleanup = VocalCleanup::fromXml(
+                segNode.getChildWithName(VocalCleanup::archiveTag).createXml().get());
+        }
         if (p.pitchCurve == nullptr
             && (!p.notes.empty() || !p.pitchShiftSettings.isIdentity()))
             return false;
@@ -578,6 +610,7 @@ bool CapturePersistence::deserialize(CaptureSession& session, const juce::Memory
 
         // Envelope revision 不落盘，恢复端由 owner 推进新 revision。
         seg->content->applyVolumeEnvelope(std::move(p.volumeEnvelope));
+        seg->content->applyVocalCleanup(std::move(p.vocalCleanup));
 
         // 持久化的拓扑初始化标志最终覆盖恢复路径中写 notes 但未置位该标志的中间步骤（applyPitchShiftState）。
         seg->content->content().noteTopologyInitialized = p.noteTopologyInitialized;

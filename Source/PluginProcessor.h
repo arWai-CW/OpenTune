@@ -986,6 +986,7 @@ public:
     // 只 ++notesRevision，不推进 contentRevision——gain 仅 playback 读 late apply，
     // 不使 render cache 失效），只走 republishPlaybackSource()（零 render enqueue）。
     ContentCommitSnapshot commitVolumeEnvelope(ContentKey key, AutomationLane envelope);
+    bool commitVocalCleanup(ContentKey key, VocalCleanup::Regions regions, bool undoable);
     // Message-thread transaction for VolumeEnvelope tool region-gain drag commit.
     // Reads one snapshot, plans region deltas against the baseline envelope with
     // expectedNotesRevision validation, commits via commitVolumeEnvelope, records

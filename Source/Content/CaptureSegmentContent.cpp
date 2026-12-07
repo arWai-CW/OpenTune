@@ -177,6 +177,11 @@ void CaptureSegmentContent::applyVolumeEnvelope(AutomationLane envelope)
     ++content_.notesRevision;
 }
 
+void CaptureSegmentContent::applyVocalCleanup(VocalCleanup::Regions regions)
+{
+    content_.vocalCleanup = std::move(regions);
+}
+
 void CaptureSegmentContent::applyPitchCurve(std::shared_ptr<PitchCurve> curve)
 {
     // 发布边界转交独立对象：提交后经调用方保留句柄改写不影响 owner 内容。

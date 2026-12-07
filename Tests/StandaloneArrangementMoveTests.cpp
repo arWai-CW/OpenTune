@@ -480,6 +480,59 @@ bool testDeleteRevivalRetainsPriorGainHistory()
                   "retained pre-delete gain must redo after placement revival");
 }
 
+bool testResplitKeepsCleanupSeam()
+{
+    using namespace OpenTune;
+    using namespace OpenTune::VocalCleanup;
+    constexpr double rate = 44100.0;
+    constexpr double start = 0.1;
+    constexpr double duration = 0.8;
+    constexpr double split = 0.2;
+    const double oldSeam = start + duration;
+    auto audio = std::make_shared<juce::AudioBuffer<float>>(1, 44100);
+    const Regions original{{0.0, 1.0, Kind::Breath, -10.0f}};
+    const auto placement = [&](uint64_t id, double begin, double end, double time, double length) {
+        StandaloneArrangement::PlaybackPlacement result;
+        result.contentKey = {DomainKind::StandaloneClip, id, 0};
+        result.timelineStartSeconds = time;
+        result.durationSeconds = length;
+        auto snapshot = std::make_shared<EditableContentSnapshot>();
+        snapshot->sourceWindow = {1, {}, begin, end};
+        snapshot->timeGrid = TimeGridSnapshot::makeIdentity(end - begin);
+        snapshot->vocalCleanup = slice(original, begin, end);
+        result.source.contentSnapshot = std::move(snapshot);
+        result.source.nativeSource = {audio, rate, 0, 0};
+        return result;
+    };
+    std::vector<StandaloneArrangement::PlaybackPlacement> clips{
+        placement(1, 0.0, split, start, split),
+        placement(2, split, duration, start + split, duration - split),
+        placement(3, duration, 1.0, oldSeam, 1.0 - duration)};
+    if (!expect(clips[1].timelineStartSeconds + clips[1].durationSeconds != oldSeam,
+                "fixture must reproduce a rounded endpoint after re-splitting"))
+        return false;
+    StandaloneArrangement::buildPlaybackGeometry(clips, rate);
+    if (!expect(!clips[1].cleanupEdgeFades.fadeOut && !clips[2].cleanupEdgeFades.fadeIn,
+                "re-splitting must preserve attenuation across the old seam"))
+        return false;
+    clips[2].timelineStartSeconds += 1.0 / rate;
+    StandaloneArrangement::buildPlaybackGeometry(clips, rate);
+    if (!expect(clips[1].cleanupEdgeFades.fadeOut && clips[2].cleanupEdgeFades.fadeIn,
+                "one sample of silence must not count as a continuous seam"))
+        return false;
+
+    constexpr double trim = 0.4 / rate;
+    clips = {placement(1, 0.0, duration, 0.0, duration - trim),
+             placement(2, duration, 1.0, duration - trim, 1.0 - duration - trim)};
+    clips[1].clipInSeconds = trim;
+    StandaloneArrangement::buildPlaybackGeometry(clips, rate);
+    const auto& right = clips[1].sampleGeometry;
+    return expect(right.playbackBeginSample == clips[0].sampleGeometry.playbackEndSample
+                      && right.offsetSamples == -1
+                      && clips[0].cleanupEdgeFades.fadeOut && clips[1].cleanupEdgeFades.fadeIn,
+                  "combined source trims over half a sample must retain independent read offsets");
+}
+
 bool testSplitMergeHistorySurvivesBothReplayDirections()
 {
     ProcessorFixture fixture;
@@ -1208,6 +1261,7 @@ int main()
         && testMoveHistorySurvivesSweepAcrossUndoRedoCursor()
         && testDeleteRevivalRetainsPriorGainHistory()
         && testSplitMergeHistorySurvivesBothReplayDirections()
+        && testResplitKeepsCleanupSeam()
         && testDisjointWritesPreserveContextFrames()
         && testProtectedNeighborUsesRealSecondBoundary()
         && testRegenerateKeepsInteriorShortNote()

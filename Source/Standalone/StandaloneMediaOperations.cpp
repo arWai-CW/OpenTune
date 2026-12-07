@@ -540,6 +540,7 @@ ExportPlan::ContentInput contentInputOf(ContentKey key, const PlaybackReadSource
         return input;
 
     input.contentRevision = snapshot->contentRevision;
+    input.vocalCleanup = snapshot->vocalCleanup;
     input.notesRevision = snapshot->notesRevision;
     input.pitchRevision = snapshot->pitchRevision;
     input.timeGridRevision = snapshot->timeGridRevision;
@@ -570,6 +571,7 @@ void captureExportInputs(ExportPlan& plan)
 bool sameContentInput(const ExportPlan::ContentInput& lhs, const ExportPlan::ContentInput& rhs)
 {
     return lhs.key == rhs.key && lhs.available == rhs.available
+           && lhs.vocalCleanup == rhs.vocalCleanup
            && lhs.contentRevision == rhs.contentRevision && lhs.notesRevision == rhs.notesRevision
            && lhs.pitchRevision == rhs.pitchRevision && lhs.timeGridRevision == rhs.timeGridRevision;
 }
@@ -580,6 +582,7 @@ bool sameContentInput(const ExportPlan::ContentInput& expected, ContentKey key,
     const bool available = current.nativeSource.buffer != nullptr
                            && current.nativeSource.buffer->getNumSamples() > 0;
     return expected.key == key && expected.available == available
+           && expected.vocalCleanup == current.vocalCleanup
            && expected.contentRevision == current.contentRevision
            && expected.notesRevision == current.notesRevision
            && expected.pitchRevision == current.pitchRevision
@@ -590,6 +593,7 @@ bool isOriginalF0Completion(const ExportPlan::ContentInput& before,
                             const ExportPlan::ContentInput& after)
 {
     return before.key == after.key && before.available && after.available
+           && before.vocalCleanup == after.vocalCleanup
            && before.originalF0State != OriginalF0State::Ready
            && after.originalF0State == OriginalF0State::Ready && after.hasUsableOriginalF0
            && after.contentRevision == before.contentRevision + 1
@@ -605,6 +609,8 @@ bool sameExportClip(const ExportClip& lhs, const ExportClip& rhs)
     return lhs.trackId == rhs.trackId && lhs.placementId == rhs.placementId && lhs.trackVolume == rhs.trackVolume
            && a.contentKey == b.contentKey && a.timelineStartSeconds == b.timelineStartSeconds
            && a.durationSeconds == b.durationSeconds && a.clipInSeconds == b.clipInSeconds && a.gain == b.gain
+           && a.cleanupEdgeFades.fadeIn == b.cleanupEdgeFades.fadeIn
+           && a.cleanupEdgeFades.fadeOut == b.cleanupEdgeFades.fadeOut
            && a.fadeInDuration == b.fadeInDuration && a.fadeOutDuration == b.fadeOutDuration;
 }
 
@@ -648,8 +654,9 @@ void renderExportPlacement(const StandaloneArrangement::PlaybackPlacement& place
     juce::AudioBuffer<float> placementAudio(output.getNumChannels(), samplesToRender);
     placementAudio.clear();
     const std::int64_t readStart = geometry.playbackBeginSample - geometry.offsetSamples;
-    const PlaybackReadRequest request(placement.source, readStart, sampleRate, samplesToRender,
-                                      placement.outputAnchorSeconds);
+    PlaybackReadRequest request(placement.source, readStart, sampleRate, samplesToRender,
+                                placement.outputAnchorSeconds);
+    request.cleanupEdgeFades = placement.cleanupEdgeFades;
     const int rendered = readExportPlaybackAudio(request, placementAudio, 0);
     if (rendered <= 0)
         return;

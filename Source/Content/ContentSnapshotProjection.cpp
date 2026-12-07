@@ -24,6 +24,7 @@ EditableContentSnapshot makeContentSnapshot(const ContentState& state)
     snap.silentGaps = state.analysis.silentGaps;
     snap.referenceFeatures = state.analysis.referenceFeatures;
     snap.volumeEnvelope = state.volumeEnvelope;
+    snap.vocalCleanup = state.vocalCleanup;
     snap.notesRevision = state.notesRevision;
     snap.noteTopologyInitialized = state.noteTopologyInitialized;
     snap.pitchRevision = state.pitchRevision;
@@ -44,6 +45,7 @@ ContentState contentStateFromSnapshot(const EditableContentSnapshot& snapshot)
     state.timeGrid = snapshot.timeGrid;
     state.pitchShiftSettings = snapshot.pitchShiftSettings;
     state.volumeEnvelope = snapshot.volumeEnvelope;
+    state.vocalCleanup = snapshot.vocalCleanup;
     state.notesRevision = snapshot.notesRevision;
     state.noteTopologyInitialized = snapshot.noteTopologyInitialized;
     state.pitchRevision = snapshot.pitchRevision;

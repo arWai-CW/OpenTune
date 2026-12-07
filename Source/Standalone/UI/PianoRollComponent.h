@@ -819,6 +819,18 @@ private:
     }
 
     ContentKey editedContentKey_;
+    struct CleanupLane {
+        juce::Rectangle<int> scanButton;
+        std::vector<std::pair<size_t, juce::Rectangle<int>>> markers;
+    };
+    CleanupLane cleanupLane(const EditableContentSnapshot&) const;
+    void drawCleanupLane(juce::Graphics&);
+    bool cleanupMouseDown(const juce::MouseEvent&);
+    void scanVocalCleanup(std::shared_ptr<const EditableContentSnapshot>);
+    std::unique_ptr<juce::ThreadPool> cleanupWorker_;
+    ContentKey cleanupScanningKey_;
+    ContentKey cleanupEmptyResultKey_;
+    bool cleanupGesture_ = false;
     ContentKey pendingInitialF0ViewContentKey_;
     bool experimentalFeaturesEnabled_ = false;
     std::vector<Note> cachedNotes_;

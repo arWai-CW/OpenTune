@@ -817,6 +817,7 @@ set(OPENTUNE_COMMON_SOURCES
         Source/Standalone/UI/ParameterPanel.h
         Source/Standalone/UI/PianoRollComponent.cpp
         Source/Standalone/UI/PianoRollComponent.h
+        Source/VocalCleanup/VocalCleanupEditor.cpp
         Source/Standalone/UI/PianoRoll/PianoRollRenderer.cpp
         Source/Standalone/UI/PianoRoll/PianoRollRenderer.h
         Source/Standalone/UI/PianoRoll/PianoRollTimeMap.h
@@ -1913,6 +1914,14 @@ if(OPENTUNE_BUILD_TESTS)
         target_compile_options(OpenTuneAutoTuneTests PRIVATE /utf-8 /EHsc)
     endif()
     add_test(NAME AutoTunePitchShifterTests COMMAND OpenTuneAutoTuneTests)
+
+    add_executable(OpenTuneVocalCleanupTests Tests/VocalCleanupTests.cpp)
+    target_include_directories(OpenTuneVocalCleanupTests PRIVATE Source)
+    target_link_libraries(OpenTuneVocalCleanupTests PRIVATE juce::juce_audio_basics)
+    if(MSVC)
+        target_compile_options(OpenTuneVocalCleanupTests PRIVATE /utf-8 /EHsc)
+    endif()
+    add_test(NAME VocalCleanupTests COMMAND OpenTuneVocalCleanupTests)
 
     add_executable(OpenTuneContourVoicingTests Tests/ContourVoicingTests.cpp)
     target_include_directories(OpenTuneContourVoicingTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/Source)

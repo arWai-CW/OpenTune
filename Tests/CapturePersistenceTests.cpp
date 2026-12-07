@@ -1,5 +1,6 @@
 #include "../Source/Plugin/Capture/CaptureSession.h"
 #include "../Source/Utils/TimeCoordinate.h"
+#include "../Source/VocalCleanup/VocalCleanupArchive.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -149,6 +150,35 @@ bool testTransitionPersistence()
     return check(legacy, -1.0) && check(source.serialize(), 0.25);
 }
 
+bool testLargeVocalCleanupArchive()
+{
+    using namespace OpenTune::VocalCleanup;
+    constexpr int count = 12000;
+    constexpr double interval = 0.025;
+    constexpr double sampleRate = 12000.0;
+    constexpr double duration = count * interval;
+    const ContentKey key{DomainKind::RegularVST3Capture, 5, 0};
+    CaptureSession source({});
+    source.testInjectEditedSegment(0.0, duration, key.objectId,
+        makeAudio(static_cast<int>(duration * sampleRate)), sampleRate);
+
+    Regions regions;
+    regions.reserve(count);
+    for (int i = 0; i < count; ++i) {
+        const double begin = i * interval;
+        regions.push_back({begin, begin + 0.02, Kind::Sibilant, -9.0f, 0.0, 0.001});
+    }
+    if (toXml(regions)->toString().getNumBytesAsUTF8() <= 1024 * 1024)
+        return false;
+    if (!source.applyVocalCleanup(key, regions))
+        return false;
+    CaptureSession restored({});
+    if (!restored.deserialize(source.serialize()))
+        return false;
+    const auto* segment = restored.findSegmentByContentKey(key);
+    return segment != nullptr && segment->content->snapshotContent()->vocalCleanup == regions;
+}
+
 } // namespace
 
 int main()
@@ -172,6 +202,11 @@ int main()
         return 1;
     }
     std::puts("Capture: explicit transition and legacy Auto round-trip.");
+    if (!testLargeVocalCleanupArchive()) {
+        std::fputs("FAIL: large Capture vocal cleanup archive did not round trip\n", stderr);
+        return 1;
+    }
+    std::puts("Capture: vocal cleanup larger than the metadata cap round-trips.");
     std::puts("CapturePersistence tests passed.");
     return 0;
 }

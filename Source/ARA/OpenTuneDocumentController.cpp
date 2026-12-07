@@ -2546,6 +2546,20 @@ bool OpenTuneDocumentController::applyVolumeEnvelopeToModification(const Content
     return true;
 }
 
+bool OpenTuneDocumentController::applyVocalCleanupToModification(ContentKey key, VocalCleanup::Regions regions)
+{
+    jassert(juce::MessageManager::getInstance()->isThisTheMessageThread());
+    auto* mod = findAudioModificationByContentKey(key);
+    if (mod == nullptr || !mod->hasContentState())
+        return false;
+    mod->content->vocalCleanup = std::move(regions);
+    if (mod->audioModification != nullptr)
+        mod->audioModification->notifyContentChanged(
+            juce::ARAContentUpdateScopes::samplesAreAffected(), true);
+    publishDocumentChanges();
+    return true;
+}
+
 void OpenTuneDocumentController::republishPlaybackSourceForModification(ContentKey key)
 {
     jassert(juce::MessageManager::getInstance()->isThisTheMessageThread());

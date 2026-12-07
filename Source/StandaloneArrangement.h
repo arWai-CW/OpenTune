@@ -119,6 +119,7 @@ public:
         PlaybackSampleGeometry::Placement sampleGeometry;
         // tauForward(clipIn)：自动化求值的内容本地输出时间锚点。
         double outputAnchorSeconds{0.0};
+        VocalCleanup::EdgeFades cleanupEdgeFades;
 
         bool hasPlayableSource() const noexcept
         {

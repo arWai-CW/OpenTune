@@ -40,6 +40,10 @@ class CaptureSession;
  *           ]
  *           [i32 erasedRangeCount][per range: [i32 startFrame][i32 endFrameExclusive]]
  *       ]
+ *       ... existing note, envelope and pitch-shift payload ...
+ *       [i32 cleanupRegionCount][per region (v17+):
+ *           [f64 begin][f64 end][i32 kind][f32 gainDb][f64 fadeInOffset][f64 fadeOutOffset]
+ *       ]
  *   ]
  *   [u32 CAPTURE_END_MAGIC = 'xCAP' (0x78434150)]
  *
@@ -53,7 +57,7 @@ class CaptureSession;
 class CapturePersistence
 {
 public:
-    static constexpr int kArchiveVersion = 16;
+    static constexpr int kArchiveVersion = 17;
 
     static juce::MemoryBlock serialize(const CaptureSession& session);
     static bool deserialize(CaptureSession& session, const juce::MemoryBlock& block);

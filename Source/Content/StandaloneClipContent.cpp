@@ -136,6 +136,12 @@ void StandaloneClipContent::applyVolumeEnvelope(AutomationLane envelope)
     bumpSnapshotToken();
 }
 
+void StandaloneClipContent::applyVocalCleanup(VocalCleanup::Regions regions)
+{
+    content_.vocalCleanup = std::move(regions);
+    bumpSnapshotToken();
+}
+
 void StandaloneClipContent::applyPitchCurve(std::shared_ptr<PitchCurve> curve)
 {
     // 发布边界转交独立对象：owner 内容里的曲线与调用方保留的句柄分属两个
