@@ -114,6 +114,25 @@ void testPhaseInvertedBacking()
             "Equal and opposite stereo channels should still yield their chord");
 }
 
+void testHarmonyMotion()
+{
+    const auto scale = buildPitchClassMask(ScaleMode::Major, 0);
+    const std::vector<MelodyNote> steps{
+        {0.0, 0.2, 60, Chord{0, false}}, {0.2, 0.4, 62, Chord{4, false}},
+        {0.4, 0.6, 62, Chord{7, false}}, {0.6, 0.8, 61, Chord{1, false}}};
+    const auto voices = voiceMelody(steps, scale);
+    require(voices.size() == steps.size(), "Expected harmony parts throughout the chord changes");
+    for (std::size_t i = 1; i < voices.size(); ++i)
+        require(std::abs(voices[i].lower - voices[i - 1].lower) <= 2
+                    && std::abs(voices[i].upper - voices[i - 1].upper) <= 2,
+                "A melodic step or repeat should not make either harmony jump a third or fifth");
+
+    const auto wide = voiceMelody({{0.0, 0.2, 60}, {0.2, 0.4, 75}}, scale);
+    require(std::abs(wide[1].lower - wide[0].lower) <= 7
+                && std::abs(wide[1].upper - wide[0].upper) <= 7,
+            "Harmony motion should stay within a fifth when the phrase permits it");
+}
+
 void testTrimmedLeadChordContext()
 {
     const auto sampleAt = [](double time) { return std::llround(time * kChordSampleRate); };
@@ -144,6 +163,7 @@ int main()
     testBackingChords();
     testBackingChordDuration();
     testPhaseInvertedBacking();
+    testHarmonyMotion();
     testTrimmedLeadChordContext();
     const auto scale = buildPitchClassMask(ScaleMode::Major, 0);
     const std::vector<MelodyNote> melody{

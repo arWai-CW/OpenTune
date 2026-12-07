@@ -70,11 +70,15 @@ inline int parallelCount(Voicing from, int previousLead, Voicing to, int lead)
          + movesInParallelPerfectInterval(from.lower, from.upper, to.lower, to.upper);
 }
 
+inline constexpr int kWholeStep = 2;
+inline constexpr int kPerfectFourth = 5;
+inline constexpr int kPerfectFifth = 7;
+
 inline double motionCost(int previousVoice, int voice, int previousLead, int lead)
 {
     const int movement = voice - previousVoice;
     const int leadMovement = lead - previousLead;
-    const int leap = std::max(0, std::abs(movement) - 4);
+    const int leap = std::max(0, std::abs(movement) - kPerfectFourth);
     double cost = 0.18 * std::abs(movement) + 0.11 * leap * leap;
     if (movement == 0 && leadMovement != 0)
         cost -= 0.6;
@@ -89,10 +93,23 @@ inline double motionCost(int previousVoice, int voice, int previousLead, int lea
 inline std::vector<Voicing> voiceMelody(const std::vector<MelodyNote>& melody,
                                        const std::array<bool, 12>& scale)
 {
+    struct Score {
+        int leapsOverFifth = 0;
+        int excessMotion = 0;
+        int parallels = 0;
+        int offChord = 0;
+        double style = 0.0;
+
+        bool operator<(const Score& other) const
+        {
+            return std::tie(leapsOverFifth, excessMotion, parallels, offChord, style)
+                 < std::tie(other.leapsOverFifth, other.excessMotion, other.parallels,
+                            other.offChord, other.style);
+        }
+    };
     struct Choice {
         Voicing pitch;
-        int parallels;
-        double cost;
+        Score score;
         std::size_t previous;
     };
     if (std::none_of(scale.begin(), scale.end(), [](bool inScale) { return inScale; }))
@@ -113,7 +130,7 @@ inline std::vector<Voicing> voiceMelody(const std::vector<MelodyNote>& melody,
             const int lead = melody[i].midi;
             const auto& chord = melody[i].chord;
             const auto isCandidate = [&](int midi) {
-                return chord ? chord->contains(midi) : scale[Detail::pitchClass(midi)];
+                return scale[Detail::pitchClass(midi)] || (chord && chord->contains(midi));
             };
             const double height = high == low ? 0.0 : double(lead - low) / double(high - low);
             const bool peak = i > first && i + 1 < end
@@ -121,6 +138,9 @@ inline std::vector<Voicing> voiceMelody(const std::vector<MelodyNote>& melody,
             const double width = std::clamp(height + (peak ? 0.2 : 0.0), 0.0, 1.0);
             const double lowerTarget = 3.5 + 5.0 * width;
             const double upperTarget = 3.5 + 4.5 * width;
+            const int previousLead = i > first ? melody[i - 1].midi : lead;
+            const int motionLimit = std::abs(lead - previousLead) <= Detail::kWholeStep
+                ? Detail::kWholeStep : Detail::kPerfectFifth;
 
             for (int below = 1; below <= 12; ++below) {
                 if (!isCandidate(lead - below))
@@ -140,22 +160,29 @@ inline std::vector<Voicing> voiceMelody(const std::vector<MelodyNote>& melody,
                         + (chord && Detail::pitchClass(below + above) == 0 ? 2.0 : 0.0)
                         + leadWeight * (Detail::intervalCost(below) + Detail::intervalCost(above))
                         + 0.65 * Detail::intervalCost(below + above);
-                    Choice best{pitch, 0, local, 0};
+                    const int offChord = chord
+                        ? int(!chord->contains(pitch.lower)) + int(!chord->contains(pitch.upper)) : 0;
+                    const Score noteScore{0, 0, 0, offChord, local};
+                    Choice best{pitch, noteScore, 0};
                     if (i > first) {
-                        best.parallels = std::numeric_limits<int>::max();
-                        best.cost = std::numeric_limits<double>::infinity();
+                        best.score.leapsOverFifth = std::numeric_limits<int>::max();
                         const auto& previous = phrase[i - first - 1];
-                        const int previousLead = melody[i - 1].midi;
                         for (std::size_t j = 0; j < previous.size(); ++j) {
                             const auto from = previous[j].pitch;
-                            const int parallels = previous[j].parallels
-                                + Detail::parallelCount(from, previousLead, pitch, lead);
-                            const double cost = previous[j].cost + local
+                            const int lowerMotion = std::abs(pitch.lower - from.lower);
+                            const int upperMotion = std::abs(pitch.upper - from.upper);
+                            auto score = previous[j].score;
+                            score.leapsOverFifth += (lowerMotion > Detail::kPerfectFifth)
+                                                 + (upperMotion > Detail::kPerfectFifth);
+                            score.excessMotion += std::max(0, lowerMotion - motionLimit)
+                                                + std::max(0, upperMotion - motionLimit);
+                            score.parallels += Detail::parallelCount(from, previousLead, pitch, lead);
+                            score.offChord += offChord;
+                            score.style += local
                                 + Detail::motionCost(from.lower, pitch.lower, previousLead, lead)
                                 + Detail::motionCost(from.upper, pitch.upper, previousLead, lead);
-                            if (std::tie(parallels, cost) < std::tie(best.parallels, best.cost)) {
-                                best.parallels = parallels;
-                                best.cost = cost;
+                            if (score < best.score) {
+                                best.score = score;
                                 best.previous = j;
                             }
                         }
@@ -168,7 +195,7 @@ inline std::vector<Voicing> voiceMelody(const std::vector<MelodyNote>& melody,
         const auto& last = phrase.back();
         auto choice = static_cast<std::size_t>(std::min_element(last.begin(), last.end(),
             [](const Choice& a, const Choice& b) {
-                return std::tie(a.parallels, a.cost) < std::tie(b.parallels, b.cost);
+                return a.score < b.score;
             }) - last.begin());
         for (auto i = end; i-- > first;) {
             const auto& step = phrase[i - first][choice];
