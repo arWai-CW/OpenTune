@@ -517,8 +517,20 @@ bool testResplitKeepsCleanupSeam()
         return false;
     clips[2].timelineStartSeconds += 1.0 / rate;
     StandaloneArrangement::buildPlaybackGeometry(clips, rate);
-    return expect(clips[1].cleanupEdgeFades.fadeOut && clips[2].cleanupEdgeFades.fadeIn,
-                  "one sample of silence must not count as a continuous seam");
+    if (!expect(clips[1].cleanupEdgeFades.fadeOut && clips[2].cleanupEdgeFades.fadeIn,
+                "one sample of silence must not count as a continuous seam"))
+        return false;
+
+    constexpr double trim = 0.4 / rate;
+    clips = {placement(1, 0.0, duration, 0.0, duration - trim),
+             placement(2, duration, 1.0, duration - trim, 1.0 - duration - trim)};
+    clips[1].clipInSeconds = trim;
+    StandaloneArrangement::buildPlaybackGeometry(clips, rate);
+    const auto& right = clips[1].sampleGeometry;
+    return expect(right.playbackBeginSample == clips[0].sampleGeometry.playbackEndSample
+                      && right.offsetSamples == -1
+                      && clips[0].cleanupEdgeFades.fadeOut && clips[1].cleanupEdgeFades.fadeIn,
+                  "combined source trims over half a sample must retain independent read offsets");
 }
 
 bool testSplitMergeHistorySurvivesBothReplayDirections()

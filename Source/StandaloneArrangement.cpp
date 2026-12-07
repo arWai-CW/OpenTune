@@ -64,10 +64,8 @@ bool isSampleContinuation(const StandaloneArrangement::PlaybackPlacement& previo
     if (previous.source.contentSnapshot->timeGrid->isIdentity()) {
         const auto& previousWindow = previous.source.contentSnapshot->sourceWindow;
         const auto& currentWindow = current.source.contentSnapshot->sourceWindow;
-        const double previousSourceEnd = VocalCleanup::atSameSeam(previous.durationSeconds,
-                previousWindow.durationSeconds() - previous.clipInSeconds, sampleRate)
-            ? previousWindow.sourceEndSeconds
-            : previousWindow.sourceStartSeconds + previous.clipInSeconds + previous.durationSeconds;
+        const double previousSourceEnd =
+            previousWindow.sourceStartSeconds + (previous.clipInSeconds + previous.durationSeconds);
         return VocalCleanup::atSameSeam(previousSourceEnd,
             currentWindow.sourceStartSeconds + current.clipInSeconds, sampleRate);
     }
