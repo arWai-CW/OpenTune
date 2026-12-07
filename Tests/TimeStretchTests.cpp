@@ -359,6 +359,33 @@ bool testVocalAlignmentUpdatesPreviousAlignment()
         && preservesTimingAudioInRange(*grid, *adjusted.grid, {0.0, 0.5});
 }
 
+bool testVocalAlignmentRollbackKeepsStretchWithinLimits()
+{
+    const auto grid = TimeGridSnapshot::makeFromHandles({
+        {1, 0.0, 0.0, HandleKind::ClipStart},
+        {2, 1.0, 1.20, HandleKind::OnsetVoiced, Confidence::High},
+        {3, 1.25, 1.65, HandleKind::OnsetVoiced, Confidence::High},
+        {4, 2.9, 2.90, HandleKind::OnsetVoiced, Confidence::High},
+        {5, 4.0, 4.0, HandleKind::ClipEnd}});
+    const ContentTimelineProjection placement{0.0, 4.0, 0.0, 4.0};
+    TimingCorrespondences analysis{{0.0, 4.0},
+        {{{1.0, false}, 1.30}, {{1.25, false}, 1.75}, {{2.9, false}, 3.05}}};
+    const auto unblocked = planVocalAlignment(analysis, *grid, placement, 1.0);
+    if (!unblocked.grid || unblocked.movedAnchors != 3)
+        return false;
+
+    analysis.landmarks.insert(analysis.landmarks.begin(), {{0.9, false}, std::nullopt});
+    const auto plan = planVocalAlignment(analysis, *grid, placement, 1.0);
+    if (!plan.grid || plan.movedAnchors != 1 || std::abs(plan.grid->tauForward(2.9) - 3.05) > 1e-9
+        || std::abs(plan.grid->tauForward(0.9) - grid->tauForward(0.9)) > 1e-9)
+        return false;
+    const auto& handles = plan.grid->handles();
+    return std::adjacent_find(handles.begin(), handles.end(), [](const auto& left, const auto& right) {
+        return !TimeGridSnapshot::supportsStretchRatio(
+            right.source_seconds - left.source_seconds, right.output_seconds - left.output_seconds);
+    }) == handles.end();
+}
+
 bool testUnreliableVocalAlignment()
 {
     const auto grid = TimeGridSnapshot::makeIdentity(4.0);
@@ -1076,6 +1103,10 @@ int main()
     }
     if (!testVocalAlignmentUpdatesPreviousAlignment()) {
         std::fputs("FAIL: repeat alignment did not update an existing alignment anchor safely\n", stderr);
+        return 1;
+    }
+    if (!testVocalAlignmentRollbackKeepsStretchWithinLimits()) {
+        std::fputs("FAIL: alignment rollback produced an out-of-range stretch or lost an independent edit\n", stderr);
         return 1;
     }
     if (!testUnreliableVocalAlignment()) {

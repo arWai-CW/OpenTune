@@ -451,6 +451,14 @@ TimingAlignment planAlignment(const std::vector<ProjectedOnset>& targets,
         return std::find_if(updatedAnchors.begin(), updatedAnchors.end(),
             [anchorId](const auto& original) { return original.id == anchorId; });
     };
+    const auto restoreAnchor = [&](TimeHandle& handle) {
+        const auto original = originalAnchor(handle.id);
+        if (original == updatedAnchors.end())
+            return false;
+        handle = *original;
+        updatedAnchors.erase(original);
+        return true;
+    };
 
     const auto unsafeMove = [&](size_t i, double output) -> const char* {
         const double after = targetPlacement.projectContentTimeToTimeline(output);
@@ -467,6 +475,15 @@ TimingAlignment planAlignment(const std::vector<ProjectedOnset>& targets,
     // the span made by removing either neighbor before discarding them both.
     const char* rejection = "no anchors can move within the timing limits";
     for (;;) {
+        const auto invalid = std::adjacent_find(handles.begin(), handles.end(), [](const auto& left, const auto& right) {
+            return !TimeGridSnapshot::supportsStretchRatio(
+                right.source_seconds - left.source_seconds, right.output_seconds - left.output_seconds);
+        });
+        if (invalid != handles.end()) {
+            if (restoreAnchor(*invalid) || restoreAnchor(*(invalid + 1)))
+                continue;
+            return reject("stretch would exceed the timing limits");
+        }
         result.grid = TimeGridSnapshot::makeFromHandles(handles);
         if (!result.grid)
             return reject("stretch would create an invalid timing grid");
@@ -485,17 +502,8 @@ TimingAlignment planAlignment(const std::vector<ProjectedOnset>& targets,
             const bool canDropLeft = source < right->source_seconds && left->id > lastLockedId;
             const bool canDropRight = right->id > lastLockedId;
             if (!canDropLeft && !canDropRight) {
-                const auto originalLeft = originalAnchor(left->id);
-                const auto originalRight = originalAnchor(right->id);
-                if (source < right->source_seconds && originalLeft != updatedAnchors.end()) {
-                    *left = *originalLeft;
-                    updatedAnchors.erase(originalLeft);
-                } else if (originalRight != updatedAnchors.end()) {
-                    *right = *originalRight;
-                    updatedAnchors.erase(originalRight);
-                } else {
+                if (!(source < right->source_seconds && restoreAnchor(*left)) && !restoreAnchor(*right))
                     return reject(rejection);
-                }
                 removed = true;
                 break;
             }
