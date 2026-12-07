@@ -291,16 +291,18 @@ std::shared_ptr<const TimeGridSnapshot> restoreOriginalTimingInRange(
     return restored;
 }
 
-TimingAlignment alignTimingToReference(const std::vector<TimingOnset>& target,
-                                       const TimeGridSnapshot& targetGrid,
-                                       const ContentTimelineProjection& targetPlacement,
-                                       const std::vector<TimingOnset>& guide,
-                                       const TimeGridSnapshot& guideGrid,
-                                       const ContentTimelineProjection& guidePlacement,
-                                       double strength,
-                                       const std::vector<TimingOutputRange>& protectedRanges)
+namespace {
+
+TimingAlignment planAlignment(const std::vector<ProjectedOnset>& targets,
+                              const std::vector<std::optional<double>>& referenceTimes,
+                              const TimeGridSnapshot& targetGrid,
+                              const ContentTimelineProjection& targetPlacement,
+                              TimingOutputRange overlap,
+                              double strength,
+                              const std::vector<TimingOutputRange>& protectedRanges,
+                              TimingAlignment result,
+                              bool continuousStrength)
 {
-    TimingAlignment result;
     const auto reject = [&](const char* stage) {
         result.grid.reset();
         result.movedAnchors = 0;
@@ -309,58 +311,9 @@ TimingAlignment alignTimingToReference(const std::vector<TimingOnset>& target,
         return result;
     };
 
-    if (targetGrid.empty() || guideGrid.empty() || !targetPlacement.isValid()
-        || !guidePlacement.isValid() || !(strength > 0.0 && strength <= 1.0))
-        return reject("invalid timing grid or placement");
-    const double begin = std::max(targetPlacement.timelineStartSeconds, guidePlacement.timelineStartSeconds);
-    const double end = std::min(targetPlacement.timelineEndSeconds(), guidePlacement.timelineEndSeconds());
-    if (end - begin < minimumTimingOverlapSeconds)
-        return reject("insufficient overlap");
-
-    const auto targets = projectOnsets(target, targetGrid, targetPlacement, begin, end);
-    const auto guides = projectOnsets(guide, guideGrid, guidePlacement, begin, end);
-    result.targetAttacks = targets.size();
-    result.referenceAttacks = guides.size();
-    if (targets.size() < 3 || guides.size() < 3)
-        return reject("too few detected attacks (need 3 on each clip)");
-    std::vector<int> matches(targets.size(), -1);
-    int previous = -1;
-    for (size_t i = 0; i < targets.size(); ++i) {
-        const int index = uniqueMatch(targets[i], guides);
-        if (index <= previous || uniqueMatch(guides[static_cast<size_t>(index)], targets) != static_cast<int>(i))
-            continue;
-        matches[i] = previous = index;
-    }
-    // An isolated coincidence after a break isn't evidence of the same phrase.
-    std::vector<bool> corroborated(targets.size());
-    size_t lastMatch = targets.size();
-    for (size_t i = 0; i < matches.size(); ++i) {
-        if (matches[i] < 0)
-            continue;
-        if (lastMatch != targets.size()) {
-            const double targetGap = targets[i].timeline - targets[lastMatch].timeline;
-            const double guideGap = guides[matches[i]].timeline - guides[matches[lastMatch]].timeline;
-            if (std::max(targetGap, guideGap) <= 1.0 && std::abs(targetGap - guideGap) <= 0.12)
-                corroborated[lastMatch] = corroborated[i] = true;
-        }
-        lastMatch = i;
-    }
-    size_t matched = 0;
-    for (size_t i = 0; i < matches.size(); ++i) {
-        if (!corroborated[i])
-            matches[i] = -1;
-        else
-            ++matched;
-    }
-    result.matchedAttacks = matched;
-    if (matched < 3 || matched * 2 < targets.size())
-        return reject("too few reliable matches (need 3 and at least half of target attacks)");
-    if (hasCompetingSyllablePhase(targets, guides, matches, matched))
-        return reject("ambiguous syllable matches");
-
     constexpr double minMove = 0.012;
     const auto offsetFor = [&](size_t i) {
-        return matches[i] < 0 ? 0.0 : guides[static_cast<size_t>(matches[i])].timeline - targets[i].timeline;
+        return referenceTimes[i].value_or(targets[i].timeline) - targets[i].timeline;
     };
     bool alreadyAligned = true;
     for (size_t i = 0; i < targets.size(); ++i)
@@ -371,8 +324,8 @@ TimingAlignment alignTimingToReference(const std::vector<TimingOnset>& target,
     }
 
     auto handles = targetGrid.handles();
-    const double firstOutput = std::max(0.0, targetPlacement.projectTimelineTimeToContent(begin));
-    const double lastOutput = std::min(targetGrid.totalDurationSeconds(), targetPlacement.projectTimelineTimeToContent(end));
+    const double firstOutput = std::max(0.0, targetPlacement.projectTimelineTimeToContent(overlap.begin));
+    const double lastOutput = std::min(targetGrid.totalDurationSeconds(), targetPlacement.projectTimelineTimeToContent(overlap.end));
     // Opening the time tool can seed an untouched identity grid. Those seeds
     // aren't manual edits and shouldn't block detected attacks in the overlap.
     if (targetGrid.isIdentityInOutputRange(firstOutput, lastOutput)) {
@@ -407,10 +360,12 @@ TimingAlignment alignTimingToReference(const std::vector<TimingOnset>& target,
     if (!firstLock || !lastLock || *firstLock >= *lastLock)
         return reject("could not lock overlap boundaries");
     const auto moveFor = [&](size_t i) {
-        return offsetFor(i) * strength;
+        const double offset = offsetFor(i);
+        const double move = offset * strength;
+        return std::abs(continuousStrength ? offset : move) < minMove ? 0.0 : move;
     };
     for (size_t i = 0; i < targets.size(); ++i)
-        if (std::abs(moveFor(i)) < minMove)
+        if (moveFor(i) == 0.0)
             lockTime(targetGrid.tauForward(targets[i].onset.sourceSeconds));
 
     const auto lastLockedId = id;
@@ -420,7 +375,7 @@ TimingAlignment alignTimingToReference(const std::vector<TimingOnset>& target,
         const double source = targets[i].onset.sourceSeconds;
         const double oldOutput = targetGrid.tauForward(source);
         const double move = moveFor(i);
-        if (std::abs(move) < minMove)
+        if (move == 0.0)
             continue;
 
         // Keep manual handles intact and avoid extreme stretches between anchors.
@@ -449,9 +404,9 @@ TimingAlignment alignTimingToReference(const std::vector<TimingOnset>& target,
         const double after = targetPlacement.projectContentTimeToTimeline(output);
         const double before = targets[i].timeline;
         const double reference = before + offsetFor(i);
-        if (std::abs(moveFor(i)) < minMove && std::abs(after - before) > 0.008)
+        if (moveFor(i) == 0.0 && std::abs(after - before) > 0.008)
             return "stretch would move an unedited attack";
-        if (matches[i] >= 0 && std::abs(after - reference) > std::abs(before - reference) + 1e-6)
+        if (referenceTimes[i] && std::abs(after - reference) > std::abs(before - reference) + 1e-6)
             return "stretch would worsen a reliable match";
         return nullptr;
     };
@@ -513,8 +468,8 @@ TimingAlignment alignTimingToReference(const std::vector<TimingOnset>& target,
     };
     if (result.movedAnchors == 0) {
         if (skippedProtectedMove) {
-            const auto unpooled = alignTimingToReference(target, targetGrid, targetPlacement,
-                guide, guideGrid, guidePlacement, strength, {});
+            const auto unpooled = planAlignment(targets, referenceTimes, targetGrid, targetPlacement,
+                overlap, strength, {}, result, continuousStrength);
             if (unpooled.grid)
                 return rejectProtectedTiming();
             if (unpooled.rejection)
@@ -526,6 +481,120 @@ TimingAlignment alignTimingToReference(const std::vector<TimingOnset>& target,
             return !preservesTimingAudioInRange(targetGrid, *result.grid, range);
         }))
         return rejectProtectedTiming();
+    return result;
+}
+
+} // namespace
+
+TimingAlignment alignTimingToReference(const std::vector<TimingOnset>& target,
+                                       const TimeGridSnapshot& targetGrid,
+                                       const ContentTimelineProjection& targetPlacement,
+                                       const std::vector<TimingOnset>& guide,
+                                       const TimeGridSnapshot& guideGrid,
+                                       const ContentTimelineProjection& guidePlacement,
+                                       double strength,
+                                       const std::vector<TimingOutputRange>& protectedRanges)
+{
+    TimingAlignment result;
+    const auto reject = [&](const char* reason) {
+        result.rejection = reason;
+        return result;
+    };
+    if (targetGrid.empty() || guideGrid.empty() || !targetPlacement.isValid()
+        || !guidePlacement.isValid() || !(strength > 0.0 && strength <= 1.0))
+        return reject("invalid timing grid or placement");
+    const TimingOutputRange overlap{
+        std::max(targetPlacement.timelineStartSeconds, guidePlacement.timelineStartSeconds),
+        std::min(targetPlacement.timelineEndSeconds(), guidePlacement.timelineEndSeconds())};
+    if (overlap.end - overlap.begin < minimumTimingOverlapSeconds)
+        return reject("insufficient overlap");
+
+    const auto targets = projectOnsets(target, targetGrid, targetPlacement, overlap.begin, overlap.end);
+    const auto guides = projectOnsets(guide, guideGrid, guidePlacement, overlap.begin, overlap.end);
+    result.targetAttacks = targets.size();
+    result.referenceAttacks = guides.size();
+    if (targets.size() < 3 || guides.size() < 3)
+        return reject("too few detected attacks (need 3 on each clip)");
+
+    std::vector<int> matches(targets.size(), -1);
+    int previous = -1;
+    for (size_t i = 0; i < targets.size(); ++i) {
+        const int index = uniqueMatch(targets[i], guides);
+        if (index <= previous || uniqueMatch(guides[static_cast<size_t>(index)], targets) != static_cast<int>(i))
+            continue;
+        matches[i] = previous = index;
+    }
+    std::vector<bool> corroborated(targets.size());
+    size_t lastMatch = targets.size();
+    for (size_t i = 0; i < matches.size(); ++i) {
+        if (matches[i] < 0)
+            continue;
+        if (lastMatch != targets.size()) {
+            const double targetGap = targets[i].timeline - targets[lastMatch].timeline;
+            const double guideGap = guides[matches[i]].timeline - guides[matches[lastMatch]].timeline;
+            if (std::max(targetGap, guideGap) <= 1.0 && std::abs(targetGap - guideGap) <= 0.12)
+                corroborated[lastMatch] = corroborated[i] = true;
+        }
+        lastMatch = i;
+    }
+    std::vector<std::optional<double>> referenceTimes(targets.size());
+    for (size_t i = 0; i < matches.size(); ++i) {
+        if (!corroborated[i])
+            matches[i] = -1;
+        else {
+            ++result.matchedAttacks;
+            referenceTimes[i] = guides[static_cast<size_t>(matches[i])].timeline;
+        }
+    }
+    if (result.matchedAttacks < 3 || result.matchedAttacks * 2 < targets.size())
+        return reject("too few reliable matches (need 3 and at least half of target attacks)");
+    if (hasCompetingSyllablePhase(targets, guides, matches, result.matchedAttacks))
+        return reject("ambiguous syllable matches");
+
+    return planAlignment(targets, referenceTimes, targetGrid, targetPlacement, overlap,
+                         strength, protectedRanges, result, false);
+}
+
+TimingAlignment planVocalAlignment(const TimingCorrespondences& analysis,
+                                  const TimeGridSnapshot& targetGrid,
+                                  const ContentTimelineProjection& targetPlacement,
+                                  double strength,
+                                  const std::vector<TimingOutputRange>& protectedRanges)
+{
+    TimingAlignment result;
+    if (analysis.rejection || strength == 0.0) {
+        result.rejection = analysis.rejection;
+        return result;
+    }
+    if (targetGrid.empty() || !targetPlacement.isValid() || !(strength > 0.0 && strength <= 1.0)
+        || analysis.landmarks.empty()) {
+        result.rejection = "invalid timing grid or landmarks";
+        return result;
+    }
+
+    std::vector<ProjectedOnset> targets;
+    std::vector<std::optional<double>> referenceTimes;
+    for (const auto& landmark : analysis.landmarks) {
+        const double source = landmark.target.sourceSeconds;
+        if (!(source > 0.0 && source < targetGrid.handles().back().source_seconds))
+            continue;
+        targets.push_back({landmark.target,
+            targetPlacement.projectContentTimeToTimeline(targetGrid.tauForward(source))});
+        referenceTimes.push_back(landmark.referenceTimelineSeconds);
+    }
+    result.matchedAttacks = targets.size();
+    result = planAlignment(targets, referenceTimes, targetGrid, targetPlacement, analysis.overlap,
+                           strength, protectedRanges, result, true);
+    if (result.grid) {
+        const double start = targetPlacement.projectTimelineTimeToContent(analysis.overlap.begin);
+        const double end = targetPlacement.projectTimelineTimeToContent(analysis.overlap.end);
+        const double duration = targetGrid.totalDurationSeconds();
+        if ((start > 0.0 && !preservesTimingAudioInRange(targetGrid, *result.grid, {0.0, start}))
+            || (end < duration && !preservesTimingAudioInRange(targetGrid, *result.grid, {end, duration}))) {
+            result = {};
+            result.rejection = "alignment would alter audio outside the overlap";
+        }
+    }
     return result;
 }
 

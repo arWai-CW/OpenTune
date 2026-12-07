@@ -33,6 +33,25 @@ struct TimingOutputRange
     double end;
 };
 
+struct TimingLandmark
+{
+    TimingOnset target;
+    double referenceTimelineSeconds;
+};
+
+struct TimingCorrespondences
+{
+    TimingOutputRange overlap{};
+    std::vector<TimingLandmark> landmarks;
+    const char* rejection = nullptr;
+};
+
+TimingAlignment planVocalAlignment(const TimingCorrespondences& analysis,
+                                  const TimeGridSnapshot& targetGrid,
+                                  const ContentTimelineProjection& targetPlacement,
+                                  double strength,
+                                  const std::vector<TimingOutputRange>& protectedRanges = {});
+
 bool preservesTimingAudioInRange(const TimeGridSnapshot& before, const TimeGridSnapshot& after,
                                  TimingOutputRange range) noexcept;
 

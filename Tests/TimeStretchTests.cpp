@@ -2,6 +2,8 @@
 #include "Inference/RenderCache.h"
 #include "Inference/TimeStretchCache.h"
 #include "Reference/TimingAlignment.h"
+#include "Reference/StandaloneVocalAlignment.h"
+#include "Reference/VocalAlignmentFeatures.h"
 #include "Utils/TimeCoordinate.h"
 
 #include <atomic>
@@ -189,6 +191,172 @@ bool testStretchedSpansStayContinuous()
         }
     }
     return true;
+}
+
+struct Syllable
+{
+    double start, nucleus, release, end;
+    double consonant;
+};
+
+juce::AudioBuffer<float> vocalFixture(double duration, double pitch, const std::vector<Syllable>& syllables)
+{
+    juce::AudioBuffer<float> audio(1, static_cast<int>(sampleRate * duration));
+    audio.clear();
+    for (const auto& syllable : syllables) {
+        for (int i = static_cast<int>(syllable.start * sampleRate); i < syllable.end * sampleRate; ++i) {
+            const double time = static_cast<double>(i) / sampleRate;
+            const auto ramp = [](double value) { return std::clamp(value, 0.0, 1.0); };
+            const double attack = ramp((time - syllable.start) / 0.018);
+            const double transition = ramp((time - syllable.nucleus) / 0.04);
+            const double release = ramp((syllable.end - time) / (syllable.end - syllable.release));
+            const double constant = std::sin(2.0 * pi * pitch * time) + 0.22 * std::sin(4.0 * pi * pitch * time);
+            const double consonant = syllable.consonant * (1.0 - ramp((time - syllable.start - 0.02) / 0.045))
+                * (std::sin(2.0 * pi * 3900.0 * time) + 0.35 * std::sin(2.0 * pi * 2760.0 * time));
+            audio.setSample(0, i, static_cast<float>(0.5 * attack * release
+                * ((0.19 + 0.58 * transition) * constant + consonant)));
+        }
+    }
+    return audio;
+}
+
+bool testVocalSequenceAlignment()
+{
+    constexpr double duration = 5.0;
+    const auto grid = TimeGridSnapshot::makeIdentity(duration);
+    const ContentTimelineProjection placement{0.0, duration, 0.0, duration};
+    const auto target = vocalFixture(duration, 188.0, {
+        {0.76, 0.94, 1.23, 1.37, 0.47}, {1.58, 1.79, 2.24, 2.34, 0.16},
+        {2.61, 2.79, 3.11, 3.30, 0.55}, {3.66, 3.84, 4.30, 4.51, 0.33}});
+    const std::vector<Syllable> guideSyllables{
+        {1.00, 1.19, 1.40, 1.51, 0.47}, {1.83, 2.06, 2.37, 2.48, 0.16},
+        {2.86, 3.04, 3.28, 3.47, 0.55}, {3.82, 4.02, 4.40, 4.66, 0.33}};
+    for (const auto pitch : {188.0, 237.0, 282.0, 376.0}) {
+        const auto guide = vocalFixture(duration, pitch, guideSyllables);
+        const auto analysis = analyzeVocalAlignment({target, sampleRate, *grid, placement},
+                                                    {guide, sampleRate, *grid, placement});
+        const auto tight = planVocalAlignment(analysis, *grid, placement, 1.0);
+        const auto gentle = planVocalAlignment(analysis, *grid, placement, 0.5);
+        const auto slight = planVocalAlignment(analysis, *grid, placement, 0.01);
+        if (!tight.grid || !gentle.grid || !slight.grid || tight.maxMoveSeconds <= 0.18
+            || planVocalAlignment(analysis, *grid, placement, 0.0).grid) {
+            std::fprintf(stderr, "sequence pitch %.0f: %s (%zu landmarks)\n", pitch,
+                         tight.rejection ? tight.rejection : "strength or offset", analysis.landmarks.size());
+            return false;
+        }
+        if (std::abs(tight.grid->tauForward(0.76) - 1.00) > 0.065
+            || std::abs(tight.grid->tauForward(2.34) - 2.48) > 0.065
+            || std::abs(tight.grid->tauForward(2.79) - 3.04) > 0.065)
+            return false;
+        for (const auto& handle : tight.grid->handles()) {
+            if (handle.confidence != Confidence::High)
+                continue;
+            if (std::abs(gentle.grid->tauForward(handle.source_seconds)
+                - (handle.source_seconds + handle.output_seconds) * 0.5) > 0.014)
+                return false;
+        }
+        const auto reverse = analyzeVocalAlignment({guide, sampleRate, *grid, placement},
+                                                   {target, sampleRate, *grid, placement});
+        const auto earlier = planVocalAlignment(reverse, *grid, placement, 1.0);
+        if (!earlier.grid || std::abs(earlier.grid->tauForward(1.00) - 0.76) > 0.065)
+            return false;
+    }
+    const auto self = analyzeVocalAlignment({target, sampleRate, *grid, placement},
+                                            {target, sampleRate, *grid, placement});
+    const auto aligned = planVocalAlignment(self, *grid, placement, 1.0);
+    return aligned.alreadyAligned && !aligned.grid;
+}
+
+bool testSustainedVowelAlignment()
+{
+    const auto grid = TimeGridSnapshot::makeIdentity(3.0);
+    const ContentTimelineProjection placement{0.0, 3.0, 0.0, 3.0};
+    const auto target = vocalFixture(3.0, 190.0, {{0.60, 0.99, 1.58, 1.82, 0.15}});
+    const auto guide = vocalFixture(3.0, 246.0, {{0.60, 1.18, 1.85, 2.09, 0.15}});
+    const auto analysis = analyzeVocalAlignment({target, sampleRate, *grid, placement},
+                                                {guide, sampleRate, *grid, placement});
+    const auto tight = planVocalAlignment(analysis, *grid, placement, 1.0);
+    if (!tight.grid) {
+        std::fprintf(stderr, "sustained vowel: %s (%zu landmarks)\n",
+                     tight.rejection ? tight.rejection : "no change", analysis.landmarks.size());
+        return false;
+    }
+    const bool matched = std::abs(tight.grid->tauForward(0.60) - 0.60) < 0.035
+        && std::abs(tight.grid->tauForward(0.99) - 1.18) < 0.065
+        && std::abs(tight.grid->tauForward(1.82) - 2.09) < 0.065;
+    if (!matched)
+        std::fprintf(stderr, "sustained vowel mapped attack/nucleus/release to %.3f/%.3f/%.3f\n",
+            tight.grid->tauForward(0.60), tight.grid->tauForward(0.99), tight.grid->tauForward(1.82));
+    return matched;
+}
+
+bool testUnreliableVocalAlignment()
+{
+    const auto grid = TimeGridSnapshot::makeIdentity(4.0);
+    const ContentTimelineProjection placement{0.0, 4.0, 0.0, 4.0};
+    const auto target = vocalFixture(4.0, 180.0, {
+        {0.62, 0.81, 1.02, 1.19, 0.50}, {1.43, 1.66, 1.96, 2.08, 0.14}, {2.60, 2.82, 3.02, 3.28, 0.40}});
+    const auto unrelated = vocalFixture(4.0, 640.0, {
+        {0.32, 0.41, 0.51, 0.56, 0.7}, {1.12, 1.21, 1.30, 1.42, 0.6}, {2.30, 2.71, 3.46, 3.82, 0.9}});
+    const auto silence = vocalFixture(4.0, 180.0, {});
+    const auto analyze = [&](const auto& a, const auto& b) {
+        return analyzeVocalAlignment({a, sampleRate, *grid, placement}, {b, sampleRate, *grid, placement});
+    };
+    if (!analyze(target, unrelated).rejection || !analyze(target, silence).rejection) {
+        std::fputs("unrelated vocal or silence was accepted\n", stderr);
+        return false;
+    }
+
+    std::vector<Syllable> left, right;
+    for (int i = 0; i < 8; ++i) {
+        const double t = 0.42 + 0.37 * i;
+        left.push_back({t, t + 0.05, t + 0.10, t + 0.17, 0.3});
+        right.push_back({t + 0.18, t + 0.23, t + 0.28, t + 0.35, 0.3});
+    }
+    const auto phase = analyze(vocalFixture(4.0, 180.0, left), vocalFixture(4.0, 220.0, right));
+    if (!phase.rejection || std::string_view(phase.rejection) != "ambiguous syllable matches")
+        std::fprintf(stderr, "repetitive phase: %s\n", phase.rejection ? phase.rejection : "accepted");
+    for (size_t i = 0; i < left.size(); ++i) {
+        const double shift = 0.10 * i;
+        auto& syllable = left[i];
+        syllable = {syllable.start - shift, syllable.nucleus - shift, syllable.release - shift,
+                    syllable.end - shift, syllable.consonant};
+    }
+    const auto synchronized = vocalFixture(4.0, 180.0, left);
+    const auto unchanged = planVocalAlignment(analyze(synchronized, synchronized), *grid, placement, 1.0);
+    return phase.rejection && std::string_view(phase.rejection) == "ambiguous syllable matches"
+        && unchanged.alreadyAligned && !unchanged.grid;
+}
+
+bool testVocalAlignmentTrimAndGuideResolution()
+{
+    const auto grid = TimeGridSnapshot::makeIdentity(5.0);
+    const auto targetPlacement = standaloneTimingProjection(*grid, 8.0, 0.5, 2.8);
+    const auto sibling = standaloneTimingProjection(*grid, 16.0, 3.5, 1.0);
+    const auto guidePlacement = standaloneTimingProjection(*grid, 8.0, 0.2, 2.8);
+    const std::vector<ContentTimelineProjection> guides{ {}, {7.3, 1.3, 0.0, 1.3}, guidePlacement, sibling };
+    if (bestTimingGuide(targetPlacement, guides, maximumVocalAnalysisSeconds) != 2
+        || bestTimingGuide(sibling, guides, maximumVocalAnalysisSeconds) != 3
+        || bestTimingGuide({30.0, 1.0, 0.0, 1.0}, guides, maximumVocalAnalysisSeconds))
+        return false;
+
+    const auto target = vocalFixture(5.0, 200.0, {
+        {1.01, 1.19, 1.52, 1.65, 0.50}, {1.98, 2.16, 2.51, 2.73, 0.40}});
+    const auto guide = vocalFixture(5.0, 250.0, {
+        {0.80, 1.00, 1.32, 1.47, 0.50}, {1.78, 1.98, 2.27, 2.49, 0.40}});
+    const auto analysis = analyzeVocalAlignment({target, sampleRate, *grid, targetPlacement},
+                                                {guide, sampleRate, *grid, guidePlacement});
+    const auto result = planVocalAlignment(analysis, *grid, targetPlacement, 1.0, {{3.5, 4.5}});
+    const auto blocked = planVocalAlignment(analysis, *grid, targetPlacement, 1.0, {{0.5, 3.3}});
+    const auto warped = TimeGridSnapshot::makeFromHandles({
+        {1, 0.0, 0.0, HandleKind::ClipStart}, {2, 1.0, 1.2}, {3, 5.0, 5.0, HandleKind::ClipEnd}});
+    const auto projection = standaloneTimingProjection(*warped, 8.0, 0.5, 2.8);
+    return result.grid && result.grid->tauForward(0.5) == 0.5 && result.grid->tauForward(3.3) == 3.3
+        && std::abs(result.grid->tauForward(1.01) - 1.10) < 0.06
+        && preservesTimingAudioInRange(*grid, *result.grid, {3.5, 4.5})
+        && !blocked.grid && blocked.affectsProtectedTiming
+        && projection.contentStartSeconds == 0.6 && projection.contentDurationSeconds == 2.8
+        && projection.timelineStartSeconds == 8.0 && projection.timelineDurationSeconds == 2.8;
 }
 
 bool testReferenceAlignment()
@@ -790,6 +958,22 @@ bool testTrimmedStereoTimeStretchRead()
 
 int main()
 {
+    if (!testVocalSequenceAlignment()) {
+        std::fputs("FAIL: vocal alignment of doubles, harmonies, wide offsets or strengths\n", stderr);
+        return 1;
+    }
+    if (!testSustainedVowelAlignment()) {
+        std::fputs("FAIL: vocal alignment of sustained vowels and releases\n", stderr);
+        return 1;
+    }
+    if (!testUnreliableVocalAlignment()) {
+        std::fputs("FAIL: vocal alignment accepted silence, unrelated audio or ambiguous syllables\n", stderr);
+        return 1;
+    }
+    if (!testVocalAlignmentTrimAndGuideResolution()) {
+        std::fputs("FAIL: standalone alignment guide resolution or trim/sibling protection\n", stderr);
+        return 1;
+    }
     if (!testStereoRenderCache()) {
         std::fputs("FAIL: canonical and prepared render cache preserve stereo planes\n", stderr);
         return 1;
