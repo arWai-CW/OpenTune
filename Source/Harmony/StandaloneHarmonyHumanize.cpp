@@ -80,6 +80,127 @@ std::optional<PitchShiftEditState> rollPitch(const EditableContentSnapshot& live
 
 } // namespace
 
+class StandaloneHarmonyHumanize::EditAction final : public UndoAction {
+public:
+    struct Change {
+        std::uint64_t id;
+        ContentKey key;
+        double beforeStart;
+        double afterStart;
+        std::optional<Baseline> beforeBaseline;
+        std::optional<Baseline> afterBaseline;
+        std::optional<PitchShiftEditState> beforePitch;
+        std::optional<PitchShiftEditState> afterPitch;
+    };
+
+    EditAction(OpenTuneAudioProcessor& processor, StandaloneArrangement::TrackIdentity track,
+               std::weak_ptr<Baselines> baselines, std::vector<Change> changes, juce::String description)
+        : processor_(processor), track_(track), baselines_(std::move(baselines)),
+          changes_(std::move(changes)), description_(std::move(description)) {}
+
+    juce::String getDescription() const override { return description_; }
+    void undo() override { tryReplay(true); }
+    void redo() override { tryReplay(false); }
+
+    bool dependsOnContent(ContentKey key) const override
+    {
+        return std::any_of(changes_.begin(), changes_.end(), [key](const auto& change) { return change.key == key; });
+    }
+
+    bool replayStructure(UndoReplayState& state, bool) const override
+    {
+        if (state.trackIdentities.count(track_) == 0)
+            return false;
+        return std::all_of(changes_.begin(), changes_.end(), [&](const auto& change) {
+            const auto found = state.placements.find(change.id);
+            return found != state.placements.end() && found->second.active
+                && found->second.ownerTrackIdentity == track_;
+        });
+    }
+
+    bool tryReplay(bool undo) override
+    {
+        auto* arrangement = processor_.getStandaloneArrangement();
+        if (!arrangement)
+            return false;
+        const int track = arrangement->findTrackIndexByIdentity(track_);
+        if (track < 0)
+            return false;
+
+        struct PitchChange {
+            ContentKey key;
+            PitchShiftEditState before;
+            PitchShiftEditState after;
+        };
+        std::vector<PitchChange> pitches;
+        std::vector<StandaloneArrangement::PlacementMove> moves;
+        const auto uses = contentUses(*arrangement);
+        for (const auto& change : changes_) {
+            const double expectedStart = undo ? change.afterStart : change.beforeStart;
+            const double targetStart = undo ? change.beforeStart : change.afterStart;
+            Placement placement;
+            if (!arrangement->getPlacementById(track, change.id, placement) || placement.contentKey != change.key)
+                return false;
+            if (expectedStart != targetStart) {
+                if (placement.timelineStartSeconds != expectedStart)
+                    return false;
+                moves.push_back({track, track, change.id, targetStart});
+            }
+
+            const auto& expectedPitch = undo ? change.afterPitch : change.beforePitch;
+            const auto& targetPitch = undo ? change.beforePitch : change.afterPitch;
+            if (!targetPitch)
+                continue;
+            const auto live = processor_.getContentSnapshot(change.key);
+            if (uses.at(change.key) != 1 || !live || !live->pitchCurve
+                || live->pitchShiftSettings != expectedPitch->settings)
+                return false;
+            auto notes = live->notes;
+            if (!replayVibrato(notes, expectedPitch->notes, targetPitch->notes))
+                return false;
+            pitches.push_back({change.key,
+                {live->pitchShiftSettings, live->notes, live->pitchCurve->getCorrectionSegments()},
+                {targetPitch->settings, std::move(notes), targetPitch->segments}});
+        }
+
+        std::size_t applied = 0;
+        const auto rollback = [&] {
+            while (applied > 0) {
+                const auto& pitch = pitches[--applied];
+                processor_.applyContentPitchShiftState(pitch.key, pitch.before);
+            }
+        };
+        for (const auto& pitch : pitches) {
+            if (!processor_.applyContentPitchShiftState(pitch.key, pitch.after)) {
+                rollback();
+                return false;
+            }
+            ++applied;
+        }
+        if (arrangement->applyPlacementMoves(moves) == StandaloneArrangement::PlacementMoveResult::Rejected) {
+            rollback();
+            return false;
+        }
+
+        if (const auto baselines = baselines_.lock())
+            for (const auto& change : changes_) {
+                const auto& baseline = undo ? change.beforeBaseline : change.afterBaseline;
+                if (baseline)
+                    baselines->insert_or_assign(change.id, *baseline);
+                else
+                    baselines->erase(change.id);
+            }
+        return true;
+    }
+
+private:
+    OpenTuneAudioProcessor& processor_;
+    StandaloneArrangement::TrackIdentity track_;
+    std::weak_ptr<Baselines> baselines_;
+    std::vector<Change> changes_;
+    juce::String description_;
+};
+
 bool StandaloneHarmonyHumanize::canApply(int track) const
 {
     const auto* arrangement = processor_.getStandaloneArrangement();
@@ -103,8 +224,8 @@ bool StandaloneHarmonyHumanize::canReset(int track) const
         return false;
     bool available = false;
     forEachPlacement(*arrangement, track, [&](const Placement& placement) {
-        const auto entry = baselines_.find(placement.placementId);
-        available |= entry != baselines_.end() && entry->second.key == placement.contentKey;
+        const auto entry = baselines_->find(placement.placementId);
+        available |= entry != baselines_->end() && entry->second.key == placement.contentKey;
     });
     return available;
 }
@@ -114,7 +235,8 @@ bool StandaloneHarmonyHumanize::apply(int track, bool reset)
     auto* arrangement = processor_.getStandaloneArrangement();
     if (!arrangement)
         return false;
-    if (arrangement->getTrackIdentity(track) == 0)
+    const auto identity = arrangement->getTrackIdentity(track);
+    if (identity == 0)
         return false;
 
     const auto uses = contentUses(*arrangement);
@@ -123,72 +245,76 @@ bool StandaloneHarmonyHumanize::apply(int track, bool reset)
         roll.emplace(static_cast<std::uint64_t>(juce::Random::getSystemRandom().nextInt64()));
 
     struct Timing {
-        Placement placement;
-        Baseline* baseline;
+        std::size_t change;
+        double start;
+        double duration;
     };
+    std::vector<EditAction::Change> changes;
     std::vector<Timing> timing;
-    std::vector<std::uint64_t> resetIds;
-    bool pitchChanged = false;
     forEachPlacement(*arrangement, track, [&](const Placement& placement) {
         const auto snapshot = processor_.getContentSnapshot(placement.contentKey);
-        auto entry = baselines_.find(placement.placementId);
-        if (entry == baselines_.end()) {
+        const auto entry = baselines_->find(placement.placementId);
+        std::optional<Baseline> before;
+        std::optional<Baseline> after;
+        if (entry == baselines_->end()) {
             if (reset || uses.at(placement.contentKey) != 1 || !snapshot || !isTuned(*snapshot))
                 return;
-            const std::vector<TrackedVibrato> vibrato(snapshot->notes.begin(), snapshot->notes.end());
-            entry = baselines_.emplace(placement.placementId, Baseline{placement.contentKey,
-                placement.timelineStartSeconds, placement.timelineStartSeconds, vibrato}).first;
+            after = Baseline{placement.contentKey, placement.timelineStartSeconds, placement.timelineStartSeconds,
+                {snapshot->notes.begin(), snapshot->notes.end()}};
+        } else {
+            if (entry->second.key != placement.contentKey)
+                return;
+            before = after = entry->second;
         }
-        auto& baseline = entry->second;
-        if (baseline.key != placement.contentKey)
-            return;
 
-        if (reset)
-            resetIds.push_back(placement.placementId);
-        else if (placement.timelineStartSeconds != baseline.lastStart)
+        auto& baseline = *after;
+        if (!reset && placement.timelineStartSeconds != baseline.lastStart)
             baseline.start = baseline.lastStart = placement.timelineStartSeconds;
         if (placement.timelineStartSeconds == baseline.lastStart)
-            timing.push_back({placement, &baseline});
+            timing.push_back({changes.size(), baseline.start, placement.durationSeconds});
 
-        if (uses.at(placement.contentKey) != 1 || !snapshot || !snapshot->pitchCurve)
-            return;
-        auto tracked = baseline.vibrato;
-        const auto pitch = rollPitch(*snapshot, placement, tracked, roll);
-        if (pitch && processor_.applyContentPitchShiftState(placement.contentKey, *pitch)) {
-            baseline.vibrato = std::move(tracked);
-            pitchChanged = true;
+        EditAction::Change change{placement.placementId, placement.contentKey,
+            placement.timelineStartSeconds, placement.timelineStartSeconds,
+            std::move(before), std::nullopt, std::nullopt, std::nullopt};
+        if (uses.at(placement.contentKey) == 1 && snapshot && snapshot->pitchCurve) {
+            change.afterPitch = rollPitch(*snapshot, placement, baseline.vibrato, roll);
+            if (change.afterPitch)
+                change.beforePitch = PitchShiftEditState{snapshot->pitchShiftSettings, snapshot->notes,
+                    snapshot->pitchCurve->getCorrectionSegments()};
         }
+        if (!reset)
+            change.afterBaseline = std::move(after);
+        changes.push_back(std::move(change));
     });
 
-    std::sort(timing.begin(), timing.end(), [](const Timing& a, const Timing& b) {
-        return std::tie(a.baseline->start, a.placement.placementId)
-             < std::tie(b.baseline->start, b.placement.placementId);
+    std::sort(timing.begin(), timing.end(), [&](const Timing& a, const Timing& b) {
+        return std::tie(a.start, changes[a.change].id) < std::tie(b.start, changes[b.change].id);
     });
-    std::vector<StandaloneArrangement::PlacementMove> moves;
     if (!timing.empty()) {
-        const double earliest = timing.front().baseline->start;
+        const double earliest = timing.front().start;
         double phraseEnd = earliest;
-        std::uint64_t phrase = timing.front().placement.placementId;
+        std::uint64_t phrase = changes[timing.front().change].id;
         for (const auto& clip : timing) {
-            const double start = clip.baseline->start;
-            if (start - phraseEnd > 0.006)
-                phrase = clip.placement.placementId;
-            phraseEnd = std::max(phraseEnd, start + clip.placement.durationSeconds);
-            moves.push_back({track, track, clip.placement.placementId, humanizedStart(start, roll, phrase, earliest)});
+            auto& change = changes[clip.change];
+            if (clip.start - phraseEnd > 0.006)
+                phrase = change.id;
+            phraseEnd = std::max(phraseEnd, clip.start + clip.duration);
+            change.afterStart = humanizedStart(clip.start, roll, phrase, earliest);
+            if (change.afterBaseline)
+                change.afterBaseline->lastStart = change.afterStart;
         }
     }
-    const auto moved = arrangement->applyPlacementMoves(moves);
-    if (moved == StandaloneArrangement::PlacementMoveResult::Applied)
-        for (std::size_t i = 0; i < moves.size(); ++i)
-            timing[i].baseline->lastStart = moves[i].newTimelineStartSeconds;
-    for (auto id : resetIds)
-        baselines_.erase(id);
-    if (pitchChanged || moved == StandaloneArrangement::PlacementMoveResult::Applied) {
-        processor_.getUndoManager().clearRedo();
-        processor_.notifyPlacementChanged();
-        return true;
-    }
-    return false;
+    if (changes.empty())
+        return false;
+
+    const auto description = reset ? LOC(kResetHarmonyHumanize)
+        : canReset(track) ? LOC(kRerollHarmonyHumanize) : LOC(kHarmonyHumanize);
+    auto action = std::make_unique<EditAction>(processor_, identity, baselines_, std::move(changes), description);
+    if (!action->tryReplay(false))
+        return false;
+    processor_.getUndoManager().addAction(std::move(action));
+    processor_.notifyPlacementChanged();
+    return true;
 }
 
 } // namespace OpenTune::Harmony

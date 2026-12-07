@@ -123,6 +123,30 @@ void testResetPreservesOtherNoteEdits()
         "Reset must not overwrite authored vibrato");
 }
 
+void testVibratoHistory()
+{
+    using OpenTune::Note;
+    std::vector<Note> clean(2);
+    clean[0].endTime = 1.0;
+    clean[1].startTime = 1.0;
+    clean[1].endTime = 2.0;
+    auto rolled = clean;
+    for (std::size_t i = 0; i < clean.size(); ++i) {
+        TrackedVibrato tracked(clean[i]);
+        require(tracked.apply(rolled[i], HumanizeRoll{12}, 1.0, 10, i), "Expected a vibrato roll");
+    }
+    auto live = rolled;
+    live[0].outputGainDb = -6.0f;
+    require(replayVibrato(live, rolled, clean) && live[0].vibratoDepth == clean[0].vibratoDepth
+        && live[0].outputGainDb == -6.0f, "Undo must restore the prior vibrato without overwriting gain");
+    require(replayVibrato(live, clean, rolled) && live[0].vibratoDepth == rolled[0].vibratoDepth
+        && live[0].vibratoRate == rolled[0].vibratoRate, "Redo must restore the same roll");
+
+    live[1].vibratoDepth = 40.0f;
+    require(!replayVibrato(live, rolled, clean) && live[0].vibratoDepth == rolled[0].vibratoDepth,
+        "Conflicting history must not partially change earlier notes");
+}
+
 } // namespace
 
 int main()
@@ -131,5 +155,6 @@ int main()
     testVibratoCharacter();
     testTimingAtProjectStart();
     testResetPreservesOtherNoteEdits();
+    testVibratoHistory();
     std::cout << "HarmonyHumanizeTests passed\n";
 }

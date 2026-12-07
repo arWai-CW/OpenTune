@@ -101,4 +101,21 @@ struct TrackedVibrato {
     Vibrato last;
 };
 
+inline bool replayVibrato(std::vector<Note>& notes, const std::vector<Note>& expected,
+                          const std::vector<Note>& target)
+{
+    if (notes.size() != expected.size() || notes.size() != target.size())
+        return false;
+    for (std::size_t i = 0; i < notes.size(); ++i) {
+        const TrackedVibrato tracked(expected[i]);
+        if (!tracked.matches(notes[i]) || !(tracked.last == Vibrato{notes[i].vibratoDepth, notes[i].vibratoRate}))
+            return false;
+    }
+    for (std::size_t i = 0; i < notes.size(); ++i) {
+        notes[i].vibratoDepth = target[i].vibratoDepth;
+        notes[i].vibratoRate = target[i].vibratoRate;
+    }
+    return true;
+}
+
 } // namespace OpenTune::Harmony

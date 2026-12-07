@@ -18,7 +18,7 @@ public:
     bool canApply(int track) const;
     bool canReset(int track) const;
     bool apply(int track, bool reset);
-    void clear() { baselines_.clear(); }
+    void clear() { baselines_->clear(); }
 
 private:
     struct Baseline {
@@ -27,9 +27,11 @@ private:
         double lastStart;
         std::vector<TrackedVibrato> vibrato;
     };
+    using Baselines = std::map<std::uint64_t, Baseline>;
+    class EditAction;
 
     OpenTuneAudioProcessor& processor_;
-    std::map<std::uint64_t, Baseline> baselines_;
+    std::shared_ptr<Baselines> baselines_ = std::make_shared<Baselines>();
 };
 
 } // namespace Harmony
