@@ -127,7 +127,7 @@ void highSampleRateSibilance()
     }
     wet.makeCopyOf(dry);
     applyPlayback({{0.0, count / sampleRate, Kind::Sibilant, -36.0f}}, sampleRate, wet, 0, count,
-        [](int i) { return i / sampleRate; },
+        [sampleRate](int i) { return i / sampleRate; },
         [&](int offset, int length, juce::AudioBuffer<float>& padded) {
             const int begin = std::max(0, offset);
             const int end = std::min(count, offset + length);
