@@ -1,4 +1,5 @@
 #include "ExternalEditSession.h"
+#include "../Formant/EnvelopeWarp.h"
 
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <juce_events/juce_events.h>
@@ -279,6 +280,7 @@ std::unique_ptr<juce::XmlElement> buildEditXml(const ContentKey& sourceKey,
     xml->setAttribute("objectId", juce::String(static_cast<juce::int64>(sourceKey.objectId)));
     xml->setAttribute("semitone", snapshot.pitchShiftSettings.semitone);
     xml->setAttribute("cents", snapshot.pitchShiftSettings.cents);
+    xml->setAttribute("formantSemitones", snapshot.pitchShiftSettings.formantSemitones);
     for (const auto& note : snapshot.notes)
         writeNoteElement(*xml, note);
     for (const auto& point : snapshot.volumeEnvelope.points()) {
@@ -329,6 +331,7 @@ std::optional<ExternalEditDocument> readDocumentFromXml(const juce::File& direct
     document.notes = readNotes(xml);
     document.pitchShift.semitone = xml.getIntAttribute("semitone");
     document.pitchShift.cents = xml.getIntAttribute("cents");
+    document.pitchShift.formantSemitones = Formant::clampSemitones(xml.getIntAttribute("formantSemitones"));
     std::vector<AutomationPoint> points;
     for (auto* element = xml.getChildByName("EnvelopePoint");
          element != nullptr;

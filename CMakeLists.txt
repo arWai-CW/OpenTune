@@ -1916,6 +1916,10 @@ if(OPENTUNE_BUILD_TESTS)
     endif()
     add_test(NAME AutoTunePitchShifterTests COMMAND OpenTuneAutoTuneTests)
 
+    add_executable(OpenTuneFormantEnvelopeTests Tests/FormantEnvelopeTests.cpp)
+    target_include_directories(OpenTuneFormantEnvelopeTests PRIVATE Source)
+    add_test(NAME FormantEnvelopeTests COMMAND OpenTuneFormantEnvelopeTests)
+
     add_executable(OpenTuneVocalCleanupTests Tests/VocalCleanupTests.cpp)
     target_include_directories(OpenTuneVocalCleanupTests PRIVATE Source)
     target_link_libraries(OpenTuneVocalCleanupTests PRIVATE juce::juce_audio_basics)

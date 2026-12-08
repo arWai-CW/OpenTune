@@ -1,4 +1,5 @@
 #include "ProjectPersistence.h"
+#include "../Formant/EnvelopeWarp.h"
 #include "../VocalCleanup/VocalCleanupArchive.h"
 
 #include <juce_core/juce_core.h>
@@ -436,6 +437,7 @@ juce::ValueTree ProjectPersistence::contentToValueTree(const ProjectContentEntry
     // PitchShiftSettings
     tree.setProperty("pitchShiftSemitones", mat.pitchShiftSettings.semitone, nullptr);
     tree.setProperty("pitchShiftCents", mat.pitchShiftSettings.cents, nullptr);
+    tree.setProperty("formantSemitones", mat.pitchShiftSettings.formantSemitones, nullptr);
 
     // OriginalF0State
     tree.setProperty("originalF0State", static_cast<int>(mat.originalF0State), nullptr);
@@ -521,6 +523,7 @@ ProjectContentEntry ProjectPersistence::contentFromValueTree(const juce::ValueTr
     // PitchShiftSettings
     m.pitchShiftSettings.semitone = static_cast<int>(tree.getProperty("pitchShiftSemitones", 0));
     m.pitchShiftSettings.cents = static_cast<int>(tree.getProperty("pitchShiftCents", 0));
+    m.pitchShiftSettings.formantSemitones = Formant::clampSemitones(static_cast<int>(tree.getProperty("formantSemitones", 0)));
 
     // OriginalF0State
     m.originalF0State = static_cast<uint8_t>(static_cast<int>(tree.getProperty("originalF0State", 0)));

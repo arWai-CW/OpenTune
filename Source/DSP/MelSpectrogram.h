@@ -106,9 +106,11 @@ public:
 
     const MelSpectrogramConfig& getConfig() const noexcept { return config_; }
 
-    Result<void> compute(const float* audio, int numSamples, int numFrames, float* output);
+    Result<void> compute(const float* audio, int numSamples, int numFrames, float* output,
+                         int formantSemitones = 0, const float* sourceF0ByFrame = nullptr);
 
-    MelResult compute(const float* audio, int numSamples, int numFrames);
+    MelResult compute(const float* audio, int numSamples, int numFrames,
+                      int formantSemitones = 0, const float* sourceF0ByFrame = nullptr);
 
     bool isInitialized() const noexcept { return initialized_; }
 
@@ -154,7 +156,8 @@ private:
 MelResult computeLogMelSpectrogram(const float* audio,
                                    int numSamples,
                                    int numFrames,
-                                   const MelSpectrogramConfig& cfg);
+                                   const MelSpectrogramConfig& cfg,
+                                   int formantSemitones = 0, const float* sourceF0ByFrame = nullptr);
 
 /** @brief 自然对数线性幅度谱（log|rFFT|），用于 linear_spec 条件声码器。
  *
@@ -164,6 +167,7 @@ MelResult computeLogMelSpectrogram(const float* audio,
 MelResult computeLogLinearSpectrogram(const float* audio,
                                       int numSamples,
                                       int numFrames,
-                                      const MelSpectrogramConfig& cfg);
+                                      const MelSpectrogramConfig& cfg,
+                                      int formantSemitones = 0, const float* sourceF0ByFrame = nullptr);
 
 } // namespace OpenTune

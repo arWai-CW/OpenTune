@@ -140,6 +140,7 @@ struct ProjectContentEntry {
     struct PitchShiftEntry {
         int semitone{0};
         int cents{0};
+        int formantSemitones{0};
     };
     PitchShiftEntry pitchShiftSettings;
 

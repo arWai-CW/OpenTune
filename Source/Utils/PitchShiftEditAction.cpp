@@ -18,6 +18,8 @@ PitchShiftEditAction::PitchShiftEditAction(std::shared_ptr<ContentEditCommands> 
         description_ = juce::String::fromUTF8(u8"Pitch Shift +") + juce::String(after_.settings.semitone) + "st";
     else if (totalNew < totalOld)
         description_ = juce::String::fromUTF8(u8"Pitch Shift ") + juce::String(after_.settings.semitone) + "st";
+    else if (before_.settings.formantSemitones != after_.settings.formantSemitones)
+        description_ = "Formant Shift";
     else
         description_ = "Pitch Shift";
 }

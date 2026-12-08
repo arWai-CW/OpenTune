@@ -25,6 +25,7 @@ int main()
     auto tree = persistence.toValueTree(snapshot);
     auto content = tree.getChildWithName("Contents").getChild(0);
     content.removeProperty("f0OriginSeconds", nullptr);
+    content.removeProperty("formantSemitones", nullptr);
     const auto oldProject = persistence.fromValueTree(tree);
     if (!oldProject || oldProject.value().contents.size() != 1
         || oldProject.value().contents.front().f0OriginSeconds != 0.0)
@@ -49,6 +50,7 @@ int main()
 
     juce::TemporaryFile file(".otproj");
     auto withAnchors = loaded.value();
+    withAnchors.contents.front().pitchShiftSettings.formantSemitones = -3;
     using OpenTune::VocalCleanup::Kind;
     withAnchors.contents.front().vocalCleanup = {{0.075, 0.15, Kind::Breath, -12.5f, 0.001, 0.002},
                                                  {0.16, 0.19, Kind::Sibilant, -6.0f}};
@@ -64,6 +66,12 @@ int main()
     const auto reopened = persistence.readProjectFile(file.getFile());
     if (!reopened || reopened.value().contents.size() != 1)
         return 1;
+    if (reopened.value().contents.front().pitchShiftSettings.formantSemitones != -3
+        || oldProject.value().contents.front().pitchShiftSettings.formantSemitones != 0) {
+        std::fputs("FAIL: formant shift did not round trip or changed legacy projects\n", stderr);
+        return 1;
+    }
+    std::puts("ProjectPersistence: formant shift survives save/reopen; legacy projects default to zero.");
     if (reopened.value().contents.front().vocalCleanup != withAnchors.contents.front().vocalCleanup
         || !oldProject.value().contents.front().vocalCleanup.empty()) {
         std::fputs("FAIL: project vocal cleanup did not round trip or changed legacy projects\n", stderr);

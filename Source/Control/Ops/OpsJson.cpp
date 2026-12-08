@@ -47,6 +47,7 @@ JsonValue controlPitchShiftJson(const PitchShiftSettings& settings)
     auto json = JsonValue::object();
     json.appendMember("semitones", JsonValue::integer(settings.semitone));
     json.appendMember("cents", JsonValue::integer(settings.cents));
+    json.appendMember("formantSemitones", JsonValue::integer(settings.formantSemitones));
     return json;
 }
 

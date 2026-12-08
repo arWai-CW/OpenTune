@@ -18,17 +18,18 @@ namespace OpenTune {
 struct PitchShiftSettings {
     int semitone{0};    // [-24, +24] 半音
     int cents{0};       // [-99, +99] 音分
+    int formantSemitones{0};
 
     /** 是否为恒等（无偏移） */
     bool isIdentity() const noexcept
     {
-        return semitone == 0 && cents == 0;
+        return semitone == 0 && cents == 0 && formantSemitones == 0;
     }
 
     /** 计算音高比率：2^((semitone + cents/100) / 12) */
     double getPitchRatio() const noexcept
     {
-        if (isIdentity())
+        if (semitone == 0 && cents == 0)
             return 1.0;
         const double totalSemitones = static_cast<double>(semitone) + static_cast<double>(cents) / 100.0;
         return std::pow(2.0, totalSemitones / 12.0);
@@ -48,7 +49,7 @@ struct PitchShiftSettings {
 
     bool operator==(const PitchShiftSettings& other) const noexcept
     {
-        return semitone == other.semitone && cents == other.cents;
+        return semitone == other.semitone && cents == other.cents && formantSemitones == other.formantSemitones;
     }
 
     bool operator!=(const PitchShiftSettings& other) const noexcept
