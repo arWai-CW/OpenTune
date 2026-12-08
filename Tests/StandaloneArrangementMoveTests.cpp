@@ -1,5 +1,6 @@
 #include "../Source/StandaloneArrangement.h"
 #include "../Source/PluginProcessor.h"
+#include "../Source/Harmony/StandaloneHarmonyHumanize.h"
 #include "../Source/Utils/PlacementActions.h"
 #include "../Source/Utils/UndoManager.h"
 
@@ -669,6 +670,60 @@ std::vector<float> correctionValues(const OpenTune::PitchCurveSnapshot& curve,
     return values;
 }
 
+bool testHumanizeResetRestoresSplitVibratoPhase()
+{
+    ProcessorFixture fixture;
+    auto& processor = fixture.processor;
+    auto* arrangement = processor.getStandaloneArrangement();
+    const OpenTune::F0Timeline timeline(441, 44100.0, 200);
+    auto note = makeCurveNote(timeline, 0, 200, 220.0f);
+    note.vibratoDepth = 16.0f;
+    std::vector<float> vibrato(200);
+    for (int frame = 0; frame < 200; ++frame)
+        vibrato[static_cast<std::size_t>(frame)] = 220.0f + 2.0f * std::sin(
+            juce::MathConstants<float>::twoPi * note.vibratoRate * timeline.timeAtFrame(frame));
+    const OpenTune::PitchCorrectionSegment segment(
+        0, 200, vibrato, OpenTune::PitchCorrectionSegment::Source::NoteBased);
+    const auto key = createCurveClip(processor, 441, 44100.0, 200, std::vector<float>(200, 220.0f),
+                                     {note}, {segment}, true);
+    if (!expect(key.isValid(), "could not create vibrato fixture"))
+        return false;
+    const auto original = processor.getContentSnapshot(key);
+    processor.getStandaloneContentRepository()->findClip(key)->applyImportedSource(
+        {112, {}, 0.0, 2.0}, {original->audioBuffer, 44100.0, 0}, 0);
+    auto placement = makePlacement(key.objectId, 1.0);
+    if (!expect(arrangement->insertPlacement(0, placement), "could not insert vibrato placement"))
+        return false;
+    OpenTune::SplitOutcome split;
+    const auto plan = OpenTune::planPlacementSplit(placement, *processor.getContentSnapshot(key), 1.9);
+    if (!expect(OpenTune::performPlacementSplit(processor, 0, placement.placementId, plan, split).undoEntryId != 0,
+                "could not split the note mid-vibrato"))
+        return false;
+
+    StandaloneArrangement::Placement trailing;
+    if (!expect(arrangement->getPlacementById(0, split.trailingPlacementId, trailing), "missing split clip"))
+        return false;
+    const auto read = [&] { return processor.getContentSnapshot(trailing.contentKey); };
+    const auto baseline = correctionValues(*read()->pitchCurve, 0, 110);
+    if (!expect(baseline.front() == vibrato[90] && baseline.front() != vibrato.front(),
+                "the split clip must preserve the original vibrato phase"))
+        return false;
+
+    OpenTune::Harmony::StandaloneHarmonyHumanize humanize(processor);
+    if (!expect(humanize.apply(0, false) && correctionValues(*read()->pitchCurve, 0, 110) != baseline,
+                "humanize must change the split clip's vibrato"))
+        return false;
+    if (!expect(humanize.apply(0, true) && correctionValues(*read()->pitchCurve, 0, 110) == baseline,
+                "reset must restore the original split curve exactly"))
+        return false;
+    auto& history = processor.getUndoManager();
+    if (!expect(history.undo() != nullptr && correctionValues(*read()->pitchCurve, 0, 110) != baseline,
+                "undoing reset must restore the humanized curve"))
+        return false;
+    return expect(humanize.apply(0, true) && correctionValues(*read()->pitchCurve, 0, 110) == baseline,
+                  "the restored baseline must still recognize the republished humanized curve");
+}
+
 bool testDisjointWritesPreserveContextFrames()
 {
     ProcessorFixture fixture;
@@ -1262,6 +1317,7 @@ int main()
         && testDeleteRevivalRetainsPriorGainHistory()
         && testSplitMergeHistorySurvivesBothReplayDirections()
         && testResplitKeepsCleanupSeam()
+        && testHumanizeResetRestoresSplitVibratoPhase()
         && testDisjointWritesPreserveContextFrames()
         && testProtectedNeighborUsesRealSecondBoundary()
         && testRegenerateKeepsInteriorShortNote()

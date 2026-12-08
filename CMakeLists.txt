@@ -1099,6 +1099,7 @@ set(OPENTUNE_STANDALONE_APP_SOURCES
     Source/Standalone/PluginEditor.cpp
     Source/Standalone/PluginEditor.h
     Source/Harmony/StandaloneHarmony.cpp
+    Source/Harmony/StandaloneHarmonyHumanize.cpp
     Source/Reference/StandaloneVocalAlignment.cpp
     Source/Reference/StandaloneVocalAlignment.h
     Source/Standalone/StandaloneAudioDeviceSync.cpp
@@ -1930,6 +1931,13 @@ if(OPENTUNE_BUILD_TESTS)
     endif()
     add_test(NAME ContourVoicingTests COMMAND OpenTuneContourVoicingTests)
 
+    add_executable(OpenTuneHarmonyHumanizeTests Tests/HarmonyHumanizeTests.cpp)
+    target_include_directories(OpenTuneHarmonyHumanizeTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/Source)
+    if(MSVC)
+        target_compile_options(OpenTuneHarmonyHumanizeTests PRIVATE /utf-8 /EHsc)
+    endif()
+    add_test(NAME HarmonyHumanizeTests COMMAND OpenTuneHarmonyHumanizeTests)
+
     add_executable(OpenTunePhaseVocoderTests
         Tests/PhaseVocoderPitchShifterTests.cpp
         Source/DSP/PhaseVocoderPitchShifter.cpp
@@ -2473,6 +2481,7 @@ if(OPENTUNE_BUILD_TESTS)
     add_executable(OpenTuneStandaloneArrangementMoveTests
         Tests/StandaloneArrangementMoveTests.cpp
         Tests/HeadlessEditorFactory.cpp
+        Source/Harmony/StandaloneHarmonyHumanize.cpp
     )
     target_include_directories(OpenTuneStandaloneArrangementMoveTests
         PRIVATE
