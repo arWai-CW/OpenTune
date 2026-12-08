@@ -376,6 +376,7 @@
     { "Hint: Time Stretch Tool is still under development and may contain bugs.", "提示：伸縮工具目前仍不完善，屬於實驗性功能，可能存在 Bug。" },
     { "Semitones", "半音" },
     { "Cents", "音分" },
+    { "Formant Shift", "共振峰移調" },
     { "Reset", "重置" },
     { "Confirm", "確認" },
     { "Opening file...", "正在打開檔案..." },

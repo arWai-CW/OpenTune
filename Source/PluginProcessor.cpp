@@ -6738,7 +6738,8 @@ PitchShiftEditAction* OpenTuneAudioProcessor::commitPitchShiftEdit(
         return {};
 
     const auto& oldSettings = snap->pitchShiftSettings;
-    if (oldSettings.getTotalCents() == newSettings.getTotalCents())
+    if (oldSettings.getTotalCents() == newSettings.getTotalCents()
+        && oldSettings.formantSemitones == newSettings.formantSemitones)
         return {};
 
     PitchShiftEditState before;

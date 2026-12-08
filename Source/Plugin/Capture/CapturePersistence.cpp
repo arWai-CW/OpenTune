@@ -2,6 +2,7 @@
 #include "CapturePersistence.h"
 
 #include "CaptureSession.h"
+#include "../../Formant/EnvelopeWarp.h"
 #include "../../Content/EditableContentSnapshot.h"
 #include "../../Utils/AppLogger.h"
 #include "../../Utils/ChannelLayoutLogger.h"
@@ -156,6 +157,8 @@ juce::MemoryBlock CapturePersistence::serialize(const CaptureSession& session)
             segNode.setProperty("noteTopologyInitialized",
                                 seg->content->content().noteTopologyInitialized ? 1 : 0, nullptr);
             const auto snapshot = seg->content->snapshotContent();
+            if (snapshot->pitchShiftSettings.formantSemitones != 0)
+                segNode.setProperty("formantSemitones", snapshot->pitchShiftSettings.formantSemitones, nullptr);
             records.emplace_back(seg, snapshot);
             juce::ValueTree transitions("NoteTransitions");
             juce::ValueTree pitchControls("NotePitchControls");
@@ -500,6 +503,8 @@ bool CapturePersistence::deserialize(CaptureSession& session, const juce::Memory
         p.volumeEnvelope = AutomationLane::fromSnapshot(envelopePoints);
         p.pitchShiftSettings.semitone = stream.readInt();
         p.pitchShiftSettings.cents = stream.readInt();
+        p.pitchShiftSettings.formantSemitones = Formant::clampSemitones(
+            static_cast<int>(segNode.getProperty("formantSemitones", 0)));
         if (fileVersion >= 17) {
             constexpr int regionBytes = 4 * sizeof(double) + sizeof(int32_t) + sizeof(float);
             const int regionCount = stream.readInt();

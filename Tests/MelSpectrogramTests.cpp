@@ -105,6 +105,32 @@ void testInvalidBinCountRejected()
     expect(!processor.configure(config).ok(), "custom filterbank bin mismatch should be rejected");
 }
 
+void testFormantConditioning()
+{
+    const auto audio = makeAudio();
+    constexpr int frames = 8;
+    const float sourceF0[frames]{350.0f, 350.0f, 350.0f, 350.0f};
+    auto config = makeConfig();
+    for (const bool linear : {false, true})
+    {
+        config.linearMagnitude = linear;
+        if (linear)
+            config.nMels = config.nFft / 2 + 1;
+        const auto compute = linear ? OpenTune::computeLogLinearSpectrogram : OpenTune::computeLogMelSpectrogram;
+        const auto dry = compute(audio.data(), static_cast<int>(audio.size()), frames, config, 0, nullptr);
+        const auto wet = compute(audio.data(), static_cast<int>(audio.size()), frames, config, 4, sourceF0);
+        expect(dry.ok() && wet.ok(), "formant conditioning should work for both spectral formats");
+        if (!dry.ok() || !wet.ok())
+            continue;
+        bool changedVoiced = false;
+        bool changedUnvoiced = false;
+        for (std::size_t i = 0; i < wet.value().size(); ++i)
+            if (wet.value()[i] != dry.value()[i])
+                (sourceF0[i % frames] > 0.0f ? changedVoiced : changedUnvoiced) = true;
+        expect(changedVoiced && !changedUnvoiced, "only voiced conditioning frames should change");
+    }
+}
+
 } // namespace
 
 int main()
@@ -112,5 +138,6 @@ int main()
     testCustomFilterbank();
     testCustomAndLegacyDiffer();
     testInvalidBinCountRejected();
+    testFormantConditioning();
     return failures == 0 ? 0 : 1;
 }

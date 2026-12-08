@@ -974,6 +974,7 @@ inline juce::String get(Language lang, const char* key)
         { "Hint: Time Stretch Tool is still under development and may contain bugs.", "Hint: Time Stretch Tool is still under development and may contain bugs.", "提示：伸缩工具目前仍不完善，属于实验性功能，可能存在 Bug。", "ヒント：タイムストレッチツールはまだ開発中の実験的機能であり、不具合がある場合があります。", "Примечание: инструмент растяжения времени всё ещё находится в разработке и может содержать ошибки.", "Aviso: La herramienta de estiramiento temporal sigue en desarrollo y puede contener errores." },
         { "Semitones", "Semitones", "半音", "半音", "Полутоны", "Semitonos" },
         { "Cents", "Cents", "音分", "セント", "Центы", "Cents" },
+        { "Formant Shift", "Formant Shift", "共振峰移调", "フォルマントシフト", "Сдвиг формант", "Ajuste de formantes" },
         { "Reset", "Reset", "重置", "リセット", "Сбросить", "Restablecer" },
         { "Confirm", "Confirm", "确认", "確定", "Подтвердить", "Confirmar" },
         { "Opening file...", "Opening file...", "正在打开文件...", "ファイルを開いています...", "Открытие файла...", "Abriendo archivo..." },

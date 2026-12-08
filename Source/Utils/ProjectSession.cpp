@@ -173,6 +173,7 @@ ProjectSnapshot ProjectSession::captureSnapshot(SaveTask::Mode mode) const
         // Pitch shift settings
         entry.pitchShiftSettings.semitone = content.pitchShiftSettings.semitone;
         entry.pitchShiftSettings.cents = content.pitchShiftSettings.cents;
+        entry.pitchShiftSettings.formantSemitones = content.pitchShiftSettings.formantSemitones;
 
         // Silent gaps
         for (const auto& gap : content.analysis.silentGaps) {
@@ -596,6 +597,7 @@ Result<ProjectSession::OpenedProjectFacts> ProjectSession::commitPreparedOpen(Pr
         PitchShiftSettings pitchShift;
         pitchShift.semitone = contentEntry.pitchShiftSettings.semitone;
         pitchShift.cents = contentEntry.pitchShiftSettings.cents;
+        pitchShift.formantSemitones = contentEntry.pitchShiftSettings.formantSemitones;
         clip->applyPitchShiftSettings(pitchShift);
 
         // 恢复 Silent gaps（分析结果经 owner 提交）

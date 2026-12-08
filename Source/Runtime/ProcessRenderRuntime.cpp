@@ -1927,28 +1927,49 @@ void ProcessRenderRuntime::processChunkRenderJob(std::shared_ptr<ContentRenderSe
         conditioningConfig.logEps = vocoderCfg.melLogEps;
 
         const bool linearSpec = vocoderCfg.conditioningType == VocoderConditioningType::LogLinearSpec;
-        std::vector<float> conditioning;
-        int actualFrames = 0;
+        const int formantSemitones = contentSnap->pitchShiftSettings.formantSemitones;
+        const auto& originalF0 = pitchCurve->getOriginalF0();
+        const F0Timeline melTimeline = F0Timeline::forCurve(*pitchCurve);
+        const double melTimelineStart = melTimeline.timeAtFrame(0);
+        const double melTimelineEnd = melTimeline.timeAtFrame(melTimeline.endFrameExclusive());
+        const auto isErased = [&](int frame) {
+            return std::any_of(pitchCurve->getErasedRanges().begin(), pitchCurve->getErasedRanges().end(),
+                [frame](const F0FrameRange& range) { return frame >= range.startFrame && frame < range.endFrameExclusive; });
+        };
+        std::vector<float> formantSourceF0;
+        if (formantSemitones != 0)
+        {
+            formantSourceF0.resize(static_cast<size_t>(numFrames));
+            for (int i = 0; i < numFrames; ++i)
+            {
+                const double time = TimeCoordinate::stepsToSeconds(i, hopDuration, trueStartSeconds);
+                if (time < melTimelineStart || time >= melTimelineEnd)
+                    continue;
+                const int frame = melTimeline.frameAtOrBefore(time);
+                if (!isErased(frame))
+                    formantSourceF0[static_cast<size_t>(i)] = originalF0[static_cast<size_t>(frame)];
+            }
+        }
+        const float* sourceF0ByFrame = formantSourceF0.empty() ? nullptr : formantSourceF0.data();
         auto conditioningResult = linearSpec
             ? computeLogLinearSpectrogram(monoAudio.data(),
                                           static_cast<int>(monoAudio.size()),
                                           numFrames,
-                                          conditioningConfig)
+                                          conditioningConfig, formantSemitones, sourceF0ByFrame)
             : computeLogMelSpectrogram(monoAudio.data(),
                                        static_cast<int>(monoAudio.size()),
                                        numFrames,
-                                       conditioningConfig);
+                                       conditioningConfig, formantSemitones, sourceF0ByFrame);
         if (!conditioningResult.ok())
         {
             failFrozen(juce::String(conditioningResult.error().fullMessage()));
             return;
         }
 
-        conditioning = std::move(conditioningResult).value();
-        actualFrames = static_cast<int>(conditioning.size() / conditioningConfig.nMels);
+        auto conditioning = std::move(conditioningResult).value();
+        const int actualFrames = static_cast<int>(conditioning.size() / conditioningConfig.nMels);
 
         // Gap filling remains the ordinary vocoder's complete-timeline conditioning rule.
-        const auto& originalF0 = pitchCurve->getOriginalF0();
         auto vocoderSourceF0 = materializeEffectiveF0Range(
             *contentSnap, 0, static_cast<int>(originalF0.size()));
         const auto preFillF0 = vocoderSourceF0;
@@ -1958,9 +1979,6 @@ void ProcessRenderRuntime::processChunkRenderJob(std::shared_ptr<ContentRenderSe
         vocoderUv.assign(static_cast<size_t>(actualFrames), 0.0f);
         // 帧号由时间线的乘法判据给出，插值小数在同一网格上取：
         // 连续帧位置在最坏情况会落到 -1 ULP，用它判断越界会把合法帧误丢。
-        const F0Timeline melTimeline = F0Timeline::forCurve(*pitchCurve);
-        const double melTimelineStart = melTimeline.timeAtFrame(0);
-        const double melTimelineEnd = melTimeline.timeAtFrame(melTimeline.endFrameExclusive());
         for (int i = 0; i < actualFrames; ++i)
         {
             const double melTimeSec = TimeCoordinate::stepsToSeconds(i, hopDuration, trueStartSeconds);
@@ -1975,10 +1993,6 @@ void ProcessRenderRuntime::processChunkRenderJob(std::shared_ptr<ContentRenderSe
             const double frac = TimeCoordinate::secondsToStepPosition(
                 melTimeSec - melTimeline.timeAtFrame(globalIdx0), melTimeline.secondsPerFrame());
             const int globalIdx1 = f0StartFrame + srcIdx1;
-            const auto isErased = [&](int frame) {
-                return std::any_of(pitchCurve->getErasedRanges().begin(), pitchCurve->getErasedRanges().end(),
-                    [frame](const F0FrameRange& range) { return frame >= range.startFrame && frame < range.endFrameExclusive; });
-            };
             const bool erased0 = isErased(globalIdx0);
             const bool erased1 = isErased(globalIdx1);
             const float f0_0 = erased0 ? 0.0f : (globalIdx0 >= 0

@@ -1,4 +1,5 @@
 #include "AraContentArchive.h"
+#include "../Formant/EnvelopeWarp.h"
 #include "AudioModification.h"
 #include "../VocalCleanup/VocalCleanupArchive.h"
 
@@ -145,6 +146,7 @@ void serializeAudioModificationContent(const ContentState& content,
     auto* ps = new juce::XmlElement("PitchShiftSettings");
     ps->setAttribute("semitone", content.pitchShiftSettings.semitone);
     ps->setAttribute("cents", content.pitchShiftSettings.cents);
+    ps->setAttribute("formantSemitones", content.pitchShiftSettings.formantSemitones);
     editable->addChildElement(ps);
 
     // TimeGrid: owner invariant 保证完整 content 的 timeGrid 非空，无条件写出
@@ -516,6 +518,7 @@ std::optional<RestoredModificationContent> restoreAudioModificationContent(
 
             content.pitchShiftSettings.semitone = semitone;
             content.pitchShiftSettings.cents = cents;
+            content.pitchShiftSettings.formantSemitones = Formant::clampSemitones(ps->getIntAttribute("formantSemitones"));
         }
     }
 

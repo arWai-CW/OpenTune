@@ -456,6 +456,7 @@ ControlContentVersions controlContentVersions(ControlOpContext&, const std::stri
     versions.pitchShift = ControlTokenHasher('s')
                               .add(snapshot.pitchShiftSettings.semitone)
                               .add(snapshot.pitchShiftSettings.cents)
+                              .add(snapshot.pitchShiftSettings.formantSemitones)
                               .token();
     return versions;
 }

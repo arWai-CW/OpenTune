@@ -1,4 +1,5 @@
 #include "MelSpectrogram.h"
+#include "../Formant/EnvelopeWarp.h"
 #include "../Utils/Error.h"
 #include "../Utils/AppLogger.h"
 #include "../Utils/SimdAccelerator.h"
@@ -288,7 +289,8 @@ void MelSpectrogramProcessor::resizeBuffers(int numSamples)
     }
 }
 
-Result<void> MelSpectrogramProcessor::compute(const float* audio, int numSamples, int numFrames, float* output)
+Result<void> MelSpectrogramProcessor::compute(const float* audio, int numSamples, int numFrames, float* output,
+                                             int formantSemitones, const float* sourceF0ByFrame)
 {
     if (!initialized_)
         return Result<void>::failure(ErrorCode::MelNotConfigured, "MelSpectrogramProcessor not configured");
@@ -310,6 +312,7 @@ Result<void> MelSpectrogramProcessor::compute(const float* audio, int numSamples
 
     std::vector<float> binValues((size_t) config_.nMels);
     std::vector<float> logResults((size_t) config_.nMels);
+    Formant::EnvelopeWarp formantWarp(formantSemitones);
 
     for (int frame = 0; frame < numFrames; ++frame)
     {
@@ -328,6 +331,15 @@ Result<void> MelSpectrogramProcessor::compute(const float* audio, int numSamples
         }
 
         fft_->performFrequencyOnlyForwardTransform(fftBuffer_.data());
+        if (formantSemitones != 0 && sourceF0ByFrame != nullptr && sourceF0ByFrame[frame] > 0.0f)
+        {
+            const float strength = 0.5f
+                + ((frame == 0 || sourceF0ByFrame[frame - 1] > 0.0f) ? 0.25f : 0.0f)
+                + ((frame + 1 == numFrames || sourceF0ByFrame[frame + 1] > 0.0f) ? 0.25f : 0.0f);
+            formantWarp.apply(fftBuffer_.data(), nFftBins,
+                              static_cast<float>(config_.sampleRate) / config_.nFft,
+                              sourceF0ByFrame[frame], strength);
+        }
 
         // 条件谱: 线性模式直接对 nFft/2+1 个 bin 做 epsilon clamping → log；
         // Mel 模式应用 Mel 滤波器组后再 clamping → log。
@@ -354,7 +366,8 @@ Result<void> MelSpectrogramProcessor::compute(const float* audio, int numSamples
     return Result<void>::success();
 }
 
-MelResult MelSpectrogramProcessor::compute(const float* audio, int numSamples, int numFrames)
+MelResult MelSpectrogramProcessor::compute(const float* audio, int numSamples, int numFrames,
+                                           int formantSemitones, const float* sourceF0ByFrame)
 {
     if (!initialized_)
         return MelResult::failure(ErrorCode::MelNotConfigured, "MelSpectrogramProcessor not configured");
@@ -367,7 +380,7 @@ MelResult MelSpectrogramProcessor::compute(const float* audio, int numSamples, i
 
     std::vector<float> mel((size_t) config_.nMels * (size_t) numFrames);
     
-    auto result = compute(audio, numSamples, numFrames, mel.data());
+    auto result = compute(audio, numSamples, numFrames, mel.data(), formantSemitones, sourceF0ByFrame);
     if (result)
         return MelResult::success(std::move(mel));
     
@@ -377,7 +390,8 @@ MelResult MelSpectrogramProcessor::compute(const float* audio, int numSamples, i
 MelResult computeLogMelSpectrogram(const float* audio,
                                    int numSamples,
                                    int numFrames,
-                                   const MelSpectrogramConfig& cfg)
+                                   const MelSpectrogramConfig& cfg,
+                                   int formantSemitones, const float* sourceF0ByFrame)
 {
     if (audio == nullptr)
         return MelResult::failure(ErrorCode::InvalidAudioInput, "Audio buffer is null");
@@ -392,17 +406,18 @@ MelResult computeLogMelSpectrogram(const float* audio,
     if (!configResult)
         return MelResult::failure(configResult.error());
 
-    return processor.compute(audio, numSamples, numFrames);
+    return processor.compute(audio, numSamples, numFrames, formantSemitones, sourceF0ByFrame);
 }
 
 MelResult computeLogLinearSpectrogram(const float* audio,
                                       int numSamples,
                                       int numFrames,
-                                      const MelSpectrogramConfig& cfg)
+                                      const MelSpectrogramConfig& cfg,
+                                      int formantSemitones, const float* sourceF0ByFrame)
 {
     MelSpectrogramConfig linearCfg = cfg;
     linearCfg.linearMagnitude = true;
-    return computeLogMelSpectrogram(audio, numSamples, numFrames, linearCfg);
+    return computeLogMelSpectrogram(audio, numSamples, numFrames, linearCfg, formantSemitones, sourceF0ByFrame);
 }
 
 } // namespace OpenTune

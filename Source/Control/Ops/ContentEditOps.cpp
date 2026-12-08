@@ -8,6 +8,7 @@
 #include "Content/ContentEditCommands.h"
 #include "Content/EditableContentSnapshot.h"
 #include "Control/Edit/ControlUndoId.h"
+#include "Formant/EnvelopeWarp.h"
 #include "PluginProcessor.h"
 #include "Utils/LocalizationManager.h"
 #include "Utils/PianoRollEditAction.h"
@@ -469,6 +470,7 @@ struct SetPitchShiftParams
 {
     ControlHandle contentId;
     PitchShiftSettings shift;
+    std::optional<int> formantSemitones;
 };
 
 /** Parses content.setPitchShift params, including pitchShift. */
@@ -487,14 +489,19 @@ bool parseSetPitchShift(const JsonValue& params, SetPitchShiftParams& out, std::
     ControlParamReader inner(*shift);
     std::optional<std::int64_t> semitones;
     std::optional<std::int64_t> cents;
-    if (!inner.onlyMembers({"semitones", "cents"}) || !inner.optionalInteger("semitones", -24, 24, semitones)
-        || !inner.optionalInteger("cents", -99, 99, cents))
+    std::optional<std::int64_t> formant;
+    if (!inner.onlyMembers({"semitones", "cents", "formantSemitones"})
+        || !inner.optionalInteger("semitones", -24, 24, semitones)
+        || !inner.optionalInteger("cents", -99, 99, cents)
+        || !inner.optionalInteger("formantSemitones", -Formant::kMaxSemitones, Formant::kMaxSemitones, formant))
         return reject(reader, why, "pitchShift." + inner.why());
     if (!semitones || !cents)
         return reject(reader, why, "pitchShift must be {semitones, cents}");
     out.contentId = *contentId;
     out.shift.semitone = static_cast<int>(*semitones);
     out.shift.cents = static_cast<int>(*cents);
+    if (formant)
+        out.formantSemitones = static_cast<int>(*formant);
     return true;
 }
 
@@ -516,7 +523,10 @@ Result<JsonValue> runSetPitchShift(ControlOpContext& context, const SetPitchShif
     // The shared command applies the shift and pushes its action; its non-owning result identifies that history entry.
     auto commands = processor.getContentCommands();
     UndoOriginScope originScope(processor.getUndoManager(), UndoOrigin::Control);
-    auto* shift = commands->commitPitchShiftEdit(ref.key, params.shift);
+    const auto oldSettings = processor.getPitchShiftSettings(ref.key);
+    auto settings = params.shift;
+    settings.formantSemitones = params.formantSemitones.value_or(oldSettings.formantSemitones);
+    auto* shift = commands->commitPitchShiftEdit(ref.key, settings);
     if (shift == nullptr)
         return envelope.committed(context);
     const auto description = shift->getDescription();
@@ -525,7 +535,8 @@ Result<JsonValue> runSetPitchShift(ControlOpContext& context, const SetPitchShif
 
     // Pitch-shift-only edits keep the content revision; the pitchShift token reflects the change.
     controlDescribeEffect(context, before, controlCaptureEditState(context), envelope);
-    envelope.addWarning("KEY_NOT_TRANSPOSED", contentRef(ref.contentId));
+    if (settings.getTotalCents() != oldSettings.getTotalCents())
+        envelope.addWarning("KEY_NOT_TRANSPOSED", contentRef(ref.contentId));
     envelope.setUndoable(undoId, description.toStdString(), names);
     return envelope.committed(context);
 }

@@ -3,6 +3,7 @@
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <functional>
 #include "ComponentListenerSubscription.h"
+#include "../Formant/EnvelopeWarp.h"
 #include "../Utils/PitchShiftSettings.h"
 #include "../Utils/LocalizationManager.h"
 #include "../Utils/ScreenReaderAnnouncer.h"
@@ -14,6 +15,7 @@ namespace OpenTune {
  * Pitch Shift 对话框内容组件
  *
  * 提供半音 [-24, +24] 和音分 [-99, +99] 两个整数步进滑块，
+ * 以及独立的共振峰移调滑块，
  * 以及 "确认" / "重置" 两个按钮。
  */
 class PitchShiftDialogContent : public juce::Component,
@@ -26,7 +28,7 @@ public:
 
     explicit PitchShiftDialogContent(const PitchShiftSettings& initialSettings)
     {
-        setSize(300, 180);
+        setSize(340, 220);
 
         // -- Semitone slider --
         semitoneSlider_.setSliderStyle(juce::Slider::LinearBar);
@@ -63,6 +65,27 @@ public:
         centsSlider_.pageStep = 10.0;
         addAndMakeVisible(centsSlider_);
 
+        formantSlider_.setSliderStyle(juce::Slider::LinearBar);
+        formantSlider_.setRange(-Formant::kMaxSemitones, Formant::kMaxSemitones, 1.0);
+        formantSlider_.setValue(initialSettings.formantSemitones, juce::dontSendNotification);
+        formantSlider_.setTextBoxStyle(juce::Slider::TextBoxRight, false, 50, 20);
+        formantSlider_.setTextValueSuffix(" st");
+        formantSlider_.setColour(juce::Slider::trackColourId, UIColors::accent);
+        formantSlider_.setColour(juce::Slider::backgroundColourId, UIColors::backgroundMedium);
+        formantSlider_.setColour(juce::Slider::textBoxTextColourId, UIColors::textPrimary);
+        formantSlider_.setColour(juce::Slider::textBoxBackgroundColourId, UIColors::backgroundDark);
+        formantSlider_.setColour(juce::Slider::textBoxOutlineColourId, UIColors::panelBorder);
+        formantSlider_.setTitle(LOC_RAW("Formant Shift") + " (" + LOC_RAW("Semitones") + ")");
+        formantSlider_.pageStep = 3.0;
+        addAndMakeVisible(formantSlider_);
+
+        formantLabel_.setText(LOC_RAW("Formant Shift"), juce::dontSendNotification);
+        formantLabel_.setColour(juce::Label::textColourId, UIColors::textPrimary);
+        formantLabel_.setFont(UIColors::getUIFont(14.0f));
+        formantLabel_.setJustificationType(juce::Justification::centredLeft);
+        formantLabel_.setAccessible(false);
+        addAndMakeVisible(formantLabel_);
+
         // The sliders carry the names; the captions would be read a second time.
         semitoneLabel_.setAccessible(false);
         centsLabel_.setAccessible(false);
@@ -87,6 +110,7 @@ public:
 
             semitoneSlider_.setValue(0.0, juce::sendNotificationAsync);
             centsSlider_.setValue(0.0, juce::sendNotificationAsync);
+            formantSlider_.setValue(0.0, juce::sendNotificationAsync);
             if (onReset_) {
                 auto callback = std::move(onReset_);
                 closeParentDialog();
@@ -127,6 +151,7 @@ public:
         PitchShiftSettings s;
         s.semitone = static_cast<int>(semitoneSlider_.getValue());
         s.cents = static_cast<int>(centsSlider_.getValue());
+        s.formantSemitones = static_cast<int>(formantSlider_.getValue());
         return s;
     }
 
@@ -166,7 +191,7 @@ public:
         constexpr int margin = 16;
         constexpr int rowHeight = 30;
         constexpr int rowGap = 10;
-        constexpr int labelWidth = 80;
+        constexpr int labelWidth = 140;
         constexpr int buttonHeight = 28;
         constexpr int buttonWidth = 90;
         constexpr int buttonGap = 8;
@@ -184,6 +209,11 @@ public:
         auto centsRow = bounds.removeFromTop(rowHeight);
         centsLabel_.setBounds(centsRow.removeFromLeft(labelWidth));
         centsSlider_.setBounds(centsRow);
+
+        bounds.removeFromTop(rowGap);
+        auto formantRow = bounds.removeFromTop(rowHeight);
+        formantLabel_.setBounds(formantRow.removeFromLeft(labelWidth));
+        formantSlider_.setBounds(formantRow);
 
         // Buttons — centered at the bottom
         const int totalButtonWidth = buttonWidth * 2 + buttonGap;
@@ -250,6 +280,7 @@ private:
 
     juce::Label semitoneLabel_;
     juce::Label centsLabel_;
+    juce::Label formantLabel_;
     // Keyboard slider: arrows change by 1, Page Up/Down by pageStep, Home/End go to the limits,
     // Backspace to 0. Enter stays the dialog's OK, as in every dialog.
     // The new value is spoken, because NVDA does not read JUCE's own value change here.
@@ -296,6 +327,7 @@ private:
 
     StepSlider semitoneSlider_;
     StepSlider centsSlider_;
+    StepSlider formantSlider_;
     juce::TextButton resetButton_;
     juce::TextButton confirmButton_;
     std::function<void(const PitchShiftSettings&)> onConfirm_;
@@ -310,7 +342,7 @@ private:
     // editor: a second Tab stop per slider. The mouse can still edit it.
     void keepValueBoxesOutOfTabOrder()
     {
-        for (auto* slider : { &semitoneSlider_, &centsSlider_ })
+        for (auto* slider : { &semitoneSlider_, &centsSlider_, &formantSlider_ })
             for (auto* child : slider->getChildren())
                 if (auto* valueBox = dynamic_cast<juce::Label*>(child))
                     valueBox->setWantsKeyboardFocus(false);
@@ -324,7 +356,8 @@ private:
             return;
         a11y::announce(*dialogParent_,
                        LOC(kPitchShift) + ": " + LOC_RAW("Semitones") + " " + signedText(settings.semitone)
-                           + ", " + LOC_RAW("Cents") + " " + signedText(settings.cents),
+                           + ", " + LOC_RAW("Cents") + " " + signedText(settings.cents)
+                           + ", " + LOC_RAW("Formant Shift") + " " + signedText(settings.formantSemitones),
                        a11y::SpeechQueue::keepAll);
     }
 
