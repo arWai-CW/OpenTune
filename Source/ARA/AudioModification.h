@@ -37,6 +37,9 @@ struct AudioModification
     std::optional<OriginalF0InputStamp> originalF0InputStamp;
     bool analysisContinuationPending{false};
     bool noteTopologyInitPending{false};
+    // document controller rebind recovery：每個 modification 只比對一次備份
+    // 分析證據；restore 還原內容時重置，以便以還原後的狀態重新判決。
+    bool backupAnalysisEvidenceChecked{false};
 
     // 身份更新
     void updateIdentity(juce::ARAAudioModification* modification);

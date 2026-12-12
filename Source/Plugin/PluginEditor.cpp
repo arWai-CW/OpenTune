@@ -292,6 +292,9 @@ OpenTuneAudioProcessorEditor::OpenTuneAudioProcessorEditor(OpenTuneAudioProcesso
     contentRoot_.addAndMakeVisible(renderBadge_);
     renderBadge_.setVisible(false);
 
+    contentRoot_.addChildComponent(analysisStateHint_);
+    analysisStateHint_.setOnReadAudio([this] { recordRequested(); });
+
     contentCommands_ = processorRef_.getContentCommands();
     pianoRoll_.setProcessor(&processorRef_);
     pianoRoll_.setContentCommands(contentCommands_);
@@ -488,6 +491,17 @@ void OpenTuneAudioProcessorEditor::resized()
     renderBadge_.setBounds(pianoRoll_.getRight() - 148, pianoRoll_.getY() + 8, 140, 28);
     if (onboardingOverlay_ == nullptr || !onboardingOverlay_->isActive())
         renderBadge_.toFront(false);
+
+    // Unanalyzed-clip hint: non-modal banner centered at the top of the piano roll.
+    {
+        const auto rollBounds = pianoRoll_.getBounds();
+        const int hintWidth = juce::jmin(560, juce::jmax(220, rollBounds.getWidth() - 48));
+        analysisStateHint_.setBounds(rollBounds.getCentreX() - hintWidth / 2,
+                                     rollBounds.getY() + 8,
+                                     hintWidth, 44);
+    }
+    if (onboardingOverlay_ == nullptr || !onboardingOverlay_->isActive())
+        analysisStateHint_.toFront(false);
 
     if (onboardingOverlay_ != nullptr)
     {
@@ -911,6 +925,7 @@ void OpenTuneAudioProcessorEditor::languageChanged(Language newLanguage)
     topBar_.refreshLocalizedText();
     parameterPanel_.refreshLocalizedText();
     pianoRoll_.refreshLocalizedText();
+    analysisStateHint_.refreshLocalizedText();
 #if JucePlugin_Enable_ARA
     referenceEditor_->refreshControls();
 #endif
@@ -1058,6 +1073,7 @@ void OpenTuneAudioProcessorEditor::refreshAraPresentation()
     syncPresentedContentRevisions(sync.activeContentKey, snapshot.get());
     showOriginalF0Failures(processorRef_.getDocumentController()->takeOriginalF0FailureEvents());
     syncOriginalF0Overlay();
+    updateAnalysisStateHint();
 }
 
 void OpenTuneAudioProcessorEditor::updateOriginalF0OverlayProgress()
@@ -1098,6 +1114,23 @@ void OpenTuneAudioProcessorEditor::syncOriginalF0Overlay()
     originalF0OverlayPercent_ = 0;
     autoRenderOverlay_.setVisible(false);
 }
+
+void OpenTuneAudioProcessorEditor::updateAnalysisStateHint()
+{
+    auto state = OriginalF0State::Ready;
+    if (!araPresentation_.isRegularVst3Capture && araPresentation_.hasActiveContent()
+        && araPresentation_.activeContentKey.domainKind == DomainKind::ARAAudioModification) {
+        if (const auto* dc = processorRef_.getDocumentController())
+            state = dc->readOriginalF0State(araPresentation_.activeContentKey);
+    }
+
+    // The full-screen overlay already reports an in-progress Read; the passive
+    // banner would only duplicate it, so keep the hint hidden while it shows.
+    if (autoRenderOverlay_.isVisible())
+        state = OriginalF0State::Ready;
+
+    analysisStateHint_.setState(state);
+}
 #endif
 
 void OpenTuneAudioProcessorEditor::readScopeAudio()
@@ -1136,16 +1169,19 @@ OpenTuneAudioProcessorEditor::resolveCurrentContentSync()
 #if JucePlugin_Enable_ARA
     if (const auto* dc = processorRef_.getDocumentController()) {
         const auto projections = dc->getPlaybackRegionProjectionsFor(resolveContentScopeRegions());
+        // focusedAraTrack 只依賴 scope 的排序，不依賴內容有效性：若改由第一個
+        // valid projection 決定，未分析/未物化 clip 會讓 focus 漂移到其他軌，
+        // 參考軌選單便無法正確排除自身（會列出自己、漏列正確的 focused 軌）。
+        if (!projections.empty() && projections.front().playbackRegion != nullptr)
+            sync.focusedAraTrack = projections.front().playbackRegion->getRegionSequence();
         juce::ARAPlaybackRegion* activeRegion = nullptr;
         std::vector<const juce::ARAPlaybackRegion*> placedRegions;
         for (const auto& region : projections) {
             if (!region.contentKey.isValid() || !region.contentProjection.isValid())
                 continue;
             const auto* track = region.playbackRegion->getRegionSequence();
-            if (activeRegion == nullptr) {
+            if (activeRegion == nullptr)
                 activeRegion = region.playbackRegion;
-                sync.focusedAraTrack = track;
-            }
             if (track != sync.focusedAraTrack)
                 continue;
             placedRegions.push_back(region.playbackRegion);

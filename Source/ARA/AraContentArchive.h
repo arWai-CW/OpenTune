@@ -14,6 +14,11 @@ namespace AraContentArchive {
 constexpr int kVersion = 10;
 constexpr int kVersionExplicitSourceEnd = 9;
 constexpr int kVersionF0Continuation = 10;
+// 容器檔頭（writeInt 三連）：magic "OTAC"、版本下限與記錄上限。
+// 寫入、還原與備份證據解析共用同一組常數。
+constexpr int kContainerMagic = 0x4F544143;
+constexpr int kVersionMin = 3;
+constexpr int kMaxRecords = 4096;
 
 struct ArchivedSourceWindow
 {

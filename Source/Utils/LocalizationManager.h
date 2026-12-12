@@ -464,6 +464,9 @@ constexpr const char* kVst3Help = "Open the host DAW plugin help/manual entry fo
 constexpr const char* kVst3ReadAudioNotReady = "This VST3 instance is not ready for audio capture or ARA reading.";
 constexpr const char* kVst3ReadAudioSelectionNotReady = "The selected item is not ready. Please re-select and try again.";
 constexpr const char* kVst3ReadAudioRegionsFailed = "Audio regions could not be processed.";
+constexpr const char* kAnalysisHintNeedsRead = "This clip's audio has not been read yet.";
+constexpr const char* kAnalysisHintAnalyzing = "Analyzing audio...";
+constexpr const char* kAnalysisHintFailed = "Audio analysis failed.";
 constexpr const char* kAutoNeedsActiveAra = "AUTO needs an active ARA audio modification.";
 constexpr const char* kOriginalF0 = "OriginalF0";
 constexpr const char* kOriginalF0NotReady = "OriginalF0 is not ready.";
@@ -845,6 +848,9 @@ inline juce::String get(Language lang, const char* key)
         { Keys::kVst3ReadAudioNotReady, "This VST3 instance is not ready for audio capture or ARA reading.", "此 VST3 实例尚未准备好进行音频捕获或 ARA 读取。", "このVST3インスタンスはオーディオキャプチャまたはARA読み込みの準備ができていません。", "Этот экземпляр VST3 не готов к захвату аудио или чтению ARA.", "Esta instancia VST3 no está lista para capturar audio ni leer ARA." },
         { Keys::kVst3ReadAudioSelectionNotReady, "The selected item is not ready. Please re-select and try again.", "所选项目尚未准备好。请重新选择后再试。", "選択した項目の準備ができていません。もう一度選択してお試しください。", "Выбранный объект не готов. Выберите его снова и повторите попытку.", "El elemento seleccionado no está listo. Vuelve a seleccionarlo e inténtalo de nuevo." },
         { Keys::kVst3ReadAudioRegionsFailed, "Audio regions could not be processed.", "无法处理音频区域。", "オーディオリージョンを処理できませんでした。", "Не удалось обработать аудиорегионы.", "No se pudieron procesar las regiones de audio." },
+        { Keys::kAnalysisHintNeedsRead, "This clip's audio has not been read yet.", "此片段的音频尚未读取。", "このクリップのオーディオはまだ読み込まれていません。", "Аудио этого клипа ещё не загружено.", "El audio de este clip aún no se ha leído." },
+        { Keys::kAnalysisHintAnalyzing, "Analyzing audio...", "正在分析音频...", "オーディオを解析中...", "Анализ аудио...", "Analizando audio..." },
+        { Keys::kAnalysisHintFailed, "Audio analysis failed.", "音频分析失败。", "オーディオの解析に失敗しました。", "Анализ аудио не удался.", "Error al analizar el audio." },
         { Keys::kAutoNeedsActiveAra, "AUTO needs an active ARA audio modification.", "AUTO 需要活动的 ARA 音频修改。", "AUTOにはアクティブなARAオーディオモディフィケーションが必要です。", "Для AUTO требуется активная аудиомодификация ARA.", "AUTO necesita una modificación de audio ARA activa." },
         { Keys::kOriginalF0, "Original Pitch", "原始音高", "元のピッチ", "Исходная высота тона", "Tono original" },
         { Keys::kOriginalF0Extracting, "Original Pitch is being extracted. Please retry in a moment.", "正在提取原始音高，请稍后重试。", "元のピッチを抽出中です。しばらくしてからもう一度お試しください。", "Выполняется извлечение исходной высоты тона. Повторите попытку через некоторое время.", "Se está extrayendo el tono original. Inténtalo de nuevo en un momento." },

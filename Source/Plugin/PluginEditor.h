@@ -39,6 +39,7 @@
 #include "Editor/OnboardingOverlayComponent.h"
 #include "Editor/AutoRenderOverlayComponent.h"
 #include "../Editor/RenderBadgeComponent.h"
+#include "AnalysisStateHintComponent.h"
 
 #if JucePlugin_Enable_ARA
 namespace OpenTune::ProjectBackup { class ProjectFileEditor; }
@@ -199,6 +200,7 @@ private:
     void refreshAraPresentation();
     void syncOriginalF0Overlay();
     void updateOriginalF0OverlayProgress();
+    void updateAnalysisStateHint();
     PianoRollContentSync araPresentation_;
     std::vector<double> araOverviewSampleRates_;
     bool araPresentationAttached_ = false;
@@ -249,6 +251,7 @@ private:
     TimelineOverviewComponent overviewStrip_;
     AutoRenderOverlayComponent autoRenderOverlay_;
     RenderBadgeComponent renderBadge_;
+    AnalysisStateHintComponent analysisStateHint_;
     std::unique_ptr<OnboardingOverlayComponent> onboardingOverlay_;
     OpenTuneTooltipWindow tooltipWindow_{ &contentRoot_, 600 };
 

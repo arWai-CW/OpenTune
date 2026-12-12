@@ -208,6 +208,14 @@ void ReferenceEditor::setPitchReferenceTrack(juce::ARARegionSequence* track)
     if (pitchReferenceTrack_ != nullptr)
         pitchReferenceTrack_->addListener(this);
     pianoRoll_.setPitchReferences({});
+    // 使用者選了參考軌就是希望看到它的音高參考線：若軌上 clip 尚未分析
+    // （從未 Read、或文件 rebind 丟失分析後只被物化），此處主動觸發分析。
+    // 已分析/分析中的 clip 會在 requestReadAudioForPlaybackRegion 內提前返回。
+    if (auto* dc = processorRef_.getDocumentController()) {
+        if (pitchReferenceTrack_ != nullptr)
+            for (auto* region : pitchReferenceTrack_->getPlaybackRegions())
+                dc->requestReadAudioForPlaybackRegion(region);
+    }
     refreshControls();
     if (auto* dc = processorRef_.getDocumentController())
         dc->presentationChanges().sendChangeMessage();
