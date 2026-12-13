@@ -25,10 +25,20 @@ class RenderCache {
 public:
     static constexpr size_t kDefaultRenderCachePcmLimitBytes = static_cast<size_t>(6) * 1024 * 1024 * 1024;
     static constexpr double kSampleRate = TimeCoordinate::kRenderSampleRate;
+    // 相邻 chunk 边界 crossfade 的单边半窗（canonical 44.1kHz 样本数）。
+    // 窗口总长 2×半窗 ≈ 30ms；发布 pad 不超此半窗，之外的延展仅用于推理质量。
+    static constexpr int64_t kBoundaryCrossfadeHalfWindowSamples = 662;
 
     struct Chunk {
         int64_t startSample{0};
         int64_t endSampleExclusive{0};
+        // 发布 PCM 在核心区间 [startSample, endSampleExclusive) 之外携带的
+        // 上下文样本数（仅 Vocoder 路由非零）：audio plane 0 覆盖
+        // [startSample - padLead, endSampleExclusive + padTrail)。
+        // 邻接 chunk 的延展区在核心边界两侧交叠，overlay 读取时以确定性
+        // 权重做边界 crossfade，与写入顺序无关。
+        int64_t padLead{0};
+        int64_t padTrail{0};
         std::shared_ptr<const std::vector<float>> audio;
 
         enum class Status : uint8_t {
@@ -100,7 +110,8 @@ public:
     // commit 在域锁内复核资格并发布 canonical；finish 在域锁外做 prepared 收尾与收集。
     [[nodiscard]] ChunkCompletionTransaction prepareChunkCompletion(
         int64_t startSample, int64_t endSampleExclusive, uint64_t revision,
-        std::optional<std::vector<float>> audio, int numChannels = 1);
+        std::optional<std::vector<float>> audio, int numChannels = 1,
+        int64_t padLead = 0, int64_t padTrail = 0);
 
     bool completeChunkRenderFailure(int64_t startSample, uint64_t revision,
                                     FailureMatch match = FailureMatch::ClaimedChunk);
@@ -184,6 +195,8 @@ private:
     struct PublishedChunk {
         int64_t startSample{0};
         int64_t endSampleExclusive{0};
+        int64_t padLead{0};
+        int64_t padTrail{0};
         std::shared_ptr<const std::vector<float>> audio;
         uint64_t contentRevision{0}; // 当前 snapshot 可见版本
         uint64_t audioRevision{0};   // 该 chunk PCM 的稳定版本
@@ -200,6 +213,8 @@ private:
         std::shared_ptr<const std::vector<float>> audio;
         int64_t startSample{0};
         int64_t endSampleExclusive{0};
+        int64_t padLead{0};
+        int64_t padTrail{0};
         uint64_t audioRevision{0};
     };
 
@@ -218,6 +233,8 @@ private:
     struct PublishedPreparedChunk {
         int64_t startSample{0};
         int64_t endSampleExclusive{0};
+        int64_t padLead{0};
+        int64_t padTrail{0};
         std::shared_ptr<const std::vector<float>> audio;
         uint64_t audioRevision{0};
         uint64_t sourceRevision{0};  // 当前 canonical chunk 可见的 contentRevision
@@ -321,6 +338,8 @@ private:
     RenderCache::ChunkRenderResult outcome_{RenderCache::ChunkRenderResult::Stale};
     int64_t startSample_{0};
     int64_t endSampleExclusive_{0};
+    int64_t padLead_{0};
+    int64_t padTrail_{0};
     uint64_t revision_{0};
     bool audioCompletion_{false};
     bool commitReady_{false};

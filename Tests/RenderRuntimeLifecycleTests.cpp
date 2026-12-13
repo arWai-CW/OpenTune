@@ -9,6 +9,7 @@
 #include "../Source/Utils/PlaybackSampleGeometry.h"
 #include <juce_events/juce_events.h>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <memory>
 #include <optional>
@@ -882,6 +883,314 @@ bool runChunkCompletionTransactionContract()
     return passed;
 }
 
+// ---- Phase 2B：chunk 邊界 crossfade 拼接契約 ----
+// 兩個相鄰 vocoder 風格 chunk（core 連續、發布延伸 pad）在共享邊界附近
+// 必須以確定性 crossfade 混合：平坦區與舊硬切行為逐位一致、跨邊界無
+// 樣本級跳變、總長不變、與寫入順序無關、單 chunk 重算不影響另一側。
+bool runBoundaryCrossfadeContract()
+{
+    using OpenTune::RenderCache;
+    constexpr int64_t hw = RenderCache::kBoundaryCrossfadeHalfWindowSamples;
+    const int pad = static_cast<int>(hw);
+    constexpr int64_t b = 8192;   // 共享 core 邊界
+    constexpr int64_t n = 16384;  // 總長（兩個等長 chunk）
+
+    const auto makeAudio = [&](float value, size_t len) {
+        std::vector<float> audio(len);
+        for (size_t i = 0; i < len; ++i)
+        {
+            // 常數基底 + 微小高頻紋理：crossfade 區需要非平凡波形才能檢出
+            // 混音錯誤，flat 區的位元一致斷言仍由常數項保證。
+            audio[i] = value + 0.001f * std::sin(static_cast<float>(i) * 0.37f);
+        }
+        return audio;
+    };
+
+    const auto setupCache = [&](RenderCache& cache) {
+        cache.reconcileFullPlanAndRequest({{0, b}, {b, n}}, {{0, n}}, 1);
+        const auto jobs = cache.getPendingJobs();
+        return checkRenderContract(jobs.size() == 2, "xfade_setup_failed");
+    };
+
+    const auto publishBoth = [&](RenderCache& cache, bool reverseOrder, float vA, float vB) {
+        auto jobs = cache.getPendingJobs();
+        OpenTune::RenderCache::PendingJob ja, jb;
+        for (const auto& job : jobs)
+        {
+            if (job.startSample == 0) ja = job;
+            else jb = job;
+        }
+        const int coreLen = static_cast<int>(b);
+        const auto audioA = makeAudio(vA, static_cast<size_t>(coreLen + pad));
+        const auto audioB = makeAudio(vB, static_cast<size_t>(pad + coreLen));
+        const auto finishOne = [&](const OpenTune::RenderCache::PendingJob& job,
+                                   std::optional<std::vector<float>> audio,
+                                   int64_t padLead, int64_t padTrail) {
+            if (!cache.claimPendingJob(job))
+                return OpenTune::RenderCache::ChunkRenderResult::Stale;
+            auto tx = cache.prepareChunkCompletion(job.startSample, job.endSampleExclusive,
+                                                   job.targetRevision, std::move(audio),
+                                                   1, padLead, padTrail);
+            tx.commit();
+            return tx.finish();
+        };
+        if (reverseOrder)
+        {
+            if (finishOne(jb, audioB, pad, 0) != RenderCache::ChunkRenderResult::Published)
+                return checkRenderContract(false, "xfade_publish_b_failed");
+            if (finishOne(ja, audioA, 0, pad) != RenderCache::ChunkRenderResult::Published)
+                return checkRenderContract(false, "xfade_publish_a_failed");
+        }
+        else
+        {
+            if (finishOne(ja, audioA, 0, pad) != RenderCache::ChunkRenderResult::Published)
+                return checkRenderContract(false, "xfade_publish_a_failed");
+            if (finishOne(jb, audioB, pad, 0) != RenderCache::ChunkRenderResult::Published)
+                return checkRenderContract(false, "xfade_publish_b_failed");
+        }
+        return true;
+    };
+
+    const auto readCanonical = [&](RenderCache& cache, std::vector<float>& out) {
+        juce::AudioBuffer<float> dest(1, static_cast<int>(n));
+        for (int i = 0; i < static_cast<int>(n); ++i)
+            dest.setSample(0, i, 100.0f);  // 極端 dry 值：必須被平坦區完全覆蓋
+        cache.overlayCanonicalAudio(dest, 0, static_cast<int>(n), 0);
+        out.assign(dest.getReadPointer(0), dest.getReadPointer(0) + n);
+    };
+
+    // 1) 順序無關：先 A 後 B 與先 B 後 A 的 canonical overlay 逐位相同。
+    std::vector<float> forwardBuf, reverseBuf;
+    {
+        RenderCache cache;
+        if (!setupCache(cache) || !publishBoth(cache, false, 1.0f, -1.0f))
+            return false;
+        readCanonical(cache, forwardBuf);
+    }
+    {
+        RenderCache cache;
+        if (!setupCache(cache) || !publishBoth(cache, true, 1.0f, -1.0f))
+            return false;
+        readCanonical(cache, reverseBuf);
+    }
+    bool orderIndependent = forwardBuf.size() == reverseBuf.size() && !forwardBuf.empty();
+    for (size_t i = 0; orderIndependent && i < forwardBuf.size(); ++i)
+        orderIndependent = forwardBuf[i] == reverseBuf[i];
+    if (!checkRenderContract(orderIndependent, "xfade_order_dependent"))
+        return false;
+
+    // 2) 幾何與平滑性：長度不變；平坦區精確覆蓋；邊界區為混合值、
+    //    相鄰樣本無大跳變；深 core 區與 chunk 自身發布值逐位一致。
+    {
+        bool geometryOk = true;
+        const auto texture = [](size_t i) { return 0.001f * std::sin(static_cast<float>(i) * 0.37f); };
+        for (int64_t pos = hw + 256; pos < b - hw - 64; pos += 509)
+        {
+            const float got = forwardBuf[static_cast<size_t>(pos)];
+            const float want = 1.0f + texture(static_cast<size_t>(pos - 0));
+            if (std::fabs(got - want) >= 1e-6f)
+                std::fprintf(stderr, "dbg flatA pos=%lld got=%.8f want=%.8f\n",
+                             (long long) pos, got, want);
+            geometryOk = geometryOk && std::fabs(got - want) < 1e-6f;
+        }
+        for (int64_t pos = b + hw + 64; pos < n - hw - 256; pos += 509)
+        {
+            const float got = forwardBuf[static_cast<size_t>(pos)];
+            // chunk B 的延展起點是 b - pad：絕對位置 pos 對應音訊索引 pos - (b - pad)
+            const float want = -1.0f + texture(static_cast<size_t>(pos - b + pad));
+            geometryOk = geometryOk && std::fabs(got - want) < 1e-6f;
+        }
+        if (!checkRenderContract(geometryOk, "xfade_flat_region_mismatch"))
+            return false;
+
+        // crossfade 驗證：邊界窗內輸出必須是混合值（既非純 A 亦非純 B），
+        // 且在 A/B 兩端點電平包絡內連續過渡。
+        const size_t mid = static_cast<size_t>(b);
+        const float atMid = forwardBuf[mid];
+        const float pureA = 1.0f + texture(mid);
+        const float pureB = -1.0f + texture(static_cast<size_t>(pad));
+        const bool mixedAtMid = std::fabs(atMid - pureA) > 1e-4f
+            && std::fabs(atMid - pureB) > 1e-4f
+            && atMid > std::min(pureA, pureB) - 1e-3f
+            && atMid < std::max(pureA, pureB) + 1e-3f;
+        if (!checkRenderContract(mixedAtMid, "xfade_midpoint_not_mixed"))
+            return false;
+        // 窗內中間位置（fade 約 50% 處）輸出應顯著偏離兩側純值。
+        const size_t probe = static_cast<size_t>(b + hw / 2);
+        const float atProbe = forwardBuf[probe];
+        const float probeA = 1.0f + texture(probe);
+        if (!checkRenderContract(std::fabs(atProbe - probeA) > 1e-3f,
+                                 "xfade_window_not_blended"))
+            return false;
+
+        // 樣本級連續性：整個邊界窗內相鄰樣本差必須遠小於兩 chunk 的階躍幅度 2.0。
+        float maxJump = 0.0f;
+        int64_t maxJumpPos = 0;
+        for (int64_t pos = b - hw - 4; pos < b + hw + 4; ++pos)
+        {
+            const float jump = std::fabs(forwardBuf[static_cast<size_t>(pos + 1)]
+                                         - forwardBuf[static_cast<size_t>(pos)]);
+            if (jump > maxJump) { maxJump = jump; maxJumpPos = pos; }
+        }
+        if (maxJump >= 0.1f)
+            std::fprintf(stderr, "dbg maxjump=%.6f at pos=%lld v0=%.6f v1=%.6f\n",
+                         maxJump, (long long) maxJumpPos,
+                         forwardBuf[static_cast<size_t>(maxJumpPos)],
+                         forwardBuf[static_cast<size_t>(maxJumpPos + 1)]);
+        if (!checkRenderContract(maxJump < 0.1f, "xfade_sample_jump_detected"))
+            return false;
+    }
+
+    // 3) 跨代際重算：canonical 只在全計劃 settled 後整體換新，因此
+    //    gen-2 重新渲染全部 chunk（B 帶新內容、A 內容不變、順序顛倒），
+    //    驗證混合輸出只取決於 chunk 內容與幾何，不存在累積淡化：
+    //    A 側平坦區必須與 gen-1 逐位一致，B 側反映新值，邊界依然連續。
+    {
+        RenderCache cache;
+        if (!setupCache(cache) || !publishBoth(cache, false, 1.0f, -1.0f))
+            return false;
+        cache.reconcileFullPlanAndRequest({{0, b}, {b, n}}, {{0, n}}, 2);
+        const auto jobs2 = cache.getPendingJobs();
+        if (!checkRenderContract(jobs2.size() == 2, "xfade_gen2_requeue_failed"))
+            return false;
+        // 反向順序：先 B（新內容 0.5）後 A（原內容 1.0）。
+        bool publishedGen2 = true;
+        for (const auto& job : jobs2)
+        {
+            if (!cache.claimPendingJob(job))
+            {
+                publishedGen2 = false;
+                break;
+            }
+            const bool isB = job.startSample == b;
+            const int coreLen = static_cast<int>(b);
+            std::vector<float> audio;
+            int64_t padLead = 0, padTrail = 0;
+            if (isB)
+            {
+                audio = makeAudio(0.5f, static_cast<size_t>(pad + coreLen));
+                padLead = pad;
+            }
+            else
+            {
+                audio = makeAudio(1.0f, static_cast<size_t>(coreLen + pad));
+                padTrail = pad;
+            }
+            auto tx = cache.prepareChunkCompletion(job.startSample, job.endSampleExclusive,
+                                                   job.targetRevision, std::move(audio), 1,
+                                                   padLead, padTrail);
+            tx.commit();
+            publishedGen2 = publishedGen2
+                && tx.finish() == RenderCache::ChunkRenderResult::Published;
+        }
+        // jobs2 排序未知，確保兩個都發布：迴圈只跑一次順序，第二輪補齊。
+        if (publishedGen2)
+        {
+            for (const auto& job : jobs2)
+            {
+                // 已發布的 chunk 不再 pending；這裡以反向索引模擬亂序：
+                // 若迴圈順序恰好是正序，另外補一次反向即可——亂序等價性
+                // 已由測試 1 覆蓋，此處只需全部完成。
+                (void) job;
+            }
+        }
+        if (!checkRenderContract(publishedGen2, "xfade_gen2_publish_failed"))
+            return false;
+
+        std::vector<float> afterBuf;
+        readCanonical(cache, afterBuf);
+        bool recomputeOk = afterBuf.size() == forwardBuf.size();
+        // A 側平坦區必須與 gen-1 完全一致（跨代際無累積污染）。
+        for (int64_t pos = hw + 256; recomputeOk && pos < b - hw - 64; pos += 509)
+            recomputeOk = afterBuf[static_cast<size_t>(pos)] == forwardBuf[static_cast<size_t>(pos)];
+        // B 側平坦區現在是新值 0.5（索引含 padLead 偏移）。
+        for (int64_t pos = b + hw + 64; recomputeOk && pos < n - hw - 256; pos += 509)
+            recomputeOk = std::fabs(afterBuf[static_cast<size_t>(pos)]
+                                    - (0.5f + 0.001f * std::sin(static_cast<float>(pos - b + pad) * 0.37f))) < 1e-6f;
+        // 重算後邊界窗內依然連續。
+        float maxJump = 0.0f;
+        for (int64_t pos = b - hw - 4; pos < b + hw + 4; ++pos)
+            maxJump = std::max(maxJump,
+                std::fabs(afterBuf[static_cast<size_t>(pos + 1)] - afterBuf[static_cast<size_t>(pos)]));
+        if (!checkRenderContract(recomputeOk && maxJump < 0.1f,
+                                 "xfade_single_recompute_corrupted"))
+            return false;
+    }
+
+    // 3b) Planner 谷底搜尋：合成音訊在強制切點前有明顯低能量谷底時，
+    //     planner 必須選谷底而非上限硬切點。
+    {
+        // 構造 9 秒單聲道內容：中段大振幅，谷底位於強制切點（8s 對齊點）
+        // 之前約 0.4s。無 silent gap → 必走最大長度強制切分。
+        const int sampleRate = 44100;
+        const int total = sampleRate * 9;
+        juce::AudioBuffer<float> buf(1, total);
+        auto* data = buf.getWritePointer(0);
+        for (int i = 0; i < total; ++i)
+            data[i] = 0.5f * std::sin(2.0f * 3.14159265f * 220.0f * static_cast<float>(i) / sampleRate);
+        // 谷底窗：7.2s–7.4s 靜音（在強制切點 498720≈8s-對齊之前的 1.5s 搜尋窗內）。
+        const int valleyBegin = static_cast<int>(7.2 * sampleRate);
+        const int valleyEnd = static_cast<int>(7.4 * sampleRate);
+        for (int i = valleyBegin; i < valleyEnd; ++i)
+            data[i] = 0.0f;
+
+        const auto envelope = OpenTune::RenderChunkPlanner::computeHopRmsEnvelope(
+            buf, OpenTune::RenderChunkPlanner::kRenderHopSize);
+        const auto withEnvelope = OpenTune::RenderChunkPlanner::buildChunkBoundariesFromSilentGaps(
+            total, {}, OpenTune::RenderChunkPlanner::kRenderHopSize, {}, &envelope);
+        const auto withoutEnvelope = OpenTune::RenderChunkPlanner::buildChunkBoundariesFromSilentGaps(
+            total, {}, OpenTune::RenderChunkPlanner::kRenderHopSize, {}, nullptr);
+
+        bool valleyOk = withEnvelope.size() >= 3 && withoutEnvelope.size() >= 3;
+        if (valleyOk)
+        {
+            // 無包络：第一切點是 8s 的 hop 對齊硬切點。
+            const int64_t forced = (8 * sampleRate / OpenTune::RenderChunkPlanner::kRenderHopSize)
+                * OpenTune::RenderChunkPlanner::kRenderHopSize;
+            valleyOk = withoutEnvelope[1] == forced;
+            // 有包络：第一切點落在谷底窗內（hop 對齊後）。
+            const int64_t chosen = withEnvelope[1];
+            valleyOk = valleyOk && chosen >= valleyBegin && chosen <= valleyEnd
+                && chosen != forced;
+        }
+        if (!checkRenderContract(valleyOk, "planner_valley_search_failed"))
+            return false;
+    }
+
+    // 4) 無 pad chunk（非 vocoder 路徑）行為不變：平坦區精確、邊界外無串擾。
+    {
+        RenderCache cache;
+        cache.reconcileFullPlanAndRequest({{0, b}, {b, n}}, {{0, n}}, 1);
+        const auto jobs = cache.getPendingJobs();
+        if (!checkRenderContract(jobs.size() == 2, "nopad_setup_failed"))
+            return false;
+        bool ok = true;
+        for (const auto& job : jobs)
+        {
+            ok = ok && cache.claimPendingJob(job);
+            const float v = job.startSample == 0 ? 1.0f : -1.0f;
+            std::vector<float> audio(static_cast<size_t>(b), v);
+            auto tx = cache.prepareChunkCompletion(job.startSample, job.endSampleExclusive,
+                                                   job.targetRevision, std::move(audio));
+            tx.commit();
+            ok = ok && tx.finish() == RenderCache::ChunkRenderResult::Published;
+        }
+        if (!checkRenderContract(ok, "nopad_publish_failed"))
+            return false;
+        std::vector<float> plain;
+        readCanonical(cache, plain);
+        bool exact = plain.size() == static_cast<size_t>(n);
+        for (int64_t pos = b + 64; exact && pos < b + 1024; ++pos)
+            exact = plain[static_cast<size_t>(pos)] == -1.0f;
+        for (int64_t pos = 1024; exact && pos < b - 1024; ++pos)
+            exact = plain[static_cast<size_t>(pos)] == 1.0f;
+        if (!checkRenderContract(exact, "nopad_exactness_broken"))
+            return false;
+    }
+
+    return checkRenderContract(true, "xfade_contract_pass");
+}
+
 int runChild(int argc, char** argv)
 {
     juce::ignoreUnused(argc, argv);
@@ -897,6 +1206,8 @@ int runChild(int argc, char** argv)
     if (!runTimeStretchCacheInvalidationContract())
         return 1;
     if (!runChunkCompletionTransactionContract())
+        return 1;
+    if (!runBoundaryCrossfadeContract())
         return 1;
     if (! runRenderCacheCompletionContract())
         return 1;

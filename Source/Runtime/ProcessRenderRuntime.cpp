@@ -166,22 +166,6 @@ bool freezeRenderBoundaries(int64_t audioNumSamples,
     return true;
 }
 
-bool preparePublishedAudioFromSynthesis(const FrozenRenderBoundaries& boundaries,
-                                        const std::vector<float>& synthesizedAudio,
-                                        std::vector<float>& publishedAudio)
-{
-    publishedAudio.clear();
-
-    if (boundaries.publishSampleCount <= 0 || boundaries.synthSampleCount <= 0)
-        return false;
-
-    if (synthesizedAudio.size() != static_cast<size_t>(boundaries.synthSampleCount))
-        return false;
-
-    publishedAudio.assign(synthesizedAudio.begin(),
-                          synthesizedAudio.begin() + static_cast<size_t>(boundaries.publishSampleCount));
-    return true;
-}
 
 void notifyChunkSettled(const ProcessRenderRuntime::CompletionContext& completion,
                         ContentKey key,
@@ -321,6 +305,7 @@ bool chunkIntersectsActiveEqNote(const std::vector<Note>& notes,
 struct RenderRouteDecision
 {
     RenderRoute route{RenderRoute::Blank};
+    bool intersectsManualCorrection{false};  // 診斷用：chunk 幀範圍是否與手工修正段相交
     int f0StartFrame{0};
     int numF0Frames{0};
     double f0FrameRate{0.0};
@@ -428,17 +413,21 @@ RenderRouteDecision decideRoute(const EditableContentSnapshot& contentSnap,
     // 全部判定：NoteBased 修正帧按 ±75 音分阈值标记，手工段有声帧无条件标记，
     // 间隙与无声帧均不标记。掩码命中即整段 AutoTune 分支不执行（目标轨道不再
     // 物化），沿既有 fall-through 进入 vocoder。
+    // 手工修正段相交判定提升為無條件計算：診斷日誌需要對所有路由（含
+    // 非恒等移调直接進 vocoder 的 chunk）報告此判定結果。純讀取，不影響決策。
+    const int diagSafeNumF0Frames = std::min(numF0Frames, originalF0Size - f0StartFrame);
+    const int diagEndFrame = f0StartFrame + diagSafeNumF0Frames;
+    const auto& correctionSegments = pitchCurve->getCorrectionSegments();
+    decision.intersectsManualCorrection = std::any_of(
+        correctionSegments.begin(), correctionSegments.end(), [&](const auto& seg) {
+            return seg.startFrame < diagEndFrame && seg.endFrame > f0StartFrame
+                && isManualCorrectionSource(seg.source);
+        });
+
     if (lightPitchEnabled && contentSnap.pitchShiftSettings.isIdentity()
         && f0StartFrame >= 0 && f0StartFrame < originalF0Size)
     {
-        const int safeNumF0Frames = std::min(numF0Frames, originalF0Size - f0StartFrame);
-        const int endFrame = f0StartFrame + safeNumF0Frames;
-        const auto& segments = pitchCurve->getCorrectionSegments();
-        const bool intersectsManual = std::any_of(segments.begin(), segments.end(), [&](const auto& seg) {
-            return seg.startFrame < endFrame && seg.endFrame > f0StartFrame
-                && isManualCorrectionSource(seg.source);
-        });
-        if (!intersectsManual)
+        if (!decision.intersectsManualCorrection)
         {
             decision.route = RenderRoute::AutoTune;
             return decision;
@@ -447,6 +436,58 @@ RenderRouteDecision decideRoute(const EditableContentSnapshot& contentSnap,
 
     decision.route = RenderRoute::Vocoder;
     return decision;
+}
+
+// 診斷日誌專用：路由列舉的可讀名稱。
+const char* renderRouteName(RenderRoute route)
+{
+    switch (route)
+    {
+    case RenderRoute::Blank:    return "Blank";
+    case RenderRoute::Raw:      return "Raw";
+    case RenderRoute::AutoTune: return "AutoTune";
+    case RenderRoute::Vocoder:  return "Vocoder";
+    }
+    return "Unknown";
+}
+
+// 診斷日誌專用：以同一 planner、同一輸入（snapshot 的 silentGaps 與 active-EQ
+// Note 保護範圍）重放全量 chunk 計畫，回傳 startSample 所屬 chunk 的順序索引
+// （0-based，找不到回傳 -1）。純讀取、確定性，不影響任何渲染行為。
+int computeChunkOrdinalForLog(const EditableContentSnapshot& contentSnap,
+                              int64_t contentSampleCount,
+                              int64_t jobStartSample,
+                              int64_t trueStartSample)
+{
+    std::vector<RenderChunkPlanner::ProtectedRange> protectedRanges;
+    for (const auto& note : contentSnap.notes)
+    {
+        if (!note.eq.has_value() || !note.eq->active)
+            continue;
+        const int64_t protectedStart = TimeCoordinate::secondsToSamplesFloor(
+            note.startTime, RenderCache::kSampleRate);
+        const int64_t protectedEnd = TimeCoordinate::secondsToSamplesCeil(
+            note.endTime, RenderCache::kSampleRate);
+        if (protectedEnd <= protectedStart)
+            continue;
+        protectedRanges.push_back({protectedStart, protectedEnd});
+    }
+    // 診斷必須與 ContentRenderService 的正式規劃一致：同一 RMS 包络輸入。
+    std::vector<float> rmsEnvelope;
+    if (contentSnap.audioBuffer && contentSnap.audioBuffer->getNumSamples() > 0)
+        rmsEnvelope = RenderChunkPlanner::computeHopRmsEnvelope(
+            *contentSnap.audioBuffer, RenderChunkPlanner::kRenderHopSize);
+    const auto chunkRanges = RenderChunkPlanner::selectChunksIntersectingRange(
+        contentSampleCount, contentSnap.silentGaps, protectedRanges,
+        0, contentSampleCount, RenderChunkPlanner::kRenderHopSize,
+        rmsEnvelope.empty() ? nullptr : &rmsEnvelope);
+    for (int i = 0; i < static_cast<int>(chunkRanges.size()); ++i)
+    {
+        const auto& range = chunkRanges[static_cast<size_t>(i)];
+        if (range.startSample == jobStartSample || range.startSample == trueStartSample)
+            return i;
+    }
+    return -1;
 }
 
 // 发布前唯一后处理：per-note EQ。输入产出音频，返回处理后的音频。
@@ -1643,6 +1684,9 @@ void ProcessRenderRuntime::processChunkRenderJob(std::shared_ptr<ContentRenderSe
     std::vector<float> monoAudio;
     std::vector<float> vocoderF0;
     std::vector<float> vocoderUv;
+    // Vocoder 發布的 crossfade pad（非 vocoder 路徑恆為 0，格式輸出不變）。
+    int64_t pubPadLead = 0;
+    int64_t pubPadTrail = 0;
 
     const double relChunkStartSec = TimeCoordinate::samplesToSeconds(
         job.startSample, RenderCache::kSampleRate);
@@ -1706,6 +1750,11 @@ void ProcessRenderRuntime::processChunkRenderJob(std::shared_ptr<ContentRenderSe
         failFrozen(decision.failureReason);
         return;
     }
+
+    // 診斷：chunk 順序索引與起訖秒數，供本 chunk 後續所有診斷行共用。
+    const int chunkOrdinal = computeChunkOrdinalForLog(*contentSnap,
+        coreJob.audioBuffer->getNumSamples(), coreJob.startSample,
+        boundaries.trueStartSample);
 
     RenderRoute route = decision.route;
     std::vector<float> publishedAudio;
@@ -1857,8 +1906,12 @@ void ProcessRenderRuntime::processChunkRenderJob(std::shared_ptr<ContentRenderSe
         if (!repair.success
             || shiftedAudioSamples != expectedSamples)
         {
-            AppLogger::warn("RenderWorker: AutoTune pitch-shift contract not met, falling through to vocoder (startSample="
-                + juce::String(boundaries.trueStartSample)
+            AppLogger::warn("RenderWorker: AutoTune pitch-shift contract not met, falling through to vocoder (chunkIndex="
+                + juce::String(chunkOrdinal)
+                + ", startSample=" + juce::String(boundaries.trueStartSample)
+                + ", endSample=" + juce::String(boundaries.trueEndSample)
+                + ", startSec=" + juce::String(trueStartSeconds, 5)
+                + ", endSec=" + juce::String(TimeCoordinate::samplesToSeconds(boundaries.trueEndSample, RenderCache::kSampleRate), 5)
                 + ", expectedSamples=" + juce::String(boundaries.publishSampleCount)
                 + ", bestOctave=" + juce::String(repair.octave)
                 + ", targetErrorCents=" + juce::String(repair.targetErrorCents, 3)
@@ -1936,13 +1989,74 @@ void ProcessRenderRuntime::processChunkRenderJob(std::shared_ptr<ContentRenderSe
             return std::any_of(pitchCurve->getErasedRanges().begin(), pitchCurve->getErasedRanges().end(),
                 [frame](const F0FrameRange& range) { return frame >= range.startFrame && frame < range.endFrameExclusive; });
         };
+
+        // ---- Phase 2B：Vocoder 推理上下文延伸（chunk 邊界爆音治本）----
+        // PC-NSF 的激勵相位從每次推理的起點歸零累積：相鄰 chunk 若各自從
+        // 邊界幀起跑，在持續有聲母音上的相位積分路徑不同，硬拼接即在邊界
+        // 產生樣本級斷點（pop）。這裡把推理窗向前回溯到「穿越邊界幀的
+        // 有聲段起點」（上限 1.5s），使相鄰 chunk 的 NSF 相位自同一 onset
+        // 演化；向後固定延伸 32 幀覆蓋 HiFiGAN 卷積感受野，消除收尾
+        // padding 瞬態。發布時只保留短 crossfade pad（renderer 端 clamp 於
+        // RenderCache::kBoundaryCrossfadeHalfWindowSamples），深延伸僅供
+        // 推理、不進入 RenderCache。
+        auto vocoderSourceF0 = materializeEffectiveF0Range(
+            *contentSnap, 0, static_cast<int>(originalF0.size()));
+        const auto preFillF0 = vocoderSourceF0;
+        constexpr int kVocoderLeadMinFrames = 16;
+        constexpr int kVocoderLeadMaxFrames = 129; // ≈1.5s @ hop 512/44.1k
+        constexpr int kVocoderTrailFrames = 32;
+        const double extHopSeconds = hopDuration;
+        const int boundaryFrame =
+            static_cast<int>(std::floor(decision.trueStartSeconds / extHopSeconds));
+        int onsetScanFrame = boundaryFrame;
+        {
+            // 預設為搜尋窗極限：整個 1.5s 窗內連續有聲（找不到 unvoiced）時
+            // 必須用滿上限 lead，否則長母音反而退回最小 lead。
+            int scan = boundaryFrame - 1;
+            int lastUnvoiced = boundaryFrame - kVocoderLeadMaxFrames;
+            while (scan >= 0 && boundaryFrame - scan < kVocoderLeadMaxFrames)
+            {
+                if (scan < static_cast<int>(preFillF0.size())
+                    && preFillF0[static_cast<size_t>(scan)] <= 0.0f)
+                {
+                    lastUnvoiced = scan;
+                    break;
+                }
+                --scan;
+            }
+            onsetScanFrame = std::max(0, lastUnvoiced);
+        }
+        const int runFrames = std::max(0, boundaryFrame - onsetScanFrame);
+        const int leadFramesDesired = std::min(runFrames + 4, kVocoderLeadMaxFrames);
+        const int leadFramesExt = std::max(kVocoderLeadMinFrames,
+                                           std::min(kVocoderLeadMaxFrames, leadFramesDesired));
+        const int64_t extInferStart = std::max<int64_t>(
+            0, boundaries.trueStartSample - static_cast<int64_t>(leadFramesExt) * boundaries.hopSize);
+        const int64_t padLeadSamplesActual = boundaries.trueStartSample - extInferStart;
+        const int actualLeadFrames = static_cast<int>(padLeadSamplesActual / boundaries.hopSize);
+        const int extTotalFrames = actualLeadFrames + boundaries.frameCount + kVocoderTrailFrames;
+        const int64_t extInferEnd = extInferStart
+            + static_cast<int64_t>(extTotalFrames) * boundaries.hopSize;
+        const double extInferStartSeconds =
+            TimeCoordinate::samplesToSeconds(extInferStart, RenderCache::kSampleRate);
+        std::vector<float> extVocoderMono(static_cast<size_t>(extInferEnd - extInferStart), 0.0f);
+        {
+            const float* ch0 = coreJob.audioBuffer->getReadPointer(0);
+            const int64_t copyEnd = std::min(extInferEnd, static_cast<int64_t>(coreJob.audioBuffer->getNumSamples()));
+            for (int64_t p = extInferStart; p < copyEnd; ++p)
+                extVocoderMono[static_cast<size_t>(p - extInferStart)] = ch0[static_cast<int>(p)];
+        }
+        const int64_t extInferTrailSamples =
+            static_cast<int64_t>(kVocoderTrailFrames) * boundaries.hopSize;
+        pubPadTrail = std::min<int64_t>(
+            RenderCache::kBoundaryCrossfadeHalfWindowSamples, extInferTrailSamples);
         std::vector<float> formantSourceF0;
         if (formantSemitones != 0)
         {
-            formantSourceF0.resize(static_cast<size_t>(numFrames));
-            for (int i = 0; i < numFrames; ++i)
+            formantSourceF0.resize(static_cast<size_t>(extTotalFrames));
+            for (int i = 0; i < extTotalFrames; ++i)
             {
-                const double time = TimeCoordinate::stepsToSeconds(i, hopDuration, trueStartSeconds);
+                const double time = TimeCoordinate::stepsToSeconds(i, hopDuration, extInferStartSeconds);
                 if (time < melTimelineStart || time >= melTimelineEnd)
                     continue;
                 const int frame = melTimeline.frameAtOrBefore(time);
@@ -1952,13 +2066,13 @@ void ProcessRenderRuntime::processChunkRenderJob(std::shared_ptr<ContentRenderSe
         }
         const float* sourceF0ByFrame = formantSourceF0.empty() ? nullptr : formantSourceF0.data();
         auto conditioningResult = linearSpec
-            ? computeLogLinearSpectrogram(monoAudio.data(),
-                                          static_cast<int>(monoAudio.size()),
-                                          numFrames,
+            ? computeLogLinearSpectrogram(extVocoderMono.data(),
+                                          static_cast<int>(extVocoderMono.size()),
+                                          extTotalFrames,
                                           conditioningConfig, formantSemitones, sourceF0ByFrame)
-            : computeLogMelSpectrogram(monoAudio.data(),
-                                       static_cast<int>(monoAudio.size()),
-                                       numFrames,
+            : computeLogMelSpectrogram(extVocoderMono.data(),
+                                       static_cast<int>(extVocoderMono.size()),
+                                       extTotalFrames,
                                        conditioningConfig, formantSemitones, sourceF0ByFrame);
         if (!conditioningResult.ok())
         {
@@ -1970,9 +2084,7 @@ void ProcessRenderRuntime::processChunkRenderJob(std::shared_ptr<ContentRenderSe
         const int actualFrames = static_cast<int>(conditioning.size() / conditioningConfig.nMels);
 
         // Gap filling remains the ordinary vocoder's complete-timeline conditioning rule.
-        auto vocoderSourceF0 = materializeEffectiveF0Range(
-            *contentSnap, 0, static_cast<int>(originalF0.size()));
-        const auto preFillF0 = vocoderSourceF0;
+        // vocoderSourceF0 / preFillF0 已在上方推理延伸規劃時建立。
         OpenTune::fillF0GapsForVocoder(vocoderSourceF0, pitchCurve->getErasedRanges());
 
         vocoderF0.assign(static_cast<size_t>(actualFrames), 0.0f);
@@ -1981,7 +2093,7 @@ void ProcessRenderRuntime::processChunkRenderJob(std::shared_ptr<ContentRenderSe
         // 连续帧位置在最坏情况会落到 -1 ULP，用它判断越界会把合法帧误丢。
         for (int i = 0; i < actualFrames; ++i)
         {
-            const double melTimeSec = TimeCoordinate::stepsToSeconds(i, hopDuration, trueStartSeconds);
+            const double melTimeSec = TimeCoordinate::stepsToSeconds(i, hopDuration, extInferStartSeconds);
             // 半开覆盖 [timeAtFrame(0), timeAtFrame(end))：覆盖外不插值，按静音条件化。
             if (melTimeSec < melTimelineStart || melTimeSec >= melTimelineEnd)
                 continue;
@@ -2081,30 +2193,68 @@ void ProcessRenderRuntime::processChunkRenderJob(std::shared_ptr<ContentRenderSe
         }
 
         // ---- 阶段 B：混音与裁剪（不持锁）----
-        bool prepared = preparePublishedAudioFromSynthesis(boundaries, synthAudio, publishedAudio);
-        if (!prepared)
+        // 合成輸出對齊延伸推理窗（frame 0 = extInferStart），僅裁掉
+        // crossfade 用不到的深 pad：發布音訊覆蓋
+        // [trueStart - pubPadLead, trueEnd + pubPadTrail)，core 區段
+        // 位置與舊行為完全一致。
+        pubPadLead = std::min<int64_t>(RenderCache::kBoundaryCrossfadeHalfWindowSamples,
+                                       padLeadSamplesActual);
+        const int64_t synthCropOffset = padLeadSamplesActual - pubPadLead;
+        const int64_t pubLen = pubPadLead + boundaries.publishSampleCount + pubPadTrail;
+        const int64_t extSynthExpected = static_cast<int64_t>(extTotalFrames) * boundaries.hopSize;
+        if (static_cast<int64_t>(synthAudio.size()) != extSynthExpected
+            || synthCropOffset < 0 || synthCropOffset + pubLen > static_cast<int64_t>(synthAudio.size()))
         {
             failFrozen("Vocoder synthesis output length mismatch (expected="
-                + juce::String(boundaries.synthSampleCount)
+                + juce::String(extSynthExpected)
                 + ", actual=" + juce::String(static_cast<juce::int64>(synthAudio.size())) + ")");
             return;
         }
+        publishedAudio.assign(synthAudio.begin() + static_cast<size_t>(synthCropOffset),
+                              synthAudio.begin() + static_cast<size_t>(synthCropOffset + pubLen));
     }
 
     // 阶段 B（续）：per-note EQ 是发布前唯一后处理，位于音量包络之前。
     if (splicePayload)
     {
-        auto spliced = spliceVocoderIntoLight(*splicePayload, publishedAudio);
-        if (!spliced.empty())
+        // splice 只在 core 區段進行：light render 沒有延伸上下文，pad
+        // 區段直接沿用 vocoder 單聲道合成（廣播到各聲道），保留 chunk
+        // 邊界 crossfade 所需的 pad 內容。
+        const size_t spliceLead = static_cast<size_t>(pubPadLead);
+        const size_t spliceCore = static_cast<size_t>(frames);
+        const size_t spliceTrail = static_cast<size_t>(pubPadTrail);
+        if (publishedAudio.size() == spliceLead + spliceCore + spliceTrail)
         {
-            publishedAudio = std::move(spliced);
-            publishedChannels = splicePayload->numChannels;
+            std::vector<float> coreOnly(publishedAudio.begin() + spliceLead,
+                                        publishedAudio.begin() + spliceLead + spliceCore);
+            auto spliced = spliceVocoderIntoLight(*splicePayload, coreOnly);
+            if (!spliced.empty())
+            {
+                std::vector<float> extended(spliced.size()
+                    + static_cast<size_t>(splicePayload->numChannels) * (spliceLead + spliceTrail));
+                for (int ch = 0; ch < splicePayload->numChannels; ++ch)
+                {
+                    const size_t srcBase = static_cast<size_t>(ch) * spliceCore;
+                    const size_t dstBase = static_cast<size_t>(ch) * (spliceLead + spliceCore + spliceTrail);
+                    for (size_t i = 0; i < spliceLead; ++i)
+                        extended[dstBase + i] = publishedAudio[i];
+                    for (size_t i = 0; i < spliceCore; ++i)
+                        extended[dstBase + spliceLead + i] = spliced[srcBase + i];
+                    for (size_t i = 0; i < spliceTrail; ++i)
+                        extended[dstBase + spliceLead + spliceCore + i]
+                            = publishedAudio[spliceLead + spliceCore + i];
+                }
+                publishedAudio = std::move(extended);
+                publishedChannels = splicePayload->numChannels;
+            }
         }
     }
     if (route != RenderRoute::Blank)
         for (int channel = 0; channel < publishedChannels; ++channel)
             applyPerNoteEq(contentSnap->notes, boundaries,
-                           publishedAudio.data() + static_cast<size_t>(channel) * frames);
+                           publishedAudio.data() + static_cast<size_t>(channel)
+                               * static_cast<size_t>(pubPadLead + frames + pubPadTrail)
+                               + static_cast<size_t>(pubPadLead));
 
     // ---- 阶段 C：候选就绪 + 域锁内短提交 ----
     // 候选（PCM 预算、canonical 快照、被替代 owner）在域锁外构建；域锁内只复核
@@ -2121,7 +2271,9 @@ void ProcessRenderRuntime::processChunkRenderJob(std::shared_ptr<ContentRenderSe
             route == RenderRoute::Blank
                 ? std::optional<std::vector<float>>{}
                 : std::optional<std::vector<float>>(std::move(publishedAudio)),
-            publishedChannels);
+            publishedChannels,
+            pubPadLead,
+            pubPadTrail);
         {
             std::unique_lock<std::mutex> domainLock(vocoderMutex_, std::defer_lock);
             if (route == RenderRoute::Vocoder)
@@ -2138,8 +2290,13 @@ void ProcessRenderRuntime::processChunkRenderJob(std::shared_ptr<ContentRenderSe
     }
 
     if (route == RenderRoute::AutoTune)
-        AppLogger::debug("RenderWorker: AutoTune pitch-shift chunk objId="
-            + juce::String(static_cast<juce::int64>(coreJob.contentKey.objectId))
+        AppLogger::debug("RenderWorker: AutoTune pitch-shift chunk chunkIndex="
+            + juce::String(chunkOrdinal)
+            + " objId=" + juce::String(static_cast<juce::int64>(coreJob.contentKey.objectId))
+            + " startSample=" + juce::String(boundaries.trueStartSample)
+            + " endSample=" + juce::String(boundaries.trueEndSample)
+            + " startSec=" + juce::String(trueStartSeconds, 5)
+            + " endSec=" + juce::String(TimeCoordinate::samplesToSeconds(boundaries.trueEndSample, RenderCache::kSampleRate), 5)
             + " start=" + juce::String(relChunkStartSec, 3));
 
     if (retired)
@@ -2162,7 +2319,8 @@ void ProcessRenderRuntime::processChunkRenderJob(std::shared_ptr<ContentRenderSe
                     + " audio as invalid input (startSample="
                     + juce::String(boundaries.trueStartSample) + ", endSampleExclusive="
                     + juce::String(boundaries.trueEndSample) + ", expectedSamples="
-                    + juce::String(boundaries.publishSampleCount) + ", actualSamples="
+                    + juce::String(boundaries.publishSampleCount + pubPadLead + pubPadTrail)
+                    + ", actualSamples="
                     + juce::String(static_cast<juce::int64>(publishedAudioSamples))
                     + ", revision=" + juce::String(static_cast<juce::int64>(coreJob.targetRevision)) + ")"
                 : juce::String("RenderCache could not publish ") + source

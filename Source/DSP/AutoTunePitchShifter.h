@@ -121,6 +121,7 @@ private:
     double inputAddr_ = 0.0;
     double resampleRate_ = 1.0;
     int cycleJumpFadePosition_ = -1;
+    int cycleJumpFadeLength_ = kCycleJumpFadeSamples;
     double cycleJumpFadeSourceOffset_ = 0.0;
     /// Set when a contract hold would move the output more than ±75 cents
     /// away from the requested target. The render is then discarded.
