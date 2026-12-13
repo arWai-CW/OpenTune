@@ -105,12 +105,18 @@ std::vector<TimingOutputRange> protectedTimingRanges(
 }
 
 std::vector<PitchReferenceSnapshot> readPitchReferences(
-    const OpenTuneDocumentController& dc, const juce::ARARegionSequence& track, ContentKey editedContent)
+    const OpenTuneDocumentController& dc, const juce::ARARegionSequence& track, ContentKey editedContent,
+    const std::vector<juce::ARAPlaybackRegion*>& scope)
 {
     jassert(juce::MessageManager::getInstance()->isThisTheMessageThread());
+    // scope 內的 clip 本來就顯示在 piano roll 上，不重複畫參考線。
+    const auto inScope = [&scope](const juce::ARAPlaybackRegion* region) {
+        return std::find(scope.begin(), scope.end(), region) != scope.end();
+    };
     std::vector<PitchReferenceSnapshot> references;
     for (const auto& region : dc.getPlaybackRegionProjectionsFor(track.getPlaybackRegions())) {
-        if (!region.contentProjection.isValid() || region.contentKey == editedContent)
+        if (!region.contentProjection.isValid() || region.contentKey == editedContent
+            || inScope(region.playbackRegion))
             continue;
 
         const auto content = dc.readContentSnapshot(region.contentKey);
@@ -141,10 +147,22 @@ juce::PopupMenu ReferenceEditor::createPitchReferenceMenu()
         if (safeThis != nullptr)
             safeThis->setPitchReferenceTrack(nullptr);
     });
+    // 排除規則：sequence 內任何 region 屬於當前編輯 scope（piano roll 已經在顯示
+    // 它們）就整條排除。scope 可跨 sequence（多 item 編輯）；focused 只是 scope
+    // 的第一個 region 所在 sequence，單靠 track == focused 會漏排其他已在顯示的軌。
+    std::vector<const juce::ARARegionSequence*> scopeSequences;
+    for (auto* region : resolveScope_()) {
+        if (auto* sequence = region != nullptr ? region->getRegionSequence() : nullptr)
+            if (std::find(scopeSequences.begin(), scopeSequences.end(), sequence) == scopeSequences.end())
+                scopeSequences.push_back(sequence);
+    }
+    const auto intersectsScope = [&scopeSequences](const juce::ARARegionSequence* track) {
+        return std::find(scopeSequences.begin(), scopeSequences.end(), track) != scopeSequences.end();
+    };
     int index = 0;
     for (auto* track : document->getRegionSequences()) {
         ++index;
-        if (track == focused || track->getPlaybackRegions().empty())
+        if (intersectsScope(track) || track->getPlaybackRegions().empty())
             continue;
 
         references.addItem(juce::String(index) + ". " + referenceTrackName(*track), true, track == pitchReferenceTrack_,
@@ -384,12 +402,6 @@ void ReferenceEditor::alignTimingToPitchReference()
             maxOverlap = std::max(maxOverlap, overlap);
             if (overlap < minimumTimingOverlapSeconds || overlap <= bestOverlap)
                 continue;
-            if (overlap > maximumVocalAnalysisSeconds) {
-                if (overlap >= previousMax)
-                    referenceRejection = "overlap exceeds the " + juce::String(static_cast<int>(maximumVocalAnalysisSeconds))
-                        + " s timing analysis limit";
-                continue;
-            }
             if (auto candidate = load(guide, rejection); candidate.snapshot) {
                 bestGuide = std::move(candidate);
                 bestOverlap = overlap;
@@ -636,7 +648,8 @@ void ReferenceEditor::syncOverlay(const juce::ARARegionSequence* focusedTrack, C
     const auto* dc = processorRef_.getDocumentController();
     if (dc != nullptr && activeContent.isValid() && pitchReferenceTrack_ != nullptr
         && pitchReferenceTrack_ != focusedTrack)
-        pianoRoll_.setPitchReferences(readPitchReferences(*dc, *pitchReferenceTrack_, activeContent));
+        pianoRoll_.setPitchReferences(readPitchReferences(*dc, *pitchReferenceTrack_, activeContent,
+                                                        resolveScope_()));
     else
         pianoRoll_.setPitchReferences({});
 }

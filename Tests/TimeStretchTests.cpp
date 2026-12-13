@@ -246,8 +246,11 @@ bool testVocalSequenceAlignment()
         }
         if (std::abs(tight.grid->tauForward(0.76) - 1.00) > 0.065
             || std::abs(tight.grid->tauForward(2.34) - 2.48) > 0.065
-            || std::abs(tight.grid->tauForward(2.79) - 3.04) > 0.065)
+            || std::abs(tight.grid->tauForward(2.79) - 3.04) > 0.065) {
+            std::fprintf(stderr, "pitch %.0f mapped %.3f/%.3f/%.3f\n", pitch,
+                tight.grid->tauForward(0.76), tight.grid->tauForward(2.34), tight.grid->tauForward(2.79));
             return false;
+        }
         for (const auto& handle : tight.grid->handles()) {
             if (handle.confidence != Confidence::High)
                 continue;
@@ -424,6 +427,51 @@ bool testUnreliableVocalAlignment()
         && unchanged.alreadyAligned && !unchanged.grid;
 }
 
+// 超過單一分析視窗（120 s）的重疊區間會分段跑 DTW 再縫合 landmark；
+// 落在視窗間重疊帶的音節只能出現一次，且對齊結果要貫穿兩個視窗。
+bool testWindowedLongVocalAlignment()
+{
+    constexpr double duration = 140.0;
+    const auto grid = TimeGridSnapshot::makeIdentity(duration);
+    const ContentTimelineProjection placement{0.0, duration, 0.0, duration};
+    std::vector<Syllable> targetSyllables, guideSyllables;
+    for (double time = 1.5; time < duration - 1.0; time += 1.9) {
+        targetSyllables.push_back({time, time + 0.18, time + 0.46, time + 0.62, 0.45});
+        guideSyllables.push_back({time + 0.12, time + 0.30, time + 0.58, time + 0.74, 0.45});
+    }
+    const auto target = vocalFixture(duration, 196.0, targetSyllables);
+    const auto guide = vocalFixture(duration, 260.0, guideSyllables);
+    const auto analysis = analyzeVocalAlignment({target, sampleRate, *grid, placement},
+                                                {guide, sampleRate, *grid, placement});
+    if (analysis.rejection) {
+        std::fprintf(stderr, "windowed alignment rejected: %s\n", analysis.rejection);
+        return false;
+    }
+    size_t matched = 0;
+    for (const auto& landmark : analysis.landmarks)
+        if (landmark.referenceTimelineSeconds)
+            ++matched;
+    const bool spansWindows = std::any_of(analysis.landmarks.begin(), analysis.landmarks.end(), [](const auto& landmark) {
+            return landmark.referenceTimelineSeconds && landmark.target.sourceSeconds < 100.0;
+        })
+        && std::any_of(analysis.landmarks.begin(), analysis.landmarks.end(), [](const auto& landmark) {
+            return landmark.referenceTimelineSeconds && landmark.target.sourceSeconds > 130.0;
+        });
+    bool duplicates = false;
+    for (size_t i = 1; i < analysis.landmarks.size(); ++i)
+        if (analysis.landmarks[i].target.sourceSeconds - analysis.landmarks[i - 1].target.sourceSeconds < 0.02)
+            duplicates = true;
+    const auto plan = planVocalAlignment(analysis, *grid, placement, 1.0);
+    if (!plan.grid) {
+        std::fprintf(stderr, "windowed alignment: %s (matched %zu)\n",
+                     plan.rejection ? plan.rejection : "no change", matched);
+        return false;
+    }
+    return matched >= 40 && spansWindows && !duplicates
+        && std::abs(plan.grid->tauForward(targetSyllables.front().start) - guideSyllables.front().start) < 0.08
+        && std::abs(plan.grid->tauForward(targetSyllables.back().start) - guideSyllables.back().start) < 0.08;
+}
+
 bool testVocalAlignmentTrimAndGuideResolution()
 {
     const auto grid = TimeGridSnapshot::makeIdentity(5.0);
@@ -432,9 +480,9 @@ bool testVocalAlignmentTrimAndGuideResolution()
     const auto guidePlacement = standaloneTimingProjection(*grid, 8.0, 0.2, 2.8);
     const std::vector<ContentTimelineProjection> guides{ {}, {7.3, 1.3, 0.0, 1.3}, guidePlacement, sibling };
     const auto accept = [](size_t) { return true; };
-    if (firstMatchingTimingGuide(targetPlacement, guides, maximumVocalAnalysisSeconds, accept) != 2
-        || firstMatchingTimingGuide(sibling, guides, maximumVocalAnalysisSeconds, accept) != 3
-        || firstMatchingTimingGuide({30.0, 1.0, 0.0, 1.0}, guides, maximumVocalAnalysisSeconds, accept))
+    if (firstMatchingTimingGuide(targetPlacement, guides, accept) != 2
+        || firstMatchingTimingGuide(sibling, guides, accept) != 3
+        || firstMatchingTimingGuide({30.0, 1.0, 0.0, 1.0}, guides, accept))
         return false;
 
     const auto target = vocalFixture(5.0, 200.0, {
@@ -469,7 +517,7 @@ bool testFallbackToShorterOverlappingVocalGuide()
     silence.clear();
     std::vector<size_t> tried;
     const std::vector<ContentTimelineProjection> guides{shortGuide, placement};
-    const auto chosen = firstMatchingTimingGuide(placement, guides, maximumVocalAnalysisSeconds, [&](size_t i) {
+    const auto chosen = firstMatchingTimingGuide(placement, guides, [&](size_t i) {
         tried.push_back(i);
         const auto analysis = analyzeVocalAlignment({target, sampleRate, *grid, placement},
                                                     {i == 0 ? guide : silence, sampleRate, *grid, guides[i]});
@@ -1111,6 +1159,10 @@ int main()
     }
     if (!testUnreliableVocalAlignment()) {
         std::fputs("FAIL: vocal alignment accepted silence, unrelated audio or ambiguous syllables\n", stderr);
+        return 1;
+    }
+    if (!testWindowedLongVocalAlignment()) {
+        std::fputs("FAIL: windowed alignment of long overlapping clips\n", stderr);
         return 1;
     }
     if (!testVocalAlignmentTrimAndGuideResolution()) {
