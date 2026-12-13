@@ -950,17 +950,51 @@ std::vector<juce::ARAPlaybackRegion*>
 OpenTuneAudioProcessorEditor::resolveContentScopeRegions() const
 {
 #if JucePlugin_Enable_ARA
-    // ARA 角色分派：PlaybackRenderer 实例使用宿主分配的 regions；
-    // 只有 EditorView 的实例使用宿主选择（直接选择，其次有效选择）。
-    // 选择命中分配列表时排到首位，作为当前编辑目标。
+    // Focus 語意（使用者定調：selection 優先，fallback 固定）：
+    //  1. 宿主直接 selection 非空 → 以 selection 為 scope，並記為 sticky。
+    //     不使用 getEffectivePlaybackRegions：REAPER 在無選擇時會回退到全部
+    //     regions，focus 會被「文件第一個 clip」劫持。
+    //  2. selection 為空 → 沿用 sticky scope（等效於固定在 editor 開啟時的
+    //     軌道/clip，不隨 selection 清空而漂移）。
+    //  3. sticky 也沒有 → assigned regions（playback renderer 實例）。
     auto* view = getARAEditorView();
     auto selectedRegions = view != nullptr
         ? view->getViewSelection().getPlaybackRegions<juce::ARAPlaybackRegion>()
         : std::vector<juce::ARAPlaybackRegion*>{};
-    if (selectedRegions.empty() && view != nullptr)
-        selectedRegions = view->getViewSelection().getEffectivePlaybackRegions<juce::ARAPlaybackRegion>();
 
-    return resolveEditorPlaybackScope(processorRef_.getAssignedPlaybackRegions(), selectedRegions);
+    const auto assigned = processorRef_.getAssignedPlaybackRegions();
+    const auto* dc = processorRef_.getDocumentController();
+    const auto aliveOnly = [dc](std::vector<juce::ARAPlaybackRegion*> regions) {
+        if (dc == nullptr)
+            return std::vector<juce::ARAPlaybackRegion*>{};
+        const auto projections = dc->getPlaybackRegionProjectionsFor(regions);
+        std::vector<juce::ARAPlaybackRegion*> alive;
+        alive.reserve(projections.size());
+        for (const auto& projection : projections)
+            alive.push_back(projection.playbackRegion);
+        return alive;
+    };
+
+    std::vector<juce::ARAPlaybackRegion*> scope;
+    const char* source = "none";
+    if (!selectedRegions.empty()) {
+        scope = aliveOnly(selectedRegions);
+        stickyScopeRegions_ = scope;
+        source = "selection";
+    } else if (!stickyScopeRegions_.empty()) {
+        scope = aliveOnly(stickyScopeRegions_);
+        if (scope.empty())
+            stickyScopeRegions_.clear();
+        else
+            stickyScopeRegions_ = scope;
+        source = "sticky";
+    }
+    if (scope.empty() && !assigned.empty()) {
+        scope = aliveOnly(assigned);
+        source = "assigned";
+    }
+
+    return scope;
 #else
     return {};
 #endif

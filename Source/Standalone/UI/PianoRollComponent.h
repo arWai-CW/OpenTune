@@ -685,7 +685,7 @@ private:
         juce::String name;
         KeyShortcutConfig::ShortcutId shortcut;
     };
-    enum class NoteReset { Pitch, Modulation, Drift, Transition, Timing, All };
+    enum class NoteReset { Pitch, DrawnPitch, Modulation, Drift, Transition, Timing, All };
     struct NoteResetEntry {
         NoteReset action;
         juce::String label;
@@ -698,7 +698,13 @@ private:
     static std::vector<NoteResetEntry> noteResetEntries();
     NoteResetTarget noteResetTarget(std::optional<juce::Point<int>> position = std::nullopt) const;
     void resetNotes(const NoteResetTarget& target, const NoteResetEntry& entry);
+    void addNoteResetItems(juce::PopupMenu& menu, const NoteResetTarget& target);
     std::unique_ptr<ToolSelectionBar> toolSelectionBar_;
+    // 子工具記憶：Pitch 組與 Draw 組分別記住最近使用的子工具，
+    // 供工具列與右鍵工具條的 group button 決定代表圖示與點擊行為。
+    // Draw 組預設值依模式而定（OpenDyne: HandDraw / OpenTune: DrawNote），故用 optional 區分「尚未記憶」。
+    ToolId rememberedPitchGroupTool_ = ToolId::Pitch;
+    std::optional<ToolId> rememberedDrawGroupTool_;
     std::optional<int> toolSelectionDragSource_;
     std::vector<ToolMenuEntry> toolMenuEntries() const;
     juce::String toolMenuShortcut(const ToolMenuEntry& entry) const;

@@ -13,6 +13,7 @@
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <memory>
 #include <functional>
+#include <vector>
 #include "OpenTuneLookAndFeel.h"
 #include "UIColors.h"
 #include "ToolIds.h"
@@ -152,6 +153,68 @@ private:
         JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(ToolIconButton)
     };
 
+    /** Photoshop/Melodyne 式分组工具按钮：渲染当前记住的子工具图标，
+     *  右下角带小三角箭头标记；hover 展开图标 flyout，交互见 ParameterPanel.cpp 实现说明。 */
+    class GroupToolButton : public ToolIconButton,
+                            private juce::Timer
+    {
+    public:
+        GroupToolButton(const juce::String& name, const juce::String& tooltip);
+        ~GroupToolButton() override;
+
+        void setMembers(std::vector<ToolId> members, ToolId fallback);
+        void setRememberedTool(ToolId tool);
+        ToolId getRememberedTool() const { return remembered_; }
+        const std::vector<ToolId>& getMembers() const noexcept { return members_; }
+        bool containsTool(int toolId) const;
+
+        /** 依 remembered_ 刷新图标 / tooltip / title 并重绘。 */
+        void refreshSubToolState();
+        /** 立即展开图标 flyout（hover debounce 外的手势统一入口）。 */
+        void openFlyout();
+        /** 关闭 flyout 并触发 hover 冷却期，避免关闭瞬间被 hover 立刻重开。 */
+        void closeFlyout(bool startHoverCooldown = true);
+
+        std::function<void(ToolId)> onSubToolSelected;
+
+        void paintButton(juce::Graphics& g, bool shouldDrawButtonAsHighlighted, bool shouldDrawButtonAsDown) override;
+        void mouseEnter(const juce::MouseEvent& e) override;
+        void mouseExit(const juce::MouseEvent& e) override;
+        void mouseDown(const juce::MouseEvent& e) override;
+        void mouseDrag(const juce::MouseEvent& e) override;
+        void mouseUp(const juce::MouseEvent& e) override;
+        void visibilityChanged() override;
+        /** flyout 打开期间抑制自身 tooltip：TooltipWindow 挂在 contentRoot_ 内，
+         *  z-order 低于顶层窗口下的 flyout，弹出的提示只会被 flyout 遮住露残边。 */
+        juce::String getTooltip() override;
+
+    private:
+        void timerCallback() override;
+
+        /** 挂载于 getTopLevelComponent() 的悬浮图标选单（仅在 .cpp 内定义）。 */
+        class ToolGroupFlyout;
+
+        std::vector<ToolId> members_;
+        ToolId remembered_ = ToolId::Select;
+        ToolId fallback_ = ToolId::Select;
+        bool skipClickActions_ = false;
+        bool suppressNextClick_ = false;
+        std::unique_ptr<ToolGroupFlyout> flyout_;
+        /** hover 进入时间（ms）；< 0 表示鼠标不在按钮上（桌面 hover 才计时）。 */
+        double hoverEnteredAtMs_ = -1.0;
+        /** 长按到点展开 flyout 的截止时间（ms）；<= 0 表示未在长按。 */
+        double longPressDeadlineMs_ = -1.0;
+        /** flyout 关闭后的 hover 重开冷却截止时间（ms）。 */
+        double hoverCooldownUntilMs_ = 0.0;
+
+        /** 长按 / 特殊手势消费：返回并清除 suppressNextClick_。 */
+        friend class ParameterPanel;
+        friend class ToolGroupFlyout;
+        bool consumeSuppressedClick() { const bool s = suppressNextClick_; suppressNextClick_ = false; return s; }
+
+        JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(GroupToolButton)
+    };
+
     class ContentComponent : public juce::Component
     {
     public:
@@ -176,6 +239,10 @@ private:
     };
 
     void setupHeader(juce::Label& label, const juce::String& text);
+    /** 依 activeToolId_ 同步所有工具按钮 toggle 状态（radio 行为 + 分组显示）。 */
+    void syncToolToggleStates();
+    /** 分组按钮主区域点击（onClick 回调统一入口）。 */
+    void handleGroupButtonClick(GroupToolButton& group);
     void setupLabel(juce::Label& label, const juce::String& text);
     void setupLargeKnob(juce::Slider& slider, double min, double max, double defaultVal, const juce::String& suffix);
     void applyAccessibilityTitles();
@@ -230,17 +297,11 @@ private:
     ToolStrip toolStrip_ { *this };
     std::unique_ptr<ToolIconButton> autoTuneToolButton_;
     std::unique_ptr<ToolIconButton> selectToolButton_;
-    std::unique_ptr<ToolIconButton> drawNoteToolButton_;
-    std::unique_ptr<ToolIconButton> lineAnchorToolButton_;
-    std::unique_ptr<ToolIconButton> handDrawToolButton_;
-    std::unique_ptr<ToolIconButton> eraserToolButton_;
     // ⚡️ vocal-time-stretch §8.4 — Time tool palette button (toolId=5)
     std::unique_ptr<ToolIconButton> timeToolButton_;
-    // OpenDyne 工具按钮（toolId=6 Pitch / 7 VolumeEnvelope / 8 Scissors / 9 PitchModulation / 10 PitchDrift）
-    std::unique_ptr<ToolIconButton> pitchToolButton_;
-    std::unique_ptr<ToolIconButton> pitchModulationToolButton_;
-    std::unique_ptr<ToolIconButton> pitchDriftToolButton_;
-    std::unique_ptr<ToolIconButton> pitchTransitionToolButton_;
+    // 分组工具按钮：Pitch 组（OpenDyne 专属）与 Draw 组（两种模式均有）
+    std::unique_ptr<GroupToolButton> pitchGroupButton_;
+    std::unique_ptr<GroupToolButton> drawGroupButton_;
     std::unique_ptr<ToolIconButton> eqToolButton_;
     std::unique_ptr<ToolIconButton> volumeEnvelopeToolButton_;
     std::unique_ptr<ToolIconButton> scissorsToolButton_;
@@ -258,6 +319,8 @@ private:
     bool experimentalFeaturesEnabled_ = false;
     bool openDyneMode_ = false;
     bool openDyneMixEnabled_ = false;
+    /** 当前活动工具（默认 Select）。分组按钮点击行为依此区分「切换」与「展开选单」。 */
+    int activeToolId_ = static_cast<int>(ToolId::Select);
 
 #if JUCE_IOS
     void refreshTouchToolTexts();

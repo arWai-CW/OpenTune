@@ -287,6 +287,9 @@ private:
     std::uint32_t lastSeenDisplayModeGeneration_{~0u};
     // Revisions last presented for the active content.
     ContentKey lastRevisionObservedContentKey_;
+    // 最近一次由 selection 建立的 scope；selection 清空後沿用，避免 focus
+    // 因 REAPER effective selection 回退而漂移。message thread only。
+    mutable std::vector<juce::ARAPlaybackRegion*> stickyScopeRegions_;
     std::optional<PianoRollPlacementIdentity> presentedPlacementIdentity_;
     uint64_t lastPianoRollNotesRevision_{0};
     uint64_t lastPianoRollTimeGridRevision_{0};

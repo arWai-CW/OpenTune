@@ -2598,7 +2598,9 @@ if(OPENTUNE_BUILD_TESTS)
         OpenTuneResources
         juce::juce_audio_basics
         juce::juce_gui_basics)
-    target_compile_definitions(OpenTunePianoRollZoomRenderTests PRIVATE JucePlugin_Build_Standalone=1)
+    target_compile_definitions(OpenTunePianoRollZoomRenderTests PRIVATE
+        JucePlugin_Build_Standalone=1
+        JUCE_MODAL_LOOPS_PERMITTED=1)
 
     add_executable(OpenTuneF0VisualCacheTests
         Tests/F0VisualCacheTests.cpp

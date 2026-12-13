@@ -140,6 +140,90 @@ struct UIColors
         Pop = 2
     };
 
+    // WCAG 2.2 relative luminance (sRGB, IEC/4WD 61966-2-1)。
+    // 以線性化後的 RGB 加權 0.2126/0.7152/0.0722 計算。
+    static float relativeLuminance(juce::Colour c)
+    {
+        const auto linearize = [](float v) {
+            return v <= 0.04045f ? v / 12.92f : std::pow((v + 0.055f) / 1.055f, 2.4f);
+        };
+        return 0.2126f * linearize(c.getFloatRed())
+             + 0.7152f * linearize(c.getFloatGreen())
+             + 0.0722f * linearize(c.getFloatBlue());
+    }
+
+    // WCAG 2.2 §1.4.3 / §1.4.11 contrast ratio：(L1 + 0.05) / (L2 + 0.05)。
+    static float contrastRatio(juce::Colour a, juce::Colour b)
+    {
+        const float la = relativeLuminance(a), lb = relativeLuminance(b);
+        const float lighter = std::max(la, lb), darker = std::min(la, lb);
+        return (lighter + 0.05f) / (darker + 0.05f);
+    }
+
+    // 波形是識讀音訊內容的必要圖形元素。若主題提供的波形色與鋼琴卷軸背景
+    // 對比不足（部分主題兩者幾乎同色，waveform 完全隱形），沿 HSV 明度軸
+    // 二分搜尋調整到 WCAG 2.2 AA 文字級 4.5:1（波形屬資訊內容，採用比
+    // §1.4.11 非文字 3:1 更嚴格的門檻）。色相與飽和度不變，保留主題風格；
+    // 背景較亮時往暗調、較暗時往亮調。已達標的顏色原樣返回。
+    static juce::Colour ensureWaveformContrast(juce::Colour fg, juce::Colour bg)
+    {
+        constexpr float targetRatio = 4.5f;
+        if (contrastRatio(fg, bg) >= targetRatio)
+            return fg;
+
+        const float hue = fg.getHue();
+        const float saturation = fg.getSaturation();
+        const float alpha = fg.getFloatAlpha();
+        const float baseBrightness = fg.getBrightness();
+
+        // 背景暗 → 提亮；背景亮 → 壓暗。
+        const bool lighten = relativeLuminance(bg) < 0.5f;
+        float lo = lighten ? 1.0f : 0.0f;   // 已知不足的一端
+        float hi = lighten ? 2.0f : 1.0f;   // 往最強調整的一端
+        float bestMultiplier = hi;
+        // 上限放大到 2x 仍可能不足（深色波形在深色背景上亮度到頂只有 1.0），
+        // 此時二分會收斂到可達的最大對比。
+        for (int iter = 0; iter < 40; ++iter)
+        {
+            const float mid = (lo + hi) * 0.5f;
+            const float brightness = juce::jlimit(0.0f, 1.0f, baseBrightness * mid);
+            const auto candidate = juce::Colour::fromHSV(hue, saturation, brightness, alpha);
+            if (contrastRatio(candidate, bg) >= targetRatio)
+            {
+                bestMultiplier = mid;
+                hi = mid; // 可行：往「調整最少」的方向收斂
+            }
+            else
+            {
+                lo = mid; // 不足：往「調整更多」的方向收斂
+            }
+        }
+        const float brightness = juce::jlimit(0.0f, 1.0f, baseBrightness * bestMultiplier);
+        auto adjusted = juce::Colour::fromHSV(hue, saturation, brightness, alpha);
+        if (contrastRatio(adjusted, bg) < targetRatio)
+        {
+            // 亮度觸頂仍不足（例如深色波形在深色背景）：向白/黑二分收斂，
+            // 保持色相為主但允許混入中性亮度把對比補足。
+            const auto extreme = lighten ? juce::Colours::white : juce::Colours::black;
+            float blo = 0.0f, bhi = 1.0f;
+            float bestT = 1.0f;
+            for (int iter = 0; iter < 40; ++iter)
+            {
+                const float mid = (blo + bhi) * 0.5f;
+                const auto candidate = adjusted.interpolatedWith(extreme, mid).withAlpha(alpha);
+                if (contrastRatio(candidate, bg) >= targetRatio)
+                {
+                    bestT = mid;
+                    bhi = mid;
+                }
+                else
+                    blo = mid;
+            }
+            adjusted = adjusted.interpolatedWith(extreme, bestT).withAlpha(alpha);
+        }
+        return contrastRatio(adjusted, bg) >= contrastRatio(fg, bg) ? adjusted : fg;
+    }
+
     static void applyTheme(const ThemeTokens& tokens)
     {
         primaryPurple = tokens.primaryPurple;
@@ -194,8 +278,8 @@ struct UIColors
         statusReady = tokens.statusReady;
         statusError = tokens.statusError;
 
-        waveformFill = tokens.waveformFill;
-        waveformOutline = tokens.waveformOutline;
+        waveformFill = ensureWaveformContrast(tokens.waveformFill, tokens.pianoRollBackground);
+        waveformOutline = ensureWaveformContrast(tokens.waveformOutline, tokens.pianoRollBackground);
 
         knobBody = tokens.knobBody;
         knobIndicator = tokens.knobIndicator;
@@ -219,7 +303,7 @@ struct UIColors
         pianoRollBackground = tokens.pianoRollBackground;
         pianoRollLane = tokens.pianoRollLane;
         pianoRollGrid = tokens.pianoRollGrid;
-        pianoRollWaveform = tokens.pianoRollWaveform;
+        pianoRollWaveform = ensureWaveformContrast(tokens.pianoRollWaveform, tokens.pianoRollBackground);
         trackPanelBackground = tokens.trackPanelBackground;
         sidebarTrackFade = tokens.sidebarTrackFade;
         auroraSidebarShellTop = tokens.auroraSidebarShellTop;

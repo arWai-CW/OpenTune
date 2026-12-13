@@ -139,15 +139,32 @@ static std::vector<F0VisualSegment> buildF0VisualSegments(
             segment.points.push_back({x, 0.0f, hotMix, frameToColour(frame)});
         }
 
-        // path 覆盖条带命中点段并前后各夹一个点：描边跨越条带边界，边缘辉光仍覆盖 rasterBounds。
-        const auto first = std::lower_bound(segment.points.begin(), segment.points.end(), bandX0,
+        // path 覆盖条带命中点段并向外延伸到墨迹不可达处：描边跨越条带边界，
+        // 边缘辉光仍覆盖 rasterBounds。TimeGrid 压缩下帧距可远小于 1px，
+        // 固定数量的邻点无法保证端帽（round cap 半径 = 线宽一半，最大约 1.93px）
+        // 与 glow（最大半宽 2.475px）落在条带外——否则条带 pass 路径截断产生端帽，
+        // 全绘 pass 路径延续无端帽，两 pass 在条带内的墨迹必然逐像素不同。
+        // 延伸到端点 X 超出命中域边缘 3.0px（帽半径 + glow 半宽 + 抗锯齿余量）后，
+        // 截断端帽与全绘路径在条带内的 ink 逐位一致。
+        constexpr float kCapAndGlowReachPx = 3.0f;
+        const float pathX0 = bandX0 - kCapAndGlowReachPx;
+        const float pathX1 = bandX1 + kCapAndGlowReachPx;
+        const auto first = std::lower_bound(segment.points.begin(), segment.points.end(), pathX0,
             [](const F0VisualPoint& point, float x) { return point.x < x; });
-        const auto last = std::upper_bound(segment.points.begin(), segment.points.end(), bandX1,
+        const auto last = std::upper_bound(segment.points.begin(), segment.points.end(), pathX1,
             [](float x, const F0VisualPoint& point) { return x < point.x; });
-        constexpr int neighbours = 1;
-        segment.pathFirst = std::max(0, static_cast<int>(first - segment.points.begin()) - neighbours);
-        segment.pathLast = std::min(static_cast<int>(segment.points.size()) - 1,
-                                    static_cast<int>(last - segment.points.begin()) + neighbours - 1);
+        int pathFirst = static_cast<int>(first - segment.points.begin());
+        int pathEndExclusive = static_cast<int>(last - segment.points.begin());
+        const int pointCount = static_cast<int>(segment.points.size());
+        if (pathFirst >= pathEndExclusive) {
+            // 反轉（空）區間：run 在相鄰兩頂點間跨騎整個延伸域（頂點稀疏時的
+            // 短 run 跨整個條帶）。pathFirst 處頂點在右緣之外、pathFirst-1 處
+            // 在左緣之外，取此跨域對保證連續線段仍可繪製。命中測試保證該對存在。
+            pathFirst = juce::jmax(0, pathFirst - 1);
+            pathEndExclusive = juce::jmin(pointCount, pathFirst + 2);
+        }
+        segment.pathFirst = pathFirst;
+        segment.pathLast = juce::jmax(pathFirst, pathEndExclusive - 1);
 
         for (int point = segment.pathFirst; point <= segment.pathLast; ++point) {
             const std::size_t sample = run.sampleBegin + static_cast<std::size_t>(point);

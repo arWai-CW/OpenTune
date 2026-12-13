@@ -44,6 +44,11 @@ struct PianoRollComponentTestProbe
     }
 
     static void refresh(PianoRollComponent& roll) { roll.refreshEditedContentNotes(); }
+
+    static std::vector<PianoRollComponent::NoteResetEntry> resetEntries()
+    {
+        return PianoRollComponent::noteResetEntries();
+    }
     static bool resetTargetsLaterNote(const PianoRollComponent& roll)
     {
         const auto& notes = roll.getCommittedNotes();
@@ -406,12 +411,14 @@ bool verifyNoteResetMenu(OpenTune::OpenTuneAudioProcessor& processor,
     roll.setEditedContentAndProjection(key, before->pitchCurve, before->audioBuffer,
                                        before->audioSampleRate, projection);
     roll.fitToAllNotes();
-    const auto event = [](juce::Component& component, juce::Point<int> position, juce::Point<int> press) {
+    const auto event = [](juce::Component& component, juce::Point<int> position, juce::Point<int> press,
+                          int modifiers = juce::ModifierKeys::rightButtonModifier) {
         const auto now = juce::Time::getCurrentTime();
         return juce::MouseEvent(juce::Desktop::getInstance().getMainMouseSource(), position.toFloat(),
-            juce::ModifierKeys(juce::ModifierKeys::rightButtonModifier), 0, 0, 0, 0, 0, &component,
+            juce::ModifierKeys(modifiers), 0, 0, 0, 0, 0, &component,
             &component, now, press.toFloat(), now, 1, position != press);
     };
+    constexpr auto leftButton = juce::ModifierKeys::leftButtonModifier;
     const auto matches = [](const Note& actual, const Note& expected) {
         return actual.startTime == expected.startTime && actual.endTime == expected.endTime
             && actual.pitch == expected.pitch && actual.originalPitch == expected.originalPitch
@@ -425,22 +432,41 @@ bool verifyNoteResetMenu(OpenTune::OpenTuneAudioProcessor& processor,
                                            "Reset Timing", "Reset Transition", "Reset All"};
     const auto cursor = history.cursor();
     juce::Component& component = roll;
+    // Reset 項目在工具條的「Reset ▸」ResetFlyout 內（非 modal、非 Button 子元件）：
+    // 右鍵開啟工具條 → 點 Reset ▸ 展開 flyout → 點對應列中心。列高 24、
+    // 上下各 4px padding，與生產端 ResetFlyout 佈局一致。
     const auto chooseReset = [&](const char* label, juce::Point<int> press) {
         component.mouseDown(event(component, press, press));
+        component.mouseUp(event(component, press, press));
         auto* popup = roll.findChildWithID("pianoRollToolSelectionBar");
-        juce::Button* reset = nullptr;
+        juce::TextButton* resetButton = nullptr;
         if (popup) {
             for (auto* child : popup->getChildren())
-                if (child->getName() == label)
-                    reset = dynamic_cast<juce::Button*>(child);
+                resetButton = resetButton != nullptr ? resetButton : dynamic_cast<juce::TextButton*>(child);
         }
-        if (!check(reset != nullptr, "note_reset_button_missing")) {
+        const auto entries = PianoRollComponentTestProbe::resetEntries();
+        const auto entryIt = std::find_if(entries.begin(), entries.end(), [&](const auto& entry) {
+            return entry.label == juce::String(LOC_RAW(label));
+        });
+        if (!check(resetButton != nullptr && entryIt != entries.end(), "note_reset_button_missing")) {
             std::fprintf(stderr, "Missing %s at (%d, %d)\n", label, press.x, press.y);
             return false;
         }
-        const auto release = roll.getLocalPoint(reset, reset->getLocalBounds().getCentre());
-        component.mouseDrag(event(component, release, press));
-        component.mouseUp(event(component, release, press));
+        const auto centre = resetButton->getLocalBounds().getCentre();
+        juce::Component& resetAsComponent = *resetButton;
+        const auto click = event(resetAsComponent, centre, centre, leftButton);
+        resetAsComponent.mouseDown(click);
+        resetAsComponent.mouseUp(click);
+        auto* flyout = roll.findChildWithID("pianoRollResetFlyout");
+        if (!check(flyout != nullptr, "note_reset_button_missing")) {
+            std::fprintf(stderr, "Reset flyout did not open for %s\n", label);
+            return false;
+        }
+        const auto row = static_cast<int>(entryIt - entries.begin());
+        const auto rowCentre = juce::Point<int>{flyout->getWidth() / 2, 4 + row * 24 + 12};
+        const auto rowClick = event(*flyout, rowCentre, rowCentre, leftButton);
+        flyout->mouseDown(rowClick);
+        flyout->mouseUp(rowClick);
         return true;
     };
     for (std::size_t i = 0; i < labels.size(); ++i) {

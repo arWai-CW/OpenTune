@@ -330,7 +330,9 @@ std::optional<ContentCorrectionRangesPlan> ContentEditCommands::planNoteCorrecti
     const float pitchRatio = static_cast<float>(before.pitchShiftSettings.getPitchRatio());
     ContentCorrectionRangesPlan plan;
     plan.noteRanges = std::move(noteRanges);
-    if (preserveManualOutsideEdits && manualReplacementRanges != nullptr) {
+    if (manualReplacementRanges != nullptr) {
+        // 显式清除手工段（Reset Drawn Pitch / Reset All）：写区不再向外扩张吞掉跨界
+        // 手工段，帧区外的手工部分在写界裁断保留，与 preserveManualOutsideEdits 模式一致。
         plan.writes = mergeable;
     } else {
         std::vector<F0FrameRange> writes;
@@ -340,8 +342,9 @@ std::optional<ContentCorrectionRangesPlan> ContentEditCommands::planNoteCorrecti
     }
     const auto rendered = scratch->applyCorrectionToRanges(
         notes, plan.writes, pitchRatio, params.retuneSpeed, params.vibratoDepth, params.vibratoRate,
-        1.0f, preserveManualOutsideEdits
-            ? (manualReplacementRanges != nullptr ? manualReplacementRanges : &requested) : nullptr);
+        1.0f, manualReplacementRanges != nullptr
+            ? manualReplacementRanges
+            : (preserveManualOutsideEdits ? &requested : nullptr));
     // 段与重接边界按合并后的写区各取一次，同一段不会被重复写入。
     for (const auto& write : plan.writes)
         for (auto piece : clipSegmentsToFrameRange(rendered->getCorrectionSegments(),

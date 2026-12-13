@@ -5524,8 +5524,14 @@ OpenTuneAudioProcessor::NoteDraftCommitResult OpenTuneAudioProcessor::commitNote
 
     const auto draftPlan = planNoteDraftEdit(snapshot->notes, workingNotes);
     if (draftPlan.status == NoteDraftEditStatus::NoChange) {
-        result.status = NoteDraftCommitStatus::NoChange;
-        return result;
+        // 音符未变化仍需继续的唯一情形：显式清除手工段（Reset Drawn Pitch / Reset All）。
+        // 曲线的清除/重建本身就是一次完整提交，音符域空 N 原样保留。
+        const bool clearManualOnly = manualReplacementRanges != nullptr
+            && !manualReplacementRanges->empty();
+        if (!clearManualOnly) {
+            result.status = NoteDraftCommitStatus::NoChange;
+            return result;
+        }
     }
 
     // N = 真正变动记录（旧 ∪ 新）的各条秒区：未改动的间隙不进入 N。
