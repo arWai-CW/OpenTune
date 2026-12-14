@@ -244,6 +244,16 @@ constexpr const char* kOff = "Off";
 constexpr const char* kReferenceTrack = "Pitch Reference Track";
 constexpr const char* kTuneToPitchReference = "Tune to Pitch Reference";
 constexpr const char* kAlignTimingToReference = "Align Timing to Reference";
+constexpr const char* kIsolateLead = "Isolate lead";
+constexpr const char* kIsolateLeadToolbarLabel = "Lead";
+constexpr const char* kCancelLeadIsolation = "Cancel lead isolation";
+constexpr const char* kUseOriginalReferencePitch = "Use original reference pitch";
+constexpr const char* kDownloadLeadModel = "Download KARA 2";
+constexpr const char* kChooseLeadModel = "Choose Model File…";
+constexpr const char* kLeadIsolationModelInstructions = "Download UVR_MDXNET_KARA_2.onnx from the official UVR model release, then select the downloaded file. OpenTune does not include this model.";
+constexpr const char* kLeadIsolationModelMissing = "The saved model file is missing or empty. Download and select UVR_MDXNET_KARA_2.onnx. The original reference pitch is unchanged.";
+constexpr const char* kLeadIsolationModelInvalid = "Could not load the selected file as KARA 2. Select UVR_MDXNET_KARA_2.onnx from the official UVR model release. The original reference pitch is unchanged.";
+constexpr const char* kLeadIsolationFailed = "Could not isolate the lead. The original reference pitch is unchanged.";
 constexpr const char* kAlignTimingTo = "Align Timing to…";
 constexpr const char* kRestoreOriginalTiming = "Restore Original Timing";
 constexpr const char* kTimingAlreadyAligned = "The clips are already aligned. No timing change was applied.";
@@ -647,6 +657,16 @@ inline juce::String get(Language lang, const char* key)
         { Keys::kReferenceTrack, "Pitch Reference Track", "音高参考轨", "ピッチ参照トラック", "Дорожка-ориентир высоты тона", "Pista de referencia tonal" },
         { Keys::kTuneToPitchReference, "Tune to Pitch Reference", "按音高参考轨修音", "参照トラックに合わせて補正", "Коррекция по опорной дорожке", "Afinar según la pista de referencia" },
         { Keys::kAlignTimingToReference, "Align Timing to Reference", "按参考轨对齐时序", "参照トラックにタイミングを合わせる", "Выровнять по опорной дорожке", "Alinear con la pista de referencia" },
+        { Keys::kIsolateLead, "Isolate lead", "分离主唱", "リードボーカルを分離", "Выделить ведущий вокал", "Aislar voz principal" },
+        { Keys::kIsolateLeadToolbarLabel, "Lead", "主唱", "リード", "Вокал", "Voz" },
+        { Keys::kCancelLeadIsolation, "Cancel lead isolation", "取消分离主唱", "リードの分離を中止", "Отменить выделение вокала", "Cancelar el aislamiento" },
+        { Keys::kUseOriginalReferencePitch, "Use original reference pitch", "使用原参考音高", "元の参照ピッチを使用", "Использовать исходную высоту", "Usar tono de referencia original" },
+        { Keys::kDownloadLeadModel, "Download KARA 2", "下载 KARA 2", "KARA 2 をダウンロード", "Скачать KARA 2", "Descargar KARA 2" },
+        { Keys::kChooseLeadModel, "Choose Model File…", "选择模型文件…", "モデルファイルを選択…", "Выбрать файл модели…", "Elegir archivo del modelo…" },
+        { Keys::kLeadIsolationModelInstructions, Keys::kLeadIsolationModelInstructions, "请从 UVR 官方模型发布页下载 UVR_MDXNET_KARA_2.onnx，再选择下载的文件。OpenTune 不附带此模型。", "UVR の公式モデルリリースから UVR_MDXNET_KARA_2.onnx をダウンロードし、ファイルを選択してください。このモデルは OpenTune に同梱されていません。", "Скачайте UVR_MDXNET_KARA_2.onnx из официального релиза UVR и выберите файл. Модель не входит в OpenTune.", "Descarga UVR_MDXNET_KARA_2.onnx de la publicación oficial de UVR y selecciona el archivo. OpenTune no incluye este modelo." },
+        { Keys::kLeadIsolationModelMissing, Keys::kLeadIsolationModelMissing, "保存的模型文件不存在或为空。请下载并选择 UVR_MDXNET_KARA_2.onnx。原参考音高未更改。", "保存したモデルファイルが見つからないか空です。UVR_MDXNET_KARA_2.onnx をダウンロードして選択してください。元の参照ピッチは変更されていません。", "Сохранённый файл модели отсутствует или пуст. Скачайте и выберите UVR_MDXNET_KARA_2.onnx. Исходная высота не изменена.", "El archivo guardado falta o está vacío. Descarga y selecciona UVR_MDXNET_KARA_2.onnx. El tono original no cambió." },
+        { Keys::kLeadIsolationModelInvalid, Keys::kLeadIsolationModelInvalid, "无法将所选文件作为 KARA 2 加载。请选择 UVR 官方发布的 UVR_MDXNET_KARA_2.onnx。原参考音高未更改。", "選んだファイルを KARA 2 として読み込めませんでした。UVR 公式リリースの UVR_MDXNET_KARA_2.onnx を選択してください。元の参照ピッチは変更されていません。", "Не удалось загрузить файл как KARA 2. Выберите UVR_MDXNET_KARA_2.onnx из официального релиза UVR. Исходная высота не изменена.", "No se pudo cargar el archivo como KARA 2. Selecciona UVR_MDXNET_KARA_2.onnx de la publicación oficial de UVR. El tono original no cambió." },
+        { Keys::kLeadIsolationFailed, "Could not isolate the lead. The original reference pitch is unchanged.", "无法分离主唱，原参考音高未更改。", "リードを分離できませんでした。元の参照ピッチは変更されていません。", "Не удалось выделить вокал. Исходная высота не изменена.", "No se pudo aislar la voz. El tono original no cambió." },
         { Keys::kAlignTimingTo, "Align Timing to…", "对齐时序到…", "タイミングの参照先…", "Выровнять по…", "Alinear con…" },
         { Keys::kRestoreOriginalTiming, "Restore Original Timing", "恢复原始时序", "元のタイミングに戻す", "Восстановить исходный ритм", "Restaurar el ritmo original" },
         { Keys::kTimingAlreadyAligned, "The clips are already aligned. No timing change was applied.", "片段已对齐，未更改时序。", "クリップはすでに整列しています。変更はありません。", "Клипы уже выровнены. Изменений нет.", "Los clips ya están alineados. No se aplicaron cambios." },

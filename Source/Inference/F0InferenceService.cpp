@@ -70,7 +70,8 @@ public:
         const F0ModelVersion* requestedModel = nullptr,
         int* actualHopSize = nullptr,
         int* actualSampleRate = nullptr,
-        std::string* actualBackend = nullptr)
+        std::string* actualBackend = nullptr,
+        bool* referenceHarmony = nullptr)
     {
         // DML 合同：同一 Session 同一时刻仅允许一个线程 Run()。
         // admission gate：pendingLeases_ 排队，runCv_ 唤醒；无活跃 Run 或自身
@@ -216,6 +217,7 @@ public:
                     // 线性化顺序。terminate 赢得锁时回调返回 false，DML
                     // 失败以取消语义抛出（RetryCancelled），不再建立 CPU session。
                     if (auto* fcpe = dynamic_cast<FCPEExtractor*>(extractor.get())) {
+                        fcpe->setReferenceHarmonyResult(referenceHarmony);
                         if (requestedConfig != nullptr)
                             fcpe->setAnalysisProgress(&lease->ownerState->analysisProgress);
                         auto selfLease = lease;
@@ -400,10 +402,11 @@ Result<std::vector<float>> F0InferenceService::extractF0ForAnalysis(
     int& actualHopSize,
     int& actualSampleRate,
     std::string& actualBackend,
-    std::function<void(float)> progressCallback)
+    std::function<void(float)> progressCallback,
+    bool* referenceHarmony)
 {
     return pImpl_->extractF0(audio, length, sampleRate, std::move(ownerState), std::move(progressCallback), {},
-                             &config, &model, &actualHopSize, &actualSampleRate, &actualBackend);
+                             &config, &model, &actualHopSize, &actualSampleRate, &actualBackend, referenceHarmony);
 }
 
 void F0InferenceService::terminateActiveRun(const std::shared_ptr<F0RunOwnerState>& ownerState) {

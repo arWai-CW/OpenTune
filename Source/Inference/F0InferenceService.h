@@ -116,7 +116,8 @@ public:
         int& actualHopSize,
         int& actualSampleRate,
         std::string& actualBackend,
-        std::function<void(float)> progressCallback);
+        std::function<void(float)> progressCallback,
+        bool* referenceHarmony = nullptr);
 
     /**
      * Permanently close the given owner: set state->closed, flag all pending

@@ -1,9 +1,11 @@
 #pragma once
 
 #include "PluginProcessor.h"
+#include "ReferenceLeadIsolation.h"
 #include "UI/TransportBarComponent.h"
 
 #include <functional>
+#include <map>
 #include <optional>
 
 namespace OpenTune {
@@ -15,7 +17,7 @@ class TimingAlignmentPreview;
 
 namespace PluginUI {
 
-class ReferenceEditor : private juce::ARARegionSequenceListener
+class ReferenceEditor : private juce::ARARegionSequenceListener, private juce::Timer
 {
 public:
     struct ActivePlacement
@@ -44,6 +46,13 @@ private:
     void tuneToPitchReference();
     void alignTimingToPitchReference();
     void restoreOriginalClipTiming();
+    void toggleLeadIsolation();
+    void promptForLeadModel(const juce::String&);
+    void chooseLeadModel();
+    bool refreshLeadModelVersion();
+    void startLeadAnalysis(std::vector<ReferenceLeadIsolation::Input>, bool isolate);
+    void cancelLeadAnalysis();
+    void timerCallback() override;
     void didUpdateRegionSequenceProperties(juce::ARARegionSequence*) override;
     void willDestroyRegionSequence(juce::ARARegionSequence*) override;
 
@@ -58,11 +67,34 @@ private:
     SyncPlacement syncPlacement_;
 
     UnifiedToolbarButton referenceTrackButton_, tuneToReferenceButton_, alignTimingButton_;
+    UnifiedToolbarButton isolateLeadButton_;
     juce::ARARegionSequence* pitchReferenceTrack_ = nullptr;
     std::unique_ptr<juce::ThreadPool> timingAlignmentWorker_;
     std::unique_ptr<TimingAlignmentPreview> timingAlignmentPreview_;
     std::optional<int> lastTimingAlignmentStrength_;
     bool timingAlignmentRunning_ = false;
+
+    struct LeadCacheEntry
+    {
+        std::weak_ptr<const juce::AudioBuffer<float>> buffer;
+        uint64_t revision{0};
+        int start{0}, length{0};
+        double rate{0}, pitchOriginSeconds{0};
+        std::optional<bool> harmony;
+        std::shared_ptr<const PitchCurveSnapshot> isolatedPitch;
+        bool matches(const ReferenceLeadIsolation::Input&) const;
+    };
+    std::map<ContentKey, LeadCacheEntry> leadCache_;
+    std::vector<ReferenceLeadIsolation::Input> harmonyInputs_;
+    std::unique_ptr<juce::ThreadPool> leadWorker_;
+    std::shared_ptr<ReferenceLeadIsolation::Run> leadRun_;
+    juce::File leadModelPath_;
+    ReferenceLeadIsolation::ModelVersion leadModelVersion_;
+    std::unique_ptr<juce::FileChooser> leadModelChooser_;
+    const juce::ARARegionSequence* lastFocusedTrack_ = nullptr;
+    ContentKey lastActiveContent_;
+    bool isolatingLead_ = false;
+    bool useIsolatedLead_ = false;
 
     JUCE_DECLARE_WEAK_REFERENCEABLE(ReferenceEditor)
 };

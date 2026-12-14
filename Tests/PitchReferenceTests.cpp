@@ -1,4 +1,5 @@
 #include "Reference/PitchReferenceSnapshot.h"
+#include "Reference/ReferenceHarmony.h"
 #include "UI/PianoRoll/PianoRollTimeMap.h"
 #include "Utils/EditorUiSync.h"
 
@@ -9,6 +10,33 @@
 
 namespace {
 using namespace OpenTune;
+
+bool testReferenceHarmonyRequiresRepeatedCompetingPeaks()
+{
+    constexpr int frames = 220;
+    constexpr int bins = 360;
+    std::vector<float> activations(frames * bins, 0.0f);
+    for (int t = 0; t < frames; ++t)
+    {
+        activations[t * bins + 150] = 0.8f;
+        activations[t * bins + 155] = 0.3f;
+        activations[t * bins + 210] = 0.5f;
+        activations[t * bins + 179] = 0.10f;
+    }
+    const auto detected = [&] { return ReferenceHarmony::detect(activations.data(), frames, 0.006f); };
+    if (detected())
+        return false;
+    for (int t = 0; t < 6; ++t)
+    {
+        activations[t * bins + 179] = 0.3f;
+        activations[(120 + t) * bins + 179] = 0.3f;
+    }
+    if (detected())
+        return false;
+    for (int t = 6; t < 12; ++t)
+        activations[(120 + t) * bins + 179] = 0.3f;
+    return detected();
+}
 
 double pitchErrorCents(float actual, float expected)
 {
@@ -1119,6 +1147,10 @@ bool testTuneNoOpWithoutVoicedOverlapOrPitchChanges()
 
 int main()
 {
+    if (!testReferenceHarmonyRequiresRepeatedCompetingPeaks()) {
+        std::fputs("FAIL: Reference harmony requires repeated strong competing peaks\n", stderr);
+        return 1;
+    }
     if (!testTrimmedReferenceUsesWarpAndPlacement()) {
         std::fputs("FAIL: Reference source-to-timeline mapping\n", stderr);
         return 1;

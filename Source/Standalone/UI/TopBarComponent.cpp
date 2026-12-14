@@ -212,7 +212,10 @@ void TopBarComponent::resized()
         menuBar_.setBounds({});
 
     auto tools = bounds.removeFromBottom(kToolStripHeight).reduced(3, 4);
-    const int actionCount = toolActions_.getNumChildComponents();
+    int actionCount = 0;
+    for (auto* button : toolActions_.getChildren())
+        if (button->isVisible())
+            ++actionCount;
     if (areToolActionsVisible() && actionCount > 0)
     {
         constexpr int actionGap = 2;
@@ -224,6 +227,8 @@ void TopBarComponent::resized()
         const int actionWidth = juce::jmax(0, actions.getWidth() - actionGap * (actionCount - 1)) / actionCount;
         for (auto* button : toolActions_.getChildren())
         {
+            if (!button->isVisible())
+                continue;
             button->setBounds(actions.removeFromLeft(actionWidth));
             actions.removeFromLeft(actionGap);
         }

@@ -1150,6 +1150,7 @@ endif()
 set(OPENTUNE_ARA_SOURCES
     Source/Reference/ReferenceEditor.cpp
     Source/Reference/ReferenceEditor.h
+    Source/Reference/ReferenceLeadIsolation.cpp
     Source/ARA/AudioSource.cpp
     Source/ARA/AudioSource.h
     Source/ARA/AudioModification.cpp

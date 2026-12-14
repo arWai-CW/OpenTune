@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <exception>
+#include <stdexcept>
 
 #include "ARA/OpenTuneDocumentController.h"
 #include "Editor/ConfirmDialogContent.h"
@@ -11,16 +12,41 @@
 #include "Reference/TimingAlignment.h"
 #include "Reference/TimingAlignmentPreview.h"
 #include "Reference/VocalAlignmentFeatures.h"
+#include "Runtime/ProcessF0Runtime.h"
 #include "UI/ParameterPanel.h"
 #include "UI/PianoRollComponent.h"
 #include "UI/ToolbarIcons.h"
 #include "UI/TopBarComponent.h"
 #include "Utils/AppLogger.h"
+#include "Utils/AppPreferences.h"
 #include "Utils/LocalizationManager.h"
+#include "Utils/ModelPathResolver.h"
 #include "Utils/ScreenReaderAnnouncer.h"
 #include "Utils/TimeGridEditAction.h"
 
 namespace OpenTune::PluginUI {
+
+namespace {
+
+juce::File leadModelPreferenceFile()
+{
+    return AppPreferences::getStorageDirectory().getChildFile("reference-lead-model.path");
+}
+
+juce::File readLeadModelPath()
+{
+    const auto path = leadModelPreferenceFile().loadFileAsString();
+    return juce::File::isAbsolutePath(path) ? juce::File(path) : juce::File{};
+}
+
+bool rememberLeadModelPath(const juce::File& file)
+{
+    const auto target = leadModelPreferenceFile();
+    return target.getParentDirectory().createDirectory().wasOk()
+        && target.replaceWithText(file.getFullPathName());
+}
+
+} // namespace
 
 ReferenceEditor::ReferenceEditor(OpenTuneAudioProcessor& processor, juce::Component& contentRoot,
     ParameterPanel& parameterPanel, PianoRollComponent& pianoRoll, TopBarComponent& topBar,
@@ -31,7 +57,9 @@ ReferenceEditor::ReferenceEditor(OpenTuneAudioProcessor& processor, juce::Compon
       syncPlacement_(std::move(syncPlacement)),
       referenceTrackButton_(LOC(kReferenceTrack), ToolbarIcons::getTracksIcon()),
       tuneToReferenceButton_(LOC(kTuneToPitchReference), ToolbarIcons::getAutoTuneIcon()),
-      alignTimingButton_(LOC(kAlignTimingToReference), ToolbarIcons::getTimeToolIcon())
+      alignTimingButton_(LOC(kAlignTimingToReference), ToolbarIcons::getTimeToolIcon()),
+      isolateLeadButton_(LOC(kIsolateLead), ToolbarIcons::getAutoTuneIcon()),
+      leadModelPath_(readLeadModelPath())
 {
     referenceTrackButton_.onClick = [this] {
         auto menu = createPitchReferenceMenu();
@@ -47,7 +75,8 @@ ReferenceEditor::ReferenceEditor(OpenTuneAudioProcessor& processor, juce::Compon
     };
     tuneToReferenceButton_.onClick = [this] { tuneToPitchReference(); };
     alignTimingButton_.onClick = [this] { alignTimingToPitchReference(); };
-    for (auto* button : { &referenceTrackButton_, &tuneToReferenceButton_, &alignTimingButton_ })
+    isolateLeadButton_.onClick = [this] { toggleLeadIsolation(); };
+    for (auto* button : { &referenceTrackButton_, &tuneToReferenceButton_, &alignTimingButton_, &isolateLeadButton_ })
         topBar_.addToolAction(*button);
     refreshControls();
 }
@@ -58,6 +87,8 @@ ReferenceEditor::~ReferenceEditor()
     timingAlignmentPreview_.reset();
     timingAlignmentWorker_.reset();
     setPitchReferenceTrack(nullptr);
+    cancelLeadAnalysis();
+    leadWorker_.reset();
 }
 
 void ReferenceEditor::extendTransportMenu(int menuIndex, juce::PopupMenu& menu)
@@ -78,6 +109,16 @@ void ReferenceEditor::extendTransportMenu(int menuIndex, juce::PopupMenu& menu)
             if (safeEditor != nullptr)
                 safeEditor->alignTimingToPitchReference();
         });
+        if (!harmonyInputs_.empty()) {
+            menu.addItem(isolateLeadButton_.getTitle(), leadRun_ == nullptr || isolatingLead_, useIsolatedLead_, [safeEditor] {
+                if (safeEditor != nullptr)
+                    safeEditor->toggleLeadIsolation();
+            });
+            menu.addItem(LOC(kChooseLeadModel), leadRun_ == nullptr, false, [safeEditor] {
+                if (safeEditor != nullptr)
+                    safeEditor->promptForLeadModel(LOC(kLeadIsolationModelInstructions));
+            });
+        }
         menu.addItem(LOC_RAW("Restore Original Clip Timing"), true, false, [safeEditor] {
             if (safeEditor != nullptr)
                 safeEditor->restoreOriginalClipTiming();
@@ -103,27 +144,6 @@ std::vector<TimingOutputRange> protectedTimingRanges(
     }
     return ranges;
 }
-
-std::vector<PitchReferenceSnapshot> readPitchReferences(
-    const OpenTuneDocumentController& dc, const juce::ARARegionSequence& track, ContentKey editedContent)
-{
-    jassert(juce::MessageManager::getInstance()->isThisTheMessageThread());
-    std::vector<PitchReferenceSnapshot> references;
-    for (const auto& region : dc.getPlaybackRegionProjectionsFor(track.getPlaybackRegions())) {
-        if (!region.contentProjection.isValid() || region.contentKey == editedContent)
-            continue;
-
-        const auto content = dc.readContentSnapshot(region.contentKey);
-        if (content == nullptr || content->timeGrid == nullptr
-            || content->pitchCurve == nullptr || content->pitchCurve->isEmpty())
-            continue;
-
-        references.push_back({region.contentProjection, content->timeGrid, content->pitchCurve,
-            static_cast<float>(content->pitchShiftSettings.getPitchRatio())});
-    }
-    return references;
-}
-
 
 } // namespace
 
@@ -171,6 +191,27 @@ void ReferenceEditor::refreshControls()
 {
     const bool visible = processorRef_.getDocumentController() != nullptr;
     topBar_.setToolActionsVisible(visible);
+    const bool showIsolate = visible && !harmonyInputs_.empty();
+    if (isolateLeadButton_.isVisible() != showIsolate)
+    {
+        isolateLeadButton_.setVisible(showIsolate);
+        topBar_.resized();
+    }
+    const auto isolateTitle = isolatingLead_ ? LOC(kCancelLeadIsolation)
+        : useIsolatedLead_ ? LOC(kUseOriginalReferencePitch) : LOC(kIsolateLead);
+    isolateLeadButton_.setTitle(isolateTitle);
+    isolateLeadButton_.setTooltip(isolateTitle);
+    isolateLeadButton_.setToolbarLabel(LOC(kIsolateLeadToolbarLabel));
+    isolateLeadButton_.setToggleState(useIsolatedLead_, juce::dontSendNotification);
+    isolateLeadButton_.setEnabled(leadRun_ == nullptr || isolatingLead_);
+    if (isolatingLead_ || useIsolatedLead_) {
+        if (!isTimerRunning())
+            startTimerHz(5);
+        if (isolatingLead_)
+            timerCallback();
+    } else {
+        stopTimer();
+    }
     if (visible) {
         const bool hasReference = pitchReferenceTrack_ != nullptr;
         const bool canAlign = canAlignTimingToReference();
@@ -204,6 +245,9 @@ void ReferenceEditor::setPitchReferenceTrack(juce::ARARegionSequence* track)
         return;
     if (pitchReferenceTrack_ != nullptr)
         pitchReferenceTrack_->removeListener(this);
+    cancelLeadAnalysis();
+    harmonyInputs_.clear();
+    useIsolatedLead_ = false;
     pitchReferenceTrack_ = track;
     if (pitchReferenceTrack_ != nullptr)
         pitchReferenceTrack_->addListener(this);
@@ -625,12 +669,279 @@ void ReferenceEditor::willDestroyRegionSequence(juce::ARARegionSequence* track)
 
 void ReferenceEditor::syncOverlay(const juce::ARARegionSequence* focusedTrack, ContentKey activeContent)
 {
+    lastFocusedTrack_ = focusedTrack;
+    lastActiveContent_ = activeContent;
+    refreshLeadModelVersion();
     const auto* dc = processorRef_.getDocumentController();
-    if (dc != nullptr && activeContent.isValid() && pitchReferenceTrack_ != nullptr
-        && pitchReferenceTrack_ != focusedTrack)
-        pianoRoll_.setPitchReferences(readPitchReferences(*dc, *pitchReferenceTrack_, activeContent));
-    else
-        pianoRoll_.setPitchReferences({});
+    std::vector<PitchReferenceSnapshot> references;
+    std::vector<ReferenceLeadIsolation::Input> unknown;
+    harmonyInputs_.clear();
+    if (dc != nullptr && pitchReferenceTrack_ != nullptr)
+    {
+        std::map<ContentKey, bool> seen;
+        for (const auto& region : dc->getPlaybackRegionProjectionsFor(pitchReferenceTrack_->getPlaybackRegions()))
+        {
+            if (!region.contentProjection.isValid())
+                continue;
+            const auto content = dc->readContentSnapshot(region.contentKey);
+            if (content == nullptr || content->timeGrid == nullptr
+                || content->pitchCurve == nullptr || content->pitchCurve->isEmpty())
+                continue;
+
+            auto curve = content->pitchCurve;
+            const auto input = ReferenceLeadIsolation::makeInput(region.contentKey, *content);
+            if (input.buffer != nullptr && content->originalF0State == OriginalF0State::Ready)
+            {
+                auto& entry = leadCache_[input.key];
+                if (!entry.matches(input))
+                    entry = {input.buffer, input.audioRevision, input.start, input.length,
+                             input.sampleRate, input.pitchOriginSeconds, {}, {}};
+                const auto known = dc->readReferenceHarmony(input.key);
+                if (known.has_value())
+                    entry.harmony = known;
+                if (seen.emplace(input.key, true).second)
+                {
+                    if (entry.harmony.value_or(false))
+                        harmonyInputs_.push_back(input);
+                    else if (!entry.harmony.has_value())
+                        unknown.push_back(input);
+                }
+                if (useIsolatedLead_ && entry.harmony.value_or(false) && entry.isolatedPitch != nullptr)
+                    curve = entry.isolatedPitch;
+            }
+            if (activeContent.isValid() && pitchReferenceTrack_ != focusedTrack && region.contentKey != activeContent)
+                references.push_back({region.contentProjection, content->timeGrid, std::move(curve),
+                    static_cast<float>(content->pitchShiftSettings.getPitchRatio())});
+        }
+    }
+    for (auto it = leadCache_.begin(); it != leadCache_.end();)
+        if (it->second.buffer.expired())
+            it = leadCache_.erase(it);
+        else
+            ++it;
+    pianoRoll_.setPitchReferences(std::move(references));
+    if (harmonyInputs_.empty() && isolatingLead_)
+        cancelLeadAnalysis();
+    if (!unknown.empty() && leadRun_ == nullptr)
+        startLeadAnalysis(std::move(unknown), false);
+    refreshControls();
+}
+
+bool ReferenceEditor::LeadCacheEntry::matches(const ReferenceLeadIsolation::Input& input) const
+{
+    return buffer.lock() == input.buffer && revision == input.audioRevision && start == input.start
+        && length == input.length && rate == input.sampleRate
+        && pitchOriginSeconds == input.pitchOriginSeconds;
+}
+
+bool ReferenceEditor::refreshLeadModelVersion()
+{
+    const auto current = ReferenceLeadIsolation::readModelVersion(leadModelPath_);
+    if (current == leadModelVersion_)
+        return false;
+    leadModelVersion_ = current;
+    if (isolatingLead_)
+        cancelLeadAnalysis();
+    useIsolatedLead_ = false;
+    for (auto& entry : leadCache_)
+        entry.second.isolatedPitch.reset();
+    return true;
+}
+
+void ReferenceEditor::promptForLeadModel(const juce::String& message)
+{
+    if (harmonyInputs_.empty() || leadRun_ != nullptr || leadModelChooser_ != nullptr)
+        return;
+    const juce::WeakReference<ReferenceEditor> safe(this);
+    auto* dialog = new ConfirmDialogContent(LOC(kIsolateLead), message, {
+        { LOC(kDownloadLeadModel), [safe] {
+            juce::URL(ReferenceLeadIsolation::modelDownloadUrl).launchInDefaultBrowser();
+            if (safe != nullptr)
+                safe->chooseLeadModel();
+        } },
+        { LOC(kCancel), nullptr },
+        { LOC(kChooseLeadModel), [safe] {
+            if (safe != nullptr)
+                safe->chooseLeadModel();
+        }, true }
+    });
+    ConfirmDialogContent::launch(dialog, &contentRoot_);
+}
+
+void ReferenceEditor::chooseLeadModel()
+{
+    if (leadModelChooser_ != nullptr || harmonyInputs_.empty())
+        return;
+    const auto initial = leadModelPath_ == juce::File{}
+        ? juce::File::getSpecialLocation(juce::File::userHomeDirectory) : leadModelPath_;
+    leadModelChooser_ = std::make_unique<juce::FileChooser>(LOC(kChooseLeadModel),
+        initial, "*.onnx", true, false, &contentRoot_);
+    const juce::WeakReference<ReferenceEditor> safe(this);
+    leadModelChooser_->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+        [safe](const juce::FileChooser& chooser) {
+            if (safe == nullptr)
+                return;
+            const auto selected = chooser.getResult();
+            safe->leadModelChooser_.reset();
+            if (selected == juce::File{} || safe->harmonyInputs_.empty())
+                return;
+            if (selected != safe->leadModelPath_)
+            {
+                safe->leadModelPath_ = selected;
+                safe->syncOverlay(safe->lastFocusedTrack_, safe->lastActiveContent_);
+            }
+            if (!safe->useIsolatedLead_)
+                safe->toggleLeadIsolation();
+        });
+}
+
+void ReferenceEditor::toggleLeadIsolation()
+{
+    if (harmonyInputs_.empty())
+        return;
+    if (isolatingLead_)
+    {
+        cancelLeadAnalysis();
+        refreshControls();
+        return;
+    }
+    if (leadRun_ != nullptr)
+        return;
+    if (refreshLeadModelVersion())
+        syncOverlay(lastFocusedTrack_, lastActiveContent_);
+    if (harmonyInputs_.empty() || leadRun_ != nullptr)
+        return;
+    if (!useIsolatedLead_ && leadModelVersion_.bytes <= 0)
+    {
+        promptForLeadModel(leadModelPath_ == juce::File{} ? LOC(kLeadIsolationModelInstructions)
+                                                       : LOC(kLeadIsolationModelMissing));
+        return;
+    }
+    std::vector<ReferenceLeadIsolation::Input> pending;
+    if (!useIsolatedLead_)
+        for (const auto& input : harmonyInputs_)
+            if (leadCache_.at(input.key).isolatedPitch == nullptr)
+                pending.push_back(input);
+    if (pending.empty())
+    {
+        useIsolatedLead_ = !useIsolatedLead_;
+        syncOverlay(lastFocusedTrack_, lastActiveContent_);
+        return;
+    }
+    startLeadAnalysis(std::move(pending), true);
+}
+
+void ReferenceEditor::startLeadAnalysis(std::vector<ReferenceLeadIsolation::Input> inputs, bool isolate)
+{
+    const auto model = leadModelVersion_;
+    if (leadWorker_ == nullptr)
+        leadWorker_ = std::make_unique<juce::ThreadPool>(1);
+    auto run = leadRun_ = std::make_shared<ReferenceLeadIsolation::Run>();
+    isolatingLead_ = isolate;
+    if (isolate)
+        startTimerHz(5);
+    refreshControls();
+    const juce::WeakReference<ReferenceEditor> safe(this);
+    leadWorker_->addJob([safe, run, inputs = std::move(inputs), isolate, model]() mutable {
+        std::vector<std::optional<bool>> detections(inputs.size());
+        std::vector<std::shared_ptr<const PitchCurveSnapshot>> isolated(inputs.size());
+        bool failed = false;
+        bool modelOpened = false;
+        bool modelLoadFailed = false;
+        try
+        {
+            auto& runtime = ProcessF0Runtime::getInstance();
+            std::string error;
+            if (run->cancelled.load())
+                return;
+            if (!runtime.isReady() && !runtime.initialize(ModelPathResolver::getModelsDirectory(), &error))
+                throw std::runtime_error(error);
+            const auto f0 = runtime.getF0Service();
+            const auto env = runtime.getOrtEnv();
+            run->attachInference(f0);
+            Ort::Session session{nullptr};
+            if (isolate && !run->cancelled.load()) {
+                modelLoadFailed = true;
+                session = ReferenceLeadIsolation::openModel(model.file, *env);
+                modelLoadFailed = false;
+                modelOpened = true;
+            }
+            for (size_t i = 0; i < inputs.size() && !run->cancelled.load(); ++i)
+            {
+                if (isolate)
+                    isolated[i] = ReferenceLeadIsolation::analyzeLead(inputs[i], session, *f0, *run, [&](float p) {
+                        run->progress.store(juce::roundToInt(100.0 * (i + p) / inputs.size()));
+                    });
+                else
+                    detections[i] = ReferenceLeadIsolation::hasHarmony(inputs[i], *f0, *run);
+            }
+        }
+        catch (const std::exception& e)
+        {
+            failed = true;
+            if (!run->cancelled.load())
+                AppLogger::warn("[ReferenceLead] " + juce::String(e.what()));
+        }
+        juce::MessageManager::callAsync([safe, run, inputs = std::move(inputs), isolate, failed, model, modelOpened, modelLoadFailed,
+                                         detections = std::move(detections), isolated = std::move(isolated)]() mutable {
+            if (safe == nullptr || safe->leadRun_ != run)
+                return;
+            safe->leadRun_.reset();
+            safe->isolatingLead_ = false;
+            safe->stopTimer();
+            if (isolate && !(model == ReferenceLeadIsolation::readModelVersion(safe->leadModelPath_)))
+            {
+                safe->syncOverlay(safe->lastFocusedTrack_, safe->lastActiveContent_);
+                return;
+            }
+            for (size_t i = 0; i < inputs.size(); ++i)
+            {
+                const auto it = safe->leadCache_.find(inputs[i].key);
+                if (it == safe->leadCache_.end() || !it->second.matches(inputs[i]))
+                    continue;
+                if (isolate && isolated[i] != nullptr)
+                    it->second.isolatedPitch = std::move(isolated[i]);
+                if (!isolate)
+                    it->second.harmony = detections[i].value_or(false);
+            }
+            if (isolate && modelOpened
+                && model.file != readLeadModelPath()
+                && !rememberLeadModelPath(model.file))
+                AppLogger::warn("[ReferenceLead] Could not save model path");
+            if (isolate && !failed)
+                safe->useIsolatedLead_ = true;
+            safe->syncOverlay(safe->lastFocusedTrack_, safe->lastActiveContent_);
+            if (isolate && modelLoadFailed)
+                safe->promptForLeadModel(LOC(kLeadIsolationModelInvalid));
+            else if (isolate && failed)
+                ConfirmDialogContent::showMessage(&safe->contentRoot_, LOC(kIsolateLead), LOC(kLeadIsolationFailed));
+        });
+    });
+}
+
+void ReferenceEditor::cancelLeadAnalysis()
+{
+    stopTimer();
+    if (leadRun_ != nullptr)
+    {
+        leadRun_->cancel();
+        leadRun_.reset();
+    }
+    isolatingLead_ = false;
+}
+
+void ReferenceEditor::timerCallback()
+{
+    if (refreshLeadModelVersion())
+    {
+        syncOverlay(lastFocusedTrack_, lastActiveContent_);
+        return;
+    }
+    if (!isolatingLead_ || leadRun_ == nullptr)
+        return;
+    const auto percent = juce::String(leadRun_->progress.load()) + "%";
+    isolateLeadButton_.setToolbarLabel(percent);
+    isolateLeadButton_.setTooltip(LOC(kCancelLeadIsolation) + " (" + percent + ")");
 }
 
 } // namespace OpenTune::PluginUI
