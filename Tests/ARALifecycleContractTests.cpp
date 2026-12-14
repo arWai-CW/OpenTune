@@ -398,14 +398,20 @@ bool check (bool value, const char* name)
     return value;
 }
 
-// Drains the queued render terminal deliveries: the stopper lands behind them.
+// Drains the queued render terminal deliveries and any AsyncUpdater they post.
 void pumpMessageQueue()
 {
     // JUCE 的 stopDispatchLoop 會永久锁存 quitMessagePosted/quitMessageReceived：
     // 第一次之後所有 post() 被拒、runDispatchLoop 立即退出。這個測試需要多次
-    // pump，因此永遠不能投 quit 訊息。改用 runDispatchLoopUntil 的固定窗口：
-    // FIFO 保證窗口開始前排好的訊息全部投遞，窗口期間晚到的跨線程投遞也能趕上。
-    juce::MessageManager::getInstance()->runDispatchLoopUntil(150);
+    // pump，因此永遠不能投 quit 訊息。用兩層 callAsync 哨兵確保第一輪投遞裡
+    // triggerAsyncUpdate() 排入的 AsyncUpdater 也已執行完畢，再退出迴圈。
+    bool drained = false;
+    juce::MessageManager::callAsync([&drained] {
+        juce::MessageManager::callAsync([&drained] { drained = true; });
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+    while (!drained && std::chrono::steady_clock::now() < deadline)
+        juce::MessageManager::getInstance()->runDispatchLoopUntil(10);
 }
 
 bool verifyNoteResetMenu(OpenTune::OpenTuneAudioProcessor& processor,
