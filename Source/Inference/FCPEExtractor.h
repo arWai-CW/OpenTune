@@ -62,6 +62,7 @@ public:
         cpuRetryAuthorize_ = std::move(authorize);
     }
     void setAnalysisProgress(F0AnalysisProgress* progress) noexcept { analysisProgress_ = progress; }
+    void setReferenceHarmonyResult(bool* result) noexcept { referenceHarmonyResult_ = result; }
 
     // 授权回调拒绝重试（owner 已 terminate）时抛出，service 据此映射为
     // OperationCancelled。
@@ -122,6 +123,7 @@ private:
     // 锁内重试授权回调（runMutex_ 下检查 lease 有效性），见上方注释。
     RetryAuthorize cpuRetryAuthorize_;
     F0AnalysisProgress* analysisProgress_{nullptr};
+    bool* referenceHarmonyResult_{nullptr};
 
     void initMelFilterbank();
     void initHannWindow();

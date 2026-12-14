@@ -94,6 +94,7 @@ struct AraF0Result {
     std::vector<float> f0;
     std::vector<float> energy;
     std::string errorMessage;
+    bool referenceHarmony{false};
 };
 
 // The flight index and the revocation set belong to one DC and are accessed

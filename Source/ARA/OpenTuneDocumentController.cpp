@@ -950,6 +950,7 @@ bool OpenTuneDocumentController::restoreArchive(juce::InputStream& input,
         target.analysisContinuationPending = entry.restored.analysisContinuationPending;
         target.registerNoteTopologyInitialization(notesPrimary);
         target.originalF0InputStamp.reset();
+        target.referenceHarmony.reset();
         target.attachSource(entry.source);
         // Archived F0 is adopted only when its recorded input stamp still
         // matches the live parent source. A mismatch (or a stamp-less older
@@ -1528,6 +1529,8 @@ bool OpenTuneDocumentController::birthContentForModification(AudioModification& 
         return false;
     }
 
+    if (!alreadyHasF0)
+        modification.referenceHarmony.reset();
     modification.originalF0InputStamp = currentStamp;
 
     // 1. Authoritative source window. Seconds stay untouched; sample addresses
@@ -1917,6 +1920,7 @@ void OpenTuneDocumentController::commitF0Completion(const AraF0Target& target, c
     else
         pitchCurve = std::make_shared<PitchCurve>();
     pitchCurve->replaceOriginalAnalysis(result.f0, result.energy, result.hopSize, result.f0SampleRate);
+    mod->referenceHarmony = result.referenceHarmony;
     applyOriginalF0ToModification(target.key, std::move(pitchCurve));
     AppLogger::log(logPrefix + "commit_applied");
 }
@@ -2507,6 +2511,13 @@ OpenTuneDocumentController::readContentSnapshot(ContentKey key) const
     const auto* mod = findAudioModificationByContentKey(key);
     if (mod == nullptr || !mod->hasContentState()) return nullptr;
     return mod->snapshotContent();
+}
+
+std::optional<bool> OpenTuneDocumentController::readReferenceHarmony(ContentKey key) const
+{
+    jassert(juce::MessageManager::getInstance()->isThisTheMessageThread());
+    const auto* mod = findAudioModificationByContentKey(key);
+    return mod != nullptr && mod->hasReadyOriginalF0() ? mod->referenceHarmony : std::nullopt;
 }
 
 // ARA mutation API implementations — Processor delegates ARA writes here

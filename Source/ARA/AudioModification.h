@@ -35,6 +35,7 @@ struct AudioModification
     // 内容所有权
     std::optional<ContentState> content;
     std::optional<OriginalF0InputStamp> originalF0InputStamp;
+    std::optional<bool> referenceHarmony;
     bool analysisContinuationPending{false};
     bool noteTopologyInitPending{false};
 

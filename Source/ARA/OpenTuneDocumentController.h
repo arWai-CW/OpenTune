@@ -131,6 +131,7 @@ public:
 
     /** Phase 4: 返回 EditableContentSnapshot — 唯一的跨域 snapshot 类型 */
     std::shared_ptr<const EditableContentSnapshot> readContentSnapshot(ContentKey key) const;
+    std::optional<bool> readReferenceHarmony(ContentKey key) const;
 
     std::vector<PlaybackRegionProjection> getPlaybackRegionProjectionsFor(
         const std::vector<juce::ARAPlaybackRegion*>& playbackRegions) const;

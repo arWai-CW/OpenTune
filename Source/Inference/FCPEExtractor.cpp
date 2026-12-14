@@ -1,5 +1,6 @@
 #include "FCPEExtractor.h"
 #include "F0AnalysisProgress.h"
+#include "Reference/ReferenceHarmony.h"
 #include "Utils/TimeCoordinate.h"
 #include "../DSP/ResamplingManager.h"
 #include "../Utils/AppLogger.h"
@@ -478,6 +479,9 @@ std::vector<float> FCPEExtractor::extractF0(
     float* outputData = outputTensors[0].GetTensorMutableData<float>();
     const int outFrames = static_cast<int>(
         outputTensors[0].GetTensorTypeAndShapeInfo().GetElementCount() / OUT_DIMS);
+
+    if (referenceHarmonyResult_ != nullptr)
+        *referenceHarmonyResult_ = ReferenceHarmony::detect(outputData, outFrames, confidenceThreshold_);
 
     auto f0 = decodeF0(outputData, outFrames, confidenceThreshold_);
 

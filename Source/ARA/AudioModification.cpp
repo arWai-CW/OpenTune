@@ -65,6 +65,7 @@ void AudioModification::clearOriginalAnalysis()
     ++content->pitchRevision;
     ++content->contentRevision;
     originalF0InputStamp.reset();
+    referenceHarmony.reset();
     analysisContinuationPending = false;
     birthState = AudioModificationBirthState::WaitingForSource;
 }
