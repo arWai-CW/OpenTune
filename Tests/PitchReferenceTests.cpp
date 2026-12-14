@@ -175,6 +175,26 @@ bool testTuneUsesCroppedReferencePitchOrigin()
         && segmentNearPitch(plan.segments.front(), {225, 225, 225, 225}, 0.1);
 }
 
+bool testTuneSkipsReferenceWhileLeadPitchIsPending()
+{
+    const auto grid = TimeGridSnapshot::makeIdentity(1.0);
+    const PitchReferenceSnapshot target{{0.0, 1.0, 0.0, 1.0}, grid, makeCurve({200, 200, 200, 200})};
+    const PitchReferenceSnapshot pending{
+        {0.0, 1.0, 0.0, 1.0}, grid, makeCurve({225, 225, 225, 225}), 1.0f, {}, true};
+    const auto blocked = planPitchReferenceCorrection(target, {pending}, {{0, 4}});
+    auto ready = pending;
+    ready.leadPitchPending = false;
+    const auto fallback = planPitchReferenceCorrection(target, {ready}, {{0, 4}});
+
+    ready.curve = makeCurve({250, 250, 250, 250});
+    const auto completed = planPitchReferenceCorrection(target, {pending, ready}, {{0, 4}});
+    return blocked.segments.empty() && !blocked.hasVoicedOverlap
+        && fallback.segments.size() == 1
+        && segmentNearPitch(fallback.segments.front(), {225, 225, 225, 225}, 0.1)
+        && completed.segments.size() == 1
+        && segmentNearPitch(completed.segments.front(), {250, 250, 250, 250}, 0.1);
+}
+
 bool testReferenceFirstSelectionStillFocusesTheSelectedTarget()
 {
     const auto grid = TimeGridSnapshot::makeIdentity(1.0);
@@ -1217,6 +1237,10 @@ int main()
     }
     if (!testTuneUsesCroppedReferencePitchOrigin()) {
         std::fputs("FAIL: Tuning must sample isolated reference pitch at its cropped origin\n", stderr);
+        return 1;
+    }
+    if (!testTuneSkipsReferenceWhileLeadPitchIsPending()) {
+        std::fputs("FAIL: Reference tuning must skip mixed pitch while lead isolation is pending\n", stderr);
         return 1;
     }
     if (!testReferenceHarmonyRequiresRepeatedCompetingPeaks()) {

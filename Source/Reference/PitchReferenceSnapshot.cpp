@@ -73,7 +73,7 @@ PitchReferenceCorrection planPitchReferenceCorrection(
     const auto& placement = target.projection;
     for (const auto& reference : references) {
         const auto& refPlacement = reference.projection;
-        if (canSample(reference) && halfOpenRangesOverlap(
+        if (!reference.leadPitchPending && canSample(reference) && halfOpenRangesOverlap(
                 placement.timelineStartSeconds, placement.timelineEndSeconds(),
                 refPlacement.timelineStartSeconds, refPlacement.timelineEndSeconds())) {
             overlapping.push_back({reference, F0Timeline::forCurve(*reference.curve)});

@@ -697,6 +697,7 @@ void ReferenceEditor::syncOverlay(const juce::ARARegionSequence* focusedTrack, C
                 continue;
 
             auto curve = content->pitchCurve;
+            bool leadPitchPending = false;
             const auto input = ReferenceLeadIsolation::makeInput(region.contentKey, *content, region.contentProjection);
             if (input.buffer != nullptr && content->originalF0State == OriginalF0State::Ready)
             {
@@ -720,10 +721,12 @@ void ReferenceEditor::syncOverlay(const juce::ARARegionSequence* focusedTrack, C
                 }
                 if (useIsolatedLead_ && entry.harmony.value_or(false) && entry.hasUsablePitch())
                     curve = entry.isolatedPitch;
+                leadPitchPending = useIsolatedLead_ && entry.harmony.value_or(true)
+                    && entry.isolatedPitch == nullptr;
             }
             if (activeContent.isValid() && pitchReferenceTrack_ != focusedTrack && region.contentKey != activeContent)
                 references.push_back({region.contentProjection, content->timeGrid, std::move(curve),
-                    static_cast<float>(content->pitchShiftSettings.getPitchRatio())});
+                    static_cast<float>(content->pitchShiftSettings.getPitchRatio()), {}, leadPitchPending});
         }
     }
     for (auto it = leadCache_.begin(); it != leadCache_.end();)
