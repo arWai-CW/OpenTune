@@ -2048,7 +2048,7 @@ if(OPENTUNE_BUILD_TESTS)
         Source/Content/ContentEditCommands.cpp
         Source/Utils/AppLogger.cpp
         Source/Utils/AutomationLane.cpp
-        Source/Utils/LegacyNoteGenerator.cpp
+        Source/Utils/NoteGenerator.cpp
         Source/Utils/PianoRollEditAction.cpp
         Source/Utils/PitchCurve.cpp
         Source/Utils/SimdAccelerator.cpp
