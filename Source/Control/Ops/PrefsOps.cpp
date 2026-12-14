@@ -35,8 +35,8 @@ constexpr const char* kJobKindPrefsApply = "prefsApply";
 struct PrefsRequest
 {
     std::optional<float> tuningHz;
-    /** editingScheme: true for openDyne (notes primary), false for openTune. */
-    std::optional<bool> notesPrimary;
+    /** editingScheme wire token: "openTune", "openDyne" or "mix". */
+    std::optional<std::string> editingScheme;
     std::optional<bool> hybridMode;
     std::optional<bool> experimentalFeatures;
     /** renderingPriority: true for cpuFirst, false for gpuFirst. */
@@ -103,11 +103,12 @@ bool parsePrefsSet(const JsonValue& params, PrefsRequest& out, std::string& why)
         return false;
     }
     if (const JsonValue* scheme = reader.member("editingScheme")) {
-        if (!scheme->isString() || (scheme->text() != "openTune" && scheme->text() != "openDyne")) {
-            why = "editingScheme must be openTune or openDyne";
+        if (!scheme->isString()
+            || (scheme->text() != "openTune" && scheme->text() != "openDyne" && scheme->text() != "mix")) {
+            why = "editingScheme must be openTune, openDyne or mix";
             return false;
         }
-        out.notesPrimary = scheme->text() == "openDyne";
+        out.editingScheme = scheme->text();
     }
     if (!readBoolean(reader, "hybridMode", out.hybridMode)
         || !readBoolean(reader, "experimentalFeatures", out.experimentalFeatures)
@@ -119,7 +120,7 @@ bool parsePrefsSet(const JsonValue& params, PrefsRequest& out, std::string& why)
     }
     if (tuning)
         out.tuningHz = roundedTuning(*tuning);
-    if (!out.tuningHz && !out.notesPrimary && !out.hybridMode
+    if (!out.tuningHz && !out.editingScheme && !out.hybridMode
         && !out.experimentalFeatures && !out.cpuFirst && !out.f0Model && !out.accessibilityModeEnabled) {
         why = "params must have at least one member";
         return false;
@@ -133,9 +134,14 @@ ProcessingPreferencePatch preferencePatch(const PrefsRequest& request)
 {
     ProcessingPreferencePatch patch;
     patch.tuningHz = request.tuningHz;
-    if (request.notesPrimary)
-        patch.audioEditingScheme = *request.notesPrimary ? AudioEditingScheme::Scheme::NotesPrimary
-                                                         : AudioEditingScheme::Scheme::CorrectedF0Primary;
+    if (request.editingScheme) {
+        if (*request.editingScheme == "openDyne")
+            patch.audioEditingScheme = AudioEditingScheme::Scheme::NotesPrimary;
+        else if (*request.editingScheme == "mix")
+            patch.audioEditingScheme = AudioEditingScheme::Scheme::Mix;
+        else
+            patch.audioEditingScheme = AudioEditingScheme::Scheme::CorrectedF0Primary;
+    }
     patch.lightPitchCorrectionEnabled = request.hybridMode;
     patch.experimentalFeaturesEnabled = request.experimentalFeatures;
     if (request.cpuFirst)
@@ -230,7 +236,11 @@ void recordDelta(ControlOpContext& context, ControlWriteEnvelope& envelope,
     }
     if (delta.scheme) {
         const auto name = [](AudioEditingScheme::Scheme scheme) {
-            return scheme == AudioEditingScheme::Scheme::NotesPrimary ? "openDyne" : "openTune";
+            switch (scheme) {
+                case AudioEditingScheme::Scheme::NotesPrimary: return "openDyne";
+                case AudioEditingScheme::Scheme::Mix: return "mix";
+                default: return "openTune";
+            }
         };
         addPreferenceChange(envelope, "editingScheme", "Editing scheme", JsonValue::string(name(before.audioEditingScheme)),
                             JsonValue::string(name(after.audioEditingScheme)), JsonValue());
@@ -398,7 +408,9 @@ public:
             envelope_.emplace(context);
             const auto initial = readProcessingPreferenceState(context.processor().getAppPreferences());
             const auto requested = computeProcessingPreferenceDelta(initial, preferencePatch(request_));
-            watch_ = requested.scheme && request_.notesPrimary.value_or(false)
+            const bool targetsNotesScheme = request_.editingScheme
+                && (*request_.editingScheme != "openTune");
+            watch_ = requested.scheme && targetsNotesScheme
                 ? captureNotesWatch(context) : NotesWatch{};
 
             auto completion = std::make_shared<RuntimeCompletionState>();

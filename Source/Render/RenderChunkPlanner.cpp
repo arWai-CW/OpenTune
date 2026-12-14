@@ -1,12 +1,17 @@
 #include "RenderChunkPlanner.h"
 #include "../Utils/TimeCoordinate.h"
 #include <algorithm>
+#include <limits>
+#include <cmath>
 
 namespace OpenTune {
 
 namespace {
 
 constexpr double kMaxRenderChunkDurationSeconds = 8.0;
+// 強制切點的低能量谷底搜尋窗寬度（上限前 1.5 秒）。
+constexpr int64_t kForcedSplitValleySearchSamples =
+    static_cast<int64_t>(1.5 * TimeCoordinate::kRenderSampleRate);
 constexpr int64_t kMaxRenderChunkSamples = static_cast<int64_t>(
     TimeCoordinate::secondsToSamplesExact(kMaxRenderChunkDurationSeconds,
                                           TimeCoordinate::kRenderSampleRate));
@@ -107,13 +112,76 @@ int64_t advancePastProtectedRanges(int64_t splitSample,
     return splitSample;
 }
 
+// 在 [searchBegin, forcedSplit) 內的 hop-aligned 位置中找 RMS 最低的切點。
+// rmsEnvelope 索引 = sample / hopSize。找不到包络資料時回傳 forcedSplit。
+int64_t findLowestEnergyHopAlignedBoundary(int64_t searchBegin,
+                                           int64_t forcedSplit,
+                                           int hopSize,
+                                           const std::vector<float>& rmsEnvelope)
+{
+    if (rmsEnvelope.empty() || hopSize <= 0 || forcedSplit <= searchBegin)
+        return forcedSplit;
+
+    int64_t bestSample = forcedSplit;
+    float bestRms = std::numeric_limits<float>::max();
+    bool found = false;
+    for (int64_t pos = ((searchBegin + hopSize - 1) / hopSize) * hopSize;
+         pos < forcedSplit; pos += hopSize)
+    {
+        const int64_t frame = pos / hopSize;
+        if (frame < 0 || static_cast<size_t>(frame) >= rmsEnvelope.size())
+            continue;
+        const float rms = rmsEnvelope[static_cast<size_t>(frame)];
+        if (rms < bestRms)
+        {
+            bestRms = rms;
+            bestSample = pos;
+            found = true;
+        }
+    }
+    return found ? bestSample : forcedSplit;
+}
+
 } // namespace
+
+std::vector<float> RenderChunkPlanner::computeHopRmsEnvelope(const juce::AudioBuffer<float>& audio,
+                                                             int hopSize)
+{
+    std::vector<float> envelope;
+    if (hopSize <= 0 || audio.getNumSamples() <= 0 || audio.getNumChannels() <= 0)
+        return envelope;
+
+    const int64_t numSamples = audio.getNumSamples();
+    const int numChannels = audio.getNumChannels();
+    const size_t frames = static_cast<size_t>((numSamples + hopSize - 1) / hopSize);
+    envelope.resize(frames, 0.0f);
+    for (size_t frame = 0; frame < frames; ++frame)
+    {
+        const int64_t begin = static_cast<int64_t>(frame) * hopSize;
+        const int64_t end = std::min(numSamples, begin + hopSize);
+        double sumSq = 0.0;
+        for (int ch = 0; ch < numChannels; ++ch)
+        {
+            const float* data = audio.getReadPointer(ch);
+            for (int64_t pos = begin; pos < end; ++pos)
+            {
+                const double v = data[pos];
+                sumSq += v * v;
+            }
+        }
+        const double count = static_cast<double>(end - begin) * numChannels;
+        envelope[frame] = count > 0.0
+            ? static_cast<float>(std::sqrt(sumSq / count)) : 0.0f;
+    }
+    return envelope;
+}
 
 std::vector<int64_t> RenderChunkPlanner::buildChunkBoundariesFromSilentGaps(
     int64_t sampleCount,
     const std::vector<SilentGap>& silentGaps,
     int hopSize,
-    const std::vector<ProtectedRange>& protectedRanges)
+    const std::vector<ProtectedRange>& protectedRanges,
+    const std::vector<float>* rmsEnvelope)
 {
     std::vector<int64_t> boundaries;
     if (sampleCount <= 0 || hopSize <= 0) {
@@ -165,6 +233,18 @@ std::vector<int64_t> RenderChunkPlanner::buildChunkBoundariesFromSilentGaps(
                 splitSample = ((chunkStart / hopSize) + 1) * static_cast<int64_t>(hopSize);
             }
 
+            // 低能量谷底優先：被迫在最大長度處切分時，於上限前
+            // kForcedSplitValleySearchSamples 的窗內選 RMS 最低的 hop-aligned
+            // 位置（呼吸/換氣谷底），避免硬切在持續母音的高能量段。谷底仍可能
+            // 落在 protected range 內——下方的 advancePastProtectedRanges 會
+            // 照樣推進，維持 active-EQ Note 不被切斷的強約束。
+            if (rmsEnvelope != nullptr && !rmsEnvelope->empty()) {
+                const int64_t searchBegin = std::max(chunkStart + static_cast<int64_t>(hopSize),
+                    splitSample - kForcedSplitValleySearchSamples);
+                splitSample = findLowestEnergyHopAlignedBoundary(
+                    searchBegin, splitSample, hopSize, *rmsEnvelope);
+            }
+
             if (splitSample >= anchorEnd) {
                 break;
             }
@@ -194,7 +274,8 @@ std::vector<RenderChunkPlanner::ChunkRange> RenderChunkPlanner::selectChunksInte
     const std::vector<ProtectedRange>& protectedRanges,
     int64_t requestStartSample,
     int64_t requestEndSampleExclusive,
-    int hopSize)
+    int hopSize,
+    const std::vector<float>* rmsEnvelope)
 {
     std::vector<ChunkRange> chunks;
     if (contentSampleCount <= 0 || requestEndSampleExclusive <= requestStartSample || hopSize <= 0) {
@@ -208,7 +289,7 @@ std::vector<RenderChunkPlanner::ChunkRange> RenderChunkPlanner::selectChunksInte
     }
 
     const auto chunkBoundaries = buildChunkBoundariesFromSilentGaps(
-        contentSampleCount, silentGaps, hopSize, protectedRanges);
+        contentSampleCount, silentGaps, hopSize, protectedRanges, rmsEnvelope);
     if (chunkBoundaries.size() < 2) {
         chunks.push_back({clampedRequestStart, clampedRequestEnd});
         return chunks;

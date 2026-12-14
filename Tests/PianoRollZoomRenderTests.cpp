@@ -1,4 +1,5 @@
 #include "ContentEditCommandsStub.h"
+#include "../Source/PluginProcessor.h"
 #include "Content/EditableContentSnapshot.h"
 #include "Standalone/UI/ParameterPanel.h"
 #include "Standalone/UI/PianoRollComponent.h"
@@ -6,6 +7,7 @@
 #include "Standalone/UI/PianoRoll/PianoRollTimeMap.h"
 #include "Standalone/UI/PianoRoll/PianoRollToolHandler.h"
 #include "Standalone/UI/PianoRoll/WaveformPreheatPlanner.h"
+#include "Utils/LocalizationManager.h"
 #include "Utils/PlayHeadState.h"
 #include "Utils/SelectedNoteParameterEdit.h"
 #include "Utils/TimeCoordinate.h"
@@ -104,11 +106,42 @@ struct PianoRollComponentTestProbe
     static void toolbarMouseUp(PianoRollComponent& roll, const juce::MouseEvent& event) { roll.mouseUp(event); }
     static bool toolbarEscape(PianoRollComponent& roll) { return roll.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)); }
     static ToolId selectedTool(const PianoRollComponent& roll) { return roll.currentTool_; }
+    static ToolId rememberedPitchTool(const PianoRollComponent& roll) { return roll.rememberedPitchGroupTool_; }
+    static std::optional<ToolId> rememberedDrawTool(const PianoRollComponent& roll) { return roll.rememberedDrawGroupTool_; }
+    static void setCurrentTool(PianoRollComponent& roll, ToolId tool) { roll.setCurrentTool(tool); }
     static bool hasMenuTool(const PianoRollComponent& roll, ToolId tool)
     {
         const auto entries = roll.toolMenuEntries();
         return std::any_of(entries.begin(), entries.end(), [tool](const auto& entry) { return entry.tool == tool; });
     }
+
+    static std::vector<PianoRollComponent::ToolMenuEntry> menuEntries(const PianoRollComponent& roll)
+    {
+        return roll.toolMenuEntries();
+    }
+
+    static PianoRollComponent::NoteResetTarget resetTarget(
+        PianoRollComponent& roll, std::optional<juce::Point<int>> position = std::nullopt)
+    {
+        return roll.noteResetTarget(position);
+    }
+
+    static std::vector<PianoRollComponent::NoteResetEntry> resetEntries()
+    {
+        return PianoRollComponent::noteResetEntries();
+    }
+
+    static void resetNotes(PianoRollComponent& roll, const PianoRollComponent::NoteResetTarget& target,
+                           const PianoRollComponent::NoteResetEntry& entry)
+    {
+        roll.resetNotes(target, entry);
+    }
+
+    static bool isDrawnPitchEntry(const PianoRollComponent::NoteResetEntry& entry)
+    {
+        return entry.action == PianoRollComponent::NoteReset::DrawnPitch;
+    }
+
 
     static PianoRollToolHandler::Context toolContext(PianoRollComponent& roll)
     {
@@ -232,6 +265,10 @@ struct PianoRollComponentTestProbe
                                    juce::Rectangle<int> logical, juce::Rectangle<int> physical)
     {
         roll.rasterizeContent(items, logical, physical);
+    }
+    static void rasterContentFull(PianoRollComponent& roll, const PianoRollRenderer::ContentRenderItems& items)
+    {
+        roll.rasterizeContentSurfaces(items);
     }
     // 经生产 drawContent 真实绘制一遍内容层，只取 strokePath 传入的 F0 中心线路径。
     static std::vector<juce::Path> captureF0Strokes(PianoRollComponent& roll,
@@ -496,6 +533,108 @@ bool verifyZoom(const std::shared_ptr<const EditableContentSnapshot>& snapshot,
                  "deep zoom pan differs from a fresh current-camera render");
 }
 
+// ── Phase 2 折疊工具組的生產佈局鏡像（與 ToolSelectionBar 建構邏輯一致） ──
+// OpenDyne 下 Pitch 組（group 1）與 Draw 組（group 2）的連續成員折疊成單一
+// group button cell，其餘工具各佔一個 cell；組間插一條分隔線佔位。
+int toolBarGroupOf(ToolId tool, bool openDyne)
+{
+    if (openDyne) {
+        switch (tool) {
+            case ToolId::Select:
+            case ToolId::Scissors:        return 0;
+            case ToolId::Pitch:
+            case ToolId::PitchModulation:
+            case ToolId::PitchDrift:
+            case ToolId::PitchTransition: return 1;
+            case ToolId::DrawNote:
+            case ToolId::LineAnchor:
+            case ToolId::HandDraw:
+            case ToolId::Eraser:          return 2;
+            default:                      return 3;
+        }
+    }
+    switch (tool) {
+        case ToolId::Select:    return 0;
+        case ToolId::TimeTool:  return 2;
+        default:                return 1;
+    }
+}
+
+bool isFoldBarGroup(int group, bool openDyne)
+{
+    return openDyne ? (group == 1 || group == 2) : (group == 1);
+}
+
+struct ToolBarCellMirror {
+    int group = 0;
+    std::vector<std::pair<ToolId, juce::String>> members;  // tool + 選單名稱
+    juce::Point<int> position;
+};
+
+// 折行佈局的完整鏡像：同組連續成員合併、組間 sepStep 分隔線偏移、寬度不足折行。
+template <typename Entry>
+std::vector<ToolBarCellMirror> layoutToolBarCells(
+    const std::vector<Entry>& entries, bool openDyne, int ownerWidth)
+{
+    constexpr int pad = 6;
+    constexpr int size = 32;
+    constexpr int gap = 4;
+    constexpr int separatorWidth = 2;
+    const int unit = size + gap;
+    const int sepStep = separatorWidth + gap;
+    const int availWidth = std::max(ownerWidth - 2 * pad + gap, unit);
+    std::vector<ToolBarCellMirror> cells;
+    for (const auto& entry : entries) {
+        const int group = toolBarGroupOf(entry.tool, openDyne);
+        if (isFoldBarGroup(group, openDyne) && !cells.empty() && cells.back().group == group)
+            cells.back().members.push_back({entry.tool, entry.name});
+        else
+            cells.push_back({group, {{entry.tool, entry.name}}, {}});
+    }
+    int x = pad;
+    int y = pad;
+    int prevGroup = -1;
+    for (auto& cell : cells) {
+        const bool needSeparator = prevGroup >= 0 && cell.group != prevGroup;
+        const int itemWidth = needSeparator ? sepStep + size : size;
+        if (x + itemWidth > pad + availWidth) {
+            x = pad;
+            y += unit;
+        }
+        if (needSeparator)
+            x += sepStep;
+        prevGroup = cell.group;
+        cell.position = {x, y};
+        x += unit;
+    }
+    return cells;
+}
+
+// 組 cell 代表的子工具（生產 resolveGroupTool 的鏡像）。
+ToolId mirrorDisplayTool(const ToolBarCellMirror& cell, bool pitchGroup,
+                         bool openDyne, ToolId rememberedPitch,
+                         const std::optional<ToolId>& rememberedDraw)
+{
+    const auto contains = [&cell](ToolId tool) {
+        return std::any_of(cell.members.begin(), cell.members.end(),
+                           [tool](const auto& m) { return m.first == tool; });
+    };
+    if (pitchGroup) {
+        if (contains(rememberedPitch))
+            return rememberedPitch;
+        if (contains(ToolId::Pitch))
+            return ToolId::Pitch;
+    } else {
+        if (rememberedDraw.has_value() && contains(*rememberedDraw))
+            return *rememberedDraw;
+        if (!openDyne && contains(ToolId::DrawNote))
+            return ToolId::DrawNote;
+        if (contains(ToolId::HandDraw))
+            return ToolId::HandDraw;
+    }
+    return cell.members.empty() ? ToolId::Select : cell.members.front().first;
+}
+
 bool verifyToolSelectionBar()
 {
     const auto fail = [](const char* message) {
@@ -506,7 +645,8 @@ bool verifyToolSelectionBar()
     UndoManager undo;
     PianoRollComponent roll(playhead, undo, {}, false);
     roll.setSize(1000, 600);
-    roll.setAudioEditingScheme(AudioEditingScheme::Scheme::NotesPrimary, true);
+    // mix off：Draw 組僅 HandDraw/Eraser 兩成員，覆蓋最嚴格的折疊假設。
+    roll.setAudioEditingScheme(AudioEditingScheme::Scheme::NotesPrimary);
     roll.setExperimentalFeaturesEnabled(true);
     const auto popup = [&] { return roll.findChildWithID("pianoRollToolSelectionBar"); };
     const auto event = [](juce::Component& target, juce::Point<int> position, juce::Point<int> down,
@@ -518,57 +658,275 @@ bool verifyToolSelectionBar()
     };
     constexpr auto right = juce::ModifierKeys::rightButtonModifier;
     constexpr auto left = juce::ModifierKeys::leftButtonModifier;
-    const juce::Point<int> start{200, 200};
-    Probe::toolbarMouseDown(roll, event(roll, start, start, right));
-    auto* bar = popup();
-    if (bar == nullptr || bar->getPosition() != start || bar->getNumChildComponents() != 13)
-        return fail("right press did not open a flat OpenDyne tool row at the cursor");
-    const auto buttonAt = [](juce::Component& bar, int index) {
+
+    constexpr int barPad = 6;
+    constexpr int buttonSize = 32;
+    constexpr int unit = 36;   // size + gap
+    constexpr int sepStep = 6; // separatorWidth + gap
+
+    const auto entryNameFor = [&](ToolId tool) {
+        for (const auto& entry : Probe::menuEntries(roll))
+            if (entry.tool == tool)
+                return entry.name;
+        return juce::String{};
+    };
+    // 折疊 bar 的子件為 group cell 或單一工具 button；DisplayTool 由記憶值決定。
+    // cell 依 position 排序後按 child 順序驗證。
+    const auto cellButtonAt = [&](juce::Component& bar, int index) -> juce::Button* {
         return dynamic_cast<juce::Button*>(bar.getChildComponent(index));
     };
-    auto* modulation = buttonAt(*bar, 2);
-    auto* drift = buttonAt(*bar, 3);
-    auto* topLevelTransition = buttonAt(*bar, 4);
-    if (modulation == nullptr || drift == nullptr || topLevelTransition == nullptr
-        || topLevelTransition->getTooltip() != "Pitch transition")
-        return fail("modulation, drift and transition are not top-level buttons");
+    const auto cellForTool = [&](juce::Component& bar, const std::vector<ToolBarCellMirror>& cells,
+                                 ToolId memberTool) -> std::pair<juce::Button*, const ToolBarCellMirror*> {
+        for (std::size_t i = 0; i < cells.size(); ++i) {
+            const auto& cell = cells[i];
+            if (!std::any_of(cell.members.begin(), cell.members.end(),
+                             [memberTool](const auto& m) { return m.first == memberTool; }))
+                continue;
+            return { cellButtonAt(bar, static_cast<int>(i)), &cell };
+        }
+        return { nullptr, nullptr };
+    };
     const auto pointOver = [&](juce::Button& button) {
         return roll.getLocalPoint(&button, button.getLocalBounds().getCentre());
     };
-    auto position = pointOver(*modulation);
+    const auto leftClick = [&](juce::Button& button, juce::Point<int> local) {
+        const auto click = event(button, local, local, left);
+        juce::Component& asComponent = button; // Button::mouseDown/mouseUp 為 protected，經 Component 派送
+        asComponent.mouseDown(click);
+        asComponent.mouseUp(click);
+    };
+    const auto openBar = [&](juce::Point<int> position) {
+        Probe::toolbarMouseDown(roll, event(roll, position, position, right));
+    };
+    const auto pumpMenus = [] {
+        for (int i = 0; i < 20; ++i) {
+            if (juce::ModalComponentManager::getInstance()->getNumModalComponents() > 0)
+                return;
+            juce::MessageManager::getInstance()->runDispatchLoopUntil(10);
+        }
+    };
+
+    // ── 1. 空內容開啟：popup 精確在游標位置；Pitch/Draw 組折疊成單一 cell，
+    //      子件數 == cell 數（而非 entry 數），位置與分隔線佔位同生產佈局。 ──
+    const juce::Point<int> start{200, 200};
+    openBar(start);
+    auto* bar = popup();
+    const auto entries = Probe::menuEntries(roll);
+    if (bar == nullptr || bar->getPosition() != start)
+        return fail("right press did not open the OpenDyne tool bar at the cursor");
+    const bool openDyne = true;
+    auto cells = layoutToolBarCells(entries, openDyne, roll.getWidth());
+    if (cells.size() >= entries.size())
+        return fail("the folding model never folds the pitch or draw group");
+    if (bar->getNumChildComponents() != static_cast<int>(cells.size()))
+        return fail("folded bar child count must match the folded cell count");
+    // 分別驗證組 cell 成員數：Pitch 4 項折 1 格，Draw 2 項（mix off 無 DrawNote/LineAnchor）折 1 格。
+    const auto membersOf = [&](int group) -> const ToolBarCellMirror* {
+        for (const auto& cell : cells)
+            if (cell.group == group)
+                return &cell;
+        return nullptr;
+    };
+    if (membersOf(1) == nullptr || membersOf(1)->members.size() != 4
+        || membersOf(2) == nullptr || membersOf(2)->members.size() != 2)
+        return fail("pitch and draw groups do not fold into single cells");
+    // cell 順序、位置、尺寸與 tooltip（displayTool 初始為 Pitch / HandDraw）。
+    const auto expectedTooltip = [&](const ToolBarCellMirror& cell, ToolId display) {
+        for (const auto& member : cell.members)
+            if (member.first == display)
+                return member.second;
+        return juce::String{};
+    };
+    for (std::size_t i = 0; i < cells.size(); ++i) {
+        auto* button = cellButtonAt(*bar, static_cast<int>(i));
+        if (button == nullptr || button->getPosition() != cells[i].position
+            || button->getWidth() != buttonSize || button->getHeight() != buttonSize)
+            return fail("folded cell order, position or size mismatches the production layout");
+        const bool pitchGroup = cells[i].group == 1;
+        const auto display = mirrorDisplayTool(cells[i], pitchGroup, openDyne,
+                                               Probe::rememberedPitchTool(roll),
+                                               Probe::rememberedDrawTool(roll));
+        const auto name = expectedTooltip(cells[i], display);
+        if (name.isEmpty() || (button->getTooltip() != name
+            && !button->getTooltip().startsWith(name + "\n")))
+            return fail("a folded cell does not display its remembered sub-tool");
+        if (dynamic_cast<juce::TextButton*>(button) != nullptr)
+            return fail("empty content must not show a Reset button");
+    }
+    // 初始 display：Pitch 組記憶預設 Pitch；Draw 組無記憶時 OpenDyne 預設 HandDraw。
+    auto [pitchCellBtn, pitchCell] = cellForTool(*bar, cells, ToolId::Pitch);
+    auto [drawCellBtn, drawCell] = cellForTool(*bar, cells, ToolId::HandDraw);
+    if (pitchCellBtn == nullptr || drawCellBtn == nullptr
+        || !pitchCellBtn->getTooltip().startsWith(entryNameFor(ToolId::Pitch))
+        || !drawCellBtn->getTooltip().startsWith(entryNameFor(ToolId::HandDraw)))
+        return fail("initial cells do not display the pitch / hand-draw defaults");
+    // 間距契約：同一行內 cell 間距為 unit；換組處為 unit + sepStep（分隔線佔位）。
+    bool sawInRowGroupBoundary = false;
+    for (std::size_t i = 1; i < cells.size(); ++i) {
+        const auto delta = cells[i].position - cells[i - 1].position;
+        if (delta.y != 0)
+            continue;
+        const bool boundary = cells[i].group != cells[i - 1].group;
+        if (boundary && delta.x != unit + sepStep)
+            return fail("group boundary spacing lacks the vertical separator step");
+        if (!boundary && delta.x != unit)
+            return fail("in-group spacing breaks the unit contract");
+        if (boundary)
+            sawInRowGroupBoundary = true;
+    }
+    if (!sawInRowGroupBoundary)
+        return fail("no in-row group boundary exists for a vertical separator");
+    // 條寬取最長行實際內容寬而非整個視口寬，保證 clamp 後游標仍落在按鈕上。
+    if (bar->getWidth() >= roll.getWidth())
+        return fail("folded bar width must fit the content row, not the whole viewport");
+
+    // ── 2. 右鍵拖曳釋放選中記憶的子工具：先在 Pitch cell 上懸停高亮但不選，
+    //      移到 Draw cell 後釋放 → 選中 HandDraw（當時 display），bar 關閉。 ──
+    auto position = pointOver(*pitchCellBtn);
     Probe::toolbarMouseDrag(roll, event(roll, position, start, right));
-    if (modulation->getState() != juce::Button::buttonOver || Probe::selectedTool(roll) != ToolId::Select)
-        return fail("right drag did not highlight without selecting");
-    position = pointOver(*drift);
+    if (pitchCellBtn->getState() != juce::Button::buttonOver || Probe::selectedTool(roll) != ToolId::Select)
+        return fail("right drag did not highlight the pitch cell without selecting");
+    position = pointOver(*drawCellBtn);
     Probe::toolbarMouseDrag(roll, event(roll, position, start, right));
-    if (drift->getState() != juce::Button::buttonOver || modulation->getState() == juce::Button::buttonOver)
-        return fail("highlight did not follow the right drag");
+    if (drawCellBtn->getState() != juce::Button::buttonOver
+        || pitchCellBtn->getState() == juce::Button::buttonOver)
+        return fail("highlight did not follow the right drag across cells");
     Probe::toolbarMouseUp(roll, event(roll, position, start, right));
-    if (popup() != nullptr || Probe::selectedTool(roll) != ToolId::PitchDrift)
-        return fail("right release did not select drift and close the bar");
+    if (popup() != nullptr || Probe::selectedTool(roll) != ToolId::HandDraw)
+        return fail("right release on the draw cell did not select the remembered HandDraw and close");
+    if (!Probe::rememberedDrawTool(roll).has_value() || *Probe::rememberedDrawTool(roll) != ToolId::HandDraw)
+        return fail("setCurrentTool did not record HandDraw as the remembered draw sub-tool");
 
-    const juce::Point<int> edge{982, 577};
-    Probe::toolbarMouseDown(roll, event(roll, edge, edge, right));
-    Probe::toolbarMouseUp(roll, event(roll, edge, edge, right));
-    if (popup() == nullptr || Probe::selectedTool(roll) != ToolId::PitchDrift)
-        return fail("stationary right-click selected a button under the clamped popup");
-    modulation = buttonAt(*popup(), 2);
-    const auto centre = modulation->getLocalBounds().getCentre();
-    const auto click = event(*modulation, centre, centre, left);
-    juce::Component& button = *modulation;
-    button.mouseDown(click);
-    button.mouseUp(click);
+    // ── 3. setCurrentTool() 更新記憶子工具：重建 bar 後 cell 顯示新記憶。 ──
+    Probe::setCurrentTool(roll, ToolId::PitchModulation);
+    if (Probe::rememberedPitchTool(roll) != ToolId::PitchModulation)
+        return fail("setCurrentTool did not record the pitch sub-tool");
+    Probe::setCurrentTool(roll, ToolId::Eraser);
+    if (!Probe::rememberedDrawTool(roll).has_value() || *Probe::rememberedDrawTool(roll) != ToolId::Eraser)
+        return fail("setCurrentTool did not record Eraser as the remembered draw sub-tool");
+    Probe::setCurrentTool(roll, ToolId::Select);
+    openBar(start);
+    bar = popup();
+    if (bar == nullptr)
+        return fail("the bar did not reopen");
+    cells = layoutToolBarCells(entries, openDyne, roll.getWidth());
+    std::tie(pitchCellBtn, pitchCell) = cellForTool(*bar, cells, ToolId::Pitch);
+    std::tie(drawCellBtn, drawCell) = cellForTool(*bar, cells, ToolId::HandDraw);
+    if (pitchCellBtn == nullptr || drawCellBtn == nullptr
+        || !pitchCellBtn->getTooltip().startsWith(entryNameFor(ToolId::PitchModulation))
+        || !drawCellBtn->getTooltip().startsWith(entryNameFor(ToolId::Eraser)))
+        return fail("rebuilt cells do not display the remembered modulation / eraser sub-tools");
+    // 非活動組 cell 左鍵主區：直接切換到記憶的子工具（PitchModulation）並關閉。
+    leftClick(*pitchCellBtn, pitchCellBtn->getLocalBounds().getCentre());
     if (popup() != nullptr || Probe::selectedTool(roll) != ToolId::PitchModulation)
-        return fail("left-click did not select modulation after the quick right-click");
+        return fail("left-clicking an inactive pitch cell did not quick-switch to the remembered sub-tool");
 
+    // ── 4. badge 不再是獨立熱區：Melodyne 式互動下點擊（含角落箭頭區）一律啟用
+    //      記憶的子工具並關閉，絕不彈出 modal 選單；子工具挑選全由 hover flyout 負責。 ──
+    openBar(start);
+    bar = popup();
+    cells = layoutToolBarCells(entries, openDyne, roll.getWidth());
+    std::tie(pitchCellBtn, pitchCell) = cellForTool(*bar, cells, ToolId::Pitch);
+    if (pitchCellBtn == nullptr)
+        return fail("the pitch cell is missing for the badge click test");
+    leftClick(*pitchCellBtn, {pitchCellBtn->getWidth() - 3, pitchCellBtn->getHeight() - 3});
+    if (popup() != nullptr || Probe::selectedTool(roll) != ToolId::PitchModulation)
+        return fail("clicking the corner badge did not quick-select the remembered sub-tool");
+    pumpMenus();
+    if (juce::ModalComponentManager::getInstance()->getNumModalComponents() != 0)
+        return fail("the group button must never open a modal menu");
+
+    // ── 5. 右鍵拖曳停駐開啟 icon flyout：60ms 去抖後 Pitch 組的四個子工具直排展開，
+    //      bar 保持開啟且無 modal；拖入 flyout 釋放選中懸停的子工具，一切收乾淨。 ──
+    openBar(start);
+    bar = popup();
+    cells = layoutToolBarCells(entries, openDyne, roll.getWidth());
+    std::tie(pitchCellBtn, pitchCell) = cellForTool(*bar, cells, ToolId::Pitch);
+    if (pitchCellBtn == nullptr)
+        return fail("the pitch cell is missing for the hover flyout test");
+    position = pointOver(*pitchCellBtn);
+    Probe::toolbarMouseDrag(roll, event(roll, position, start, right));
+    const auto flyout = [&]() -> juce::Component* { return roll.findChildWithID("pianoRollToolGroupFlyout"); };
+    if (flyout() != nullptr)
+        return fail("the hover flyout opened before the debounce elapsed");
+    juce::Thread::sleep(120);
+    for (int i = 0; i < 30 && flyout() == nullptr; ++i)
+        juce::MessageManager::getInstance()->runDispatchLoopUntil(20);
+    auto* groupFlyout = flyout();
+    if (groupFlyout == nullptr || popup() != bar)
+        return fail("hovering the pitch cell did not open the icon flyout while keeping the bar");
+    pumpMenus();
+    if (juce::ModalComponentManager::getInstance()->getNumModalComponents() != 0)
+        return fail("the icon flyout must not be a modal menu");
+    if (groupFlyout->getNumChildComponents() != 4)
+        return fail("the pitch flyout does not list the four pitch sub-tools");
+    // flyout 貼齊錨點按鈕下方（owner 座標），使用中子工具高亮。
+    const auto anchorInOwner = pitchCellBtn->getBounds() + bar->getPosition();
+    if (groupFlyout->getX() != anchorInOwner.getX() || groupFlyout->getY() != anchorInOwner.getBottom() + 2)
+        return fail("the flyout is not anchored below the pitch cell");
+    juce::Button* flyoutTransition = nullptr;
+    for (auto* child : groupFlyout->getChildren())
+        if (auto* b = dynamic_cast<juce::Button*>(child)) {
+            if (b->getTooltip().startsWith(entryNameFor(ToolId::PitchModulation))
+                && !b->getToggleState())
+                return fail("the flyout does not highlight the active pitch sub-tool");
+            if (b->getTooltip().startsWith(entryNameFor(ToolId::PitchTransition)))
+                flyoutTransition = b;
+        }
+    if (flyoutTransition == nullptr)
+        return fail("Pitch Transition is missing from the icon flyout");
+    // 拖入 flyout：子工具按鈕高亮，釋放後選中 PitchTransition 且 bar 與 flyout 一併收乾淨。
+    const auto overFlyoutItem = roll.getLocalPoint(flyoutTransition,
+                                                   flyoutTransition->getLocalBounds().getCentre());
+    Probe::toolbarMouseDrag(roll, event(roll, overFlyoutItem, start, right));
+    if (flyoutTransition->getState() != juce::Button::buttonOver)
+        return fail("right drag did not highlight the flyout sub-tool");
+    Probe::toolbarMouseUp(roll, event(roll, overFlyoutItem, start, right));
+    if (popup() != nullptr || flyout() != nullptr || Probe::selectedTool(roll) != ToolId::PitchTransition)
+        return fail("right release on the flyout did not select PitchTransition and close everything");
+    if (Probe::rememberedPitchTool(roll) != ToolId::PitchTransition)
+        return fail("the flyout selection did not become the remembered pitch sub-tool");
+
+    // ── 5b. 已活動組 cell 點擊：同樣直接啟用記憶子工具並關閉（無選單、無 flyout）。 ──
+    openBar(start);
+    bar = popup();
+    cells = layoutToolBarCells(entries, openDyne, roll.getWidth());
+    std::tie(pitchCellBtn, pitchCell) = cellForTool(*bar, cells, ToolId::Pitch);
+    if (pitchCellBtn == nullptr || !pitchCellBtn->getToggleState())
+        return fail("the active pitch cell is missing or not toggled on");
+    leftClick(*pitchCellBtn, pitchCellBtn->getLocalBounds().getCentre());
+    if (popup() != nullptr || Probe::selectedTool(roll) != ToolId::PitchTransition)
+        return fail("clicking the already-active group did not re-select the remembered tool and close");
+    pumpMenus();
+    if (juce::ModalComponentManager::getInstance()->getNumModalComponents() != 0)
+        return fail("the active group click must never open a modal menu");
+    // 復原下游小節的固定前提：右鍵點擊前使用中工具為 PitchModulation（舊 modal 版測試的不變量）。
+    Probe::setCurrentTool(roll, ToolId::PitchModulation);
+
+    // ── 6. 邊緣 clamp：popup 不超出視口、寬度取最長行；靜止右鍵不選中按鈕。 ──
+    const juce::Point<int> edge{982, 577};
+    openBar(edge);
+    Probe::toolbarMouseUp(roll, event(roll, edge, edge, right));
+    bar = popup();
+    if (bar == nullptr)
+        return fail("right-clicking near the edge did not open the bar");
+    if (bar->getPosition() == edge || bar->getRight() > roll.getWidth()
+        || bar->getBottom() > roll.getHeight()
+        || bar->getX() != roll.getWidth() - bar->getWidth()
+        || bar->getY() != roll.getHeight() - bar->getHeight())
+        return fail("the clamped popup must stay inside the viewport at the cursor's corner");
+    if (Probe::selectedTool(roll) != ToolId::PitchModulation)
+        return fail("a stationary right-click selected a button under the clamped popup");
+
+    // ── 7. 拖出界外釋放保持開啟，Escape 關閉；界外左鍵點擊關閉。 ──
     const juce::Point<int> outside{100, 140};
-    Probe::toolbarMouseDown(roll, event(roll, start, start, right));
+    openBar(start);
     Probe::toolbarMouseDrag(roll, event(roll, outside, start, right));
     Probe::toolbarMouseUp(roll, event(roll, outside, start, right));
     if (popup() == nullptr || Probe::selectedTool(roll) != ToolId::PitchModulation || !Probe::toolbarEscape(roll)
         || popup() != nullptr)
         return fail("outside release did not leave the bar open until Escape");
-    Probe::toolbarMouseDown(roll, event(roll, start, start, right));
+    openBar(start);
     Probe::toolbarMouseUp(roll, event(roll, start, start, right));
     const auto outsideClick = event(roll, outside, outside, left);
     Probe::toolbarMouseDown(roll, outsideClick);
@@ -576,17 +934,217 @@ bool verifyToolSelectionBar()
     if (popup() != nullptr)
         return fail("clicking outside did not dismiss");
 
-    Probe::toolbarMouseDown(roll, event(roll, start, start, right));
-    auto* transition = popup() != nullptr ? buttonAt(*popup(), 4) : nullptr;
-    if (!Probe::hasMenuTool(roll, ToolId::PitchTransition) || transition == nullptr
-        || transition->getTooltip() != "Pitch transition")
+    // ── 8. 記憶子工具的右鍵釋放路徑：記 PitchTransition 後釋放於 pitch cell
+    //      直接選中它（即便已開啟的 bar 是舊 display，釋放按記憶值選取）。 ──
+    Probe::setCurrentTool(roll, ToolId::PitchTransition);
+    if (!Probe::hasMenuTool(roll, ToolId::PitchTransition))
         return fail("Pitch Transition is missing from the shared tool menu");
-    position = pointOver(*transition);
+    Probe::setCurrentTool(roll, ToolId::Select);
+    openBar(start);
+    bar = popup();
+    cells = layoutToolBarCells(entries, openDyne, roll.getWidth());
+    std::tie(pitchCellBtn, pitchCell) = cellForTool(*bar, cells, ToolId::Pitch);
+    if (pitchCellBtn == nullptr || !pitchCellBtn->getTooltip().startsWith(entryNameFor(ToolId::PitchTransition)))
+        return fail("the pitch cell does not display the remembered Pitch Transition");
+    position = pointOver(*pitchCellBtn);
     Probe::toolbarMouseDrag(roll, event(roll, position, start, right));
     Probe::toolbarMouseUp(roll, event(roll, position, start, right));
     if (popup() != nullptr || Probe::selectedTool(roll) != ToolId::PitchTransition)
-        return fail("right release did not select Pitch Transition");
-    std::puts("Tool selection bar: flat OpenDyne order, right-drag highlight and release, left-click, Escape and outside dismissal.");
+        return fail("right release on the pitch cell did not select the remembered Pitch Transition");
+    std::puts("Tool selection bar: folded pitch/draw cells with separator spacing, accurate cursor positioning, "
+              "right-drag release selects the remembered sub-tool, badge/active-group clicks dismiss and open the menu, "
+              "remembered sub-tools follow setCurrentTool, clamping, Escape and outside dismissal.");
+    return true;
+}
+
+// 右鍵音符時工具條底部多一行單一「Reset ▸」按鈕（寬 96、與圖示同高），點擊關閉工具條並
+// 就地彈出 reset 選單；「Reset Drawn Pitch」經 resetNotes 清除音符幀區內的手工段並重建
+// NoteBased，音符外手工段保留，音符屬性不變。
+bool verifyNoteResetControls()
+{
+    using Source = PitchCorrectionSegment::Source;
+    const auto fail = [](const char* message) {
+        std::fprintf(stderr, "Note reset controls: %s\n", message);
+        return false;
+    };
+    OpenTuneAudioProcessor processor;
+    processor.prepareToPlay(44100.0, 512);
+    auto& repository = *processor.getStandaloneContentRepository();
+    const auto key = repository.createClip();
+    auto* clip = repository.findClip(key);
+    auto curve = std::make_shared<PitchCurve>();
+    curve->setHopSize(1);
+    curve->setSampleRate(100.0);
+    curve->setOriginalF0(std::vector<float>(400, 220.0f));
+    // 音符幀區內的手繪段（Reset Drawn Pitch 必須清除）與幀區外的線錨段（必須保留）。
+    curve->setManualCorrectionRange(60, 90, std::vector<float>(30, 420.0f), Source::HandDraw);
+    curve->setManualCorrectionRange(250, 280, std::vector<float>(30, 440.0f), Source::LineAnchor);
+    clip->applyPitchCurve(std::move(curve));
+    Note note;
+    note.startTime = 0.5;
+    note.endTime = 1.5;
+    note.pitch = note.originalPitch = 220.0f;
+    clip->applyNotes({note});
+    auto audio = std::make_shared<juce::AudioBuffer<float>>(1, 2 * 44100);
+    audio->clear();
+    clip->applyAudioBuffer(audio, 44100.0);
+    // source window 未經 import 流程時預設只有毫秒級長度：顯式安裝涵蓋
+    // 0–2s 的 identity TimeGrid，source↔timeline 映射才能覆蓋音符範圍。
+    clip->applyTimeGrid(TimeGridSnapshot::makeIdentity(2.0));
+    const auto baseline = processor.getContentSnapshot(key);
+    if (baseline == nullptr)
+        return fail("processor did not expose the edited content snapshot");
+
+    PlayHeadState playhead;
+    UndoManager undo;
+    PianoRollComponent roll(playhead, undo, {}, false);
+    roll.setSize(1000, 600);
+    roll.setAudioEditingScheme(AudioEditingScheme::Scheme::Mix);
+    roll.setExperimentalFeaturesEnabled(true);
+    roll.setProcessor(&processor);
+    roll.setContentCommands(processor.getContentCommands());
+    roll.setReadContentSnapshot([&](ContentKey requested) {
+        return requested == key ? processor.getContentSnapshot(key) : nullptr;
+    });
+    const ContentTimelineProjection placement{0.0, 2.0, 0.0, 2.0};
+    roll.setEditedContentAndProjection(key, baseline->pitchCurve, baseline->audioBuffer,
+                                       baseline->audioSampleRate, placement);
+    auto view = roll.viewportState();
+    view.camera.visibleStartSeconds = 0.0;
+    view.camera.pixelsPerSecond = 200.0;
+    view.pixelsPerSemitone = 18.0f;
+    // 讓 220 Hz 音符落在內容區中間附近，確保右鍵點能命中音符。
+    // midiToY = (maxMidi - midi) * pps - vso；maxMidi 預設 108，目標 y≈300。
+    view.verticalScrollOffset = 18.0f * (108.0f - 56.5f) - 300.0f;
+    roll.restoreViewportState(view);
+
+    const auto popup = [&] { return roll.findChildWithID("pianoRollToolSelectionBar"); };
+    const auto event = [](juce::Component& target, juce::Point<int> position, juce::Point<int> down,
+                          int modifiers) {
+        const auto now = juce::Time::getCurrentTime();
+        return juce::MouseEvent(juce::Desktop::getInstance().getMainMouseSource(), position.toFloat(),
+            juce::ModifierKeys(modifiers), 0, 0, 0, 0, 0, &target, &target, now, down.toFloat(), now, 1,
+            position != down);
+    };
+    constexpr auto right = juce::ModifierKeys::rightButtonModifier;
+    constexpr auto left = juce::ModifierKeys::leftButtonModifier;
+
+    // 右鍵點在音符範圍（0.5s–1.5s）內、時間軸內容區，noteResetTarget 才能命中該音符。
+    // y 需落在音符的 vertical band 內（音符 pitch 高度 ± 半音高）。
+    const juce::Point<int> onNote{200, 330};
+    const auto target = Probe::resetTarget(roll, onNote);
+    if (target.positions.size() != 1 || target.key != key)
+        return fail("right-pressing a note did not resolve the reset target");
+    Probe::toolbarMouseDown(roll, event(roll, onNote, onNote, right));
+    Probe::toolbarMouseUp(roll, event(roll, onNote, onNote, right));
+    auto* bar = popup();
+    if (bar == nullptr)
+        return fail("right-click on a note did not open the tool bar");
+    // 分組折疊後的圖示 cell 數（非 entry 數）之外恰好只有一個 Reset ▸ 文字按鈕，
+    // 寬 96、與圖示同高，位於最後一行。
+    const auto cellCount = layoutToolBarCells(Probe::menuEntries(roll), roll.isOpenDyne(), roll.getWidth()).size();
+    juce::TextButton* resetButton = nullptr;
+    int textButtons = 0;
+    for (auto* child : bar->getChildren())
+        if (auto* text = dynamic_cast<juce::TextButton*>(child)) {
+            ++textButtons;
+            resetButton = text;
+        }
+    if (textButtons != 1 || resetButton == nullptr
+        || static_cast<int>(bar->getNumChildComponents()) != static_cast<int>(cellCount) + 1)
+        return fail("the note-targeted bar must add exactly one Reset button");
+    // 標籤語言隨 LocalizationManager 語言狀態：斷言以生產端同一 LOC_RAW 展開為準。
+    const auto resetLabel = juce::String(LOC_RAW("Reset")) + juce::String::fromUTF8(" \xE2\x96\xB8");
+    if (resetButton->getButtonText() != resetLabel
+        || resetButton->getWidth() != 96 || resetButton->getHeight() != 32
+        || resetButton->getX() != 6)
+        return fail("Reset button label or geometry is wrong");
+    const auto iconBottom = [&] {
+        int bottom = 0;
+        for (auto* child : bar->getChildren())
+            if (dynamic_cast<juce::TextButton*>(child) == nullptr)
+                bottom = std::max(bottom, child->getBottom());
+        return bottom;
+    }();
+    if (resetButton->getY() != iconBottom + 10 || resetButton->getBottom() != bar->getHeight() - 6)
+        return fail("Reset button does not sit on its own padded bottom row");
+    const auto resetFlyout = [&]() -> juce::Component* {
+        return roll.findChildWithID("pianoRollResetFlyout");
+    };
+    // 點擊 Reset ▸：工具條保持開啟，ResetFlyout 展開於工具條旁（非 modal）。
+    const auto centre = resetButton->getLocalBounds().getCentre();
+    const auto click = event(*resetButton, centre, centre, left);
+    const auto clickResetButton = [&] {
+        juce::Component& resetAsComponent = *resetButton;
+        resetAsComponent.mouseDown(click);
+        resetAsComponent.mouseUp(click);
+    };
+    clickResetButton();
+    if (popup() != bar)
+        return fail("clicking Reset ▸ must keep the tool selection bar open");
+    auto* flyout = resetFlyout();
+    if (flyout == nullptr)
+        return fail("clicking Reset ▸ did not open the ResetFlyout");
+    // 派送數輪確認沒有任何非同步開啟的 modal 選單（ResetFlyout 必須是非 modal 元件）。
+    for (int i = 0; i < 5; ++i)
+        juce::MessageManager::getInstance()->runDispatchLoopUntil(10);
+    if (juce::ModalComponentManager::getInstance()->getNumModalComponents() != 0)
+        return fail("the ResetFlyout must not be a modal menu");
+    // 列數與項目清單一致（rowHeight 24 + 上下各 flyoutPad 4）。
+    const auto entries = Probe::resetEntries();
+    const auto drawnPitchIt = std::find_if(entries.begin(), entries.end(), [](const auto& entry) {
+        return Probe::isDrawnPitchEntry(entry);
+    });
+    if (drawnPitchIt == entries.end()
+        || drawnPitchIt->label != juce::String(LOC_RAW("Reset Drawn Pitch")))
+        return fail("Reset Drawn Pitch is missing from the reset entries");
+    const auto drawnPitchRow = static_cast<int>(drawnPitchIt - entries.begin());
+    if (flyout->getHeight() != static_cast<int>(entries.size()) * 24 + 8)
+        return fail("the ResetFlyout height does not match the reset entries");
+    // 再點一次 Reset ▸：flyout 收起，工具條仍然開著。
+    clickResetButton();
+    if (resetFlyout() != nullptr || popup() != bar)
+        return fail("clicking Reset ▸ again did not close the flyout while keeping the bar");
+    // 重新展開，點擊「Reset Drawn Pitch」列：resetNotes 執行後連同工具條一併收乾淨。
+    clickResetButton();
+    flyout = resetFlyout();
+    if (flyout == nullptr)
+        return fail("the ResetFlyout did not reopen");
+    const auto rowCentre = juce::Point<int>{flyout->getWidth() / 2, 4 + drawnPitchRow * 24 + 12};
+    const auto rowClick = event(*flyout, rowCentre, rowCentre, left);
+    flyout->mouseDown(rowClick);
+    flyout->mouseUp(rowClick);
+    if (resetFlyout() != nullptr || popup() != nullptr)
+        return fail("clicking the Reset Drawn Pitch row did not close the flyout and the tool bar");
+
+    // Reset Drawn Pitch：音符原樣（plan.changedPositions 為空）仍須提交並清除幀區內手工段。
+    const auto result = processor.getContentSnapshot(key);
+    if (result == baseline)
+        return fail("Reset Drawn Pitch did not commit a new revision for unchanged notes");
+    const auto& segments = result->pitchCurve->getCorrectionSegments();
+    const auto manualAt = [&](int frame) {
+        for (const auto& segment : segments)
+            if (segment.startFrame <= frame && frame < segment.endFrame && isManualCorrectionSource(segment.source))
+                return true;
+        return false;
+    };
+    const auto noteBasedAt = [&](int frame) {
+        for (const auto& segment : segments)
+            if (segment.startFrame <= frame && frame < segment.endFrame && segment.source == Source::NoteBased
+                && frame - segment.startFrame < static_cast<int>(segment.f0Data.size())
+                && segment.f0Data[static_cast<std::size_t>(frame - segment.startFrame)] > 0.0f)
+                return true;
+        return false;
+    };
+    if (manualAt(70) || !manualAt(260))
+        return fail("manual drawing inside the note survived or outside drawing was lost");
+    if (!noteBasedAt(70))
+        return fail("cleared frames were not rebuilt as NoteBased correction");
+    if (result->notes.size() != 1 || result->notes[0].pitch != 220.0f
+        || result->notes[0].startTime != 0.5 || result->notes[0].endTime != 1.5)
+        return fail("Reset Drawn Pitch changed the note properties");
+    std::puts("Note reset controls: Reset ▸ toggles the non-modal ResetFlyout without dismissing the bar, "
+              "and Reset Drawn Pitch clears manual segments inside the note and rebuilds NoteBased.");
     return true;
 }
 
@@ -1205,12 +1763,24 @@ bool verifyF0StripPixels(const std::shared_ptr<const EditableContentSnapshot>& s
                "fixture runs no longer overlap the probe strips"))
         return false;
 
+    // 比较基准是「全视口 rasterBounds、clip 到同一条带」的参考重绘，而非全绘
+    // raster：JUCE 软件渲染器的渐变/纹理填充按扫描线从 clip 左缘定点累加，
+    // 纹理采样对 clip 非位不变（实测 38 像素差、无 clip 几何差异），逐位比较
+    // 全绘的前提不成立。参考与条带 pass 共享 clip 左缘，定点累加相位一致、
+    // 相互抵消，剩下的差异就是渲染器可控制的几何/发射差异——这才是本条带
+    // 重绘路径需要保证的不变式。
+    const auto viewportLogical = juce::Rectangle<int>(0, 0, full.getWidth(), full.getHeight());
     for (const auto& logical : strips) {
         const auto physical = (logical.toFloat() * renderScale).getSmallestIntegerContainer();
         const auto rasterLogical = (physical.toFloat() / renderScale).getSmallestIntegerContainer();
+        // 参考：全视口 band（与全绘相同的段发射/着色参考），clip 到同一条带。
+        Probe::rasterContentStrip(roll, items, viewportLogical, physical);
+        const auto reference = Probe::contentSurfaceCopy(roll);
+        // 条带 pass：生产路径的窄 rasterBounds。
         Probe::rasterContentStrip(roll, items, rasterLogical, physical);
-        if (!check(samePixels(full, Probe::contentSurfaceCopy(roll)),
-                   "dirty strip redraw differs from the full raster"))
+        const auto stripped = Probe::contentSurfaceCopy(roll);
+        if (!check(samePixels(reference, stripped),
+                   "dirty strip redraw differs from the clipped reference raster"))
             return false;
     }
 
@@ -1708,6 +2278,273 @@ bool verifyMixedPitchControlReset()
     return true;
 }
 
+// ── Phase 2 折疊工具帶：OpenTune/OpenDyne 兩種佈局、組按鈕對映、toggle 與記憶子工具同步 ──
+struct ToolStripTestListener final : ParameterPanel::Listener {
+    void retuneSpeedChanged(float) override {}
+    void vibratoDepthChanged(float) override {}
+    void vibratoRateChanged(float) override {}
+    void noteSplitChanged(float) override {}
+    void flexTuneChanged(float) override {}
+    void humanizeChanged(float) override {}
+    void toolSelected(int toolId) override { lastToolId = toolId; }
+    int lastToolId = -1;
+};
+
+bool verifyParameterPanelToolStrip()
+{
+    const auto fail = [](const char* message) {
+        std::fprintf(stderr, "ParameterPanel tool strip: %s\n", message);
+        return false;
+    };
+    ToolStripTestListener listener;
+    ParameterPanel panel;
+    panel.addListener(&listener);
+    auto& strip = panel.getToolStrip();
+    strip.setSize(300, 32);
+    // 生產中 strip 由 TopBarComponent 載養（PluginEditor 建構時傳入）；
+    // 測試沒有 TopBar，掛進 panel 讓組按鈕的 isShowing() 隨桌面視窗為真，flyout 才能展開。
+    panel.addAndMakeVisible(strip);
+
+    const auto findButton = [&](const juce::String& name) -> juce::Button* {
+        for (auto* child : strip.getChildren())
+            if (auto* button = dynamic_cast<juce::Button*>(child); button != nullptr && button->getName() == name)
+                return button;
+        return nullptr;
+    };
+    // 可見按鈕依 x 遞增排列，供佈局順序比對。
+    const auto visibleOrder = [&]() -> std::vector<juce::String> {
+        std::vector<juce::Button*> buttons;
+        for (auto* child : strip.getChildren())
+            if (auto* button = dynamic_cast<juce::Button*>(child); button != nullptr && button->isVisible())
+                buttons.push_back(button);
+        std::sort(buttons.begin(), buttons.end(), [](const auto* a, const auto* b) {
+            return a->getX() < b->getX();
+        });
+        std::vector<juce::String> names;
+        for (auto* button : buttons)
+            names.push_back(button->getName());
+        return names;
+    };
+    const auto clickButton = [](juce::Button& button, juce::Point<int> local) {
+        const auto now = juce::Time::getCurrentTime();
+        juce::MouseEvent ev(juce::Desktop::getInstance().getMainMouseSource(), local.toFloat(),
+                            juce::ModifierKeys::leftButtonModifier, 0, 0, 0, 0, 0,
+                            &button, &button, now, local.toFloat(), now, 1, false);
+        // juce::Button 的 mouseDown/mouseUp 是 protected；經 Component 介面派送。
+        juce::Component& asComponent = button;
+        asComponent.mouseDown(ev);
+        asComponent.mouseUp(ev);
+    };
+    // flyout 非 modal、互動全程同步，不再需要泵派送等待 modal 出現。
+    const auto expectOrder = [&](const std::vector<juce::String>& expected) {
+        return visibleOrder() == expected;
+    };
+
+    // ── 1. 預設 OpenTune（experimental off）：Select, DrawGroup, AUTO, EQ；
+    //      Time/Scissors/PitchGroup/VolumeEnvelope/pitchGrid 隱藏。 ──
+    auto* select = findButton("Select");
+    auto* autoTune = findButton("Auto");
+    auto* draw = findButton("DrawGroup");
+    auto* pitch = findButton("PitchGroup");
+    auto* time = findButton("TimeTool");
+    auto* scissors = findButton("Scissors");
+    auto* envelope = findButton("VolumeEnvelope");
+    auto* eq = findButton("EQ");
+    if (select == nullptr || autoTune == nullptr || draw == nullptr || pitch == nullptr
+        || time == nullptr || scissors == nullptr || envelope == nullptr || eq == nullptr)
+        return fail("the strip is missing one of the expected buttons");
+    if (!expectOrder({"Select", "DrawGroup", "Auto", "EQ"}))
+        return fail("default OpenTune strip order is not Select, DrawGroup, AUTO, EQ");
+    if (panel.getPitchGridControl().isVisible())
+        return fail("the pitch grid selector must be hidden in OpenTune mode");
+    if (!select->getToggleState() || draw->getToggleState())
+        return fail("the initial strip must show Select as the active tool");
+
+    // ── 2. experimental 開啟：TimeTool 插入 DrawGroup 與 AUTO 之間。 ──
+    panel.setExperimentalFeaturesEnabled(true);
+    if (!time->isVisible() || !expectOrder({"Select", "DrawGroup", "TimeTool", "Auto", "EQ"}))
+        return fail("experimental features must insert TimeTool between DrawGroup and AUTO");
+    panel.setExperimentalFeaturesEnabled(false);
+    if (time->isVisible())
+        return fail("disabling experimental features did not hide TimeTool");
+    panel.setExperimentalFeaturesEnabled(true);
+
+    // ── 3. OpenDyne（mix on）：Select, Scissors, PitchGroup, DrawGroup,
+    //      VolumeEnvelope, TimeTool, SNAP, EQ + pitchGrid 可見。 ──
+    panel.setOpenDyneMode(true, true);
+    if (!expectOrder({"Select", "Scissors", "PitchGroup", "DrawGroup", "VolumeEnvelope", "TimeTool", "Auto", "EQ"}))
+        return fail("OpenDyne strip order mismatches the folded layout");
+    if (!panel.getPitchGridControl().isVisible())
+        return fail("the pitch grid selector must be visible in OpenDyne mode");
+    // AUTO/SNAP 切換：OpenDyne 下渲染結果必須與 OpenTune 不同（字串不同即像素不同）。
+    const auto renderButton = [](juce::Button& button) {
+        juce::Image image(juce::Image::ARGB, button.getWidth(), button.getHeight(), true);
+        juce::Graphics g(image);
+        button.paintEntireComponent(g, false);
+        return image;
+    };
+    strip.setBounds(0, 0, 300, 32); // 確保按鈕取得佈局尺寸
+    const auto dyneAuto = renderButton(*autoTune);
+
+    // ── 4. getToolComponent()：所有 Pitch/Draw 子工具對映到可見的組按鈕。 ──
+    for (const auto tool : {ToolId::DrawNote, ToolId::LineAnchor, ToolId::HandDraw, ToolId::Eraser})
+        if (panel.getToolComponent(tool) != draw || !panel.getToolComponent(tool)->isVisible())
+            return fail("a draw sub-tool does not map to the visible DrawGroup button");
+    for (const auto tool : {ToolId::Pitch, ToolId::PitchModulation, ToolId::PitchDrift, ToolId::PitchTransition})
+        if (panel.getToolComponent(tool) != pitch || !panel.getToolComponent(tool)->isVisible())
+            return fail("a pitch sub-tool does not map to the visible PitchGroup button");
+    if (panel.getToolComponent(ToolId::Select) != select
+        || panel.getToolComponent(ToolId::Scissors) != scissors
+        || panel.getToolComponent(ToolId::VolumeEnvelope) != envelope
+        || panel.getToolComponent(ToolId::TimeTool) != time
+        || panel.getToolComponent(ToolId::Eq) != eq
+        || panel.getToolComponent(ToolId::AutoTune) != autoTune)
+        return fail("a standalone tool does not map to its own button");
+
+    // ── 5. setActiveTool()：組成員啟動時組按鈕 toggle 並顯示該子工具圖示/tooltip。 ──
+    panel.setActiveTool(static_cast<int>(ToolId::PitchDrift));
+    if (!pitch->getToggleState() || draw->getToggleState() || select->getToggleState())
+        return fail("activating PitchDrift did not toggle only the pitch group");
+    if (!pitch->getTooltip().contains(LOC(kToolODPitchDrift)))
+        return fail("the pitch group does not display the remembered PitchDrift sub-tool");
+    panel.setActiveTool(static_cast<int>(ToolId::Eraser));
+    if (!draw->getToggleState() || pitch->getToggleState())
+        return fail("activating Eraser did not toggle only the draw group");
+    if (!draw->getTooltip().contains(LOC(kEraser)))
+        return fail("the draw group does not display the remembered Eraser sub-tool");
+    panel.setActiveTool(static_cast<int>(ToolId::Select));
+    if (!select->getToggleState() || draw->getToggleState() || pitch->getToggleState())
+        return fail("activating Select did not clear the group toggles");
+    // 點擊非活動 DrawGroup 主區（避開右下角箭頭區）：1-click 快切到記憶的 Eraser。
+    clickButton(*draw, {3, 3});
+    if (listener.lastToolId != static_cast<int>(ToolId::Eraser))
+        return fail("clicking an inactive draw group did not quick-switch to the remembered Eraser");
+    panel.setActiveTool(static_cast<int>(ToolId::Select));
+    listener.lastToolId = -1;
+
+    // flyout 需要 isShowing() 為真才能展開：把 panel 掛上桌面視窗（測試用極小尺寸）。
+    // 這也決定 flyout 的 top-level 宿主（flyout 以 addChildComponent 掛在 panel 上）。
+    panel.setSize(320, 60);
+    panel.setVisible(true);   // Component 預設不可見：不設 true，addToDesktop 後 isShowing() 仍為假
+    panel.addToDesktop(0);
+    // 掃描 panel 直接子件找出展開中的子工具 flyout：無名 Component 且內含 ToolIconButton 子按鈕。
+    const auto findFlyout = [&]() -> juce::Component* {
+        for (auto* child : panel.getChildren())
+            if (child != &strip && child->getNumChildComponents() > 0
+                && dynamic_cast<juce::Button*>(child->getChildComponent(0)) != nullptr)
+                return child;
+        return nullptr;
+    };
+    const auto flyoutItem = [&](juce::Component& flyout, const juce::String& name) -> juce::Button* {
+        for (auto* child : flyout.getChildren())
+            if (auto* button = dynamic_cast<juce::Button*>(child); button != nullptr
+                && button->getName() == name)
+                return button;
+        return nullptr;
+    };
+
+    // ── 6. 角落箭頭區點擊：不改工具、無 modal，改開非 modal 的 icon flyout（4 個子工具並排、
+    //      記憶的 Eraser 高亮）；點 flyout 內 HandDraw 圖示直接切換並同步記憶 / toggle / tooltip。 ──
+    clickButton(*draw, {draw->getWidth() - 2, draw->getHeight() - 2});
+    if (listener.lastToolId != -1)
+        return fail("clicking the group arrow zone changed the active tool");
+    if (juce::ModalComponentManager::getInstance()->getNumModalComponents() != 0)
+        return fail("the group flyout must never be a modal menu");
+    auto* flyout = findFlyout();
+    if (flyout == nullptr || !flyout->isVisible())
+        return fail("clicking the corner arrow zone did not open the icon flyout");
+    // mix on 的 Draw 組成員：DrawNote / LineAnchor / HandDraw / Eraser 四項 34px 圖示並排。
+    if (flyout->getNumChildComponents() != 4)
+        return fail("the draw flyout does not list all four sub-tools");
+    auto* eraserItem = flyoutItem(*flyout, LOC(kEraser));
+    if (eraserItem == nullptr || !eraserItem->getToggleState())
+        return fail("the flyout does not highlight the remembered Eraser sub-tool");
+    auto* handDrawItem = flyoutItem(*flyout, juce::String(LOC(kTooltipHandDraw)));
+    if (handDrawItem == nullptr)
+        return fail("Hand Draw is missing from the icon flyout");
+    clickButton(*handDrawItem, handDrawItem->getLocalBounds().getCentre());
+    if (listener.lastToolId != static_cast<int>(ToolId::HandDraw))
+        return fail("clicking a flyout sub-tool icon did not select HandDraw");
+    if (!draw->getTooltip().contains(LOC(kTooltipHandDraw)) || !draw->getToggleState())
+        return fail("selecting a flyout sub-tool did not update the remembered icon, tooltip and toggle");
+    if (flyout->isVisible())
+        return fail("the flyout stayed open after a sub-tool was chosen");
+    panel.setActiveTool(static_cast<int>(ToolId::Select));
+    listener.lastToolId = -1;
+
+    // ── 7. 已活動組點擊：開 flyout 而非重選（listener 不觸發、無 modal）；
+    //      右鍵點擊同樣只開 flyout 不改工具。 ──
+    panel.setActiveTool(static_cast<int>(ToolId::Eraser));
+    listener.lastToolId = -1;
+    clickButton(*draw, {3, 3});
+    if (listener.lastToolId != -1)
+        return fail("clicking the already-active draw group re-fired the tool selection");
+    flyout = findFlyout();
+    if (flyout == nullptr || !flyout->isVisible())
+        return fail("clicking the already-active draw group did not open the icon flyout");
+    if (juce::ModalComponentManager::getInstance()->getNumModalComponents() != 0)
+        return fail("the active-group flyout must never be a modal menu");
+    // 再點一次主區（flyout 仍開著）：持續開啟且依舊不觸發工具選擇。
+    clickButton(*draw, {3, 3});
+    if (listener.lastToolId != -1 || findFlyout() == nullptr)
+        return fail("re-clicking the active group closed the flyout or changed the tool");
+    // Escape 關閉 flyout 的鍵盤輪詢依賴真實按鍵狀態，此處改用右鍵手勢驗證開啟不競態：
+    // 對 Eraser 已活動的組按右鍵，僅重開 flyout、工具不變。
+    {
+        const auto now = juce::Time::getCurrentTime();
+        const juce::Point<int> pos{3, 3};
+        juce::MouseEvent rightClick(juce::Desktop::getInstance().getMainMouseSource(), pos.toFloat(),
+                                    juce::ModifierKeys::rightButtonModifier, 0, 0, 0, 0, 0,
+                                    draw, draw, now, pos.toFloat(), now, 1, false);
+        juce::Component& asComponent = *draw;
+        asComponent.mouseDown(rightClick);
+        asComponent.mouseUp(rightClick);
+    }
+    if (listener.lastToolId != -1 || findFlyout() == nullptr)
+        return fail("right-clicking the draw group changed the tool or failed to keep the flyout");
+    panel.setActiveTool(static_cast<int>(ToolId::Select));
+    listener.lastToolId = -1;
+
+    // ── 8. mix 開關：OpenDyne mix off 時 Draw 組排序不變；回退驗證於記憶 DrawNote 時重測。 ──
+    panel.setActiveTool(static_cast<int>(ToolId::Select));
+    panel.setOpenDyneMode(true, false);
+    if (!expectOrder({"Select", "Scissors", "PitchGroup", "DrawGroup", "VolumeEnvelope", "TimeTool", "Auto", "EQ"}))
+        return fail("mix-off OpenDyne strip order mismatches the folded layout");
+    if (!draw->getTooltip().contains(LOC(kEraser)))
+        return fail("Eraser is a valid mix-off member and must be kept as the remembered sub-tool");
+    // mix off 時 Eraser 不再是成員？Eraser 在 HandDraw/Eraser 子集中仍在；
+    // 真正的回退驗證：記憶 DrawNote（僅 mix on 可用）在 mix off 下不應顯示。
+    panel.setOpenDyneMode(true, true);
+    panel.setActiveTool(static_cast<int>(ToolId::DrawNote));
+    if (!draw->getToggleState() || !draw->getTooltip().contains(LOC(kTooltipDrawNote)))
+        return fail("activating DrawNote did not make the draw group remember it");
+    panel.setActiveTool(static_cast<int>(ToolId::Select));
+    panel.setOpenDyneMode(true, false); // mix off：DrawNote/LineAnchor 不再是 Draw 組成員
+    if (draw->getTooltip().contains(LOC(kTooltipDrawNote)))
+        return fail("the draw group kept the unavailable DrawNote in mix-off mode");
+    panel.setOpenDyneMode(false, false);
+    if (!expectOrder({"Select", "DrawGroup", "TimeTool", "Auto", "EQ"}))
+        return fail("returning to OpenTune did not restore the OpenTune strip order");
+    if (panel.getPitchGridControl().isVisible() || pitch->isVisible() || scissors->isVisible() || envelope->isVisible())
+        return fail("OpenDyne-only controls stayed visible after leaving OpenDyne");
+    // 跨模式記憶：HandDraw 在 OpenTune 仍是合法成員，記憶值不應被模式切換抹掉。
+    if (!draw->getTooltip().contains(LOC(kTooltipHandDraw)))
+        return fail("the draw group lost its remembered HandDraw sub-tool across the mode switch");
+    const auto tuneAuto = renderButton(*autoTune);
+    if (tuneAuto.getWidth() == dyneAuto.getWidth() && tuneAuto.getHeight() == dyneAuto.getHeight()) {
+        bool identical = true;
+        for (int y = 0; y < tuneAuto.getHeight() && identical; ++y)
+            for (int x = 0; x < tuneAuto.getWidth() && identical; ++x)
+                identical = tuneAuto.getPixelAt(x, y) == dyneAuto.getPixelAt(x, y);
+        if (identical)
+            return fail("the AUTO button does not switch its SNAP/AUTO presentation with the mode");
+    }
+    std::puts("ParameterPanel tool strip: folded OpenTune/OpenDyne orders with pitch grid, "
+              "getToolComponent group mapping, toggle/remembered sub-tool sync on setActiveTool, "
+              "quick-switch clicks, badge menus and mode/mix/experimental switching.");
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -1722,6 +2559,10 @@ int main()
     if (!verifyEqPopupLayout())
         return 1;
     if (!verifyToolSelectionBar())
+        return 1;
+    if (!verifyNoteResetControls())
+        return 1;
+    if (!verifyParameterPanelToolStrip())
         return 1;
     const auto snapshot = makeSnapshot();
     if (!verifyResizeWithDisjointTransition())

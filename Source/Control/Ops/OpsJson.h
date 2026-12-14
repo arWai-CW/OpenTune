@@ -27,7 +27,7 @@ JsonValue controlPitchShiftJson(const PitchShiftSettings& settings);
 /** The language tag session.info and prefs.get report (en, zh, ja, ru, es). */
 const char* controlLanguageTag(Language language);
 
-/** The wire name of an editing scheme: openDyne for the notes-primary scheme, openTune otherwise. */
+/** The wire name of an editing scheme: openTune (corrected-f0 primary), openDyne (notes primary) or mix. */
 const char* controlEditingSchemeName(AudioEditingScheme::Scheme scheme);
 
 /** The members of the processing object that only session.info reports: the state of the inference

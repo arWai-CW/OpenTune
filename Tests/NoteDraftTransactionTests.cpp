@@ -288,6 +288,121 @@ bool runMixParameterUndoRestoresLineBase()
                   "Undo must restore the drawing's base frequency at its original frame");
 }
 
+// Reset Drawn Pitch / Reset All 的核心语义：音符未变化（plan.changedPositions 为空）时，
+// 显式 manualReplacementRanges 仍会清除目标音符帧区内的手绘/线锚段并重建 NoteBased，
+// 帧区外的手工部分裁断保留。两种 preserveManualOutsideEdits 模式都必须成立。
+bool runDrawnPitchReset(bool preserveManualOutsideEdits)
+{
+    using Source = PitchCorrectionSegment::Source;
+    OpenTuneAudioProcessor processor;
+    processor.prepareToPlay(44100.0, 512);
+    auto& repository = *processor.getStandaloneContentRepository();
+    auto& history = processor.getUndoManager();
+    const auto key = repository.createClip();
+    auto* clip = repository.findClip(key);
+    auto curve = std::make_shared<PitchCurve>();
+    curve->setHopSize(1);
+    curve->setSampleRate(128.0);
+    curve->setOriginalF0(std::vector<float>(512, 220.0f));
+    // 跨越写区左界的手工段，跨出的左半必须保留。
+    curve->setManualCorrectionRange(0, 60, std::vector<float>(60, 400.0f), Source::LineAnchor);
+    // 完全落在音符帧区内的手工段，必须被清除。
+    curve->setManualCorrectionRange(90, 120, std::vector<float>(30, 420.0f), Source::HandDraw);
+    // 跨越写区右界的手工段，跨出的右半必须保留。
+    curve->setManualCorrectionRange(240, 280, std::vector<float>(40, 440.0f), Source::LineAnchor);
+    clip->applyPitchCurve(std::move(curve));
+    clip->applyNotes({makeNote(50.0 / 128, 150.0 / 128, 220.0f),
+                      makeNote(150.0 / 128, 250.0 / 128, 220.0f)});
+
+    const auto baseline = processor.getContentSnapshot(key);
+    // 目标音符帧区合并为 [50, 250)；音符原样传入（pitch == originalPitch，无变化）。
+    const std::vector<F0FrameRange> replacement{{50, 250}};
+    const auto result = processor.commitNoteBasedCorrectionDraft(
+        key, baseline->notesRevision, baseline->notes, replacement, NoteGeneratorParams{},
+        "Reset Drawn Pitch", preserveManualOutsideEdits, nullptr, &replacement);
+    if (!expect(result.status == Status::Applied && history.size() == 1,
+                preserveManualOutsideEdits
+                    ? "DrawnPitch reset must commit even with unchanged notes (mix mode)"
+                    : "DrawnPitch reset must commit even with unchanged notes (legacy mode)"))
+        return false;
+
+    const auto& segments = result.contentSnapshot->pitchCurve->getCorrectionSegments();
+    const auto manualAt = [&](int frame) {
+        for (const auto& segment : segments)
+            if (segment.startFrame <= frame && frame < segment.endFrame && isManualCorrectionSource(segment.source))
+                return true;
+        return false;
+    };
+    const auto noteBasedAt = [&](int frame, float* value = nullptr) {
+        for (const auto& segment : segments) {
+            if (segment.startFrame <= frame && frame < segment.endFrame && segment.source == Source::NoteBased) {
+                if (value != nullptr) {
+                    const auto offset = static_cast<std::size_t>(frame - segment.startFrame);
+                    *value = offset < segment.f0Data.size() ? segment.f0Data[offset] : 0.0f;
+                }
+                return true;
+            }
+        }
+        return false;
+    };
+
+    bool ok = true;
+    ok &= expect(!manualAt(95) && !manualAt(110),
+                 preserveManualOutsideEdits
+                     ? "Manual segment inside the note frames must be cleared (mix mode)"
+                     : "Manual segment inside the note frames must be cleared (legacy mode)");
+    ok &= expect(manualAt(30),
+                 preserveManualOutsideEdits
+                     ? "Manual segment outside the note frames must survive, left of the edit range (mix mode)"
+                     : "Manual segment outside the note frames must survive, left of the edit range (legacy mode)");
+    ok &= expect(manualAt(270),
+                 preserveManualOutsideEdits
+                     ? "Manual segment outside the note frames must survive, right of the edit range (mix mode)"
+                     : "Manual segment outside the note frames must survive, right of the edit range (legacy mode)");
+    ok &= expect(!manualAt(50) && !manualAt(60) && !manualAt(240),
+                 "Manual pieces overlapping the note frames must not survive inside the write range");
+    float value = 0.0f;
+    ok &= expect(noteBasedAt(100, &value) && value > 0.0f,
+                 preserveManualOutsideEdits
+                     ? "NoteBased correction must be regenerated inside the cleared frames (mix mode)"
+                     : "NoteBased correction must be regenerated inside the cleared frames (legacy mode)");
+    // 跨界手工段在写区内的帧须由生成的 NoteBased 覆盖（生成段在这些帧不得为零洞）。
+    value = 0.0f;
+    ok &= expect(noteBasedAt(245, &value) && value > 0.0f,
+                 "The boundary-crossing manual piece inside the write range must be regenerated");
+    ok &= expect(result.contentSnapshot->notes[0].pitchOffset == 0.0f
+                    && result.contentSnapshot->notes.size() == 2,
+                 "Note properties must be preserved by the drawn-pitch reset");
+    if (!ok)
+        return false;
+
+    history.undo();
+    const auto undone = processor.getContentSnapshot(key);
+    const auto& undoneSegments = undone->pitchCurve->getCorrectionSegments();
+    const auto undoneManualAt = [&](int frame) {
+        for (const auto& segment : undoneSegments)
+            if (segment.startFrame <= frame && frame < segment.endFrame && isManualCorrectionSource(segment.source))
+                return true;
+        return false;
+    };
+    if (!expect(undoneManualAt(95) && undoneManualAt(30) && undoneManualAt(270) && undoneManualAt(250),
+                "Undo must restore all original manual segments including the cleared inside one"))
+        return false;
+    history.redo();
+    const auto redone = processor.getContentSnapshot(key);
+    const auto& redoneSegments = redone->pitchCurve->getCorrectionSegments();
+    const auto redoneManualAt = [&](int frame) {
+        for (const auto& segment : redoneSegments)
+            if (segment.startFrame <= frame && frame < segment.endFrame && isManualCorrectionSource(segment.source))
+                return true;
+        return false;
+    };
+    return expect(!redoneManualAt(95) && redoneManualAt(30) && redoneManualAt(270),
+                  preserveManualOutsideEdits
+                      ? "Redo must re-apply the drawn-pitch reset (mix mode)"
+                      : "Redo must re-apply the drawn-pitch reset (legacy mode)");
+}
+
 bool runVocalCleanupEditNotification()
 {
     using namespace VocalCleanup;
@@ -319,6 +434,7 @@ int main()
     juce::ScopedJuceInitialiser_GUI juceInitialiser;
     return runTransactions() && runCorrectionDraftTransaction() && runInsertionAndDeletionTransactions()
         && runMixAutoSnapScope() && runMixParameterUndoRestoresLineBase()
+        && runDrawnPitchReset(true) && runDrawnPitchReset(false)
         && runVocalCleanupEditNotification()
         ? 0 : 1;
 }

@@ -241,13 +241,18 @@ bool ContentRenderService::enqueueRender(
     // 完整计划：请求 [0, contentSampleCount) 得到全内容 chunk 几何（升序无重叠）。
     // silentGaps 与 notes 同源，直接用 snapshot 真相。
     const int64_t contentSampleCount = job.audioBuffer->getNumSamples();
+    // 谷底搜尋用的 RMS 包络：canonical 音訊以 render hop 為單位計算一次，
+    // 供 planner 在被迫最大長度切分時優先選低能量位置。
+    const auto rmsEnvelope = RenderChunkPlanner::computeHopRmsEnvelope(
+        *job.audioBuffer, RenderChunkPlanner::kRenderHopSize);
     const auto chunkRanges = RenderChunkPlanner::selectChunksIntersectingRange(
         contentSampleCount,
         job.contentSnapshot->silentGaps,
         protectedRanges,
         0,
         contentSampleCount,
-        RenderChunkPlanner::kRenderHopSize);
+        RenderChunkPlanner::kRenderHopSize,
+        &rmsEnvelope);
     if (chunkRanges.empty())
         return false;
 

@@ -303,9 +303,10 @@ struct ImportOperation::State {
     // R7：每个已提交项立即请求刷新，不等待。
     void requestRefresh(ImportItem& item)
     {
+        // 音符工具面（OpenDyne / Mix）导入时自动生成音符。
         const bool schemeNotes = !request.generateNotes
-                                 && processor.getAppPreferences().getAudioEditingScheme()
-                                        == AudioEditingScheme::Scheme::NotesPrimary;
+                                 && AudioEditingScheme::usesNotesPrimaryScheme(
+                                        processor.getAppPreferences().getAudioEditingScheme());
         const bool generateNotes = request.generateNotes || schemeNotes;
 
         OpenTuneAudioProcessor::ContentRefreshRequest refresh;

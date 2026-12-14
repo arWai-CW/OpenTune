@@ -17,8 +17,11 @@ install_manifest.txt
 !cmake/*.cmake
 models/*
 pc_nsf_hifigan_44.1k_ONNX/
-docs/
+docs/*
 docs/UserGuide.html
+!docs/adr/
+!docs/adr/*.md
+!docs/code-architecture-review.md
 .*/
 # .*/ 会忽略点开头的目录；Actions 工作流必须入库
 !.github/

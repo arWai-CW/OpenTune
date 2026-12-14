@@ -60,7 +60,6 @@ struct SharedPreferencesState {
     Language language = Language::Chinese;
     ThemeId theme = ThemeId::Aurora;
     AudioEditingScheme::Scheme audioEditingScheme = AudioEditingScheme::Scheme::CorrectedF0Primary;
-    bool openDyneMixEnabled = false;
     PianoRollVisualPreferences pianoRollVisualPreferences;
     ZoomSensitivityConfig::ZoomSensitivitySettings zoomSensitivity =
         ZoomSensitivityConfig::ZoomSensitivitySettings::getDefault();
@@ -84,6 +83,12 @@ struct SharedPreferencesState {
     bool noteTransposePreviewEnabled = false;  ///< 拖动音符移调时试听预览
     bool outOfScaleDragEnabled = false;
     bool accessibilityModeEnabled = false;  ///< 无障碍模式（读屏播报等，默认关闭）
+    // 記憶的 PianoRoll 縮放倍率：使用者調整過水平/垂直縮放後持久化，
+    // 下次啟動或切換內容時優先於自動 fit。null 表示尚無記憶值（自動定位行為不變）。
+    // clamp 範圍：pixelsPerSecond [10, 1000]（TimelineViewportPolicy）、
+    // pixelsPerSemitone [5, 400]（PianoRollComponent）。
+    std::optional<double> rememberedPixelsPerSecond;
+    std::optional<float> rememberedPixelsPerSemitone;
 };
 
 struct StandalonePreferencesState {
@@ -150,7 +155,6 @@ public:
     void setNoteTransposePreviewEnabled(bool enabled);
     bool getNoteTransposePreviewEnabled() const;
     void setOutOfScaleDragEnabled(bool enabled);
-    void setOpenDyneMixEnabled(bool enabled);
     bool getOutOfScaleDragEnabled() const;
 
     void setAccessibilityModeEnabled(bool enabled);
@@ -179,6 +183,13 @@ public:
 
     PluginEditorSize getDefaultPluginEditorSize();
     void setDefaultPluginEditorSize(PluginEditorSize size);
+
+    /** 記憶的 PianoRoll 縮放倍率（水平 px/sec + 垂直 px/semitone）。寫入時會
+     *  clamp 到有效範圍；呼叫端應防抖（連續滾輪/pinch 不宜每次落盤）。 */
+    void setRememberedPianoRollZoom(double pixelsPerSecond, float pixelsPerSemitone);
+    /** 讀出記憶的縮放倍率；任一軸無記憶值則該軸回傳 nullopt。 */
+    void getRememberedPianoRollZoom(std::optional<double>& pixelsPerSecond,
+                                    std::optional<float>& pixelsPerSemitone) const;
 
     std::vector<juce::String> getRecentProjects() const;
     void pushRecentProject(const juce::String& projectPath);

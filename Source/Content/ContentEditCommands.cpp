@@ -306,7 +306,8 @@ std::optional<ContentCorrectionRangesPlan> ContentEditCommands::planNoteCorrecti
     const std::vector<F0FrameRange>& ranges,
     std::vector<NoteRangeSeconds> noteRanges,
     const NoteGeneratorParams& params, bool preserveManualOutsideEdits,
-    const std::vector<F0FrameRange>* manualReplacementRanges)
+    const std::vector<F0FrameRange>* manualReplacementRanges,
+    bool shiftManualWithPitchMoves)
 {
     if (before.pitchCurve == nullptr)
         return std::nullopt;
@@ -327,10 +328,23 @@ std::optional<ContentCorrectionRangesPlan> ContentEditCommands::planNoteCorrecti
     }
     const auto mergeable = mergeFrameRanges(std::move(affected));
     auto scratch = PitchCurve::fromSnapshot(before.pitchCurve);
+    if (shiftManualWithPitchMoves) {
+        // 混合模式：音符 pitchOffset 变化的帧区内，手绘/线锚段随音符一起升降。
+        // 平移先于 NoteBased 重算——重算依赖原音高在边界处的连续性，事后平移
+        // 会在 span 边界留下错位；且 manualCovered 讓位掩碼随平移后的段重算，
+        // 与旧行为一致。平移段全部落在写区内（音符帧体扩展覆盖），隨 plan.segments
+        // 一并提交，撤销天然还原。
+        const auto spans = collectNotePitchShiftSpans(before.notes, notes, timeline);
+        if (!spans.empty())
+            scratch->replaceCorrectionSegments(
+                shiftManualCorrectionSegments(scratch->getSnapshot()->getCorrectionSegments(), spans));
+    }
     const float pitchRatio = static_cast<float>(before.pitchShiftSettings.getPitchRatio());
     ContentCorrectionRangesPlan plan;
     plan.noteRanges = std::move(noteRanges);
-    if (preserveManualOutsideEdits && manualReplacementRanges != nullptr) {
+    if (manualReplacementRanges != nullptr) {
+        // 显式清除手工段（Reset Drawn Pitch / Reset All）：写区不再向外扩张吞掉跨界
+        // 手工段，帧区外的手工部分在写界裁断保留，与 preserveManualOutsideEdits 模式一致。
         plan.writes = mergeable;
     } else {
         std::vector<F0FrameRange> writes;
@@ -340,8 +354,9 @@ std::optional<ContentCorrectionRangesPlan> ContentEditCommands::planNoteCorrecti
     }
     const auto rendered = scratch->applyCorrectionToRanges(
         notes, plan.writes, pitchRatio, params.retuneSpeed, params.vibratoDepth, params.vibratoRate,
-        1.0f, preserveManualOutsideEdits
-            ? (manualReplacementRanges != nullptr ? manualReplacementRanges : &requested) : nullptr);
+        1.0f, manualReplacementRanges != nullptr
+            ? manualReplacementRanges
+            : (preserveManualOutsideEdits ? &requested : nullptr));
     // 段与重接边界按合并后的写区各取一次，同一段不会被重复写入。
     for (const auto& write : plan.writes)
         for (auto piece : clipSegmentsToFrameRange(rendered->getCorrectionSegments(),

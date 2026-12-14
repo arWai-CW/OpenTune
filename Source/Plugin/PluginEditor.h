@@ -39,6 +39,7 @@
 #include "Editor/OnboardingOverlayComponent.h"
 #include "Editor/AutoRenderOverlayComponent.h"
 #include "../Editor/RenderBadgeComponent.h"
+#include "AnalysisStateHintComponent.h"
 
 #if JucePlugin_Enable_ARA
 namespace OpenTune::ProjectBackup { class ProjectFileEditor; }
@@ -199,6 +200,7 @@ private:
     void refreshAraPresentation();
     void syncOriginalF0Overlay();
     void updateOriginalF0OverlayProgress();
+    void updateAnalysisStateHint();
     PianoRollContentSync araPresentation_;
     std::vector<double> araOverviewSampleRates_;
     bool araPresentationAttached_ = false;
@@ -249,6 +251,7 @@ private:
     TimelineOverviewComponent overviewStrip_;
     AutoRenderOverlayComponent autoRenderOverlay_;
     RenderBadgeComponent renderBadge_;
+    AnalysisStateHintComponent analysisStateHint_;
     std::unique_ptr<OnboardingOverlayComponent> onboardingOverlay_;
     OpenTuneTooltipWindow tooltipWindow_{ &contentRoot_, 600 };
 
@@ -284,6 +287,9 @@ private:
     std::uint32_t lastSeenDisplayModeGeneration_{~0u};
     // Revisions last presented for the active content.
     ContentKey lastRevisionObservedContentKey_;
+    // 最近一次由 selection 建立的 scope；selection 清空後沿用，避免 focus
+    // 因 REAPER effective selection 回退而漂移。message thread only。
+    mutable std::vector<juce::ARAPlaybackRegion*> stickyScopeRegions_;
     std::optional<PianoRollPlacementIdentity> presentedPlacementIdentity_;
     uint64_t lastPianoRollNotesRevision_{0};
     uint64_t lastPianoRollTimeGridRevision_{0};

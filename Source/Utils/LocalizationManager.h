@@ -243,6 +243,7 @@ constexpr const char* kMouseTrail = "Mouse Trail";
 constexpr const char* kOff = "Off";
 constexpr const char* kReferenceTrack = "Pitch Reference Track";
 constexpr const char* kTuneToPitchReference = "Tune to Pitch Reference";
+constexpr const char* kMoveTuneToPitchReference = "Move Tune to Pitch Reference";
 constexpr const char* kAlignTimingToReference = "Align Timing to Reference";
 constexpr const char* kIsolateLead = "Isolate lead";
 constexpr const char* kIsolateLeadToolbarLabel = "Lead";
@@ -261,6 +262,7 @@ constexpr const char* kNoTimingClips = "No eligible target or reference clips.";
 constexpr const char* kNoTimingRestore = "No safe timing changes to restore.";
 constexpr const char* kReferenceToolbarLabel = "Guide";
 constexpr const char* kTuneReferenceToolbarLabel = "Tune";
+constexpr const char* kMoveTuneReferenceToolbarLabel = "Move Tune";
 constexpr const char* kAlignReferenceToolbarLabel = "Align";
 constexpr const char* kTimingGentle = "Gentle (Harmony)";
 constexpr const char* kTimingTight = "Tight (Double)";
@@ -310,6 +312,7 @@ constexpr const char* kLanguageLabel = "Interface Language";
 constexpr const char* kAudioEditingScheme = "Audio Editing Scheme";
 constexpr const char* kSchemeOpenTune = "OpenTune";
 constexpr const char* kSchemeOpenDyne = "OpenDyne";
+constexpr const char* kSchemeMix = "Mix";
 constexpr const char* kOpenDyneMix = "Mix: Tune drawing tools";
 constexpr const char* kGridStyle = "Grid Style";
 constexpr const char* kGridStylePianoLanes = "Piano Lanes";
@@ -474,6 +477,9 @@ constexpr const char* kVst3Help = "Open the host DAW plugin help/manual entry fo
 constexpr const char* kVst3ReadAudioNotReady = "This VST3 instance is not ready for audio capture or ARA reading.";
 constexpr const char* kVst3ReadAudioSelectionNotReady = "The selected item is not ready. Please re-select and try again.";
 constexpr const char* kVst3ReadAudioRegionsFailed = "Audio regions could not be processed.";
+constexpr const char* kAnalysisHintNeedsRead = "This clip's audio has not been read yet.";
+constexpr const char* kAnalysisHintAnalyzing = "Analyzing audio...";
+constexpr const char* kAnalysisHintFailed = "Audio analysis failed.";
 constexpr const char* kAutoNeedsActiveAra = "AUTO needs an active ARA audio modification.";
 constexpr const char* kOriginalF0 = "OriginalF0";
 constexpr const char* kOriginalF0NotReady = "OriginalF0 is not ready.";
@@ -656,6 +662,8 @@ inline juce::String get(Language lang, const char* key)
         { Keys::kOff, "Off", "关闭", "オフ", "Выкл", "Apagado" },
         { Keys::kReferenceTrack, "Pitch Reference Track", "音高参考轨", "ピッチ参照トラック", "Дорожка-ориентир высоты тона", "Pista de referencia tonal" },
         { Keys::kTuneToPitchReference, "Tune to Pitch Reference", "按音高参考轨修音", "参照トラックに合わせて補正", "Коррекция по опорной дорожке", "Afinar según la pista de referencia" },
+        { Keys::kMoveTuneToPitchReference, "Move Tune to Pitch Reference", "移动修音至参考轨", "補正を参照トラックへ移動", "Сместить коррекцию к опорной дорожке", "Mover afinación a la pista de referencia" },
+        { "Mixed", "Mixed", "混合", "混合", "Смешанное", "Mezclado" },
         { Keys::kAlignTimingToReference, "Align Timing to Reference", "按参考轨对齐时序", "参照トラックにタイミングを合わせる", "Выровнять по опорной дорожке", "Alinear con la pista de referencia" },
         { Keys::kIsolateLead, "Isolate lead", "分离主唱", "リードボーカルを分離", "Выделить ведущий вокал", "Aislar voz principal" },
         { Keys::kIsolateLeadToolbarLabel, "Lead", "主唱", "リード", "Вокал", "Voz" },
@@ -674,6 +682,7 @@ inline juce::String get(Language lang, const char* key)
         { Keys::kNoTimingRestore, "No safe timing changes to restore.", "没有可安全恢复的时序更改。", "安全に元に戻せるタイミング変更がありません。", "Нет изменений ритма, которые можно безопасно отменить.", "No hay cambios de ritmo que se puedan restaurar de forma segura." },
         { Keys::kReferenceToolbarLabel, "Guide", "参考轨", "参照", "Опора", "Guía" },
         { Keys::kTuneReferenceToolbarLabel, "Tune", "修音", "補正", "Тон", "Afinar" },
+        { Keys::kMoveTuneReferenceToolbarLabel, "Move Tune", "移动修音", "補正移動", "Сдвиг", "Mover" },
         { Keys::kAlignReferenceToolbarLabel, "Align", "对齐", "同期", "Ритм", "Alinear" },
         { Keys::kTimingGentle, "Gentle (Harmony)", "柔和（和声）", "ゆるめ（ハーモニー）", "Мягко (гармония)", "Suave (armonía)" },
         { Keys::kTimingTight, "Tight (Double)", "紧密（叠唱）", "タイト（ダブル）", "Плотно (дабл)", "Preciso (doble)" },
@@ -723,6 +732,7 @@ inline juce::String get(Language lang, const char* key)
         { Keys::kAudioEditingScheme, "Audio Editing Scheme", "音频编辑方案", "音声編集方式", "Схема аудиоредактирования", "Esquema de edicion de audio" },
         { Keys::kSchemeOpenTune, "OpenTune", "OpenTune", "OpenTune", "OpenTune", "OpenTune" },
         { Keys::kSchemeOpenDyne, "OpenDyne", "OpenDyne", "OpenDyne", "OpenDyne", "OpenDyne" },
+        { Keys::kSchemeMix, "Mix", "混合模式", "ミックス", "Микс", "Mix" },
         { Keys::kOpenDyneMix, "Mix: Tune drawing tools", "混合模式：Tune 绘制工具", "Mix：Tune の描画ツール", "Микс: инструменты рисования Tune", "Mix: herramientas de dibujo de Tune" },
         { Keys::kGridStyle, "Grid Style", "网格样式", "グリッドスタイル", "Стиль сетки", "Estilo de cuadricula" },
         { Keys::kGridStylePianoLanes, "Piano Lanes", "钢琴键槽", "ピアノレーン", "Клавиши пианино", "Teclas de piano" },
@@ -865,6 +875,9 @@ inline juce::String get(Language lang, const char* key)
         { Keys::kVst3ReadAudioNotReady, "This VST3 instance is not ready for audio capture or ARA reading.", "此 VST3 实例尚未准备好进行音频捕获或 ARA 读取。", "このVST3インスタンスはオーディオキャプチャまたはARA読み込みの準備ができていません。", "Этот экземпляр VST3 не готов к захвату аудио или чтению ARA.", "Esta instancia VST3 no está lista para capturar audio ni leer ARA." },
         { Keys::kVst3ReadAudioSelectionNotReady, "The selected item is not ready. Please re-select and try again.", "所选项目尚未准备好。请重新选择后再试。", "選択した項目の準備ができていません。もう一度選択してお試しください。", "Выбранный объект не готов. Выберите его снова и повторите попытку.", "El elemento seleccionado no está listo. Vuelve a seleccionarlo e inténtalo de nuevo." },
         { Keys::kVst3ReadAudioRegionsFailed, "Audio regions could not be processed.", "无法处理音频区域。", "オーディオリージョンを処理できませんでした。", "Не удалось обработать аудиорегионы.", "No se pudieron procesar las regiones de audio." },
+        { Keys::kAnalysisHintNeedsRead, "This clip's audio has not been read yet.", "此片段的音频尚未读取。", "このクリップのオーディオはまだ読み込まれていません。", "Аудио этого клипа ещё не загружено.", "El audio de este clip aún no se ha leído." },
+        { Keys::kAnalysisHintAnalyzing, "Analyzing audio...", "正在分析音频...", "オーディオを解析中...", "Анализ аудио...", "Analizando audio..." },
+        { Keys::kAnalysisHintFailed, "Audio analysis failed.", "音频分析失败。", "オーディオの解析に失敗しました。", "Анализ аудио не удался.", "Error al analizar el audio." },
         { Keys::kAutoNeedsActiveAra, "AUTO needs an active ARA audio modification.", "AUTO 需要活动的 ARA 音频修改。", "AUTOにはアクティブなARAオーディオモディフィケーションが必要です。", "Для AUTO требуется активная аудиомодификация ARA.", "AUTO necesita una modificación de audio ARA activa." },
         { Keys::kOriginalF0, "Original Pitch", "原始音高", "元のピッチ", "Исходная высота тона", "Tono original" },
         { Keys::kOriginalF0Extracting, "Original Pitch is being extracted. Please retry in a moment.", "正在提取原始音高，请稍后重试。", "元のピッチを抽出中です。しばらくしてからもう一度お試しください。", "Выполняется извлечение исходной высоты тона. Повторите попытку через некоторое время.", "Se está extrayendo el tono original. Inténtalo de nuevo en un momento." },

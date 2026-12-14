@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <limits>
@@ -44,6 +45,11 @@ struct PianoRollComponentTestProbe
     }
 
     static void refresh(PianoRollComponent& roll) { roll.refreshEditedContentNotes(); }
+
+    static std::vector<PianoRollComponent::NoteResetEntry> resetEntries()
+    {
+        return PianoRollComponent::noteResetEntries();
+    }
     static bool resetTargetsLaterNote(const PianoRollComponent& roll)
     {
         const auto& notes = roll.getCommittedNotes();
@@ -352,8 +358,11 @@ bool check (bool value, const char* name)
 // Drains the queued render terminal deliveries: the stopper lands behind them.
 void pumpMessageQueue()
 {
-    juce::MessageManager::callAsync([] { juce::MessageManager::getInstance()->stopDispatchLoop(); });
-    juce::MessageManager::getInstance()->runDispatchLoop();
+    // JUCE 的 stopDispatchLoop 會永久锁存 quitMessagePosted/quitMessageReceived：
+    // 第一次之後所有 post() 被拒、runDispatchLoop 立即退出。這個測試需要多次
+    // pump，因此永遠不能投 quit 訊息。改用 runDispatchLoopUntil 的固定窗口：
+    // FIFO 保證窗口開始前排好的訊息全部投遞，窗口期間晚到的跨線程投遞也能趕上。
+    juce::MessageManager::getInstance()->runDispatchLoopUntil(150);
 }
 
 bool verifyNoteResetMenu(OpenTune::OpenTuneAudioProcessor& processor,
@@ -406,12 +415,14 @@ bool verifyNoteResetMenu(OpenTune::OpenTuneAudioProcessor& processor,
     roll.setEditedContentAndProjection(key, before->pitchCurve, before->audioBuffer,
                                        before->audioSampleRate, projection);
     roll.fitToAllNotes();
-    const auto event = [](juce::Component& component, juce::Point<int> position, juce::Point<int> press) {
+    const auto event = [](juce::Component& component, juce::Point<int> position, juce::Point<int> press,
+                          int modifiers = juce::ModifierKeys::rightButtonModifier) {
         const auto now = juce::Time::getCurrentTime();
         return juce::MouseEvent(juce::Desktop::getInstance().getMainMouseSource(), position.toFloat(),
-            juce::ModifierKeys(juce::ModifierKeys::rightButtonModifier), 0, 0, 0, 0, 0, &component,
+            juce::ModifierKeys(modifiers), 0, 0, 0, 0, 0, &component,
             &component, now, press.toFloat(), now, 1, position != press);
     };
+    constexpr auto leftButton = juce::ModifierKeys::leftButtonModifier;
     const auto matches = [](const Note& actual, const Note& expected) {
         return actual.startTime == expected.startTime && actual.endTime == expected.endTime
             && actual.pitch == expected.pitch && actual.originalPitch == expected.originalPitch
@@ -425,22 +436,41 @@ bool verifyNoteResetMenu(OpenTune::OpenTuneAudioProcessor& processor,
                                            "Reset Timing", "Reset Transition", "Reset All"};
     const auto cursor = history.cursor();
     juce::Component& component = roll;
+    // Reset 項目在工具條的「Reset ▸」ResetFlyout 內（非 modal、非 Button 子元件）：
+    // 右鍵開啟工具條 → 點 Reset ▸ 展開 flyout → 點對應列中心。列高 24、
+    // 上下各 4px padding，與生產端 ResetFlyout 佈局一致。
     const auto chooseReset = [&](const char* label, juce::Point<int> press) {
         component.mouseDown(event(component, press, press));
+        component.mouseUp(event(component, press, press));
         auto* popup = roll.findChildWithID("pianoRollToolSelectionBar");
-        juce::Button* reset = nullptr;
+        juce::TextButton* resetButton = nullptr;
         if (popup) {
             for (auto* child : popup->getChildren())
-                if (child->getName() == label)
-                    reset = dynamic_cast<juce::Button*>(child);
+                resetButton = resetButton != nullptr ? resetButton : dynamic_cast<juce::TextButton*>(child);
         }
-        if (!check(reset != nullptr, "note_reset_button_missing")) {
+        const auto entries = PianoRollComponentTestProbe::resetEntries();
+        const auto entryIt = std::find_if(entries.begin(), entries.end(), [&](const auto& entry) {
+            return entry.label == juce::String(LOC_RAW(label));
+        });
+        if (!check(resetButton != nullptr && entryIt != entries.end(), "note_reset_button_missing")) {
             std::fprintf(stderr, "Missing %s at (%d, %d)\n", label, press.x, press.y);
             return false;
         }
-        const auto release = roll.getLocalPoint(reset, reset->getLocalBounds().getCentre());
-        component.mouseDrag(event(component, release, press));
-        component.mouseUp(event(component, release, press));
+        const auto centre = resetButton->getLocalBounds().getCentre();
+        juce::Component& resetAsComponent = *resetButton;
+        const auto click = event(resetAsComponent, centre, centre, leftButton);
+        resetAsComponent.mouseDown(click);
+        resetAsComponent.mouseUp(click);
+        auto* flyout = roll.findChildWithID("pianoRollResetFlyout");
+        if (!check(flyout != nullptr, "note_reset_button_missing")) {
+            std::fprintf(stderr, "Reset flyout did not open for %s\n", label);
+            return false;
+        }
+        const auto row = static_cast<int>(entryIt - entries.begin());
+        const auto rowCentre = juce::Point<int>{flyout->getWidth() / 2, 4 + row * 24 + 12};
+        const auto rowClick = event(*flyout, rowCentre, rowCentre, leftButton);
+        flyout->mouseDown(rowClick);
+        flyout->mouseUp(rowClick);
         return true;
     };
     for (std::size_t i = 0; i < labels.size(); ++i) {
@@ -526,7 +556,7 @@ bool verifyNoteResetMenu(OpenTune::OpenTuneAudioProcessor& processor,
         || !controller.applyOriginalF0ToModification(key, curve))
         return false;
     roll.setProcessor(nullptr);
-    roll.setAudioEditingScheme(AudioEditingScheme::Scheme::NotesPrimary, true);
+    roll.setAudioEditingScheme(AudioEditingScheme::Scheme::Mix);
     roll.setProcessor(&processor);
     PianoRollComponentTestProbe::refresh(roll);
     PianoRollComponentTestProbe::select(roll, 0);
@@ -1471,7 +1501,8 @@ bool runRenderWorkSignalRegression(OpenTune::OpenTuneDocumentController& control
     pumpMessageQueue();
 
     {
-        const auto settledSignals = signalsFor(settledKey);        const auto stats = settledCache->getChunkStats();
+        const auto settledSignals = signalsFor(settledKey);
+        const auto stats = settledCache->getChunkStats();
         expect(stats.pending == 0 && stats.running == 0,
                "render_settlement_did_not_settle_the_plan");
         const auto workChanges = std::count(settledSignals.begin(), settledSignals.end(),
@@ -3575,9 +3606,6 @@ bool runShutdownScenario()
             [&](OpenTune::F0ExtractionService::Result&& result) {
                 mailboxReason = result.errorMessage;
                 ++mailboxDelivered;
-                juce::MessageManager::callAsync([] {
-                    juce::MessageManager::getInstance()->stopDispatchLoop();
-                });
             });
         if (check(submitResult == OpenTune::F0ExtractionService::SubmitResult::Accepted,
                   "processor_mailbox_regression_submit_rejected")
@@ -3585,7 +3613,13 @@ bool runShutdownScenario()
                    dispatcherRan.store(true, std::memory_order_release);
                }), "message_dispatch_post_failed"))
         {
-            juce::MessageManager::getInstance()->runDispatchLoop();
+            // 泵到兩個投遞都落地為止（worker 線程的 mailbox 投遞晚於迴圈開始），
+            // 永遠不投 quit 訊息——JUCE 的 quit 旗標永久锁存，見 pumpMessageQueue。
+            const auto dispatchDeadline = std::chrono::steady_clock::now()
+                + std::chrono::milliseconds(2000);
+            while (std::chrono::steady_clock::now() < dispatchDeadline
+                   && !(mailboxDelivered == 1 && dispatcherRan.load(std::memory_order_acquire)))
+                juce::MessageManager::getInstance()->runDispatchLoopUntil(50);
             mailboxPassed = check(mailboxDelivered == 1 && committed == 0
                                       && mailboxReason == "dispatcher rejection regression",
                                   "processor_mailbox_did_not_deliver_failed_result");
@@ -3709,6 +3743,19 @@ bool runZeroRoleScenario()
 int runChild(int argc, char** argv)
 {
     const std::string scenario = argc > 1 ? argv[1] : "document";
+
+    // 測試文件的 persistentID 每次執行相同，備份目錄名（文件名+來源 ID 的 hash）
+    // 因此跨執行碰撞：上次執行留下的 .otedits 會被 analysis evidence recovery 當成
+    // 「此 clip 曾分析過」的證據，污染本次執行的初始狀態。僅在 ctest 注入的隔離
+    // OPENTUNE_DATA_DIR 存在時才清除（生產使用者資料永遠不碰）。
+    if (const auto dataDir = juce::SystemStats::getEnvironmentVariable("OPENTUNE_DATA_DIR", {});
+        juce::File::isAbsolutePath(dataDir))
+    {
+        const auto backups = juce::File(dataDir).getChildFile("Backups");
+        if (backups.isDirectory())
+            backups.deleteRecursively();
+    }
+
     OpenTuneTest::trace("ARALifecycleContractTests", "process_begin", {
         {"watchdogMs", OpenTuneTest::jsonNumber(OpenTuneTest::lifecycleWatchdogApprovalTimeoutMs)}
     });

@@ -38,7 +38,7 @@ public:
         std::vector<NoteRangeSeconds>, const juce::String&) const override { return {}; }
     ContentAutoSnapPlan planAutoSnap(
         const EditableContentSnapshot&, const std::optional<std::vector<std::size_t>>&,
-        const ScaleSnapConfig&, const NoteGeneratorParams&, bool) const override { return {}; }
+        const ScaleSnapConfig&, const NoteGeneratorParams&, bool, bool) const override { return {}; }
     TimeGridReplayResult replaceTimeGridIfCurrent(ContentKey,
         const std::shared_ptr<const TimeGridSnapshot>&,
         std::shared_ptr<const TimeGridSnapshot>) override { return TimeGridReplayResult::Missing; }

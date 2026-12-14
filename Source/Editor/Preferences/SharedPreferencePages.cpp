@@ -439,7 +439,7 @@ private:
 class SharedEditingPage final : public juce::Component
 {
 public:
-    static constexpr int kContentHeight = 516;
+    static constexpr int kContentHeight = 472; // 516 - 44（混合模式独立为 scheme 选项后移除的 mixToggle 行）
 
     SharedEditingPage(AppPreferences& appPreferences,
                       std::function<void()> onPreferencesChanged,
@@ -456,30 +456,32 @@ public:
         const auto state = appPreferences_.getState();
         schemeSelector_.addItem(LOC(kSchemeOpenTune), 1);
         schemeSelector_.addItem(LOC(kSchemeOpenDyne), 2);
-        schemeSelector_.setSelectedId(state.shared.audioEditingScheme == AudioEditingScheme::Scheme::NotesPrimary ? 2 : 1,
+        schemeSelector_.addItem(LOC(kSchemeMix), 3);
+        const auto schemeIdFor = [](AudioEditingScheme::Scheme scheme) {
+            switch (scheme) {
+                case AudioEditingScheme::Scheme::CorrectedF0Primary: return 1;
+                case AudioEditingScheme::Scheme::NotesPrimary: return 2;
+                case AudioEditingScheme::Scheme::Mix: return 3;
+            }
+            return 1;
+        };
+        schemeSelector_.setSelectedId(schemeIdFor(state.shared.audioEditingScheme),
                                       juce::dontSendNotification);
         schemeSelector_.onChange = [this] {
+            AudioEditingScheme::Scheme scheme = AudioEditingScheme::Scheme::CorrectedF0Primary;
+            switch (schemeSelector_.getSelectedId()) {
+                case 2: scheme = AudioEditingScheme::Scheme::NotesPrimary; break;
+                case 3: scheme = AudioEditingScheme::Scheme::Mix; break;
+                default: break;
+            }
             auto patch = ProcessingPreferencePatch{};
-            patch.audioEditingScheme = schemeSelector_.getSelectedId() == 2
-                ? AudioEditingScheme::Scheme::NotesPrimary
-                : AudioEditingScheme::Scheme::CorrectedF0Primary;
+            patch.audioEditingScheme = scheme;
             applyProcessingPreferencePatch(appPreferences_, patch, {}, onPreferencesChanged_);
             wholeNoteMoveSnapSelector_.setEnabled(
-                *patch.audioEditingScheme != AudioEditingScheme::Scheme::NotesPrimary);
-            mixToggle_.setEnabled(AudioEditingScheme::usesNotesPrimaryScheme(*patch.audioEditingScheme));
+                *patch.audioEditingScheme == AudioEditingScheme::Scheme::CorrectedF0Primary);
         };
         initialiseComboBox(schemeSelector_);
         addAndMakeVisible(schemeSelector_);
-
-        mixToggle_.setButtonText(LOC(kOpenDyneMix));
-        mixToggle_.setToggleState(state.shared.openDyneMixEnabled, juce::dontSendNotification);
-        mixToggle_.setEnabled(AudioEditingScheme::usesNotesPrimaryScheme(state.shared.audioEditingScheme));
-        mixToggle_.onClick = [this] {
-            appPreferences_.setOpenDyneMixEnabled(mixToggle_.getToggleState());
-            notifyChanged();
-        };
-        initialiseToggleButton(mixToggle_);
-        addAndMakeVisible(mixToggle_);
 
         initialiseLabel(horizontalLabel_, LOC(kHorizontalZoomSensitivity));
         addAndMakeVisible(horizontalLabel_);
@@ -588,7 +590,7 @@ public:
         };
         initialiseComboBox(wholeNoteMoveSnapSelector_);
         addAndMakeVisible(wholeNoteMoveSnapSelector_);
-        wholeNoteMoveSnapSelector_.setEnabled(state.shared.audioEditingScheme != AudioEditingScheme::Scheme::NotesPrimary);
+        wholeNoteMoveSnapSelector_.setEnabled(state.shared.audioEditingScheme == AudioEditingScheme::Scheme::CorrectedF0Primary);
 
         // Note transpose preview toggle
         noteTransposePreviewToggle_.setButtonText(LOC(kNoteTransposePreview));
@@ -629,9 +631,6 @@ public:
         auto row = bounds.removeFromTop(rowHeight);
         schemeLabel_.setBounds(row.removeFromLeft(labelWidth));
         schemeSelector_.setBounds(row.removeFromLeft(240).reduced(0, 4));
-
-        bounds.removeFromTop(10);
-        mixToggle_.setBounds(bounds.removeFromTop(rowHeight));
 
         bounds.removeFromTop(10);
         row = bounds.removeFromTop(rowHeight);
@@ -696,7 +695,6 @@ private:
     ZoomSensitivityConfig::ZoomSensitivitySettings zoomSettings_;
     juce::Label schemeLabel_;
     a11y::AccessibleComboBox schemeSelector_;
-    a11y::AccessibleToggleButton mixToggle_;
     juce::Label horizontalLabel_;
     a11y::AccessibleKnob horizontalSlider_;
     juce::Label verticalLabel_;

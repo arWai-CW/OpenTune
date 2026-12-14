@@ -1625,8 +1625,7 @@ void PianoRollToolHandler::switchToolFromKeyboard(ToolId tool)
 
 bool PianoRollToolHandler::allowsTuneDrawingTools() const
 {
-    return AudioEditingScheme::allowsTuneDrawingTools(
-        ctx_.getAudioEditingScheme(), ctx_.isOpenDyneMixEnabled && ctx_.isOpenDyneMixEnabled());
+    return AudioEditingScheme::allowsTuneDrawingTools(ctx_.getAudioEditingScheme());
 }
 
 void PianoRollToolHandler::moveSelectedNotesPitchByKeyboard(int direction, bool fineCents, bool resetToSung,
@@ -4320,7 +4319,35 @@ void PianoRollToolHandler::handleTimeToolMouseDoubleClick(const juce::MouseEvent
     if (!ctx_.getActiveContentTimeGrid || !ctx_.commitTimeGrid) return;
     auto snap = ctx_.getActiveContentTimeGrid();
     if (snap == nullptr) return;
-    if (hitTestTimeGridHandle(e) == 0 && hitTestTimeToolNoteEdge(e, *snap).noteIndex >= 0)
+    const uint64_t hitId = hitTestTimeGridHandle(e);
+
+    if (hitId != 0) {
+        // 雙擊已有 handle：刪除該 handle（端點除外），而非插入。
+        auto deletion = planTimeGridDelete(snap, hitId);
+        if (deletion.status != TimeGridDeleteStatus::Deleted) {
+            if (deletion.status == TimeGridDeleteStatus::Endpoint)
+                AppLogger::log("[TimeTool] double-click delete rejected: cannot delete endpoint handle");
+            else if (deletion.status == TimeGridDeleteStatus::ValidationRejected)
+                AppLogger::warn("[TimeTool] double-click delete: makeFromHandles validation failed");
+            return;
+        }
+
+        ctx_.commitTimeGrid(deletion.snapshot, snap, LOC_RAW("Delete time handle"));
+
+        // 清除 selection / hover 中對該 handle 的引用，避免懸空 ID。
+        auto& tt = ctx_.getState().timeTool;
+        if (tt.selectedHandleId == hitId)
+            tt.selectedHandleId = 0;
+        tt.additionalSelectedIds.erase(
+            std::remove(tt.additionalSelectedIds.begin(), tt.additionalSelectedIds.end(), hitId),
+            tt.additionalSelectedIds.end());
+        if (tt.hoveredHandleId == hitId)
+            tt.hoveredHandleId = 0;
+        if (ctx_.repaintTimeGridHandles) ctx_.repaintTimeGridHandles();
+        return;
+    }
+
+    if (hitTestTimeToolNoteEdge(e, *snap).noteIndex >= 0)
         return;
 
     const double timelineTime = ctx_.getViewMapper().xToTime(e.x);
@@ -4369,12 +4396,20 @@ bool PianoRollToolHandler::handleTimeToolDeleteSelected()
 {
     if (!ctx_.getActiveContentTimeGrid || !ctx_.commitTimeGrid) return false;
     auto& tt = ctx_.getState().timeTool;
-    if (tt.selectedHandleId == 0) return false;
+    if (tt.selectedHandleId == 0 && tt.additionalSelectedIds.empty()) return false;
 
     auto snap = ctx_.getActiveContentTimeGrid();
     if (snap == nullptr) return false;
 
-    auto deletion = planTimeGridDelete(snap, tt.selectedHandleId);
+    // §8.4 批量刪除：selectedHandleId ∪ additionalSelectedIds 一次提交為單一 undo。
+    std::vector<uint64_t> ids;
+    ids.reserve(tt.additionalSelectedIds.size() + 1);
+    if (tt.selectedHandleId != 0)
+        ids.push_back(tt.selectedHandleId);
+    for (uint64_t id : tt.additionalSelectedIds)
+        ids.push_back(id);
+
+    auto deletion = planTimeGridDeleteMany(snap, ids);
     if (deletion.status != TimeGridDeleteStatus::Deleted) {
         if (deletion.status == TimeGridDeleteStatus::NotFound
             || deletion.status == TimeGridDeleteStatus::Endpoint)
@@ -4387,6 +4422,7 @@ bool PianoRollToolHandler::handleTimeToolDeleteSelected()
     ctx_.commitTimeGrid(deletion.snapshot, snap, LOC_RAW("Delete time handle"));
 
     tt.selectedHandleId = 0;
+    tt.additionalSelectedIds.clear();
     tt.hoveredHandleId  = 0;
     // commitTimeGrid already triggers cache dirty internally.
     return true;

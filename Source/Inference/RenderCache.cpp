@@ -4,12 +4,180 @@
 #include "Utils/PlaybackSampleGeometry.h"
 #include <algorithm>
 #include <atomic>
+#include <cmath>
+#include <cstring>
 #include <limits>
 #include <memory>
 
 namespace OpenTune {
 
 namespace {
+
+int channelOrFirst(int channel, size_t numChannels) noexcept;
+const float* planarChannel(const std::vector<float>& audio, size_t frames, int channel) noexcept;
+
+inline constexpr double kBoundaryPi = 3.14159265358979323846;
+
+// 单 chunk 在绝对位置 pos 的确定性边界权重。
+// 核心区间内、远离边界处权重为 1；核心起点/终点附近 ±halfWindow 内为
+// sin²/cos² 渐变；延展 pad 覆盖之外为 0。相邻连续 chunk 在同一共享边界上
+// 的权重恰好互补（cos²+sin²=1），与写入顺序无关，重复计算不累积。
+template <typename ChunkT>
+inline float chunkBoundaryWeight(const ChunkT& chunk, int64_t pos, int64_t halfWindow) noexcept
+{
+    const int64_t extLo = chunk.startSample - chunk.padLead;
+    const int64_t extHi = chunk.endSampleExclusive + chunk.padTrail;
+    if (pos < extLo || pos >= extHi)
+        return 0.0f;
+    if (halfWindow <= 0)
+        return (pos >= chunk.startSample && pos < chunk.endSampleExclusive) ? 1.0f : 0.0f;
+
+    // 漸變只存在於各側 pad 覆蓋的重疊帶內；核心內不 fade 的位置權重
+    // 精確為 1.0f（不能依賴 sin(π/2) 的浮點結果，否則平坦區會摻入微量
+    // dry 底）。無 pad 的一側完全不 fade：非 vocoder 路徑（pad=0）保持
+    // 原 replace 語義逐位不變。
+    // 漸變窗以 core 邊界為中心 ±halfWindow：跨越 pad 與 core 邊緣，
+    // 相鄰連續 chunk 的 sin²/cos² 在共享窗內互補（總和為 1）。無 pad
+    // 的一側不產生 fade（非 vocoder 路徑保持原 replace 語義）；fade
+    // 區外 core 位置權重精確為 1.0f（不依賴 sin(π/2) 浮點結果）。
+    float w = 1.0f;
+    const int64_t cs = chunk.startSample;
+    if (chunk.padLead > 0 && pos < cs + halfWindow)
+    {
+        if (pos <= cs - halfWindow)
+            return 0.0f;
+        const double alpha = static_cast<double>(pos - (cs - halfWindow))
+            / (2.0 * static_cast<double>(halfWindow));
+        const double s = std::sin(alpha * kBoundaryPi * 0.5);
+        w *= static_cast<float>(s * s);
+    }
+    const int64_t ce = chunk.endSampleExclusive;
+    if (chunk.padTrail > 0 && pos >= ce - halfWindow)
+    {
+        if (pos >= ce + halfWindow)
+            return 0.0f;
+        const double alpha = static_cast<double>(pos - (ce - halfWindow))
+            / (2.0 * static_cast<double>(halfWindow));
+        const double c = std::cos(alpha * kBoundaryPi * 0.5);
+        w *= static_cast<float>(c * c);
+    }
+    return w;
+}
+
+// 把 chunks 的延展 PCM 以确定性边界权重混入 destination（初始内容为 dry 底）。
+// 输出 = dry·max(0, 1-Σw) + Σw·a：
+//  - 核心平坦区 w=1 → 逐位等于 chunk 音频（等价原 replace 语义）；
+//  - 相邻 chunk 重叠窗内 Σw=1 → 纯 crossfade，不掺 dry；
+//  - 邻居缺失（stale/blank/计划边缘）时退化为与 dry 的平滑过渡，无硬切换。
+// 无堆分配：按固定大小块处理，可在音频线程使用。
+template <typename ChunkT, typename IncludeFn>
+void mixChunksIntoDestination(const std::vector<ChunkT>& chunks, IncludeFn&& includeChunk,
+                              juce::AudioBuffer<float>& destination, int destStartSample,
+                              int writableSamples, int64_t requestStart, int64_t halfWindow)
+{
+    constexpr int kMixBlockSize = 1024;
+    const int numChannels = destination.getNumChannels();
+
+    for (int ch = 0; ch < numChannels; ++ch)
+    {
+        for (int blockStart = 0; blockStart < writableSamples; blockStart += kMixBlockSize)
+        {
+            const int blockLen = std::min(kMixBlockSize, writableSamples - blockStart);
+            const int64_t blockPosStart = requestStart + blockStart;
+            const int64_t blockPosEnd = blockPosStart + blockLen;
+            const int destBlockOffset = destStartSample + blockStart;
+
+            float dry[kMixBlockSize];
+            float wsum[kMixBlockSize];
+            float* destWrite = destination.getWritePointer(ch, destBlockOffset);
+            std::memcpy(dry, destWrite, sizeof(float) * static_cast<size_t>(blockLen));
+            std::memset(wsum, 0, sizeof(float) * static_cast<size_t>(blockLen));
+            std::memset(destWrite, 0, sizeof(float) * static_cast<size_t>(blockLen));
+
+            bool anyContribution = false;
+            for (const auto& chunk : chunks)
+            {
+                if (!includeChunk(chunk))
+                    continue;
+                if (!chunk.audio || chunk.audio->empty())
+                    continue;
+                const int64_t extLo = chunk.startSample - chunk.padLead;
+                const int64_t extHi = chunk.endSampleExclusive + chunk.padTrail;
+                if (extHi <= blockPosStart)
+                    continue;
+                if (extLo >= blockPosEnd)
+                {
+                    // chunks 按 startSample 排序；即使後續 chunk 帶有最大
+                    // padLead=halfWindow，延展起點也不會小於 startSample - halfWindow。
+                    if (chunk.startSample - halfWindow >= blockPosEnd)
+                        break;
+                    continue;
+                }
+
+                const size_t frames = static_cast<size_t>(extHi - extLo);
+                if (chunk.audio->size() % frames != 0)
+                    continue;
+                const float* src = planarChannel(*chunk.audio, frames, ch);
+                // src[0] 对应绝对位置 extLo
+
+                // 平坦区（权重恰为 1）：fade 區外的 core 位置。重疊位置
+                // （鄰居權重 > 0）由 Σw 歸一化正確處理，與寫入順序無關。
+                const int64_t cs = chunk.startSample;
+                const int64_t ce = chunk.endSampleExclusive;
+                const int64_t flatEdgeLo = chunk.padLead > 0 ? cs + halfWindow : cs;
+                const int64_t flatEdgeHi = chunk.padTrail > 0 ? ce - halfWindow : ce;
+                const int64_t flatLo = std::max(blockPosStart, flatEdgeLo);
+                const int64_t flatHi = std::min(blockPosEnd, flatEdgeHi);
+                if (flatHi > flatLo)
+                {
+                    const int64_t srcOff = flatLo - extLo;
+                    const int dstOff = static_cast<int>(flatLo - blockPosStart);
+                    const int len = static_cast<int>(flatHi - flatLo);
+                    for (int i = 0; i < len; ++i)
+                    {
+                        destWrite[dstOff + i] += src[srcOff + i];
+                        wsum[dstOff + i] += 1.0f;
+                    }
+                    anyContribution = true;
+                }
+
+                // 渐变区：覆盖范围内除平坦区之外的位置，逐样本计算权重
+                const int64_t rampLo = std::max(blockPosStart, extLo);
+                const int64_t rampHi = std::min(blockPosEnd, extHi);
+                for (int64_t pos = rampLo; pos < rampHi; ++pos)
+                {
+                    if (pos >= flatLo && pos < flatHi)
+                        continue;
+                    const float w = chunkBoundaryWeight(chunk, pos, halfWindow);
+                    if (w <= 0.0f)
+                        continue;
+                    const int idx = static_cast<int>(pos - blockPosStart);
+                    destWrite[idx] += w * src[pos - extLo];
+                    wsum[idx] += w;
+                    anyContribution = true;
+                }
+            }
+
+            if (!anyContribution)
+            {
+                // 无 chunk 覆盖：恢复 dry
+                std::memcpy(destWrite, dry, sizeof(float) * static_cast<size_t>(blockLen));
+                continue;
+            }
+            for (int i = 0; i < blockLen; ++i)
+            {
+                // Σw >= 1（含 sin²+cos² 浮點誤差）時歸一化，確保重疊區精確回到
+                // chunk 電平；Σw < 1（單側鄰居缺失或未渲染）時保留原權重並以
+                // 1 - Σw 補 dry，構成凸組合而不產生增益抬升或硬跳變。
+                const float w = wsum[i];
+                if (w >= 1.0f - 1.0e-6f)
+                    destWrite[i] /= w;
+                else
+                    destWrite[i] += dry[i] * (1.0f - w);
+            }
+        }
+    }
+}
 
 uint64_t nextRenderGeneration() noexcept
 {
@@ -174,6 +342,8 @@ RenderCache::CanonicalOwner RenderCache::buildCanonicalSnapshotFor(const Chunk* 
         PublishedChunk pc;
         pc.startSample = candidate.startSample;
         pc.endSampleExclusive = candidate.endSampleExclusive;
+        pc.padLead = candidate.padLead;
+        pc.padTrail = candidate.padTrail;
         pc.audio = candidate.audio;
         pc.contentRevision = candidate.lastRequestedContentRevision;
         pc.audioRevision = candidate.audioRevision;
@@ -199,6 +369,8 @@ bool RenderCache::PreparedDependencies::operator==(const PreparedDependencies& o
         if (lhs.audio != rhs.audio
             || lhs.startSample != rhs.startSample
             || lhs.endSampleExclusive != rhs.endSampleExclusive
+            || lhs.padLead != rhs.padLead
+            || lhs.padTrail != rhs.padTrail
             || lhs.audioRevision != rhs.audioRevision)
             return false;
     }
@@ -296,20 +468,50 @@ std::vector<float> RenderCache::resampleCanonicalRange(
         return {};
 
     jassertquiet(context.size() == inputLength);
+
+    // 与 read-time overlay 完全一致的确定性边界 mixing：
+    // 每位置累加 Σw·a 与 Σw，Σw >= 1 时归一化，Σw < 1 时以 1 - Σw 补 dry。
+    // 重采样输入因而与 44.1kHz canonical 输出完全连续一致；非 44.1kHz prepared
+    // chunk 自身 pad 置 0，不在 overlayPreparedAudio 中重复淡化。
+    std::vector<float> mixedSum(inputLength, 0.0f);
+    std::vector<float> weightSum(inputLength, 0.0f);
     for (const auto& edit : canonicalSnapshot.chunks) {
         if (!edit.audio || edit.audio->empty())
             continue;
         const int64_t editGlobalBegin = firstCanonicalSample_ + edit.startSample;
         const int64_t editGlobalEnd = firstCanonicalSample_ + edit.endSampleExclusive;
-        const int64_t overlapBegin = std::max(editGlobalBegin, support.begin);
-        const int64_t overlapEnd = std::min(editGlobalEnd, support.end);
+        const int64_t editExtBegin = editGlobalBegin - edit.padLead;
+        const int64_t editExtEnd = editGlobalEnd + edit.padTrail;
+        const int64_t overlapBegin = std::max(editExtBegin, support.begin);
+        const int64_t overlapEnd = std::min(editExtEnd, support.end);
         if (overlapEnd <= overlapBegin)
             continue;
-        const int64_t sourceOffset = overlapBegin - editGlobalBegin;
-        const auto sourceLength = static_cast<size_t>(editGlobalEnd - editGlobalBegin);
-        std::copy_n(planarChannel(*edit.audio, sourceLength, channel) + sourceOffset,
-                    static_cast<size_t>(overlapEnd - overlapBegin),
-                    context.data() + static_cast<size_t>(overlapBegin - support.begin));
+        const auto sourceFrames = static_cast<size_t>(editExtEnd - editExtBegin);
+        if (edit.audio->size() % sourceFrames != 0)
+            continue;
+        const float* srcChannel = planarChannel(*edit.audio, sourceFrames, channel);
+        for (int64_t pos = overlapBegin; pos < overlapEnd; ++pos)
+        {
+            // chunk 位置以内容局部坐标表示：减去 firstCanonicalSample_ 偏移
+            const int64_t localPos = pos - firstCanonicalSample_;
+            const float w = chunkBoundaryWeight(edit, localPos, kBoundaryCrossfadeHalfWindowSamples);
+            if (w <= 0.0f)
+                continue;
+            const size_t dstIdx = static_cast<size_t>(pos - support.begin);
+            mixedSum[dstIdx] += w * srcChannel[pos - editExtBegin];
+            weightSum[dstIdx] += w;
+        }
+    }
+    for (size_t i = 0; i < inputLength; ++i)
+    {
+        // 與 overlayCanonicalAudio 完全一致的凸組合歸一化：Σw >= 1 時除以 Σw，
+        // Σw < 1 時保留原權重並以 1 - Σw 補底層。重採樣輸出已包含完整邊界混合，
+        // 非 44.1kHz prepared chunk 以 pad=0 發布，避免重複淡化與接縫振鈴。
+        const float w = weightSum[i];
+        if (w >= 1.0f - 1.0e-6f)
+            context[i] = mixedSum[i] / w;
+        else
+            context[i] = context[i] * (1.0f - w) + mixedSum[i];
     }
 
     return preparedResampler_.resampleRange(
@@ -336,10 +538,10 @@ bool RenderCache::rebuildPrepared(double requestedSampleRate)
     const auto oldPrepared = preparedSnapshot_.latestOwner();
 
     const bool rateUnchanged = oldPrepared != nullptr && oldPrepared->sampleRate == targetSr;
-    std::map<int64_t, const PublishedPreparedChunk*> previous;
+    std::map<std::pair<int64_t, int64_t>, const PublishedPreparedChunk*> previous;
     if (rateUnchanged) {
         for (const auto& chunk : oldPrepared->chunks)
-            previous.emplace(chunk.startSample, &chunk);
+            previous.emplace(std::make_pair(chunk.startSample, chunk.endSampleExclusive), &chunk);
     }
 
     auto preparedSnapshot = std::make_shared<PublishedPreparedSnapshot>();
@@ -358,14 +560,26 @@ bool RenderCache::rebuildPrepared(double requestedSampleRate)
             // origin maps them onto the playback grid with one fixed phase.
             const int64_t globalBegin = firstCanonicalSample_ + chunk.startSample;
             const int64_t globalEnd = firstCanonicalSample_ + chunk.endSampleExclusive;
+            // 发布 PCM 覆盖延展区间 [globalBegin - padLead, globalEnd + padTrail)；
+            // prepared 输出也覆盖延展区间，使 read-time 边界 mixing 在非 44.1kHz
+            // 路径下与 canonical 域语义一致。
+            const int64_t globalExtBegin = globalBegin - chunk.padLead;
+            const int64_t globalExtEnd = globalEnd + chunk.padTrail;
 
             PublishedPreparedChunk pc;
             if (aliasCanonical) {
                 pc.startSample = globalBegin;
                 pc.endSampleExclusive = globalEnd;
+                pc.padLead = chunk.padLead;
+                pc.padTrail = chunk.padTrail;
             } else {
-                pc.startSample = TimeCoordinate::sampleRateProject(globalBegin, kSampleRate, targetSr);
-                pc.endSampleExclusive = TimeCoordinate::sampleRateProject(globalEnd, kSampleRate, targetSr);
+                // resampleCanonicalRange 已在 canonical 域完成相鄰 chunk 與 dry 的
+                // 凸組合混合；prepared chunk 直接覆蓋投影後的延展區間且 pad=0，
+                // 避免 overlayPreparedAudio 重複淡化，同時保留單側 fade-out 尾巴。
+                pc.startSample = TimeCoordinate::sampleRateProject(globalExtBegin, kSampleRate, targetSr);
+                pc.endSampleExclusive = TimeCoordinate::sampleRateProject(globalExtEnd, kSampleRate, targetSr);
+                pc.padLead = 0;
+                pc.padTrail = 0;
             }
             if (pc.endSampleExclusive <= pc.startSample)
                 continue;
@@ -378,7 +592,9 @@ bool RenderCache::rebuildPrepared(double requestedSampleRate)
                 continue;
             }
 
-            const int64_t outputLength64 = pc.endSampleExclusive - pc.startSample;
+            const int64_t extStart = pc.startSample - pc.padLead;
+            const int64_t extEnd = pc.endSampleExclusive + pc.padTrail;
+            const int64_t outputLength64 = extEnd - extStart;
             if (outputLength64 > static_cast<int64_t>(std::numeric_limits<int>::max()))
                 continue;
             const int outputLength = static_cast<int>(outputLength64);
@@ -387,7 +603,7 @@ bool RenderCache::rebuildPrepared(double requestedSampleRate)
             // target chunk. Performance depends on the chunk and its filter
             // support, never on the total source length.
             const auto support = preparedResampler_.requiredInputRange(
-                kSampleRate, targetSr, pc.startSample, pc.endSampleExclusive);
+                kSampleRate, targetSr, extStart, extEnd);
             if (support.empty())
                 continue;
 
@@ -412,23 +628,25 @@ bool RenderCache::rebuildPrepared(double requestedSampleRate)
                     continue;
                 const int64_t editGlobalBegin = firstCanonicalSample_ + edit.startSample;
                 const int64_t editGlobalEnd = firstCanonicalSample_ + edit.endSampleExclusive;
-                if (editGlobalEnd <= support.begin || editGlobalBegin >= support.end)
+                const int64_t editExtBegin = editGlobalBegin - edit.padLead;
+                const int64_t editExtEnd = editGlobalEnd + edit.padTrail;
+                if (editExtEnd <= support.begin || editExtBegin >= support.end)
                     continue;
-                includeDryChannels(coveredUntil, editGlobalBegin);
-                coveredUntil = std::max(coveredUntil, editGlobalEnd);
+                includeDryChannels(coveredUntil, editExtBegin);
+                coveredUntil = std::max(coveredUntil, editExtEnd);
                 numChannels = std::max(numChannels, edit.audio->size()
-                    / static_cast<size_t>(editGlobalEnd - editGlobalBegin));
+                    / static_cast<size_t>(editExtEnd - editExtBegin));
                 dependencies.edits.push_back(
-                    { edit.audio, edit.startSample, edit.endSampleExclusive, edit.audioRevision });
+                    { edit.audio, edit.startSample, edit.endSampleExclusive,
+                      edit.padLead, edit.padTrail, edit.audioRevision });
             }
             includeDryChannels(coveredUntil, support.end);
 
             // Reuse only when every value dependency of this target chunk is
             // unchanged: canonical input identity/origin, native halo
             // identity, and each intersecting edited chunk's PCM/range/version.
-            auto prevIt = previous.find(pc.startSample);
+            auto prevIt = previous.find(std::make_pair(pc.startSample, pc.endSampleExclusive));
             if (prevIt != previous.end()
-                && prevIt->second->endSampleExclusive == pc.endSampleExclusive
                 && prevIt->second->audio
                 && prevIt->second->dependencies == dependencies)
             {
@@ -452,7 +670,7 @@ bool RenderCache::rebuildPrepared(double requestedSampleRate)
                 resampled.reserve(numChannels * static_cast<size_t>(outputLength));
                 for (size_t channel = 0; channel < numChannels; ++channel) {
                     auto plane = resampleCanonicalRange(*canonicalSnapshot, support,
-                        pc.startSample, outputLength, targetSr, static_cast<int>(channel));
+                        extStart, outputLength, targetSr, static_cast<int>(channel));
                     if (plane.size() != static_cast<size_t>(outputLength)) {
                         releaseRenderCacheBytes(reservedBytes);
                         return false;
@@ -472,6 +690,12 @@ bool RenderCache::rebuildPrepared(double requestedSampleRate)
             pc.dependencies = std::move(dependencies);
 
             preparedSnapshot->chunks.push_back(std::move(pc));
+        }
+        if (!aliasCanonical && preparedSnapshot->chunks.size() > 1) {
+            std::sort(preparedSnapshot->chunks.begin(), preparedSnapshot->chunks.end(),
+                [](const PublishedPreparedChunk& a, const PublishedPreparedChunk& b) {
+                    return a.startSample < b.startSample;
+                });
         }
     }
 
@@ -547,37 +771,17 @@ void RenderCache::overlayPreparedAudio(juce::AudioBuffer<float>& destination,
     if (snap->sampleRate != targetSampleRate || snap->chunks.empty()) return;
 
     const int64_t requestStart = readStartSample;
-    const int64_t requestEnd = requestStart + writableSamples;
 
-    auto it = std::upper_bound(snap->chunks.begin(), snap->chunks.end(), requestStart,
-        [](int64_t sample, const PublishedPreparedChunk& chunk) {
-            return sample < chunk.startSample;
-        });
-    if (it != snap->chunks.begin()) --it;
+    // 边界 crossfade 半窗按目标采样率缩放，与 canonical 域保持相同时长
+    const int64_t halfWindow = std::max<int64_t>(1,
+        (RenderCache::kBoundaryCrossfadeHalfWindowSamples * static_cast<int64_t>(targetSampleRate) + RenderCache::kSampleRate / 2)
+            / RenderCache::kSampleRate);
 
-    for (; it != snap->chunks.end(); ++it) {
-        const auto& chunk = *it;
-        if (chunk.endSampleExclusive <= requestStart) continue;
-        if (chunk.startSample >= requestEnd) break;
-        if (chunk.sourceRevision != expectedContentRevision) continue;
-        if (!chunk.audio || chunk.audio->empty()) continue;
-
-        const int64_t overlapStart = std::max(requestStart, chunk.startSample);
-        const int64_t overlapEnd = std::min(requestEnd, chunk.endSampleExclusive);
-        if (overlapEnd <= overlapStart) continue;
-
-        const int chunkSrcOffset = static_cast<int>(overlapStart - chunk.startSample);
-        const int copyLen = static_cast<int>(overlapEnd - overlapStart);
-        const int destOffset = destStartSample + static_cast<int>(overlapStart - requestStart);
-
-        if (chunkSrcOffset < 0 || copyLen <= 0) continue;
-        const auto frames = static_cast<size_t>(chunk.endSampleExclusive - chunk.startSample);
-
-        for (int ch = 0; ch < destinationChannels; ++ch) {
-            const auto* source = planarChannel(*chunk.audio, frames, ch) + chunkSrcOffset;
-            destination.copyFrom(ch, destOffset, source, copyLen);
-        }
-    }
+    mixChunksIntoDestination(snap->chunks,
+        [expectedContentRevision](const PublishedPreparedChunk& chunk) {
+            return chunk.sourceRevision == expectedContentRevision;
+        },
+        destination, destStartSample, writableSamples, requestStart, halfWindow);
 }
 
 // ============================================================================
@@ -602,36 +806,11 @@ void RenderCache::overlayCanonicalAudio(juce::AudioBuffer<float>& destination,
     if (!canonicalSnap || canonicalSnap->chunks.empty()) return;
 
     const int64_t requestStart = readStartSample;
-    const int64_t requestEnd = requestStart + writableSamples;
 
-    auto it = std::upper_bound(canonicalSnap->chunks.begin(), canonicalSnap->chunks.end(), requestStart,
-        [](int64_t sample, const PublishedChunk& chunk) {
-            return sample < chunk.startSample;
-        });
-    if (it != canonicalSnap->chunks.begin()) --it;
-
-    for (; it != canonicalSnap->chunks.end(); ++it) {
-        const auto& chunk = *it;
-        if (chunk.endSampleExclusive <= requestStart) continue;
-        if (chunk.startSample >= requestEnd) break;
-        if (!chunk.audio || chunk.audio->empty()) continue;
-
-        const int64_t overlapStart = std::max(requestStart, chunk.startSample);
-        const int64_t overlapEnd = std::min(requestEnd, chunk.endSampleExclusive);
-        if (overlapEnd <= overlapStart) continue;
-
-        const int chunkSrcOffset = static_cast<int>(overlapStart - chunk.startSample);
-        const int copyLen = static_cast<int>(overlapEnd - overlapStart);
-        const int destOffset = destStartSample + static_cast<int>(overlapStart - requestStart);
-
-        if (chunkSrcOffset < 0 || copyLen <= 0) continue;
-        const auto frames = static_cast<size_t>(chunk.endSampleExclusive - chunk.startSample);
-
-        for (int ch = 0; ch < destinationChannels; ++ch) {
-            const auto* source = planarChannel(*chunk.audio, frames, ch) + chunkSrcOffset;
-            destination.copyFrom(ch, destOffset, source, copyLen);
-        }
-    }
+    mixChunksIntoDestination(canonicalSnap->chunks,
+        [](const PublishedChunk&) { return true; },
+        destination, destStartSample, writableSamples, requestStart,
+        RenderCache::kBoundaryCrossfadeHalfWindowSamples);
 }
 
 void RenderCache::clear() {
@@ -901,7 +1080,9 @@ ChunkCompletionTransaction RenderCache::prepareChunkCompletion(int64_t startSamp
                                                                int64_t endSampleExclusive,
                                                                uint64_t revision,
                                                                std::optional<std::vector<float>> audio,
-                                                               int numChannels) {
+                                                               int numChannels,
+                                                               int64_t padLead,
+                                                               int64_t padTrail) {
     ChunkCompletionTransaction tx;
     tx.cache_ = this;
     tx.writeTransaction_ = std::unique_lock<std::mutex>(snapshotTransactionMutex_);
@@ -909,6 +1090,11 @@ ChunkCompletionTransaction RenderCache::prepareChunkCompletion(int64_t startSamp
     tx.endSampleExclusive_ = endSampleExclusive;
     tx.revision_ = revision;
     tx.audioCompletion_ = audio.has_value();
+    // pad 不得为负，且不得越过 crossfade 半窗（更长的延展只存在于推理内部，无输出语义）
+    tx.padLead_ = (tx.audioCompletion_ && padLead > 0)
+        ? std::min(padLead, kBoundaryCrossfadeHalfWindowSamples) : 0;
+    tx.padTrail_ = (tx.audioCompletion_ && padTrail > 0)
+        ? std::min(padTrail, kBoundaryCrossfadeHalfWindowSamples) : 0;
 
     // 原入口前置收集：域锁外、写事务内，合并到唯一入口。
     collectPlaybackSnapshotsLocked_();
@@ -924,7 +1110,8 @@ ChunkCompletionTransaction RenderCache::prepareChunkCompletion(int64_t startSamp
             tx.outcome_ = ChunkRenderResult::InvalidInput;
             return tx;
         }
-        const int64_t expectedSamples = endSampleExclusive - startSample;
+        const int64_t expectedSamples = endSampleExclusive - startSample
+            + tx.padLead_ + tx.padTrail_;
         const bool validLayout = numChannels > 0
             && samples.size() % static_cast<size_t>(numChannels) == 0
             && samples.size() / static_cast<size_t>(numChannels) == static_cast<size_t>(expectedSamples);
@@ -985,11 +1172,15 @@ ChunkCompletionTransaction RenderCache::prepareChunkCompletion(int64_t startSamp
             projected.publishedRevision = revision;
             projected.status = Chunk::Status::Idle;
             projected.runningRevision = 0;
+            projected.padLead = tx.padLead_;
+            projected.padTrail = tx.padTrail_;
         } else {
             projected.audio = nullptr;
             projected.publishedRevision = 0;
             projected.status = Chunk::Status::Blank;
             projected.runningRevision = 0;
+            projected.padLead = 0;
+            projected.padTrail = 0;
         }
         tx.settled_ = isCanonicalSettledLocked_(&projected);
         if (tx.settled_)
@@ -1026,10 +1217,14 @@ bool ChunkCompletionTransaction::commit() noexcept
         chunk.publishedRevision = revision_;
         chunk.status = RenderCache::Chunk::Status::Idle;
         chunk.runningRevision = 0;
+        chunk.padLead = padLead_;
+        chunk.padTrail = padTrail_;
     } else {
         chunk.publishedRevision = 0;
         chunk.status = RenderCache::Chunk::Status::Blank;
         chunk.runningRevision = 0;
+        chunk.padLead = 0;
+        chunk.padTrail = 0;
     }
     if (settled_)
         cache_->publishLocked(std::move(canonicalCandidate_));
@@ -1089,6 +1284,8 @@ void ChunkCompletionTransaction::rollbackPreparedFailure() noexcept
     replacedAudio_ = std::move(failedAudio);
     chunk.status = projectedChunk_.status;
     chunk.runningRevision = revision_;
+    chunk.padLead = projectedChunk_.padLead;
+    chunk.padTrail = projectedChunk_.padTrail;
     chunk.publishedRevision = audioCompletion_ ? previousPublishedRevision_ : 0;
     cache_->publishedSnapshot_.publish(replacedCanonical_);
     cache_->publishedSnapshot_.collect();

@@ -3,6 +3,7 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_events/juce_events.h>
 #include "../ProjectBackup/ReaperProject.h"
+#include "../ProjectBackup/AraEditBackup.h"
 
 #include <atomic>
 #include <cstdint>
@@ -15,6 +16,7 @@
 #include <functional>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <utility>
 
 #include "AudioModification.h"
@@ -222,6 +224,10 @@ private:
     std::shared_ptr<ContentRenderService> contentRenderService_;
     std::shared_ptr<ResamplingManager> resamplingManager_;
 
+    // document controller rebind recovery 的備份分析證據快取（僅 message thread）。
+    // nullopt=尚未載入；已載入時內容可能為空表（無備份或無證據）。
+    std::optional<std::unordered_map<juce::String, ProjectBackup::BackupAnalysisEvidence>> backupAnalysisEvidence_;
+
     // True when the host is Logic and document-shared transport reports playing.
     bool logicHostIsPlaying() const noexcept;
 
@@ -354,8 +360,18 @@ private:
     bool initializePendingNoteTopology(AudioModification& modification);
     bool generateNotesOnly(AudioModification& modification, const NoteGeneratorParams& params);
     void readRestoredAudio(const AudioSource* enabledSource);
+    // analysisIntent 為 true 時 birth 同時建立 F0 分析意圖（silent gaps、
+    // Extracting 狀態與非同步提取）；為 false 時只物化 PCM 供播放 passthrough，
+    // 不排程分析。只有使用者明確 Read 或保存的 continuation 才帶分析意圖。
     bool birthContentForModification(AudioModification& modification, const AudioSource& source,
-                                      const OriginalF0InputStamp& currentStamp);
+                                      const OriginalF0InputStamp& currentStamp,
+                                      bool analysisIntent);
+    // document controller 重新綁定後的保守分析 recovery：比對自動備份中最新
+    // .otedits 的分析證據。比對成立代表此 clip 曾經分析過、但現行文件遺失該狀態，
+    // 以 analysisContinuationPending 重進分析；證據不成立時 clip 僅維持
+    // passthrough 物化，絕不自動分析（sample-access 許可不是分析意圖）。
+    void applyBackupAnalysisEvidenceIfPresent(AudioModification& modification, const AudioSource& source);
+    void ensureBackupAnalysisEvidenceLoaded();
     // Reuses a full native PCM already published for the same source identity and
     // sample content generation. Returns null when a fresh read is required.
     std::shared_ptr<const juce::AudioBuffer<float>> findReusableNativePcm(

@@ -81,4 +81,18 @@ TimeGridDeleteResult planTimeGridDelete(
     const std::shared_ptr<const TimeGridSnapshot>& original,
     uint64_t selectedHandleId);
 
+struct TimeGridDeleteManyResult {
+    TimeGridDeleteStatus status{TimeGridDeleteStatus::NotFound};
+    std::shared_ptr<const TimeGridSnapshot> snapshot;
+    std::vector<uint64_t> deletedHandleIds;
+};
+
+// 批量刪除規劃：一次性移除所有匹配的非端點 handle，
+// 並透過 makeFromHandles 驗證所有 TimeGrid 不變量。
+// 端點與未知 ID 會被跳過；若沒有任何可刪除的 handle，
+// status 視情況回傳 Endpoint（有命中端點）或 NotFound。
+TimeGridDeleteManyResult planTimeGridDeleteMany(
+    const std::shared_ptr<const TimeGridSnapshot>& original,
+    const std::vector<uint64_t>& handleIds);
+
 } // namespace OpenTune

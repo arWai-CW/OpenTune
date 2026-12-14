@@ -114,7 +114,9 @@ bool WaveformMipmap::buildIncremental(double timeBudgetMs)
     levelCompleted = sweepPreheatWindows(startMs, timeBudgetMs, outOfBudget) || levelCompleted;
 
     // 第二轮：默认回填（粗→细 + 「上一整层完成才进入下一层」，含窗口层的剩余区块）。
-    if (!outOfBudget)
+    // 预热欠债未清时回填整体冻结：窗口区块严格先于窗口外区块构建，
+    // 否则快速机器上回填会与窗口抢同一拍预算、抢先建完窗口外区块。
+    if (!outOfBudget && preheat_.empty())
     {
         for (int level = kNumLevels - 1; level >= 0; --level)
         {

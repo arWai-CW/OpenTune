@@ -1872,6 +1872,15 @@ if(OPENTUNE_BUILD_TESTS)
         target_compile_options(OpenTuneBeatLengthTests PRIVATE /utf-8 /EHsc)
     endif()
 
+    # 手画线跟随音符升降的几何原语（ContentPatchGeometry.h，header-only）。
+    add_executable(OpenTuneManualPitchShiftGeometryTests Tests/ManualPitchShiftGeometryTests.cpp)
+    target_include_directories(OpenTuneManualPitchShiftGeometryTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/Source)
+    target_link_libraries(OpenTuneManualPitchShiftGeometryTests PRIVATE juce::juce_core)
+    add_test(NAME ManualPitchShiftGeometryTests COMMAND OpenTuneManualPitchShiftGeometryTests)
+    if(MSVC)
+        target_compile_options(OpenTuneManualPitchShiftGeometryTests PRIVATE /utf-8 /EHsc)
+    endif()
+
     # PlayHeadState header-only contract test (projection publish entry, read boundaries)
     add_executable(OpenTunePlayHeadStateTests
         Tests/PlayHeadStateTests.cpp
@@ -2599,7 +2608,9 @@ if(OPENTUNE_BUILD_TESTS)
         OpenTuneResources
         juce::juce_audio_basics
         juce::juce_gui_basics)
-    target_compile_definitions(OpenTunePianoRollZoomRenderTests PRIVATE JucePlugin_Build_Standalone=1)
+    target_compile_definitions(OpenTunePianoRollZoomRenderTests PRIVATE
+        JucePlugin_Build_Standalone=1
+        JUCE_MODAL_LOOPS_PERMITTED=1)
 
     add_executable(OpenTuneF0VisualCacheTests
         Tests/F0VisualCacheTests.cpp
@@ -2654,6 +2665,9 @@ if(OPENTUNE_BUILD_TESTS)
         if(MSVC)
             target_compile_options(${render_contract} PRIVATE /utf-8 /EHsc)
         endif()
+        # runDispatchLoopUntil 驱动的重复 pump 需要 modal loops；JUCE 的 quit
+        # 訊息旗標永久锁存，stopDispatchLoop/runDispatchLoop 組合不可用。
+        target_compile_definitions(${render_contract} PRIVATE JUCE_MODAL_LOOPS_PERMITTED=1)
         add_test(NAME ${render_contract} COMMAND ${render_contract})
         set_tests_properties(${render_contract} PROPERTIES
             TIMEOUT 4

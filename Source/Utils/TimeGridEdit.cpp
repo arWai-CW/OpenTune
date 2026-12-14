@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstddef>
 #include <limits>
+#include <unordered_set>
 
 namespace OpenTune {
 
@@ -455,6 +456,55 @@ TimeGridDeleteResult planTimeGridDelete(
     newHandles.erase(newHandles.begin() + targetIndex);
     result.snapshot = TimeGridSnapshot::makeFromHandles(std::move(newHandles));
     if (result.snapshot == nullptr) {
+        result.status = TimeGridDeleteStatus::ValidationRejected;
+        return result;
+    }
+
+    result.status = TimeGridDeleteStatus::Deleted;
+    return result;
+}
+
+TimeGridDeleteManyResult planTimeGridDeleteMany(
+    const std::shared_ptr<const TimeGridSnapshot>& original,
+    const std::vector<uint64_t>& handleIds)
+{
+    TimeGridDeleteManyResult result;
+    if (original == nullptr || handleIds.empty())
+        return result;
+
+    std::unordered_set<uint64_t> wanted(handleIds.begin(), handleIds.end());
+    wanted.erase(0);
+    if (wanted.empty())
+        return result;
+
+    const auto& handles = original->handles();
+    bool sawEndpoint = false;
+    std::vector<TimeHandle> newHandles;
+    newHandles.reserve(handles.size());
+    for (size_t i = 0; i < handles.size(); ++i) {
+        const auto& handle = handles[i];
+        if (wanted.count(handle.id) == 0) {
+            newHandles.push_back(handle);
+            continue;
+        }
+        const bool isEndpoint = i == 0 || i + 1 == handles.size() || handle.isEndpoint();
+        if (isEndpoint) {
+            // 端點 handle 永不刪除。
+            sawEndpoint = true;
+            newHandles.push_back(handle);
+            continue;
+        }
+        result.deletedHandleIds.push_back(handle.id);
+    }
+
+    if (result.deletedHandleIds.empty()) {
+        result.status = sawEndpoint ? TimeGridDeleteStatus::Endpoint : TimeGridDeleteStatus::NotFound;
+        return result;
+    }
+
+    result.snapshot = TimeGridSnapshot::makeFromHandles(std::move(newHandles));
+    if (result.snapshot == nullptr) {
+        result.deletedHandleIds.clear();
         result.status = TimeGridDeleteStatus::ValidationRejected;
         return result;
     }

@@ -246,13 +246,16 @@ inline std::vector<float> buildVocoderSpliceWeights(
         b = std::clamp(b, 0, numSamples);
         return energyPrefix[static_cast<size_t>(b)] - energyPrefix[static_cast<size_t>(a)];
     };
+    // Equal-power fade：light render 與 vocoder 是相位不相關的兩股音訊，
+    // 等增益余弦 fade 在中點損失 3dB 振幅（聽感像瞬間凹陷），
+    // 等功率 fade 保持混合區間總能量恆定。
     const auto ramp = [&](int k) {
         const double x = (static_cast<double>(k) + 0.5) / static_cast<double>(fade);
-        return static_cast<float>(0.5 - 0.5 * std::cos(3.14159265358979323846 * x));
+        return static_cast<float>(std::sin(1.57079632679489661923 * x));
     };
     const auto rampOver = [](int k, int length) {
         const double x = (static_cast<double>(k) + 0.5) / static_cast<double>(length);
-        return static_cast<float>(0.5 - 0.5 * std::cos(3.14159265358979323846 * x));
+        return static_cast<float>(std::sin(1.57079632679489661923 * x));
     };
     const auto raise = [&](int i, float w) {
         if (i >= 0 && i < numSamples)
@@ -328,8 +331,12 @@ inline std::vector<float> spliceVocoderIntoLight(const VocoderSplicePayload& pay
         const size_t base = static_cast<size_t>(ch) * frames;
         for (size_t i = 0; i < frames; ++i) {
             const float w = payload.weights[i];
+            // 與 ramp 匹配的等功率混合：w 走 sin 曲線，light 權重走對應 cos。
+            const float lw = w == 0.0f ? 1.0f
+                : static_cast<float>(std::cos(std::asin(
+                      std::clamp(static_cast<double>(w), 0.0, 1.0))));
             out[base + i] = w == 0.0f ? payload.lightAudio[base + i]
-                : w * vocoderAudio[i] + (1.0f - w) * payload.lightAudio[base + i];
+                : w * vocoderAudio[i] + lw * payload.lightAudio[base + i];
         }
     }
     return out;

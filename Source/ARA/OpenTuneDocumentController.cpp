@@ -503,7 +503,9 @@ int OpenTuneDocumentController::requestReadAudioForPlaybackRegion(
         return 0;
     }
 
-    const bool materialized = birthContentForModification(*modification, *source, currentStamp);
+    // 使用者明確 Read 永遠帶分析意圖。PCM-only 物化的 clip 沒有 Ready F0，
+    // 上面的 sameStamp 提前返回不會攔截它，此處重新 birth 並排程 F0 提取。
+    const bool materialized = birthContentForModification(*modification, *source, currentStamp, true);
     publishDocumentChanges();
     return materialized ? 1 : -1;
 }
@@ -974,6 +976,26 @@ bool OpenTuneDocumentController::restoreArchive(juce::InputStream& input,
                 target.analysisContinuationPending = true;
             }
         }
+        else if (!target.analysisContinuationPending)
+        {
+            // 還原的編輯內容若包含音符或音高校正，這些資料只能由先前的 F0
+            // 分析產生：即使 archive 沒有保留 F0（如提取失敗後儲存、舊版本
+            // 格式邊界），也推論分析意圖曾存在，以 continuation 重進分析。
+            // 品牌新、從未分析的 clip 不會有這些資料，不受影響。
+            const auto& restoredContent = target.content;
+            const auto& restoredCurve = restoredContent->analysis.pitchCurve;
+            const bool hasAnalysisDerivedEdits = !restoredContent->notes.empty()
+                || (restoredCurve != nullptr
+                    && !restoredCurve->getSnapshot()->getCorrectionSegments().empty());
+            if (hasAnalysisDerivedEdits)
+            {
+                AppLogger::log(f0Diagnostic(this, target.persistentId, target.birthRevision)
+                    + "restore_infer_continuation reason=analysis_derived_edits notes="
+                    + juce::String(static_cast<juce::uint64>(restoredContent->notes.size())));
+                target.analysisContinuationPending = true;
+            }
+        }
+        target.backupAnalysisEvidenceChecked = false;
     }
 
     applied = static_cast<int>(pending.size());
@@ -1426,36 +1448,115 @@ bool OpenTuneDocumentController::generateNotesOnly(AudioModification& modificati
     return true;
 }
 
+void OpenTuneDocumentController::ensureBackupAnalysisEvidenceLoaded()
+{
+    jassert(juce::MessageManager::getInstance()->isThisTheMessageThread());
+    if (backupAnalysisEvidence_.has_value())
+        return;
+    backupAnalysisEvidence_ = ProjectBackup::loadNewestBackupAnalysisEvidence(
+        ProjectBackup::directoryFor(*this));
+    AppLogger::log(araDiagnostic(this) + "backup_analysis_evidence records="
+        + juce::String(static_cast<juce::uint64>(backupAnalysisEvidence_->size())));
+}
+
+void OpenTuneDocumentController::applyBackupAnalysisEvidenceIfPresent(AudioModification& modification,
+                                                                      const AudioSource& source)
+{
+    jassert(juce::MessageManager::getInstance()->isThisTheMessageThread());
+    if (modification.backupAnalysisEvidenceChecked)
+        return;
+    modification.backupAnalysisEvidenceChecked = true;
+
+    // 已帶分析意圖（archive continuation / Ready F0）的 modification 不需要
+    // 備份證據；品牌新、從未分析的 clip 在備份中也不會有分析證據，因而不受影響。
+    if (modification.analysisContinuationPending || modification.hasReadyOriginalF0()
+        || modification.persistentId.isEmpty() || !modification.hasContentState())
+        return;
+
+    ensureBackupAnalysisEvidenceLoaded();
+    const auto it = backupAnalysisEvidence_->find(modification.persistentId);
+    if (it == backupAnalysisEvidence_->end())
+        return;
+    const auto& evidence = it->second;
+
+    // 證據必須指向同一個 audio source，且 clip 視窗一致；帶 F0 stamp 的記錄
+    // 還要比對來源形狀，避免把不同錄音素材的舊分析意圖套用到現行內容上。
+    // sourceSampleGeneration 是每次執行重新計數的執行期值，不比對。
+    const auto& shape = source.getShape();
+    const auto& window = modification.content->sourceWindow;
+    constexpr double windowTolerance = 1.0e-6;
+    const bool sameWindow = std::abs(evidence.windowStartSeconds - window.sourceStartSeconds) <= windowTolerance
+        && std::abs(evidence.windowEndSeconds - window.sourceEndSeconds) <= windowTolerance;
+    const bool shapeMatches = evidence.numSamples == 0
+        || (evidence.numSamples == shape.numSamples
+            && evidence.numChannels == shape.numChannels
+            && std::abs(evidence.sourceSampleRate - shape.sourceSampleRate) <= 1.0e-6);
+    if (evidence.parentSourcePersistentId != source.getIdentity().persistentId
+        || !sameWindow || !shapeMatches)
+        return;
+
+    modification.analysisContinuationPending = true;
+    AppLogger::log(f0Diagnostic(this, modification.persistentId, modification.birthRevision)
+        + "backup_analysis_evidence_applied source=" + evidence.parentSourcePersistentId.quoted());
+}
+
 void OpenTuneDocumentController::readRestoredAudio(const AudioSource* enabledSource)
 {
     jassert(juce::MessageManager::getInstance()->isThisTheMessageThread());
-    // Permission never creates intent. Only archived F0 or an explicit analysis
-    // request can enter this path after endEditing or a late sample-access grant.
+    // Permission never creates F0 intent. But playback is not analysis: any
+    // unmaterialized modification with at least one valid playback region gets
+    // its PCM materialized here so clips never render as silence. F0 extraction
+    // still requires archived continuation/Ready F0 or an explicit user Read.
     for (auto& mod : audioModifications_)
     {
-        if (mod.birthState != AudioModificationBirthState::WaitingForSource
-            || (!mod.analysisContinuationPending && !mod.hasReadyOriginalF0()))
+        if (mod.birthState != AudioModificationBirthState::WaitingForSource)
             continue;
 
         auto* parent = mod.audioModification->getAudioSource();
         const auto* source = findAudioSource(parent);
-        if ((enabledSource != nullptr && source != enabledSource)
+        if (source == nullptr
+            || (enabledSource != nullptr && source != enabledSource)
             || !source->canReadSamples()
             || parent->isDeactivatedForUndoHistory()
             || mod.audioModification->isDeactivatedForUndoHistory())
             continue;
 
         const auto currentStamp = makeF0InputStamp(*source, mod);
-        // Without analysis intent, only matching Ready content can materialize its PCM.
-        if (!mod.analysisContinuationPending
-            && (mod.originalF0InputStamp != currentStamp
-                || std::none_of(playbackRegions_.begin(), playbackRegions_.end(), [&](const PlaybackRegion& region) {
-                    return region.hasValidPlacement()
-                        && region.playbackRegion->getAudioModification() == mod.audioModification;
-                })))
-            continue;
+        const bool hasReadyF0 = mod.hasReadyOriginalF0();
+        bool analysisIntent = mod.analysisContinuationPending;
 
-        birthContentForModification(mod, *source, currentStamp);
+        // document controller 重新綁定後，host 可能完全不送 archive restore：
+        // 這時備份中的分析證據是唯一訊號，證明此 clip 曾經分析過。
+        // 僅對沒有任何分析意圖的 modification 檢查一次。
+        if (!analysisIntent && !hasReadyF0)
+        {
+            applyBackupAnalysisEvidenceIfPresent(mod, *source);
+            analysisIntent = mod.analysisContinuationPending;
+        }
+
+        const bool hasValidRegion = std::any_of(playbackRegions_.begin(), playbackRegions_.end(),
+            [&](const PlaybackRegion& region) {
+                return region.hasValidPlacement()
+                    && region.playbackRegion->getAudioModification() == mod.audioModification;
+            });
+
+        if (!analysisIntent)
+        {
+            // 無分析意圖時只物化 PCM 供播放 passthrough：需要 valid playback
+            // region；已物化且 stamp 相符的 Ready 內容不重複物化。
+            if (!hasValidRegion)
+                continue;
+            if (hasReadyF0 && mod.originalF0InputStamp == currentStamp)
+                analysisIntent = true;
+            // 已物化 Ready F0 但 stamp 不符（理論邊界）：內容仍可 passthrough
+            // 物化，F0 則由 birth 的 stamp 邏輯清除，不帶分析意圖。
+        }
+
+        const auto playbackBirth = !analysisIntent;
+        if (playbackBirth)
+            AppLogger::log(f0Diagnostic(this, mod.persistentId, mod.birthRevision)
+                + "materialize_playback reason=no_analysis_intent");
+        birthContentForModification(mod, *source, currentStamp, analysisIntent);
     }
 }
 
@@ -1478,18 +1579,27 @@ OriginalF0InputStamp OpenTuneDocumentController::makeF0InputStamp(const AudioSou
 
 bool OpenTuneDocumentController::birthContentForModification(AudioModification& modification,
                                                             const AudioSource& source,
-                                                             const OriginalF0InputStamp& currentStamp)
+                                                             const OriginalF0InputStamp& currentStamp,
+                                                             bool analysisIntent)
 {
     jassert(juce::MessageManager::getInstance()->isThisTheMessageThread());
     auto& content = *modification.content;
     const bool alreadyHasF0 = modification.originalF0InputStamp == currentStamp
         && modification.hasReadyOriginalF0();
     const bool wasPending = modification.analysisContinuationPending;
+    // extract 為 true 的 birth 才建立 F0 分析：使用者明確 Read、保存的
+    // continuation 或 recovery 恢復的 continuation。passthrough 物化
+    // （analysisIntent=false）只讀 PCM、發布播放視圖，不排程分析。
+    const bool extract = analysisIntent && !alreadyHasF0;
     modification.registerNoteTopologyInitialization(
         AudioEditingScheme::usesNotesPrimaryScheme(appPreferences_.getAudioEditingScheme()));
     AppLogger::log(f0Diagnostic(this, modification.persistentId, modification.birthRevision)
         + "revoke_reception reason=Birth");
     revokeF0Reception(modification);
+    AppLogger::log(f0Diagnostic(this, modification.persistentId, modification.birthRevision)
+        + (extract ? "birth_analyze" : "birth_materialize")
+        + " analysis_intent=" + (analysisIntent ? "true" : "false")
+        + " already_has_f0=" + (alreadyHasF0 ? "true" : "false"));
     if (!alreadyHasF0)
     {
         removeCRSArtifactsForModification(modification);
@@ -1499,11 +1609,14 @@ bool OpenTuneDocumentController::birthContentForModification(AudioModification& 
         modification.clearOriginalAnalysis();
     }
 
-    const auto failBirth = [this, &modification](std::string reason) {
+    const auto failBirth = [this, &modification, extract](std::string reason) {
         modification.birthState = AudioModificationBirthState::Failed;
-        modification.applyOriginalF0State(OriginalF0State::Failed);
-        applyOriginalF0FailureReasonToModification(
-            modification.contentKey(), std::move(reason));
+        if (extract)
+        {
+            modification.applyOriginalF0State(OriginalF0State::Failed);
+            applyOriginalF0FailureReasonToModification(
+                modification.contentKey(), std::move(reason));
+        }
         return false;
     };
 
@@ -1523,7 +1636,9 @@ bool OpenTuneDocumentController::birthContentForModification(AudioModification& 
     if (!source.canReadSamples())
     {
         modification.birthState = AudioModificationBirthState::WaitingForSource;
-        modification.analysisContinuationPending = !alreadyHasF0;
+        // 只有分析意圖值得跨 sample-access 空窗保留；passthrough 物化不需
+        // continuation，下個合法 grant 會由 readRestoredAudio 重新嘗試物化。
+        modification.analysisContinuationPending = extract;
         if (modification.analysisContinuationPending && !wasPending)
             modification.audioModification->notifyContentChanged(juce::ARAContentUpdateScopes::tuningIsAffected(), true);
         return false;
@@ -1659,8 +1774,9 @@ bool OpenTuneDocumentController::birthContentForModification(AudioModification& 
     content.audioRevision = audioRevision;
 
     // 4. Channel 0 for async F0 uses the window-local original native span.
+    //    passthrough 物化（extract=false）不複製 F0 PCM、不進入分析。
     AraF0Pcm pcm{{}, sourceSampleRate, numChannels};
-    if (!alreadyHasF0)
+    if (extract)
     {
         const int64_t f0Start = TimeCoordinate::secondsToSamplesNearest(
             sourceWindow.sourceStartSeconds, sourceSampleRate) - nativeSource.firstSourceSample;
@@ -1679,8 +1795,10 @@ bool OpenTuneDocumentController::birthContentForModification(AudioModification& 
         pcm.channel0.assign(ch0Read, ch0Read + f0Samples);
     }
 
-    // 5. Silent gaps are detected on the canonical editing input.
-    if (!alreadyHasF0)
+    // 5. Silent gaps are detected on the canonical editing input. Only an
+    //    analysis-intent birth enters the Extracting state; playback-only
+    //    materialization leaves F0 state untouched.
+    if (extract)
     {
         modification.submitSilentGaps(SilentGapDetector::detectAllGapsAdaptive(*canonicalBuffer));
         modification.applyOriginalF0State(OriginalF0State::Extracting);
@@ -1711,8 +1829,17 @@ bool OpenTuneDocumentController::birthContentForModification(AudioModification& 
     if (alreadyHasF0)
         requestFullModificationRender(modification.contentKey());
 
-    if (!alreadyHasF0)
+    if (extract)
+    {
+        AppLogger::log(f0Diagnostic(this, modification.persistentId, modification.birthRevision)
+            + "materialize_playback skipped=f0_scheduled");
         scheduleAsyncF0Extraction(modification, std::move(pcm), currentStamp);
+    }
+    else if (!alreadyHasF0)
+    {
+        AppLogger::log(f0Diagnostic(this, modification.persistentId, modification.birthRevision)
+            + "materialize_playback skipped=no_analysis_intent");
+    }
 
     return true;
 }
