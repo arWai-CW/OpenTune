@@ -2395,7 +2395,6 @@ if(OPENTUNE_BUILD_TESTS)
 
     add_executable(OpenTuneProjectPersistenceTests
         Tests/ProjectPersistenceTests.cpp
-        Source/Utils/ProjectPersistence.cpp
     )
     target_include_directories(OpenTuneProjectPersistenceTests PRIVATE Source)
     target_link_libraries(OpenTuneProjectPersistenceTests PRIVATE
