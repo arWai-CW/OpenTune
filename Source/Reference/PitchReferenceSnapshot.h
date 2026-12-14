@@ -14,11 +14,13 @@ struct PitchReferenceSnapshot
     std::shared_ptr<const PitchCurveSnapshot> curve;
     float originalPitchRatio = 1.0f;
     std::vector<Note> notes;
+    bool leadPitchPending = false;
 
     bool operator==(const PitchReferenceSnapshot& other) const noexcept
     {
         if (!(timeGrid == other.timeGrid && curve == other.curve
             && originalPitchRatio == other.originalPitchRatio
+            && leadPitchPending == other.leadPitchPending
             && projection.timelineStartSeconds == other.projection.timelineStartSeconds
             && projection.timelineDurationSeconds == other.projection.timelineDurationSeconds
             && projection.contentStartSeconds == other.projection.contentStartSeconds

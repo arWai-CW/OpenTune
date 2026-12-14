@@ -122,20 +122,14 @@ ModelVersion readModelVersion(const juce::File& file)
                                : ModelVersion{file, 0, {}};
 }
 
-Input makeInput(ContentKey key, const EditableContentSnapshot& content)
+Input makeInput(ContentKey key, const EditableContentSnapshot& content, const ContentTimelineProjection& projection)
 {
     const auto& native = content.nativeSource;
-    if (native.buffer == nullptr || native.buffer->getNumChannels() == 0 || native.sampleRate <= 0)
+    if (native.buffer == nullptr || native.buffer->getNumChannels() == 0 || content.timeGrid == nullptr)
         return {};
-    const auto start = TimeCoordinate::secondsToSamplesNearest(
-        content.sourceWindow.sourceStartSeconds, native.sampleRate) - native.firstSourceSample;
-    const auto end = TimeCoordinate::secondsToSamplesNearest(
-        content.sourceWindow.sourceEndSeconds, native.sampleRate) - native.firstSourceSample;
-    const auto count = std::min<int64_t>(end, native.buffer->getNumSamples()) - start;
-    if (start < 0 || count <= 0)
-        return {};
-    return {key, native.buffer, static_cast<int>(start), static_cast<int>(count),
-            native.sampleRate, native.audioRevision, content.pitchCurve->getOriginSeconds()};
+    const auto range = resolveUsedRange(projection, *content.timeGrid, content.sourceWindow.sourceStartSeconds,
+        content.sourceWindow.sourceEndSeconds, native.sampleRate, native.firstSourceSample, native.buffer->getNumSamples());
+    return range ? Input{key, native.buffer, *range, native.sampleRate, native.audioRevision} : Input{};
 }
 
 void Run::attachInference(const std::shared_ptr<F0InferenceService>& inference)
@@ -172,7 +166,7 @@ bool hasHarmony(const Input& input, F0InferenceService& f0, Run& run)
 {
     int f0Hop = 0, f0Rate = 0;
     bool detected = false;
-    extract(input.buffer->getReadPointer(0, input.start), input.length, input.sampleRate,
+    extract(input.buffer->getReadPointer(0, input.range.start), input.range.length, input.sampleRate,
             f0, run, f0Hop, f0Rate, {}, &detected);
     return detected;
 }
@@ -209,20 +203,20 @@ std::vector<float> separateLead(const Input& input, Ort::Session& session, Run& 
                                 const std::function<void(float)>& progress)
 {
     auto& runOptions = run.beginSeparation();
-    const auto projected = TimeCoordinate::sampleRateProject(input.length, input.sampleRate, rate);
+    const auto projected = TimeCoordinate::sampleRateProject(input.range.length, input.sampleRate, rate);
     if (projected <= 0 || projected > std::numeric_limits<int>::max() - frames * hop)
         throw std::runtime_error("Invalid reference audio length");
     const int length = static_cast<int>(projected);
 
     const auto& audio = *input.buffer;
-    const float* left = audio.getReadPointer(0, input.start);
-    const float* right = audio.getReadPointer(std::min(1, audio.getNumChannels() - 1), input.start);
+    const float* left = audio.getReadPointer(0, input.range.start);
+    const float* right = audio.getReadPointer(std::min(1, audio.getNumChannels() - 1), input.range.start);
     ResamplingManager resampler;
     std::vector<float> leftStorage, rightStorage;
     if (input.sampleRate != rate)
     {
-        leftStorage = resampler.downsampleForInference(left, static_cast<size_t>(input.length), input.sampleRate, rate);
-        rightStorage = resampler.downsampleForInference(right, static_cast<size_t>(input.length), input.sampleRate, rate);
+        leftStorage = resampler.downsampleForInference(left, static_cast<size_t>(input.range.length), input.sampleRate, rate);
+        rightStorage = resampler.downsampleForInference(right, static_cast<size_t>(input.range.length), input.sampleRate, rate);
         left = leftStorage.data();
         right = rightStorage.data();
     }
@@ -313,7 +307,7 @@ std::shared_ptr<const PitchCurveSnapshot> analyzeLead(
         pitches.clear();
     return std::make_shared<const PitchCurveSnapshot>(std::move(pitches), std::vector<float>{},
             std::vector<PitchCorrectionSegment>{}, f0Hop, static_cast<double>(f0Rate), 0,
-            std::vector<F0FrameRange>{}, input.pitchOriginSeconds);
+            std::vector<F0FrameRange>{}, input.range.pitchOriginSeconds);
 }
 
 } // namespace OpenTune::ReferenceLeadIsolation

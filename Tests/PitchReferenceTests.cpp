@@ -1,5 +1,6 @@
 #include "Reference/PitchReferenceSnapshot.h"
 #include "Reference/ReferenceHarmony.h"
+#include "Reference/ReferenceLeadRange.h"
 #include "UI/PianoRoll/PianoRollTimeMap.h"
 #include "Utils/EditorUiSync.h"
 
@@ -7,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include <map>
 
 namespace {
 using namespace OpenTune;
@@ -36,6 +38,50 @@ bool testReferenceHarmonyRequiresRepeatedCompetingPeaks()
     for (int t = 6; t < 12; ++t)
         activations[(120 + t) * bins + 179] = 0.3f;
     return detected();
+}
+
+bool testSoloTrimDoesNotInheritWholeSourceHarmony()
+{
+    using ReferenceLeadIsolation::resolveUsedRange;
+    const auto grid = TimeGridSnapshot::makeFromHandles({
+        {1, 0.0, 0.0, HandleKind::ClipStart},
+        {2, 1.0, 2.0, HandleKind::UserAdded},
+        {3, 3.0, 3.0, HandleKind::ClipEnd},
+    });
+    if (!grid)
+        return false;
+    const auto full = resolveUsedRange({0.0, 3.0, 0.0, 3.0}, *grid, 5.0, 8.0, 100.0, 480, 320);
+    const auto solo = resolveUsedRange({4.0, 2.0, 0.0, 2.0}, *grid, 5.0, 8.0, 100.0, 480, 320);
+    if (!full || !solo || !full->coversOriginalAnalysis || solo->coversOriginalAnalysis
+        || solo->start != 20 || solo->length != 100)
+        return false;
+
+    constexpr int bins = 360;
+    std::vector<float> activations(320 * bins, 0.0f);
+    for (int i = 20; i < 320; ++i)
+    {
+        activations[i * bins + 150] = 0.8f;
+        if (i >= 120)
+            activations[i * bins + 179] = 0.3f;
+    }
+    const auto detects = [&](const auto& range) {
+        return ReferenceHarmony::detect(activations.data() + range.start * bins, range.length, 0.006f);
+    };
+    return detects(*full) && !detects(*solo);
+}
+
+bool testSharedContentUsesSeparateCacheEntriesForDifferentTrims()
+{
+    using namespace ReferenceLeadIsolation;
+    const auto grid = TimeGridSnapshot::makeIdentity(3.0);
+    const auto left = resolveUsedRange({0.0, 1.0, 0.0, 1.0}, *grid, 5.0, 8.0, 100.0, 500, 300);
+    const auto right = resolveUsedRange({1.0, 1.0, 1.0, 1.0}, *grid, 5.0, 8.0, 100.0, 500, 300);
+    const auto moved = resolveUsedRange({9.0, 1.0, 1.0, 1.0}, *grid, 5.0, 8.0, 100.0, 500, 300);
+    if (!left || !right || !moved || right->pitchOriginSeconds != 1.0)
+        return false;
+    const ContentKey content{DomainKind::ARAAudioModification, 1};
+    const std::map<CacheKey, bool> cache{{left->cacheKey(content), false}, {right->cacheKey(content), true}};
+    return cache.size() == 2 && !cache.at(left->cacheKey(content)) && cache.at(moved->cacheKey(content));
 }
 
 double pitchErrorCents(float actual, float expected)
@@ -113,6 +159,40 @@ auto makeCurve(std::vector<float> original, std::vector<PitchCorrectionSegment> 
 {
     return std::make_shared<const PitchCurveSnapshot>(std::move(original), std::vector<float>{},
                                                       std::move(segments), hopSize, sampleRate);
+}
+
+bool testTuneUsesCroppedReferencePitchOrigin()
+{
+    const auto targetGrid = TimeGridSnapshot::makeIdentity(1.0);
+    const auto referenceGrid = TimeGridSnapshot::makeIdentity(2.0);
+    const PitchReferenceSnapshot target{{0.0, 1.0, 0.0, 1.0}, targetGrid, makeCurve({200, 200, 200, 200})};
+    const auto isolated = std::make_shared<const PitchCurveSnapshot>(
+        std::vector<float>{225, 225, 225, 225}, std::vector<float>{}, std::vector<PitchCorrectionSegment>{},
+        1, 4.0, 0, std::vector<F0FrameRange>{}, 1.0);
+    const PitchReferenceSnapshot reference{{0.0, 1.0, 1.0, 1.0}, referenceGrid, isolated};
+    const auto plan = planPitchReferenceCorrection(target, {reference}, {{0, 4}});
+    return plan.hasVoicedOverlap && plan.segments.size() == 1
+        && segmentNearPitch(plan.segments.front(), {225, 225, 225, 225}, 0.1);
+}
+
+bool testTuneSkipsReferenceWhileLeadPitchIsPending()
+{
+    const auto grid = TimeGridSnapshot::makeIdentity(1.0);
+    const PitchReferenceSnapshot target{{0.0, 1.0, 0.0, 1.0}, grid, makeCurve({200, 200, 200, 200})};
+    const PitchReferenceSnapshot pending{
+        {0.0, 1.0, 0.0, 1.0}, grid, makeCurve({225, 225, 225, 225}), 1.0f, {}, true};
+    const auto blocked = planPitchReferenceCorrection(target, {pending}, {{0, 4}});
+    auto ready = pending;
+    ready.leadPitchPending = false;
+    const auto fallback = planPitchReferenceCorrection(target, {ready}, {{0, 4}});
+
+    ready.curve = makeCurve({250, 250, 250, 250});
+    const auto completed = planPitchReferenceCorrection(target, {pending, ready}, {{0, 4}});
+    return blocked.segments.empty() && !blocked.hasVoicedOverlap
+        && fallback.segments.size() == 1
+        && segmentNearPitch(fallback.segments.front(), {225, 225, 225, 225}, 0.1)
+        && completed.segments.size() == 1
+        && segmentNearPitch(completed.segments.front(), {250, 250, 250, 250}, 0.1);
 }
 
 bool testReferenceFirstSelectionStillFocusesTheSelectedTarget()
@@ -1147,6 +1227,22 @@ bool testTuneNoOpWithoutVoicedOverlapOrPitchChanges()
 
 int main()
 {
+    if (!testSoloTrimDoesNotInheritWholeSourceHarmony()) {
+        std::fputs("FAIL: A solo reference trim must not inherit whole-source harmony\n", stderr);
+        return 1;
+    }
+    if (!testSharedContentUsesSeparateCacheEntriesForDifferentTrims()) {
+        std::fputs("FAIL: Shared content with different reference trims must use separate cache entries\n", stderr);
+        return 1;
+    }
+    if (!testTuneUsesCroppedReferencePitchOrigin()) {
+        std::fputs("FAIL: Tuning must sample isolated reference pitch at its cropped origin\n", stderr);
+        return 1;
+    }
+    if (!testTuneSkipsReferenceWhileLeadPitchIsPending()) {
+        std::fputs("FAIL: Reference tuning must skip mixed pitch while lead isolation is pending\n", stderr);
+        return 1;
+    }
     if (!testReferenceHarmonyRequiresRepeatedCompetingPeaks()) {
         std::fputs("FAIL: Reference harmony requires repeated strong competing peaks\n", stderr);
         return 1;

@@ -79,14 +79,13 @@ private:
     {
         std::weak_ptr<const juce::AudioBuffer<float>> buffer;
         uint64_t revision{0};
-        int start{0}, length{0};
         double rate{0}, pitchOriginSeconds{0};
         std::optional<bool> harmony;
         std::shared_ptr<const PitchCurveSnapshot> isolatedPitch; // Empty curve: no voiced lead.
         bool matches(const ReferenceLeadIsolation::Input&) const;
         bool hasUsablePitch() const;
     };
-    std::map<ContentKey, LeadCacheEntry> leadCache_;
+    std::map<ReferenceLeadIsolation::CacheKey, LeadCacheEntry> leadCache_;
     std::vector<ReferenceLeadIsolation::Input> harmonyInputs_;
     std::unique_ptr<juce::ThreadPool> leadWorker_;
     std::shared_ptr<ReferenceLeadIsolation::Run> leadRun_;

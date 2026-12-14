@@ -1,7 +1,7 @@
 #pragma once
 
-#include "Content/ContentKey.h"
 #include "Inference/F0InferenceService.h"
+#include "ReferenceLeadRange.h"
 
 #include <juce_audio_basics/juce_audio_basics.h>
 #include <onnxruntime_cxx_api.h>
@@ -38,14 +38,14 @@ struct Input
 {
     ContentKey key;
     std::shared_ptr<const juce::AudioBuffer<float>> buffer;
-    int start{0};
-    int length{0};
+    UsedRange range;
     double sampleRate{0};
     uint64_t audioRevision{0};
-    double pitchOriginSeconds{0};
+
+    CacheKey cacheKey() const { return range.cacheKey(key); }
 };
 
-Input makeInput(ContentKey key, const EditableContentSnapshot& content);
+Input makeInput(ContentKey key, const EditableContentSnapshot& content, const ContentTimelineProjection& projection);
 
 struct Run
 {
