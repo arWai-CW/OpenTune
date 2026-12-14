@@ -1,45 +1,16 @@
-#include "ContentEditCommandsStub.h"
 #include "Content/EditableContentSnapshot.h"
-#include "Utils/PianoRollNotePatchAction.h"
 #include "Utils/SelectedNoteEqEdit.h"
+#include "NoteCompare.h"
 #include <iostream>
-#include <memory>
 #include <optional>
-#include <utility>
 #include <vector>
 
 namespace {
 
 using namespace OpenTune;
-using namespace OpenTune::TestSupport;
 
-bool sameNote(const Note& left, const Note& right)
-{
-    return left.startTime == right.startTime
-        && left.endTime == right.endTime
-        && left.pitch == right.pitch
-        && left.originalPitch == right.originalPitch
-        && left.dirty == right.dirty
-        && left.eq == right.eq;
-}
-
-bool sameNotes(const std::vector<Note>& left, const std::vector<Note>& right)
-{
-    if (left.size() != right.size())
-        return false;
-    for (size_t i = 0; i < left.size(); ++i) {
-        if (!sameNote(left[i], right[i]))
-            return false;
-    }
-    return true;
-}
-
-bool samePatch(const ContentNoteRangePatch& left, const ContentNoteRangePatch& right)
-{
-    return left.affectedRange.startSeconds == right.affectedRange.startSeconds
-        && left.affectedRange.endSeconds == right.affectedRange.endSeconds
-        && sameNotes(left.afterNotesInRange, right.afterNotesInRange);
-}
+using OpenTune::TestSupport::sameNote;
+using OpenTune::TestSupport::sameNotes;
 
 EditableContentSnapshot makeSnapshot()
 {
@@ -88,6 +59,10 @@ bool checkSetAndRange()
     const ContentKey key{ DomainKind::StandaloneClip, 77, 0 };
     const auto settings = makeSettings();
     const auto plan = planSelectedNoteEqEdit(key, snapshot, { 0, 2 }, 12, settings);
+    // 前像就是入参快照：after 补丁只在被编辑音符的 eq 上与快照不同，其余字段逐值原样。
+    auto expected = snapshot.notes;
+    expected[0].eq = settings;
+    expected[2].eq = settings;
     if (plan.status != SelectedNoteEqEditStatus::Ready
         || !settings.isValid()
         || plan.afterPatch.afterNotesInRange.size() != 3
@@ -96,11 +71,9 @@ bool checkSetAndRange()
         || plan.afterPatch.afterNotesInRange[2].eq != settings
         || plan.afterPatch.afterNotesInRange[0].dirty
         || plan.afterPatch.afterNotesInRange[2].dirty
-        || plan.beforePatch.affectedRange.startSeconds != 0.1
-        || plan.beforePatch.affectedRange.endSeconds != 0.9
         || plan.afterPatch.affectedRange.startSeconds != 0.1
         || plan.afterPatch.affectedRange.endSeconds != 0.9
-        || !sameNotes(plan.beforePatch.afterNotesInRange, snapshot.notes))
+        || !sameNotes(plan.afterPatch.afterNotesInRange, expected))
         return false;
 
     auto editedSnapshot = snapshot;
@@ -158,50 +131,6 @@ bool checkRevisionAndValidation()
                == SelectedNoteEqEditStatus::InvalidSettings;
 }
 
-class RecordingCommands final : public ContentEditCommandsStub
-{
-public:
-    ContentKey lastKey;
-    std::vector<ContentNoteRangePatch> patches;
-
-    bool replaceContentNotesForFullMutation(ContentKey, std::vector<Note>) override { return false; }
-    ContentCommitSnapshot commitNoteTopologyPatch(ContentKey key, ContentNoteRangePatch patch) override
-    {
-        lastKey = key;
-        patches.push_back(std::move(patch));
-        return {};
-    }
-    ContentCommitSnapshot commitNotesAndSegments(
-        ContentKey, std::vector<Note>, std::vector<PitchCorrectionSegment>, ContentEditRangeFrames,
-        std::vector<NoteRangeSeconds>, std::vector<int>) override { return {}; }
-    ContentCommitSnapshot commitNotesAndSegmentsWithOriginalF0(
-        ContentKey, std::vector<Note>, std::vector<PitchCorrectionSegment>, ContentEditRangeFrames,
-        std::vector<NoteRangeSeconds>, std::vector<float>, std::optional<std::vector<F0FrameRange>>,
-        std::vector<int>) override { return {}; }
-    TimeGridReplayResult replaceTimeGridIfCurrent(ContentKey,
-        const std::shared_ptr<const TimeGridSnapshot>&,
-        std::shared_ptr<const TimeGridSnapshot>) override { return TimeGridReplayResult::Missing; }
-    bool applyPitchShiftState(ContentKey, const PitchShiftEditState&) override { return false; }
-};
-
-bool checkUndoRedoUsesBoundContentKey()
-{
-    const ContentKey key{ DomainKind::StandaloneClip, 91, 4 };
-    auto commands = std::make_shared<RecordingCommands>();
-    const auto snapshot = makeSnapshot();
-    const auto settings = makeSettings();
-    const auto plan = planSelectedNoteEqEdit(key, snapshot, { 0, 2 }, 12, settings);
-    PianoRollNotePatchAction action(commands, key, "Edit EQ", plan.beforePatch, plan.afterPatch);
-
-    action.undo();
-    if (commands->lastKey != key || commands->patches.size() != 1
-        || !samePatch(commands->patches.back(), plan.beforePatch))
-        return false;
-    action.redo();
-    return commands->lastKey == key && commands->patches.size() == 2
-        && samePatch(commands->patches.back(), plan.afterPatch);
-}
-
 } // namespace
 
 int main()
@@ -216,10 +145,6 @@ int main()
     }
     if (!checkRevisionAndValidation()) {
         std::cerr << "EQ revision/validation check failed\n";
-        return 1;
-    }
-    if (!checkUndoRedoUsesBoundContentKey()) {
-        std::cerr << "Selected-note EQ edit regression failed\n";
         return 1;
     }
     return 0;

@@ -289,7 +289,7 @@ void testPresenterOffsetsAndTransportChanges()
     state.presentationProjection.tryPublish(0.3, 16.4, 0.32, update.epoch);
     expect(presenter.present(state, 16.4).seconds == 0.3,
            "non-contiguous epoch change snaps even a small displayed backwards move");
-    state.presentationProjection.tryPublish(0.0, 16.5, 0.02, update.epoch);
+    state.presentationProjection.publish(0.0, 16.5, 0.02, update.epoch);
     expect(presenter.present(state, 16.5).seconds == 0.0,
            "large backwards target snaps even without an epoch change");
 

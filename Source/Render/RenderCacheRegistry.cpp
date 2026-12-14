@@ -20,7 +20,7 @@ std::shared_ptr<RenderCache> RenderCacheRegistry::getOrCreate(ContentKey key)
         targetSr = currentTargetRate_;
     }
 
-    if (targetSr > 0.0 && cache) {
+    if (targetSr > 0.0) {
         if (!cache->prepareForPlaybackSampleRate(targetSr))
             return nullptr;
     }
@@ -64,7 +64,7 @@ void RenderCacheRegistry::clear()
         entry.second->clear();
 }
 
-void RenderCacheRegistry::collectPlaybackSnapshots()
+bool RenderCacheRegistry::collectPlaybackSnapshots()
 {
     std::vector<std::shared_ptr<RenderCache>> caches;
     {
@@ -79,8 +79,10 @@ void RenderCacheRegistry::collectPlaybackSnapshots()
 
     // The editor sweeps this registry on its heartbeat. A prepared rebuild
     // holds its mutex through resampling and collects before releasing it.
+    bool pending = false;
     for (const auto& cache : caches)
-        cache->collectPlaybackSnapshots(/*waitForPrepared=*/false);
+        pending |= cache->collectPlaybackSnapshots(/*waitForPrepared=*/false);
+    return pending;
 }
 
 bool RenderCacheRegistry::preparePlaybackSampleRate(double targetSr)
@@ -109,11 +111,10 @@ bool RenderCacheRegistry::preparePlaybackSampleRate(double targetSr)
             auto previous = cache->capturePreparedSnapshot();
             if (!cache->prepareForPlaybackSampleRate(targetSr)) {
                 for (auto& preparedChange : prepared) {
-                    if (!preparedChange.cache
-                        || !preparedChange.cache->restorePreparedSnapshot(
+                    if (!preparedChange.cache->restorePreparedSnapshot(
                             std::move(preparedChange.previous))) {
-                    AppLogger::error("RenderCacheRegistry: prepared snapshot rollback failed");
-                    std::terminate();
+                        AppLogger::error("RenderCacheRegistry: prepared snapshot rollback failed");
+                        std::terminate();
                     }
                 }
                 return false;

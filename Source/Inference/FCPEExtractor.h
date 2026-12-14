@@ -28,25 +28,15 @@ public:
         const float* audio,
         size_t length,
         int sampleRate,
-        Ort::RunOptions& runOptions,
-        std::function<void(float)> progressCallback = nullptr,
-        std::function<void(const std::vector<float>&, int)> partialCallback = nullptr
+        Ort::RunOptions& runOptions
     ) override;
 
     int getHopSize() const override { return HOP; }
     int getTargetSampleRate() const override { return SAMPLE_RATE; }
-    F0ModelType getModelType() const override { return F0ModelType::FCPE; }
-    std::string getName() const override { return "FCPE"; }
-    size_t getModelSize() const override { return 43 * 1024 * 1024; }
 
     void setConfidenceThreshold(float threshold) override { confidenceThreshold_ = threshold; }
     void setF0Min(float minHz) override { f0Min_ = minHz; }
     void setF0Max(float maxHz) override { f0Max_ = maxHz; }
-    float getConfidenceThreshold() const override { return confidenceThreshold_; }
-    float getF0Min() const override { return f0Min_; }
-    float getF0Max() const override { return f0Max_; }
-    void setInterpUV(bool interp) { interpUV_ = interp; }
-    bool getInterpUV() const { return interpUV_; }
 
     // True if a DirectML Session::Run() failed this lifetime and the CPU
     // fallback path was engaged (regardless of whether the retry succeeded).
@@ -114,7 +104,6 @@ private:
     float f0Min_ = F0_MIN_DEFAULT;
     float f0Max_ = F0_MAX_DEFAULT;
 
-    bool interpUV_ = false; // 对齐官方 interp_uv（默认关闭）
 
     // DML run failure -> one-shot CPU retry support (Windows only).
     std::function<std::unique_ptr<Ort::Session>()> cpuSessionFactory_;
@@ -131,7 +120,6 @@ private:
 
     std::vector<std::vector<float>> extractMel(const std::vector<float>& audio);
     std::vector<float> decodeF0(const float* latent, int numFrames, float threshold);
-    static void interpF0Gaps(std::vector<float>& f0);
 
     static float centToF0(float cent) {
         return 10.0f * std::pow(2.0f, cent / 1200.0f);

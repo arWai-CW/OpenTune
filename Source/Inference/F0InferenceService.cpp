@@ -7,6 +7,7 @@
 #include <onnxruntime_cxx_api.h>
 #include <algorithm>
 #include <condition_variable>
+#include <mutex>
 
 namespace OpenTune {
 
@@ -46,9 +47,9 @@ public:
         F0ExtractionConfigSnapshot config;
         config.modelType = currentModelType_;
         config.modelDirectory = modelDir_;
-        config.confidence = confidenceThreshold_;
-        config.f0Min = f0Min_;
-        config.f0Max = f0Max_;
+        config.confidence = kF0ConfidenceThreshold;
+        config.f0Min = kF0MinHz;
+        config.f0Max = kF0MaxHz;
         config.backend = AccelerationDetector::getInstance().getSelection();
         config.selectionRevision = selectionRevision_;
         if (cpuFallbackSticky_.load(std::memory_order_acquire))
@@ -64,8 +65,6 @@ public:
         size_t length,
         int sampleRate,
         std::shared_ptr<F0RunOwnerState> ownerState,
-        std::function<void(float)> progressCallback,
-        std::function<void(const std::vector<float>&, int)> partialCallback,
         const F0ExtractionConfigSnapshot* requestedConfig = nullptr,
         const F0ModelVersion* requestedModel = nullptr,
         int* actualHopSize = nullptr,
@@ -138,9 +137,9 @@ public:
             if (requestedConfig == nullptr) {
                 config.modelType = currentModelType_;
                 config.modelDirectory = modelDir_;
-                config.confidence = confidenceThreshold_;
-                config.f0Min = f0Min_;
-                config.f0Max = f0Max_;
+                config.confidence = kF0ConfidenceThreshold;
+                config.f0Min = kF0MinHz;
+                config.f0Max = kF0MaxHz;
             }
         }
         if (requestedConfig != nullptr)
@@ -229,7 +228,7 @@ public:
                     }
 
                     auto f0 = extractor->extractF0(audio, length, sampleRate,
-                                                    runOptions_, progressCallback, partialCallback);
+                                                    runOptions_);
                     updateActualBackend();
                     result = Result<std::vector<float>>::success(f0);
                 } catch (const FCPEExtractor::RetryCancelled&) {
@@ -346,12 +345,8 @@ private:
     std::string modelDir_;
     mutable std::mutex extractorMutex_;   // guards config fields (no session)
     std::atomic<bool> initialized_{false};
-    // FCPE 默认值；session 释放后 getter 仍返回正确值。
-    // set 参数后下一次 extractF0 创建的新 session 应继承。
     uint64_t selectionRevision_{0};
-    float confidenceThreshold_{0.006f};
-    float f0Min_{32.7f};
-    float f0Max_{1975.5f};
+    // session 释放后 getter 仍返回正确值（extractF0 内缓存实际 hop/sampleRate）。
     int f0HopSize_{160};
     int f0SampleRate_{16000};
 
@@ -379,12 +374,9 @@ Result<std::vector<float>> F0InferenceService::extractF0(
     const float* audio,
     size_t length,
     int sampleRate,
-    std::shared_ptr<F0RunOwnerState> ownerState,
-    std::function<void(float)> progressCallback,
-    std::function<void(const std::vector<float>&, int)> partialCallback)
+    std::shared_ptr<F0RunOwnerState> ownerState)
 {
-    return pImpl_->extractF0(audio, length, sampleRate, std::move(ownerState),
-                             std::move(progressCallback), std::move(partialCallback));
+    return pImpl_->extractF0(audio, length, sampleRate, std::move(ownerState));
 }
 
 F0ExtractionConfigSnapshot F0InferenceService::snapshotExtractionConfig() const
@@ -405,7 +397,8 @@ Result<std::vector<float>> F0InferenceService::extractF0ForAnalysis(
     std::function<void(float)> progressCallback,
     bool* referenceHarmony)
 {
-    return pImpl_->extractF0(audio, length, sampleRate, std::move(ownerState), std::move(progressCallback), {},
+    (void)progressCallback;
+    return pImpl_->extractF0(audio, length, sampleRate, std::move(ownerState),
                              &config, &model, &actualHopSize, &actualSampleRate, &actualBackend, referenceHarmony);
 }
 

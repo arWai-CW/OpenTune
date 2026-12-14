@@ -16,7 +16,7 @@
 #include "Utils/Note.h"
 #include "../../../Utils/AutomationLane.h"
 #include "Utils/PitchCurve.h"
-#include "Utils/NoteGeneratorTypes.h"   // ScaleSnapConfig — OpenDyne Pitch 吸附
+#include "Utils/ScaleSnap.h"          // ScaleSnapConfig — OpenDyne Pitch 吸附
 #include "UI/ToolIds.h"
 #include "InteractionState.h"
 #include "UI/ViewMapper.h"
@@ -129,15 +129,12 @@ public:
         std::function<const std::vector<Note>&()> getDisplayNotes;
         std::function<NoteInteractionDraft&()> getNoteDraft;
         std::function<void()> beginNoteDraft;
-        std::function<bool()> commitNoteDraft;
         std::function<void()> clearNoteDraft;
         std::function<DrawNoteCommitResult(const DrawNoteEditInput&, uint64_t, juce::String)> commitDrawNote;
         std::function<void(const DrawNoteCommitResult&, const std::vector<Note>&, int)> applyDrawNoteResult;
         // Uses the revision captured by beginNoteDraft for note-based correction edits.
         std::function<bool(uint64_t, const std::vector<Note>&, const std::vector<F0FrameRange>&)> commitNoteCorrectionDraft;
-        std::function<bool(uint64_t, int, NoteResizeEdge, double, double,
-                           const std::vector<PitchCorrectionSegment>&, const std::vector<F0FrameRange>&,
-                           const std::vector<int>&, juce::String)>
+        std::function<bool(uint64_t, int, NoteResizeEdge, double, double, juce::String)>
             commitNoteResize;
         // === OpenDyne（NotesPrimary）提交与配置回调 ===
         // Volume Envelope 事务：Processor 消息线程读 snapshot → planner 校验
@@ -147,8 +144,8 @@ public:
             editVolumeEnvelopeRegions;
         std::function<VolumeEnvelopeRegionEditResult(int, uint64_t, juce::String)>
             resetVolumeEnvelopeRegion;
-        // Scissors 事务：Processor 读一次 snapshot 校验 revision → 全量替换 notes →
-        // republish + 记录 undo（固定 ContentKey）。失败/StaleRevision 返回 false（由 UI 刷新）。
+        // Scissors 事务：Processor 读一次 snapshot 校验 revision → 按实际变动秒区走统一
+        // 范围提交（W 空、N 非空）。失败/StaleRevision 返回 false（由 UI 刷新）。
         std::function<bool(const std::vector<Note>& afterNotes, juce::String undoDescription)> commitScissorsNotes;
         // Pitch Tool 拖拽吸附配置；nullopt = 无配置（默认 Chromatic，即 round 半音）。
         std::function<std::optional<ScaleSnapConfig>()> getActiveScaleSnap;
@@ -183,22 +180,6 @@ public:
         std::function<AudioEditingScheme::Scheme()> getAudioEditingScheme;
         std::function<bool()> isOpenDyneMixEnabled;
         std::function<const KeyShortcutConfig::KeyShortcutSettings&()> getShortcutSettings;
-        std::function<double()> getDirtyStartTime;
-        std::function<void(double)> setDirtyStartTime;
-        std::function<double()> getDirtyEndTime;
-        std::function<void(double)> setDirtyEndTime;
-
-        std::function<double()> getDrawingNoteStartTime;
-        std::function<void(double)> setDrawingNoteStartTime;
-        std::function<void(double)> setDrawingNoteEndTime;
-        std::function<float()> getDrawingNotePitch;
-        std::function<void(float)> setDrawingNotePitch;
-
-        std::function<bool()> getDrawNoteToolPendingDrag;
-        std::function<void(bool)> setDrawNoteToolPendingDrag;
-        std::function<juce::Point<int>()> getDrawNoteToolMouseDownPos;
-        std::function<void(juce::Point<int>)> setDrawNoteToolMouseDownPos;
-        std::function<int()> getDragThreshold;
 
         // === 精确 invalidation ===
         // 拖拽/缩放 note 内容变化时调用
@@ -222,7 +203,6 @@ public:
         bool transportShortcutsEnabled = true;
         // Returns false when Esc is not used here and should go on to the host.
         std::function<bool()> notifyEscapeKey;
-        std::function<void(size_t, float, float)> notifyNoteOffsetChanged;
         // notes is the current list (after a move it already holds the new pitch), index is a note or -1.
         std::function<void(KeyboardNoteEvent, const std::vector<Note>&, int)> notifyKeyboardNote;
         // Accessibility mode gate for the PR-added keyboard note navigation/editing.
@@ -251,8 +231,6 @@ public:
         std::function<bool(int, int)> selectNotesOverlappingFrames;
         std::function<std::vector<float>()> getOriginalF0;
         std::function<F0Timeline()> getF0Timeline;
-
-        std::function<int(int, int)> findLineAnchorSegmentNear;
 
         std::function<void(juce::String)> setUndoDescription;
 
@@ -321,7 +299,7 @@ private:
     void handleDrawCurveTool(const juce::MouseEvent& e);
     void handleDrawNoteTool(const juce::MouseEvent& e);
     void handleDrawNoteMouseDown(const juce::MouseEvent& e);
-    void handleAutoTuneTool(const juce::MouseEvent& e);
+    void handleAutoTuneTool();
     void handleLineAnchorMouseDown(const juce::MouseEvent& e);
     void handleLineAnchorMouseDrag(const juce::MouseEvent& e);
     void clearLineAnchorPreview();
@@ -362,7 +340,7 @@ private:
     // === EQ Tool ===
     void handleEqToolMouseDown(const juce::MouseEvent& e);
     void handleEqToolMouseDrag(const juce::MouseEvent& e);
-    void handleEqToolMouseUp(const juce::MouseEvent& e);
+    void handleEqToolMouseUp();
 
     // ⚡️ §8.4 — Time tool handlers (drag math, double-click insert,
     // Alt-snap-disable, group multi-handle drag, output spacing clamp).
@@ -402,7 +380,6 @@ private:
     void handleSelectUp(const juce::MouseEvent& e);
     void handleDrawCurveUp(const juce::MouseEvent& e);
     void handleDrawNoteUp(const juce::MouseEvent& e);
-
 
     bool isEmptySpaceMouseDown(const juce::MouseEvent& e);
     bool hitsNoteBodyOrResizeEdge(const juce::MouseEvent& e);
@@ -458,10 +435,10 @@ private:
     ToolId currentTool_ = ToolId::Select;
     PitchGridMode pitchGridMode_ = PitchGridMode::KeyScale;
 
-    // Scissors 自定义双击检测：记录上一次点击的时间戳和位置
-    // 在 handleScissorsToolUp 中检测：800ms / 30px 内的同位置点击触发合并。
     // Accessibility: the edit cursor (source seconds) at the last Left/Right press.
     std::optional<double> lastArrowCursor_;
+    // Scissors 自定义双击检测：记录上一次点击的时间戳和位置
+    // 在 handleScissorsToolUp 中检测：800ms / 30px 内的同位置点击触发合并。
     std::chrono::steady_clock::time_point scissorsLastClickTime_{};
     juce::Point<int> scissorsLastClickPos_{};
     static constexpr int kScissorsDoubleClickMs = 800;  // 800ms 双击阈值

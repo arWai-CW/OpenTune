@@ -2,6 +2,9 @@
 #include "../Formant/EnvelopeWarp.h"
 #include "../VocalCleanup/VocalCleanupArchive.h"
 
+#include "../DSP/ReferenceFeatures.h"
+#include "../PluginProcessor.h"
+
 #include <juce_core/juce_core.h>
 #include <juce_data_structures/juce_data_structures.h>
 #include <cmath>
@@ -26,6 +29,26 @@ void encodeDoubleProperties(juce::ValueTree tree)
     }
     for (int i = 0; i < tree.getNumChildren(); ++i)
         encodeDoubleProperties(tree.getChild(i));
+}
+
+juce::String encodeFloatFrames(const std::vector<float>& frames)
+{
+    return juce::MemoryBlock(frames.data(), frames.size() * sizeof(float)).toBase64Encoding();
+}
+
+bool decodeFloatFrames(const juce::var& value, std::vector<float>& frames)
+{
+    const auto encoded = value.toString();
+    const auto bytes = encoded.upToFirstOccurrenceOf(".", false, false).getLargeIntValue();
+    if (bytes <= 0 || bytes % sizeof(float) != 0 || bytes > encoded.length())
+        return false;
+    juce::MemoryBlock block;
+    if (!block.fromBase64Encoding(encoded) || block.toBase64Encoding() != encoded)
+        return false;
+    frames.resize(block.getSize() / sizeof(float));
+    if (!frames.empty())
+        std::memcpy(frames.data(), block.getData(), block.getSize());
+    return true;
 }
 
 std::vector<AutomationPoint> automationPointsFromValueTree(const juce::ValueTree& tree)
@@ -205,7 +228,6 @@ Result<ProjectSnapshot> ProjectPersistence::fromValueTree(const juce::ValueTree&
     ProjectSnapshot snapshot;
 
     // Header
-    snapshot.header.projectFormatVersion = kCurrentProjectFormatVersion;
     snapshot.header.appVersion = getOptionalProperty(tree, juce::Identifier(kAppVersionAttr), "");
     snapshot.header.projectName = getOptionalProperty(tree, "projectName", Loc::get(language_, Loc::Keys::kUntitled));
     snapshot.header.projectId = getOptionalProperty(tree, "projectId", "");
@@ -224,7 +246,41 @@ Result<ProjectSnapshot> ProjectPersistence::fromValueTree(const juce::ValueTree&
             Error::fromCode(ErrorCode::InvalidParameter,
                 Loc::get(language_, Loc::Keys::kProjectSettingsMissingTimeSignature).toStdString()));
     }
+    auto isExactIntVar = [](const juce::var& value) {
+        if (value.isInt() || value.isInt64())
+            return true;
+        if (value.isDouble()) {
+            const double d = static_cast<double>(value);
+            return std::isfinite(d) && std::trunc(d) == d
+                && d >= static_cast<double>(std::numeric_limits<int>::min())
+                && d <= static_cast<double>(std::numeric_limits<int>::max());
+        }
+        if (value.isString()) {
+            const auto text = value.toString().trim();
+            if (text.isEmpty())
+                return false;
+            int start = (text[0] == '+' || text[0] == '-') ? 1 : 0;
+            if (start >= text.length())
+                return false;
+            for (int i = start; i < text.length(); ++i)
+                if (!juce::CharacterFunctions::isDigit(text[i]))
+                    return false;
+            return true;
+        }
+        return false;
+    };
+    const auto numVar = settingsTree.getProperty("timeSignatureNumerator");
+    const auto denVar = settingsTree.getProperty("timeSignatureDenominator");
+    if (!isExactIntVar(numVar) || !isExactIntVar(denVar)) {
+        return Result<ProjectSnapshot>::failure(
+            Error::fromCode(ErrorCode::InvalidParameter, "Invalid project time signature"));
+    }
     snapshot.settings = settingsFromValueTree(settingsTree);
+    if (!OpenTuneAudioProcessor::isValidTimeSignature(snapshot.settings.timeSignatureNumerator,
+                                                     snapshot.settings.timeSignatureDenominator)) {
+        return Result<ProjectSnapshot>::failure(
+            Error::fromCode(ErrorCode::InvalidParameter, "Invalid project time signature"));
+    }
 
     // MediaPool → Sources
     auto mediaPool = tree.getChildWithName("MediaPool");
@@ -243,7 +299,22 @@ Result<ProjectSnapshot> ProjectPersistence::fromValueTree(const juce::ValueTree&
         for (int i = 0; i < contentList.getNumChildren(); ++i) {
             auto child = contentList.getChild(i);
             if (child.hasType("Content")) {
-                snapshot.contents.push_back(contentFromValueTree(child, version));
+                auto content = contentFromValueTree(child, version);
+                bool valid = std::isfinite(content.pitchOriginSeconds);
+                if (auto node = child.getChildWithName("PitchAnalysis"); version >= 9 && node.isValid()) {
+                    auto& analysis = content.pitchAnalysis.emplace();
+                    analysis.hopSize = static_cast<int>(node["hopSize"]);
+                    analysis.sampleRate = static_cast<double>(node["sampleRate"]);
+                    valid = valid && analysis.hopSize > 0
+                        && std::isfinite(analysis.sampleRate) && analysis.sampleRate > 0.0
+                        && decodeFloatFrames(node["originalF0"], analysis.originalF0)
+                        && decodeFloatFrames(node["originalEnergy"], analysis.originalEnergy)
+                        && analysis.originalEnergy.size() == analysis.originalF0.size();
+                }
+                if (!valid)
+                    return Result<ProjectSnapshot>::failure(Error::fromCode(ErrorCode::InvalidParameter,
+                        Loc::get(language_, Loc::Keys::kProjectInvalidPitchAnalysis).toStdString()));
+                snapshot.contents.push_back(std::move(content));
             }
         }
     }
@@ -308,17 +379,9 @@ juce::ValueTree ProjectPersistence::settingsToValueTree(const ProjectSettings& s
 {
     juce::ValueTree tree("ProjectSettings");
     tree.setProperty("bpm", settings.bpm, nullptr);
-    tree.setProperty("sampleRate", settings.sampleRate, nullptr);
     tree.setProperty("timeSignatureNumerator", settings.timeSignatureNumerator, nullptr);
     tree.setProperty("timeSignatureDenominator", settings.timeSignatureDenominator, nullptr);
     tree.setProperty("selectedTrackId", settings.selectedTrackId, nullptr);
-    tree.setProperty("selectedPlacementId", static_cast<juce::int64>(settings.selectedPlacementId), nullptr);
-    tree.setProperty("activeTrackId", settings.activeTrackId, nullptr);
-    tree.setProperty("scrollX", settings.scrollX, nullptr);
-    tree.setProperty("scrollY", settings.scrollY, nullptr);
-    tree.setProperty("zoomLevel", settings.zoomLevel, nullptr);
-    tree.setProperty("verticalZoom", settings.verticalZoom, nullptr);
-    tree.setProperty("timelineOriginSeconds", settings.timelineOriginSeconds, nullptr);
     tree.setProperty("visibleTrackCount", settings.visibleTrackCount, nullptr);
     return tree;
 }
@@ -327,17 +390,9 @@ ProjectSettings ProjectPersistence::settingsFromValueTree(const juce::ValueTree&
 {
     ProjectSettings s;
     s.bpm = tree.getProperty("bpm", 120.0);
-    s.sampleRate = tree.getProperty("sampleRate", 44100.0);
     s.timeSignatureNumerator = static_cast<int>(tree.getProperty("timeSignatureNumerator", 4));
     s.timeSignatureDenominator = static_cast<int>(tree.getProperty("timeSignatureDenominator", 4));
     s.selectedTrackId = static_cast<int>(tree.getProperty("selectedTrackId", 0));
-    s.selectedPlacementId = static_cast<uint64_t>(static_cast<juce::int64>(tree.getProperty("selectedPlacementId", 0)));
-    s.activeTrackId = static_cast<int>(tree.getProperty("activeTrackId", 0));
-    s.scrollX = tree.getProperty("scrollX", 0.0);
-    s.scrollY = tree.getProperty("scrollY", 0.0);
-    s.zoomLevel = tree.getProperty("zoomLevel", 1.0);
-    s.verticalZoom = tree.getProperty("verticalZoom", 1.0);
-    s.timelineOriginSeconds = tree.getProperty("timelineOriginSeconds", 0.0);
     s.visibleTrackCount = static_cast<int>(tree.getProperty("visibleTrackCount", 0));
     return s;
 }
@@ -353,12 +408,6 @@ juce::ValueTree ProjectPersistence::sourceToValueTree(const ProjectSourceEntry& 
     setOptionalProperty(tree, "displayName", source.displayName);
     setOptionalProperty(tree, "originalImportPath", source.originalImportPath);
     setOptionalProperty(tree, "relativeMediaPath", source.relativeMediaPath);
-    tree.setProperty("sampleRate", source.sampleRate, nullptr);
-    tree.setProperty("numChannels", source.numChannels, nullptr);
-    tree.setProperty("lengthSamples", static_cast<juce::int64>(source.lengthSamples), nullptr);
-    tree.setProperty("lengthSeconds", source.lengthSeconds, nullptr);
-    setOptionalProperty(tree, "contentHash", source.contentHash);
-    tree.setProperty("fileSizeBytes", static_cast<juce::int64>(source.fileSizeBytes), nullptr);
     return tree;
 }
 
@@ -369,12 +418,6 @@ ProjectSourceEntry ProjectPersistence::sourceFromValueTree(const juce::ValueTree
     s.displayName = getOptionalProperty(tree, "displayName", "");
     s.originalImportPath = getOptionalProperty(tree, "originalImportPath", "");
     s.relativeMediaPath = getOptionalProperty(tree, "relativeMediaPath", "");
-    s.sampleRate = tree.getProperty("sampleRate", 0.0);
-    s.numChannels = static_cast<int>(tree.getProperty("numChannels", 0));
-    s.lengthSamples = static_cast<juce::int64>(tree.getProperty("lengthSamples", 0));
-    s.lengthSeconds = tree.getProperty("lengthSeconds", 0.0);
-    s.contentHash = getOptionalProperty(tree, "contentHash", "");
-    s.fileSizeBytes = static_cast<juce::int64>(tree.getProperty("fileSizeBytes", 0));
     return s;
 }
 
@@ -389,7 +432,6 @@ juce::ValueTree ProjectPersistence::contentToValueTree(const ProjectContentEntry
     tree.setProperty("contentObjectId", static_cast<juce::int64>(mat.contentKey.objectId), nullptr);
     tree.setProperty("contentDiscriminator", static_cast<juce::int64>(mat.contentKey.sourceWindowDiscriminator), nullptr);
     tree.setProperty("sourceId", static_cast<juce::int64>(mat.sourceId), nullptr);
-    tree.setProperty("retired", mat.retired ? 1 : 0, nullptr);
     tree.setProperty("lineageParentDomain", static_cast<int>(mat.lineageParentContentKey.domainKind), nullptr);
     tree.setProperty("lineageParentObjectId", static_cast<juce::int64>(mat.lineageParentContentKey.objectId), nullptr);
     tree.setProperty("lineageParentDiscriminator", static_cast<juce::int64>(mat.lineageParentContentKey.sourceWindowDiscriminator), nullptr);
@@ -428,8 +470,15 @@ juce::ValueTree ProjectPersistence::contentToValueTree(const ProjectContentEntry
     }
     if (!mat.erasedRanges.empty())
         tree.addChild(erasedRangesToValueTree(mat.erasedRanges), -1, nullptr);
-    if (mat.f0OriginSeconds != 0.0)
-        tree.setProperty("f0OriginSeconds", mat.f0OriginSeconds, nullptr);
+    tree.setProperty("pitchOriginSeconds", mat.pitchOriginSeconds, nullptr);
+    if (const auto& analysis = mat.pitchAnalysis) {
+        juce::ValueTree node("PitchAnalysis");
+        node.setProperty("hopSize", analysis->hopSize, nullptr);
+        node.setProperty("sampleRate", analysis->sampleRate, nullptr);
+        node.setProperty("originalF0", encodeFloatFrames(analysis->originalF0), nullptr);
+        node.setProperty("originalEnergy", encodeFloatFrames(analysis->originalEnergy), nullptr);
+        tree.addChild(node, -1, nullptr);
+    }
 
     // TimeGrid
     tree.addChild(timeGridToValueTree(mat.timeGrid), -1, nullptr);
@@ -447,8 +496,11 @@ juce::ValueTree ProjectPersistence::contentToValueTree(const ProjectContentEntry
         tree.addChild(silentGapsToValueTree(mat.silentGaps), -1, nullptr);
     }
 
-    // ReferenceFeatures
-    tree.addChild(referenceFeaturesToValueTree(mat.referenceFeatures), -1, nullptr);
+    // ReferenceFeatures：只有 Ready/Failed 落盘，NotRequested 与在途态 Extracting 不写节点
+    if (mat.referenceFeatures.status == static_cast<uint8_t>(ReferenceFeatureStatus::Ready)
+        || mat.referenceFeatures.status == static_cast<uint8_t>(ReferenceFeatureStatus::Failed)) {
+        tree.addChild(referenceFeaturesToValueTree(mat.referenceFeatures), -1, nullptr);
+    }
 
     return tree;
 }
@@ -460,7 +512,6 @@ ProjectContentEntry ProjectPersistence::contentFromValueTree(const juce::ValueTr
     m.contentKey.objectId = static_cast<uint64_t>(static_cast<juce::int64>(tree.getProperty("contentObjectId", 0)));
     m.contentKey.sourceWindowDiscriminator = static_cast<uint64_t>(static_cast<juce::int64>(tree.getProperty("contentDiscriminator", 0)));
     m.sourceId = static_cast<uint64_t>(static_cast<juce::int64>(tree.getProperty("sourceId", 0)));
-    m.retired = static_cast<int>(tree.getProperty("retired", 0)) != 0;
     m.lineageParentContentKey.domainKind = static_cast<DomainKind>(static_cast<int>(tree.getProperty("lineageParentDomain", 0)));
     m.lineageParentContentKey.objectId = static_cast<uint64_t>(static_cast<juce::int64>(tree.getProperty("lineageParentObjectId", 0)));
     m.lineageParentContentKey.sourceWindowDiscriminator = static_cast<uint64_t>(static_cast<juce::int64>(tree.getProperty("lineageParentDiscriminator", 0)));
@@ -510,9 +561,12 @@ ProjectContentEntry ProjectPersistence::contentFromValueTree(const juce::ValueTr
     // CorrectedSegments
     m.correctionSegments = segmentsFromValueTree(tree.getChildWithName("CorrectedSegments"));
     m.erasedRanges = erasedRangesFromValueTree(tree.getChildWithName("ErasedRanges"));
-    const auto f0OriginSeconds = static_cast<double>(tree.getProperty("f0OriginSeconds", 0.0));
-    if (std::isfinite(f0OriginSeconds))
-        m.f0OriginSeconds = f0OriginSeconds;
+    // v9 起写入 pitchOriginSeconds；兼容旧 fork 工程的 f0OriginSeconds 属性。
+    const double originSeconds = tree.hasProperty("pitchOriginSeconds")
+        ? static_cast<double>(tree.getProperty("pitchOriginSeconds", 0.0))
+        : static_cast<double>(tree.getProperty("f0OriginSeconds", 0.0));
+    if (std::isfinite(originSeconds))
+        m.pitchOriginSeconds = originSeconds;
 
     // TimeGrid
     auto tgTree = tree.getChildWithName("TimeGrid");
@@ -534,7 +588,7 @@ ProjectContentEntry ProjectPersistence::contentFromValueTree(const juce::ValueTr
     // ReferenceFeatures
     auto rfTree = tree.getChildWithName("ReferenceFeatures");
     if (rfTree.isValid()) {
-        m.referenceFeatures = referenceFeaturesFromValueTree(rfTree, formatVersion);
+        m.referenceFeatures = referenceFeaturesFromValueTree(rfTree);
     }
 
     return m;
@@ -656,6 +710,7 @@ std::vector<Note> ProjectPersistence::notesFromValueTree(const juce::ValueTree& 
                     f.paletteSlot = fTree.hasProperty("slot")
                         ? static_cast<int>(fTree.getProperty("slot", fi))
                         : fi;
+                    f.bypassed = static_cast<int>(fTree.getProperty("bypassed", 0)) != 0;
                     eq.filters.push_back(f);
                 }
             } else if (eqTree.hasProperty("lowCutFrequencyHz")
@@ -741,14 +796,19 @@ juce::ValueTree ProjectPersistence::segmentsToValueTree(
         st.setProperty("startFrame", seg.startFrame, nullptr);
         st.setProperty("endFrame", seg.endFrame, nullptr);
         st.setProperty("source", static_cast<int>(seg.source), nullptr);
-        st.setProperty("retuneSpeed", seg.retuneSpeed, nullptr);
-        st.setProperty("pitchDriftScale", seg.pitchDriftScale, nullptr);
-        st.setProperty("vibratoDepth", seg.vibratoDepth, nullptr);
-        st.setProperty("vibratoRate", seg.vibratoRate, nullptr);
         if (!seg.f0Data.empty()) {
             juce::MemoryBlock block(seg.f0Data.data(), seg.f0Data.size() * sizeof(float));
             st.setProperty("f0Data", block.toBase64Encoding(), nullptr);
         }
+        if (!seg.baseF0Data.empty()) {
+            juce::MemoryBlock block(seg.baseF0Data.data(), seg.baseF0Data.size() * sizeof(float));
+            st.setProperty("baseF0Data", block.toBase64Encoding(), nullptr);
+        }
+        st.setProperty("retuneSpeed", seg.retuneSpeed, nullptr);
+        st.setProperty("vibratoDepth", seg.vibratoDepth, nullptr);
+        st.setProperty("vibratoRate", seg.vibratoRate, nullptr);
+        st.setProperty("pitchDriftScale", seg.pitchDriftScale, nullptr);
+        st.setProperty("parametersAuthored", seg.parametersAuthored, nullptr);
         tree.addChild(st, -1, nullptr);
     }
     return tree;
@@ -766,10 +826,6 @@ std::vector<ProjectContentEntry::SegmentEntry> ProjectPersistence::segmentsFromV
         seg.startFrame = static_cast<int>(child.getProperty("startFrame", 0));
         seg.endFrame = static_cast<int>(child.getProperty("endFrame", 0));
         seg.source = static_cast<uint8_t>(static_cast<int>(child.getProperty("source", 0)));
-        seg.retuneSpeed = child.getProperty("retuneSpeed", PitchControlConfig::kDefaultRetuneSpeedNormalized);
-        seg.pitchDriftScale = child.getProperty("pitchDriftScale", 1.0f);
-        seg.vibratoDepth = child.getProperty("vibratoDepth", PitchControlConfig::kDefaultVibratoDepth);
-        seg.vibratoRate = child.getProperty("vibratoRate", PitchControlConfig::kDefaultVibratoRateHz);
         // Deserialize f0Data
         auto f0DataBase64 = child.getProperty("f0Data", juce::String{}).toString();
         if (f0DataBase64.isNotEmpty()) {
@@ -780,6 +836,21 @@ std::vector<ProjectContentEntry::SegmentEntry> ProjectPersistence::segmentsFromV
                 std::memcpy(seg.f0Data.data(), block.getData(), block.getSize());
             }
         }
+        auto baseF0DataBase64 = child.getProperty("baseF0Data", juce::String{}).toString();
+        if (baseF0DataBase64.isNotEmpty()) {
+            juce::MemoryBlock block;
+            if (block.fromBase64Encoding(baseF0DataBase64)) {
+                const size_t numFloats = block.getSize() / sizeof(float);
+                seg.baseF0Data.resize(numFloats);
+                std::memcpy(seg.baseF0Data.data(), block.getData(), block.getSize());
+            }
+        }
+        seg.retuneSpeed = static_cast<float>(child.getProperty("retuneSpeed", 0.5));
+        seg.vibratoDepth = static_cast<float>(child.getProperty("vibratoDepth", 0.0));
+        seg.vibratoRate = static_cast<float>(child.getProperty("vibratoRate", 5.5));
+        seg.pitchDriftScale = static_cast<float>(child.getProperty("pitchDriftScale", 1.0));
+        // 缺字段的旧工程读回 false：段参数由音符派生，音频域读音符。
+        seg.parametersAuthored = static_cast<bool>(child.getProperty("parametersAuthored", false));
         segments.push_back(seg);
     }
     return segments;
@@ -857,7 +928,6 @@ juce::ValueTree ProjectPersistence::trackToValueTree(const ProjectTrackEntry& tr
 {
     juce::ValueTree tree("Track");
     tree.setProperty("trackId", track.trackId, nullptr);
-    setOptionalProperty(tree, "name", track.name);
     tree.setProperty("gain", track.gain, nullptr);
     tree.setProperty("mute", track.mute ? 1 : 0, nullptr);
     tree.setProperty("solo", track.solo ? 1 : 0, nullptr);
@@ -874,7 +944,6 @@ ProjectTrackEntry ProjectPersistence::trackFromValueTree(const juce::ValueTree& 
 {
     ProjectTrackEntry t;
     t.trackId = static_cast<int>(tree.getProperty("trackId", 0));
-    t.name = getOptionalProperty(tree, "name", "");
     t.gain = static_cast<float>(tree.getProperty("gain", 1.0));
     t.mute = static_cast<int>(tree.getProperty("mute", 0)) != 0;
     t.solo = static_cast<int>(tree.getProperty("solo", 0)) != 0;
@@ -972,65 +1041,43 @@ std::vector<ProjectContentEntry::SilentGapEntry> ProjectPersistence::silentGapsF
 juce::ValueTree ProjectPersistence::referenceFeaturesToValueTree(const ProjectContentEntry::ReferenceFeatureEntry& rf)
 {
     juce::ValueTree tree("ReferenceFeatures");
-    tree.setProperty("analysisRevision", rf.analysisRevision, nullptr);
     tree.setProperty("status", static_cast<int>(rf.status), nullptr);
-    tree.setProperty("producer", static_cast<int>(rf.producer), nullptr);
+    tree.setProperty("producer", static_cast<int>(ReferenceFeatureProducer::StandardAuto), nullptr);
     tree.setProperty("inputFingerprint", static_cast<juce::int64>(rf.inputFingerprint), nullptr);
-    tree.setProperty("sourceDurationSeconds", rf.sourceDurationSeconds, nullptr);
-    setOptionalProperty(tree, "errorMessage", rf.errorMessage);
 
-    // Pitch notes
-    if (!rf.pitchNotes.empty()) {
-        tree.addChild(notesToValueTree(rf.pitchNotes, "PitchNotes"), -1, nullptr);
-    }
-
-    // Timing anchors
-    if (!rf.timingAnchors.empty()) {
-        juce::ValueTree taTree("TimingAnchors");
-        for (const auto& anchor : rf.timingAnchors) {
-            juce::ValueTree at("TimingAnchor");
-            at.setProperty("anchorId", static_cast<juce::int64>(anchor.anchorId), nullptr);
-            at.setProperty("sourceSeconds", anchor.sourceSeconds, nullptr);
-            at.setProperty("strength", anchor.strength, nullptr);
-            at.setProperty("kind", static_cast<int>(anchor.kind), nullptr);
-            at.setProperty("confidence", anchor.confidence, nullptr);
-            taTree.addChild(at, -1, nullptr);
+    if (!rf.onsetSeconds.empty()) {
+        juce::ValueTree onsets("Onsets");
+        for (const double onsetSeconds : rf.onsetSeconds) {
+            juce::ValueTree onset("Onset");
+            onset.setProperty("sourceSeconds", onsetSeconds, nullptr);
+            onsets.addChild(onset, -1, nullptr);
         }
-        tree.addChild(taTree, -1, nullptr);
+        tree.addChild(onsets, -1, nullptr);
     }
 
     return tree;
 }
 
-ProjectContentEntry::ReferenceFeatureEntry ProjectPersistence::referenceFeaturesFromValueTree(const juce::ValueTree& tree, int formatVersion)
+ProjectContentEntry::ReferenceFeatureEntry ProjectPersistence::referenceFeaturesFromValueTree(const juce::ValueTree& tree)
 {
     ProjectContentEntry::ReferenceFeatureEntry rf;
     if (!tree.isValid()) { return rf; }
 
-    rf.analysisRevision = static_cast<int>(tree.getProperty("analysisRevision", 0));
-    rf.status = static_cast<uint8_t>(static_cast<int>(tree.getProperty("status", 0)));
-    rf.producer = static_cast<uint8_t>(static_cast<int>(tree.getProperty("producer", 0)));
+    const int producerValue = static_cast<int>(tree.getProperty("producer", 0));
+    if (!isKnownReferenceFeatureProducer(producerValue)) { return rf; }
+
+    const int statusValue = static_cast<int>(tree.getProperty("status", 0));
+    // 旧工程可能落盘了在途态；恢复后没有作业会推进它，一律归一为 NotRequested。
+    rf.status = statusValue == static_cast<int>(ReferenceFeatureStatus::Extracting)
+        ? static_cast<uint8_t>(ReferenceFeatureStatus::NotRequested)
+        : static_cast<uint8_t>(statusValue);
     rf.inputFingerprint = static_cast<juce::int64>(tree.getProperty("inputFingerprint", 0));
-    rf.sourceDurationSeconds = tree.getProperty("sourceDurationSeconds", 0.0);
-    rf.errorMessage = getOptionalProperty(tree, "errorMessage", "");
 
-    // Pitch notes
-    rf.pitchNotes = notesFromValueTree(tree.getChildWithName("PitchNotes"), formatVersion);
-
-    // Timing anchors
-    auto taTree = tree.getChildWithName("TimingAnchors");
-    if (taTree.isValid()) {
-        for (int i = 0; i < taTree.getNumChildren(); ++i) {
-            auto child = taTree.getChild(i);
-            if (!child.hasType("TimingAnchor")) { continue; }
-            ProjectContentEntry::ReferenceFeatureEntry::TimingAnchorEntry anchor;
-            anchor.anchorId = static_cast<uint64_t>(static_cast<juce::int64>(child.getProperty("anchorId", 0)));
-            anchor.sourceSeconds = child.getProperty("sourceSeconds", 0.0);
-            anchor.strength = child.getProperty("strength", 0.0f);
-            anchor.kind = static_cast<uint8_t>(static_cast<int>(child.getProperty("kind", 0)));
-            anchor.confidence = child.getProperty("confidence", 0.0f);
-            rf.timingAnchors.push_back(anchor);
-        }
+    auto onsetsTree = tree.getChildWithName("Onsets");
+    for (int i = 0; i < onsetsTree.getNumChildren(); ++i) {
+        auto child = onsetsTree.getChild(i);
+        if (!child.hasType("Onset")) { continue; }
+        rf.onsetSeconds.push_back(static_cast<double>(child.getProperty("sourceSeconds", 0.0)));
     }
 
     return rf;

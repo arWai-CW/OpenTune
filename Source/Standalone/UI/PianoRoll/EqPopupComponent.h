@@ -72,7 +72,6 @@ public:
 
     void setEqSettings(const EqSettings& settings);
     void setRemoveConfirmationSuppressed(bool suppress);
-    void setNoteColor(juce::Colour color);
 
     std::function<void(const EqSettings&)> onCommitSettings;
     std::function<void()> onRemoveEq;
@@ -94,7 +93,6 @@ public:
 
     void timerCallback() override;
 
-    bool isPreviewMode() const { return isPreview_; }
     void toggleMaximize();
     void openEditor(juce::Point<int> preferredSize);
 
@@ -172,7 +170,6 @@ private:
     EqBandInteraction interaction_;
     SpectrumArray spectrum_{};
     SpectrumArray spectrumPeaks_{};
-    juce::Colour noteColor_;
     bool isPreview_ = true;
     bool isMaximized_ = false;
     int hoveredBand_ = -1;

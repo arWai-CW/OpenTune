@@ -82,13 +82,6 @@ public:
     // 仅领取指定 startSample 的 pending chunk，并原子地转为 Running。
     bool claimPendingJob(const PendingJob& expectedJob);
     std::vector<PendingJob> getPendingJobs() const;
-    struct RunningChunkSnapshot {
-        int64_t startSample{0};
-        int64_t endSampleExclusive{0};
-        uint64_t runningRevision{0};
-        uint64_t lastRequestedContentRevision{0};
-    };
-    bool getRunningChunk(int64_t startSample, RunningChunkSnapshot& out) const;
 
     enum class ChunkRenderResult : uint8_t {
         Published,
@@ -131,7 +124,6 @@ public:
     struct StateSnapshot {
         ChunkStats chunkStats;
         bool hasPublishedAudio{false};
-        bool hasNonBlankChunks{false};
         bool canonicalSettled{false};
         uint64_t renderGeneration{0}; // Content-level cycle; distinct from per-chunk desiredRevision.
     };
@@ -189,7 +181,7 @@ public:
                                 int64_t readStartSample) const;
 
     void clear();
-    void collectPlaybackSnapshots(bool waitForPrepared = true);
+    bool collectPlaybackSnapshots(bool waitForPrepared = true);
 
 private:
     struct PublishedChunk {
@@ -236,7 +228,6 @@ private:
         int64_t padLead{0};
         int64_t padTrail{0};
         std::shared_ptr<const std::vector<float>> audio;
-        uint64_t audioRevision{0};
         uint64_t sourceRevision{0};  // 当前 canonical chunk 可见的 contentRevision
         PreparedDependencies dependencies;
     };
@@ -247,6 +238,7 @@ private:
     };
 
     friend class ChunkCompletionTransaction;
+    friend struct RenderCacheLifecycleTestAccess;
 
     using CanonicalOwner = std::shared_ptr<const PublishedRenderSnapshot>;
     using PreparedOwner = std::shared_ptr<const PublishedPreparedSnapshot>;
@@ -284,7 +276,7 @@ private:
     bool isCanonicalSettledLocked_(const Chunk* projected = nullptr) const;
     // 要求调用方已持 snapshotTransactionMutex_：canonical 收集取 lock_，
     // prepared 收集取 preparedBuildMutex_。
-    void collectPlaybackSnapshotsLocked_(bool waitForPrepared = true);
+    bool collectPlaybackSnapshotsLocked_(bool waitForPrepared = true);
 
     bool rebuildPrepared(double requestedSampleRate = -1.0);
     // Prepared range SRC helpers. Callable only while preparedBuildMutex_ is held.
@@ -303,9 +295,7 @@ private:
 public:
     static std::atomic<size_t>& renderCachePcmLimitBytes();
     static std::atomic<size_t>& globalCacheCurrentBytes();
-    static std::atomic<size_t>& globalCachePeakBytes();
     static std::atomic<size_t>& renderCacheCurrentBytes();
-    static std::atomic<size_t>& renderCachePeakBytes();
 };
 
 /** 一次 chunk 完成的 cache 写事务。

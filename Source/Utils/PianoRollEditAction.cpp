@@ -11,11 +11,9 @@ PianoRollEditAction::PianoRollEditAction(std::shared_ptr<ContentEditCommands> co
                                          std::vector<Note> afterNotesInRange,
                                          std::vector<PitchCorrectionSegment> beforeSegments,
                                          std::vector<PitchCorrectionSegment> afterSegments,
-                                         std::vector<ContentEditRangeFrames> writes,
+                                         std::vector<F0FrameRange> writes,
                                          std::vector<NoteRangeSeconds> beforeNoteRanges,
                                          std::vector<NoteRangeSeconds> afterNoteRanges,
-                                         std::vector<int> beforeJoinAt,
-                                         std::vector<int> afterJoinAt,
                                          std::vector<float> beforeOriginalF0InRange,
                                          std::vector<float> afterOriginalF0InRange,
                                          std::vector<F0FrameRange> beforeErasedRanges,
@@ -29,8 +27,6 @@ PianoRollEditAction::PianoRollEditAction(std::shared_ptr<ContentEditCommands> co
     , afterSegments_(std::move(afterSegments))
     , beforeNoteRanges_(std::move(beforeNoteRanges))
     , afterNoteRanges_(std::move(afterNoteRanges))
-    , beforeJoinAt_(std::move(beforeJoinAt))
-    , afterJoinAt_(std::move(afterJoinAt))
     , beforeOriginalF0_(std::move(beforeOriginalF0InRange))
     , afterOriginalF0_(std::move(afterOriginalF0InRange))
     , beforeErasedRanges_(std::move(beforeErasedRanges))
@@ -73,11 +69,10 @@ bool PianoRollEditAction::tryReplay(bool isUndo)
     const auto& ranges = isUndo ? beforeNoteRanges_ : afterNoteRanges_;
     const auto& originalF0 = isUndo ? beforeOriginalF0_ : afterOriginalF0_;
     const auto& erased = isUndo ? beforeErasedRanges_ : afterErasedRanges_;
-    const auto& joins = isUndo ? beforeJoinAt_ : afterJoinAt_;
     const auto edited = !originalF0.empty() || hasErasedRangePatch_
         ? commands_->commitNotesAndSegmentsWithOriginalF0(
-            contentKey_, notes, segments, writes_.front(), ranges, originalF0, erased, joins)
-        : commands_->commitNotesAndSegmentsInRanges(contentKey_, notes, segments, writes_, ranges, joins);
+            contentKey_, notes, segments, writes_.front(), ranges, originalF0, erased)
+        : commands_->commitNotesAndSegmentsInRanges(contentKey_, notes, segments, writes_, ranges);
     if (timeGridPatch_ && !edited) {
         replaceGrid(!isUndo);
         return false;

@@ -36,8 +36,7 @@ inline std::vector<Note> filterNotesToRange(const std::vector<Note>& notes,
 }
 
 // 唯一段切片原语：f0Data 恒按 [startFrame, endFrame) 裁切；baseF0Data 在覆盖到
-// 切片末帧时按同偏移裁切，保证切片后两数组仍与帧区间对齐（调用方传入的帧区间
-// 必须落在段自身的有效数据范围内）。
+// 切片末帧时按同偏移裁切，参数快照随段复制。
 inline PitchCorrectionSegment sliceCorrectionSegment(const PitchCorrectionSegment& segment,
                                                      int startFrame, int endFrame)
 {
@@ -66,7 +65,7 @@ inline std::optional<PitchCorrectionSegment> clipPitchCorrectionSegment(
 
 // Filters incoming segments to the affected frame range and clips boundary
 // crossings through the shared slice primitive, so each clipped segment keeps
-// the f0Data/baseF0Data samples that belong to its retained frame span.
+// the f0Data samples that belong to its retained frame span.
 // Segments fully outside the range or empty after clipping are dropped.
 inline std::vector<PitchCorrectionSegment> clipSegmentsToFrameRange(
     const std::vector<PitchCorrectionSegment>& segments,
@@ -80,8 +79,8 @@ inline std::vector<PitchCorrectionSegment> clipSegmentsToFrameRange(
     return filtered;
 }
 
-// 扩展帧区间使其完整覆盖所有与之相交的手工段（手绘/线锚）：范围提交与撤销
-// 重放以扩展后的范围替换段，手工段整体穿过提交/撤销机器，不被范围边界切分。
+// 扩展帧区间使其完整覆盖相交的手工段：范围提交和撤销以整段替换，
+// 手工段不被写区边界切分。
 inline F0FrameRange expandRangeToCoverWholeManualSegments(
     const std::vector<PitchCorrectionSegment>& segments, F0FrameRange range)
 {
@@ -247,75 +246,10 @@ inline std::vector<F0FrameRange> affectedNoteFrameBodies(
     return mergeFrameRanges(std::move(bodies));
 }
 
-// 只接登记过的边界：对 joinAt 的每个边界，把左右相邻（左段 endFrame == b、
-// 右段 startFrame == b）、source 相同、parameterSnapshot 相同、baseF0Data 存在性
-// 一致的两段合并为一段：f0Data/baseF0Data 连续拼接，endFrame 取右段。未登记的
-// 边界不做任何合并；段之间单纯相邻不构成合并理由。入参按值接收并原地处理。
-inline std::vector<PitchCorrectionSegment> joinCorrectionSegmentsAtBoundaries(
-    std::vector<PitchCorrectionSegment> segments,
-    const std::vector<int>& joinAt)
-{
-    if (joinAt.empty())
-        return segments;
-    for (const int boundary : joinAt) {
-        const auto rightIt = std::find_if(segments.begin(), segments.end(),
-            [boundary](const PitchCorrectionSegment& seg) { return seg.startFrame == boundary; });
-        if (rightIt == segments.end())
-            continue;
-        const auto leftIt = std::find_if(segments.begin(), segments.end(),
-            [boundary](const PitchCorrectionSegment& seg) { return seg.endFrame == boundary; });
-        if (leftIt == segments.end())
-            continue;
-
-        const bool basePresent = !leftIt->baseF0Data.empty();
-        if (leftIt->source != rightIt->source
-            || basePresent != !rightIt->baseF0Data.empty()
-            || leftIt->parameterSnapshot.retuneSpeed != rightIt->parameterSnapshot.retuneSpeed
-            || leftIt->parameterSnapshot.vibratoDepth != rightIt->parameterSnapshot.vibratoDepth
-            || leftIt->parameterSnapshot.vibratoRate != rightIt->parameterSnapshot.vibratoRate
-            || leftIt->parameterSnapshot.pitchDriftScale != rightIt->parameterSnapshot.pitchDriftScale)
-            continue;
-
-        const auto leftIndex = static_cast<std::size_t>(leftIt - segments.begin());
-        const auto rightIndex = static_cast<std::size_t>(rightIt - segments.begin());
-        auto& left = segments[leftIndex];
-        const auto& right = segments[rightIndex];
-        left.f0Data.insert(left.f0Data.end(), right.f0Data.begin(), right.f0Data.end());
-        if (basePresent)
-            left.baseF0Data.insert(left.baseF0Data.end(), right.baseF0Data.begin(), right.baseF0Data.end());
-        left.endFrame = right.endFrame;
-        segments.erase(segments.begin() + static_cast<std::ptrdiff_t>(rightIndex));
-    }
-    return segments;
-}
-
-// 登记重接边界：写区 W 的端点被某个手工段严格跨过（seg.startFrame < b < seg.endFrame）
-// 时，写回会在该端点切断原本连续的笔画，必须登记该边界以便重接。返回升序去重。
-inline std::vector<int> collectManualJoinBoundaries(
-    const std::vector<PitchCorrectionSegment>& segments,
-    const std::vector<F0FrameRange>& writes)
-{
-    std::vector<int> boundaries;
-    for (const auto& write : writes) {
-        for (const int boundary : {write.startFrame, write.endFrameExclusive}) {
-            const bool crossed = std::any_of(segments.begin(), segments.end(),
-                [boundary](const PitchCorrectionSegment& segment) {
-                    return isManualCorrectionSource(segment.source)
-                        && segment.startFrame < boundary && boundary < segment.endFrame;
-                });
-            if (crossed)
-                boundaries.push_back(boundary);
-        }
-    }
-    std::sort(boundaries.begin(), boundaries.end());
-    boundaries.erase(std::unique(boundaries.begin(), boundaries.end()), boundaries.end());
-    return boundaries;
-}
-
 // Replaces the segments inside the affected frame range with newSegments:
 // segments entirely outside the range are kept as-is, boundary-crossing old
 // segments are split through the shared slice primitive so their outside parts
-// are preserved (f0Data/baseF0Data offsets maintained), then newSegments are
+// are preserved (f0Data offsets maintained), then newSegments are
 // inserted and the result is sorted by startFrame.
 inline std::vector<PitchCorrectionSegment> replaceSegmentsInFrameRange(
     const std::vector<PitchCorrectionSegment>& existingSegments,

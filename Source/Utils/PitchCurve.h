@@ -3,6 +3,7 @@
 #include <juce_core/juce_core.h>
 #include <cstdint>
 #include <algorithm>
+#include <optional>
 #include <vector>
 #include <memory>
 #include <atomic>
@@ -10,6 +11,7 @@
 #include <limits>
 #include <optional>
 #include "F0Timeline.h"
+#include "AudioEditingScheme.h"
 #include "Note.h"
 #include "PitchUtils.h"
 #include "../DSP/PitchShiftRateContract.h"
@@ -20,6 +22,7 @@ struct PitchCorrectionSegment {
     int startFrame;
     int endFrame;
     std::vector<float> f0Data;
+    // 手工段重算所需的原始绘制基线；NoteBased 段不需要。
     std::vector<float> baseF0Data;
 
     struct ParameterSnapshot {
@@ -27,6 +30,9 @@ struct PitchCorrectionSegment {
         float vibratoDepth = PitchControlConfig::kDefaultVibratoDepth;
         float vibratoRate = PitchControlConfig::kDefaultVibratoRateHz;
         float pitchDriftScale = 1.0f;
+        // F0 选区编辑和 SNAP 授权整段参数快照；未授权时参数由音符派生。
+        // 显式选择同一数值也改变授权源，所以不能靠数值比较推断。
+        bool parametersAuthored = false;
     };
     ParameterSnapshot parameterSnapshot;
 
@@ -43,18 +49,26 @@ struct PitchCorrectionSegment {
         : startFrame(start), endFrame(end), f0Data(data), source(src) {}
 };
 
-// 手工段来源谓词：手绘/线锚段整帧进声码器掩码，并在自动重算的清除中保留。
+// NoteBased 重算参数：音符自身存储值是权威，只有显式覆盖（F0 选区参数编辑）
+// 才改写字段；空 = 用目标音符自己的值。
+struct NoteCorrectionParams {
+    float sourcePitchRatio = 1.0f;
+    // 遗留哨兵解析值：音符 retuneSpeed < 0 表示"跟随全局旋钮"，此处给出本次生效值。
+    float followGlobalRetuneSpeed = PitchControlConfig::kDefaultRetuneSpeedNormalized;
+    std::optional<PitchCorrectionSegment::ParameterSnapshot> explicitParameters;
+    std::vector<bool> snapTargets;
+};
+
+// 手工段来源谓词：只用于 computeVocoderMask 的渲染路由，不参与任何写权限判断。
 inline bool isManualCorrectionSource(PitchCorrectionSegment::Source source) noexcept
 {
     return source == PitchCorrectionSegment::Source::HandDraw
         || source == PitchCorrectionSegment::Source::LineAnchor;
 }
 
-// 持久化加载边界的一次性归一：恢复 f0Data 与帧跨度的不变量。
-// 负 startFrame、f0Data 为空或区间倒置的段丢弃（丢弃后 span 计算两端非负，
-// 无溢出，掩码帧下标非负）；f0Data 不足时收缩 endFrame（saved 数据权威），
-// 超出时截断尾部；baseF0Data 长于跨度按前缀截断对齐，短于跨度（非空）置空
-// （错位的 base 丢弃优于错误对齐）。
+// 持久化加载边界的一次性归一：恢复 f0Data/baseF0Data 与帧跨度的不变量。
+// 负 startFrame、f0Data 为空或区间倒置的段丢弃；f0Data 不足时收缩 endFrame，
+// 超出时截断尾部；baseF0Data 与 f0Data 对齐，错位时丢弃。
 inline void normalizeLoadedCorrectionSegmentLengths(std::vector<PitchCorrectionSegment>& segments)
 {
     std::vector<PitchCorrectionSegment> normalized;
@@ -401,54 +415,17 @@ public:
             oldSnapshot->getOriginSeconds());
         std::atomic_store(&snapshot_, newSnapshot);
     }
-
-    void setOriginalEnergyRange(size_t startFrame, const std::vector<float>& energyFragment) {
-        if (energyFragment.empty()) return;
-        
-        auto oldSnapshot = getSnapshot();
-        auto originalEnergy = oldSnapshot->getOriginalEnergy();
-        const size_t endFrame = startFrame + energyFragment.size();
-        
-        if (originalEnergy.size() < endFrame) {
-            originalEnergy.resize(endFrame, 0.0f);
-        }
-        std::copy(energyFragment.begin(), energyFragment.end(), originalEnergy.begin() + static_cast<std::ptrdiff_t>(startFrame));
-        
-        auto originalF0 = oldSnapshot->getOriginalF0();
-        if (originalF0.size() < originalEnergy.size()) {
-            originalF0.resize(originalEnergy.size(), 0.0f);
-        }
-
-        auto newSnapshot = std::make_shared<const PitchCurveSnapshot>(
-            std::move(originalF0),
-            std::make_shared<const OriginalEnergy>(std::move(originalEnergy)),
-            oldSnapshot->getCorrectionSegments(),
-            oldSnapshot->getHopSize(),
-            oldSnapshot->getSampleRate(),
-            oldSnapshot->getRenderGeneration(), oldSnapshot->getErasedRanges(), oldSnapshot->getOriginSeconds()
-        );
-        std::atomic_store(&snapshot_, newSnapshot);
-    }
-
     std::shared_ptr<const PitchCurveSnapshot> applyCorrectionToRange(
         const std::vector<Note>& notes,
         int startFrame,
         int endFrame,
-        float sourcePitchRatio,
-        float retuneSpeed,
-        float vibratoDepth = 0.0f,
-        float vibratoRate = 7.5f,
-        float pitchDriftScale = 1.0f,
+        const NoteCorrectionParams& params,
         const std::vector<F0FrameRange>* manualReplacementRanges = nullptr);
 
     std::shared_ptr<const PitchCurveSnapshot> applyCorrectionToRanges(
         const std::vector<Note>& notes,
         std::vector<F0FrameRange> ranges,
-        float sourcePitchRatio,
-        float retuneSpeed,
-        float vibratoDepth,
-        float vibratoRate,
-        float pitchDriftScale = 1.0f,
+        const NoteCorrectionParams& params,
         const std::vector<F0FrameRange>* manualReplacementRanges = nullptr);
 
     static constexpr int getCorrectedF0BoundaryContextFrames() noexcept { return 8; }
@@ -468,7 +445,7 @@ public:
         int endFrame,
         const std::vector<float>& f0Data,
         PitchCorrectionSegment::Source source,
-        const PitchCorrectionSegment::ParameterSnapshot& snapshot = {});
+        const PitchCorrectionSegment::ParameterSnapshot& parameterSnapshot = {});
 
     std::shared_ptr<const PitchCurveSnapshot> clearCorrectionRange(int startFrame, int endFrame);
 
@@ -499,50 +476,6 @@ public:
         const auto snapshot = getSnapshot();
         const auto& segments = snapshot->getCorrectionSegments();
         return std::vector<PitchCorrectionSegment>(segments.begin(), segments.end());
-    }
-
-    void restoreCorrectionSegment(const PitchCorrectionSegment& segment) {
-        auto oldSnapshot = getSnapshot();
-        auto segments = oldSnapshot->getCorrectionSegments();
-        
-        segments.erase(
-            std::remove_if(segments.begin(), segments.end(),
-                [&](const PitchCorrectionSegment& s) {
-                    return s.endFrame > segment.startFrame && s.startFrame < segment.endFrame;
-                }),
-            segments.end()
-        );
-        
-        segments.push_back(segment);
-        
-        std::sort(segments.begin(), segments.end(),
-            [](const PitchCorrectionSegment& a, const PitchCorrectionSegment& b) {
-                return a.startFrame < b.startFrame;
-            });
-        
-        uint64_t newGen = incrementGeneration();
-        auto newSnapshot = std::make_shared<const PitchCurveSnapshot>(
-            oldSnapshot->getOriginalF0(),
-            oldSnapshot->getOriginalEnergyRef(),
-            segments,
-            oldSnapshot->getHopSize(),
-            oldSnapshot->getSampleRate(),
-            newGen, oldSnapshot->getErasedRanges(), oldSnapshot->getOriginSeconds()
-        );
-        std::atomic_store(&snapshot_, newSnapshot);
-    }
-
-    void clear() {
-        uint64_t newGen = incrementGeneration();
-        auto newSnapshot = std::make_shared<const PitchCurveSnapshot>(
-            std::vector<float>(),
-            std::vector<float>(),
-            std::vector<PitchCorrectionSegment>(),
-            512,
-            16000.0,
-            newGen
-        );
-        std::atomic_store(&snapshot_, newSnapshot);
     }
 
     void setHopSize(int hopSize) {
@@ -604,5 +537,41 @@ private:
         return nextRenderGeneration_.fetch_add(1, std::memory_order_relaxed);
     }
 };
+
+inline std::optional<PitchCorrectionSegment::ParameterSnapshot> selectedPitchParameters(
+    AudioEditingScheme::Scheme scheme,
+    const std::vector<int>& selectedNotes,
+    const std::vector<std::pair<int, int>>& ranges,
+    const std::vector<Note>& notes,
+    const PitchCurveSnapshot* curve)
+{
+    const auto target = AudioEditingScheme::resolveParameterTarget(
+        {!selectedNotes.empty(), !ranges.empty()}, scheme);
+    if (target == AudioEditingScheme::ParameterTarget::SelectedNotes) {
+        if (selectedNotes.size() != 1 || static_cast<size_t>(selectedNotes.front()) >= notes.size())
+            return std::nullopt;
+        const auto& note = notes[static_cast<size_t>(selectedNotes.front())];
+        return PitchCorrectionSegment::ParameterSnapshot{
+            note.retuneSpeed, note.vibratoDepth, note.vibratoRate, note.pitchDriftScale};
+    }
+    if (target != AudioEditingScheme::ParameterTarget::FrameSelection || !curve)
+        return std::nullopt;
+
+    std::optional<PitchCorrectionSegment::ParameterSnapshot> snapshot;
+    for (const auto& segment : curve->getCorrectionSegments()) {
+        if (!std::any_of(ranges.begin(), ranges.end(), [&segment](const auto& range) {
+                return segment.endFrame > range.first && segment.startFrame < range.second;
+            }))
+            continue;
+        const auto& value = segment.parameterSnapshot;
+        if (snapshot && (snapshot->retuneSpeed != value.retuneSpeed
+                         || snapshot->vibratoDepth != value.vibratoDepth
+                         || snapshot->vibratoRate != value.vibratoRate
+                         || snapshot->pitchDriftScale != value.pitchDriftScale))
+            return std::nullopt;
+        snapshot = value;
+    }
+    return snapshot;
+}
 
 } // namespace OpenTune

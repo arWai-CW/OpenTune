@@ -22,7 +22,6 @@ struct SelectedNoteParameterPatch
     // W 为空而 N 非空是纯音符提交（帧空短音没有曲线写区，字段照常提交）。
     std::vector<F0FrameRange> affectedRanges;
     std::vector<NoteRangeSeconds> noteRanges;
-    std::vector<int> joinAt;
     std::vector<Note> afterNotes;
     std::vector<PitchCorrectionSegment> afterSegments;
     bool changed = false;
@@ -45,8 +44,6 @@ std::optional<SelectedNoteParameterPatch> planSelectedNoteParameterEdit(
     AudioEditingScheme::ParameterId parameterId,
     float value,
     float retuneSpeedDefault,
-    float vibratoDepthDefault,
-    float vibratoRateDefault,
     bool preserveManualOutsideEdits = false,
     bool shiftManualWithPitchMoves = false);
 

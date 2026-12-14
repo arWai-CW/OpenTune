@@ -76,8 +76,16 @@ std::optional<PitchShiftEditState> rollPitch(const EditableContentSnapshot& live
     auto curve = PitchCurve::fromSnapshot(live.pitchCurve);
     for (const auto& [params, spans] : ranges) {
         const auto [retune, depth, rate, drift] = params;
-        curve->applyCorrectionToRanges(pitch.notes, spans, static_cast<float>(pitch.settings.getPitchRatio()),
-                                       retune, depth, rate, drift);
+        NoteCorrectionParams correctionParams;
+        correctionParams.sourcePitchRatio = static_cast<float>(pitch.settings.getPitchRatio());
+        correctionParams.followGlobalRetuneSpeed = retune;
+        PitchCorrectionSegment::ParameterSnapshot explicitParams;
+        explicitParams.retuneSpeed = retune;
+        explicitParams.vibratoDepth = depth;
+        explicitParams.vibratoRate = rate;
+        explicitParams.pitchDriftScale = drift;
+        correctionParams.explicitParameters = explicitParams;
+        curve->applyCorrectionToRanges(pitch.notes, spans, correctionParams);
     }
     pitch.segments = curve->copyCorrectionSegments();
     return pitch;

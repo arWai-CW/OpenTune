@@ -19,7 +19,7 @@ OpenTune is an open-source pitch correction tool based on neural vocoders. Unlik
 
 **Per-note EQ processing: convenient, fine-grained editing that other DAW plugins can't deliver**
 
-**Hybrid pitch shifting: By combining with DSP algorithms, it achieves more natural transposition within one octave — first-tier sound quality for small corrections, and industry-leading natural results for large shifts.**
+**Light pitch mode: By combining with DSP algorithms, it achieves more natural transposition within one octave — first-tier sound quality for small corrections, and industry-leading natural results for large shifts.**
 
 Formants preserved: Changing pitch barely affects the timbre — a difference you can hear instantly
 
@@ -61,6 +61,32 @@ In an ARA editor, choose **View → Pitch Reference Track** to overlay another t
 Choose **Edit → Tune to Pitch Reference** to align the target's pitch center with that contour while preserving the singer's own vibrato and micro-movement. The correction is octave-folded so the target stays in its own register, including notes outside the key. It tunes the selected notes or pitch ranges (or the focused region when nothing is selected), only where both tracks have voiced pitch at the same playback time. Undo reverses the edit in one step; the reference and the regular **AUTO** button are unchanged.
 
 To control local OpenTune from OpenCode, Claude Code, or Codex CLI, see the [MCP setup guide (Chinese)](Integrations/opentune-mcp/README.md).
+
+
+## 💻 Supported CPUs and GPUs
+
+**Baseline**: 64-bit Windows 10 1903 or later, or macOS 12.0 or later. Both the application and the inference runtime are built against the baseline instruction set; AVX2 is not required.
+
+| Tier | Intel | AMD | Memory |
+|---|---|---|---|
+| Minimum | Core i5-2400 | FX-6300 | 8 GB |
+| Recommended | Core i5-6400 | Ryzen 5 1600 | 16 GB |
+| Comfortable | Core i7-8700 and above | Ryzen 5 3600 and above | 16 GB or more |
+
+**GPU (Windows / DirectML)**
+
+| Tier | NVIDIA | AMD | Intel | VRAM |
+|---|---|---|---|---|
+| Minimum | GeForce GTX 650 | Radeon HD 7750 | HD 4400 | 1 GB |
+| Recommended | GeForce GTX 1060 | Radeon RX 580 | Iris Xe | 4 GB |
+| Comfortable | GeForce RTX 3060 and above | Radeon RX 6600 and above | Arc A750 and above | 6 GB or more |
+
+- The GPU needs DirectX 12 support with a driver that provides Shader Model 6.0: NVIDIA 387.92 or later, a 2018 or later AMD Adrenalin driver, a 2018 or later Intel driver. GPUs older than Kepler (GTX 500 and earlier) and out-of-date drivers run inference on the CPU.
+- DirectML 1.15.4 and DirectX 12 Agility SDK 1.619.5 (`DirectML.dll`, `D3D12\D3D12Core.dll`) ship with the app and do not rely on the system copies, so the only system component needed is the graphics driver.
+- Machines with several GPUs are served by "discrete first, then largest VRAM"; software renderers and Microsoft Basic Render Driver are skipped; "CPU priority" can be selected manually in Preferences → Audio.
+- The models total about 100 MB, and VRAM usage does not grow with song length.
+
+**macOS (CoreML)**: Intel Macs supported by macOS 12 (2015 and later models) and every Apple chip run natively from one Universal2 package, and Intel hosts on Apple Silicon can load the plugin through Rosetta. On Apple Silicon CoreML schedules the GPU and the Neural Engine; on Intel Macs it schedules the CPU and the GPU.
 
 
 ## 🔨 Build Instructions

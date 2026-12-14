@@ -1,42 +1,11 @@
 #include "DSP/MelSpectrogram.h"
 
-#include <algorithm>
 #include <cmath>
-#include <cstdio>
 #include <vector>
 
+#include "TestAssert.h"
+
 namespace {
-
-int failures = 0;
-
-void expect(bool condition, const char* message)
-{
-    if (!condition)
-    {
-        std::fprintf(stderr, "FAIL: %s\n", message);
-        ++failures;
-    }
-}
-
-OpenTune::MelSpectrogramConfig makeConfig()
-{
-    OpenTune::MelSpectrogramConfig config;
-    config.sampleRate = 44100;
-    config.nFft = 2048;
-    config.winLength = 2048;
-    config.hopLength = 512;
-    config.nMels = 140;
-    config.fMin = 40.0f;
-    config.fMax = 16000.0f;
-    config.logEps = 1.0e-9f;
-    config.melFilterbank.type = OpenTune::MelFilterbankSpec::Type::CustomHighFrequency;
-    config.melFilterbank.baseNumBins = 128;
-    config.melFilterbank.regions = {
-        {8000.0f, 12000.0f, 21},
-        {12000.0f, 16000.0f, 14},
-    };
-    return config;
-}
 
 std::vector<float> makeAudio()
 {
@@ -53,56 +22,33 @@ std::vector<float> makeAudio()
     return audio;
 }
 
-void testCustomFilterbank()
+void testStandardFilterbank()
 {
-    auto config = makeConfig();
+    const OpenTune::MelSpectrogramConfig config;
     OpenTune::MelSpectrogramProcessor processor;
     const auto configured = processor.configure(config);
-    expect(configured.ok(), "custom high-frequency mel filterbank should configure");
+    check(configured.ok(), "standard mel filterbank should configure");
 
     const auto audio = makeAudio();
     const auto result = processor.compute(audio.data(), static_cast<int>(audio.size()), 8);
-    expect(result.ok(), "custom high-frequency mel filterbank should compute");
+    check(result.ok(), "standard mel filterbank should compute");
     if (!result.ok())
         return;
 
     const auto& values = result.value();
-    expect(values.size() == 140u * 8u, "custom filterbank output shape should be 140 x frames");
+    check(values.size() == 128u * 8u, "default mel shape should be 128 x frames");
     for (const auto value : values)
-        expect(std::isfinite(value), "custom filterbank output should be finite");
+        check(std::isfinite(value), "standard mel output should be finite");
 }
 
-void testCustomAndLegacyDiffer()
+void testSilentLogFloor()
 {
-    const auto audio = makeAudio();
-    auto customConfig = makeConfig();
-    auto legacyConfig = customConfig;
-    legacyConfig.melFilterbank = {};
-
-    OpenTune::MelSpectrogramProcessor custom;
-    OpenTune::MelSpectrogramProcessor legacy;
-    expect(custom.configure(customConfig).ok(), "custom config should configure");
-    expect(legacy.configure(legacyConfig).ok(), "legacy config should configure");
-
-    const auto customResult = custom.compute(audio.data(), static_cast<int>(audio.size()), 8);
-    const auto legacyResult = legacy.compute(audio.data(), static_cast<int>(audio.size()), 8);
-    expect(customResult.ok() && legacyResult.ok(), "both filterbanks should compute");
-    if (!customResult.ok() || !legacyResult.ok())
-        return;
-
-    float difference = 0.0f;
-    for (size_t i = 0; i < customResult.value().size(); ++i)
-        difference = std::max(difference,
-                              std::abs(customResult.value()[i] - legacyResult.value()[i]));
-    expect(difference > 1.0e-4f, "custom and legacy filterbanks should not be identical");
-}
-
-void testInvalidBinCountRejected()
-{
-    auto config = makeConfig();
-    config.nMels = 139;
-    OpenTune::MelSpectrogramProcessor processor;
-    expect(!processor.configure(config).ok(), "custom filterbank bin mismatch should be rejected");
+    const std::vector<float> silence(4096);
+    const auto result = OpenTune::computeLogMelSpectrogram(silence.data(), 4096, 8, {});
+    check(result.ok(), "silent mel should compute");
+    if (result.ok())
+        for (float value : result.value())
+            check(std::abs(value - std::log(1.0e-5f)) < 1.0e-5f, "silent mel log floor");
 }
 
 void testFormantConditioning()
@@ -110,7 +56,7 @@ void testFormantConditioning()
     const auto audio = makeAudio();
     constexpr int frames = 8;
     const float sourceF0[frames]{350.0f, 350.0f, 350.0f, 350.0f};
-    auto config = makeConfig();
+    OpenTune::MelSpectrogramConfig config;
     for (const bool linear : {false, true})
     {
         config.linearMagnitude = linear;
@@ -119,7 +65,7 @@ void testFormantConditioning()
         const auto compute = linear ? OpenTune::computeLogLinearSpectrogram : OpenTune::computeLogMelSpectrogram;
         const auto dry = compute(audio.data(), static_cast<int>(audio.size()), frames, config, 0, nullptr);
         const auto wet = compute(audio.data(), static_cast<int>(audio.size()), frames, config, 4, sourceF0);
-        expect(dry.ok() && wet.ok(), "formant conditioning should work for both spectral formats");
+        check(dry.ok() && wet.ok(), "formant conditioning should work for both spectral formats");
         if (!dry.ok() || !wet.ok())
             continue;
         bool changedVoiced = false;
@@ -127,7 +73,7 @@ void testFormantConditioning()
         for (std::size_t i = 0; i < wet.value().size(); ++i)
             if (wet.value()[i] != dry.value()[i])
                 (sourceF0[i % frames] > 0.0f ? changedVoiced : changedUnvoiced) = true;
-        expect(changedVoiced && !changedUnvoiced, "only voiced conditioning frames should change");
+        check(changedVoiced && !changedUnvoiced, "only voiced conditioning frames should change");
     }
 }
 
@@ -135,9 +81,8 @@ void testFormantConditioning()
 
 int main()
 {
-    testCustomFilterbank();
-    testCustomAndLegacyDiffer();
-    testInvalidBinCountRejected();
+    testStandardFilterbank();
+    testSilentLogFloor();
     testFormantConditioning();
     return failures == 0 ? 0 : 1;
 }

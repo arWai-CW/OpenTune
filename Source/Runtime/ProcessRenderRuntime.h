@@ -104,7 +104,7 @@ public:
         std::function<void(ContentKey, const juce::String&)> chunkFailed;
         // Application-level failure notification uses the same lifecycle gate.
         uint64_t contentRevision{0};
-        std::function<void(ContentKey, uint64_t, uint64_t, const juce::String&,
+        std::function<void(ContentKey, uint64_t, const juce::String&,
                            std::shared_ptr<RenderCache>)> applicationFailure;
         std::shared_ptr<RenderCache> renderCache;
     };
@@ -123,7 +123,6 @@ public:
     // a render worker thread; the completion gate suppresses teardown cancellation.
     static void notifyApplicationRenderFailure(ContentKey key,
                                                 uint64_t contentRevision,
-                                                uint64_t targetRevision,
                                                 const juce::String& reason,
                                                 std::shared_ptr<RenderCache> renderCache,
                                                 std::shared_ptr<CompletionGate> gate);
@@ -132,7 +131,6 @@ public:
     // dispatch so the liveness check and the dialog share one dispatch point.
     static void displayApplicationRenderFailure(ContentKey key,
                                                 uint64_t contentRevision,
-                                                uint64_t targetRevision,
                                                 const juce::String& reason,
                                                 std::shared_ptr<RenderCache> renderCache);
     void retainOwner();
@@ -171,7 +169,6 @@ public:
 
     void processChunkRenderJob(std::shared_ptr<ContentRenderService> crs,
                                RenderJob& job,
-                               bool lightPitchEnabled,
                                CompletionContext completion);
 
     /**
@@ -192,9 +189,6 @@ public:
     bool isVocoderReady() const noexcept;
     bool isVocoderReconfiguring() const noexcept;
 
-    std::size_t controlQueueDepth() const noexcept;
-    bool hasActiveTransaction() const noexcept;
-
     // lane 撤租：在 vocoderMutex_ 内推进该 CRS 的租约代际后再广播，与域等待者
     // 的谓词共用同一把锁，杜绝「谓词读旧值 → 计数推进并广播 → 进入 wait」的
     // 丢失唤醒窗口。
@@ -206,11 +200,10 @@ public:
 
 private:
     friend struct ProcessRenderRuntimeTestAccess;
+#if defined(OPENTUNE_RENDER_COMMIT_TEST_HOOKS)
+    friend struct RenderCommitProbe;
+#endif
 
-    // Production code reads only controlQueueDepth/hasActiveTransaction
-    // (Control PrefsModels). The remaining probes exist for the runtime
-    // contract tests and stay reachable through ProcessRenderRuntimeTestAccess.
-    uint64_t vocoderEpoch() const noexcept;
     int ownerCount() const noexcept;
     bool isControlWorkerJoinable() const noexcept;
 
@@ -226,8 +219,6 @@ private:
         int conditioningBins{0};
         VocoderConditioningType conditioningType{VocoderConditioningType::LogMel};
         float fMax{16000.0f};
-        MelFilterbankSpec melFilterbank;
-        float melLogEps{1.0e-5f};
     };
 
     // 不持 vocoderRunMutex_ 调用。谓词：域可用、关停、域不可用、或该 CRS 的
@@ -286,7 +277,9 @@ private:
     void drainAsyncDeliveries();
     void releaseRegisteredDeliveriesLocked() noexcept;
     void finishShutdown(uint64_t generation);
+#if defined(JucePlugin_Build_AU) && JucePlugin_Build_AU
     void shutdownLocked(std::unique_lock<std::mutex>& shutdownLock);
+#endif
     void postBackendChangeNotification();
     void notifyBackendChangeListeners();
     static bool claimControlTransaction(const std::shared_ptr<ControlTransaction>& transaction) noexcept;
@@ -346,5 +339,25 @@ private:
     ProcessRenderRuntime(const ProcessRenderRuntime&) = delete;
     ProcessRenderRuntime& operator=(const ProcessRenderRuntime&) = delete;
 };
+
+#if defined(OPENTUNE_RENDER_COMMIT_TEST_HOOKS)
+struct RenderCommitProbe
+{
+    static inline thread_local RenderCommitProbe* active = nullptr;
+    juce::WaitableEvent candidateReady, resume;
+    uint64_t candidateDomain{}, candidateLane{}, currentDomain{}, currentLane{};
+    bool committed{}, inDomainLock{};
+    int allocations{}, srcCalls{}, lockedSrcCalls{}, lockedDeletes{};
+    int releasedOldPrepared{}, releasedOldCanonical{}, releasedCandidate{};
+    const float* oldPreparedPcm{};
+    const float* oldCanonicalPcm{};
+    const float* candidatePcm{};
+
+    static void installDomain(ProcessRenderRuntime&);
+    static uint64_t retire(ProcessRenderRuntime&);
+};
+void recordRenderCommitSrcHook() noexcept;
+void recordRenderCommitCandidatePcmHook(const float* pcm) noexcept;
+#endif
 
 } // namespace OpenTune

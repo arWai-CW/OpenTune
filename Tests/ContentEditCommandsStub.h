@@ -8,33 +8,20 @@ namespace OpenTune::TestSupport {
 class ContentEditCommandsStub : public ContentEditCommands
 {
 public:
-    bool replaceContentNotesForFullMutation(ContentKey, std::vector<Note>) override { return false; }
-    ContentCommitSnapshot commitNoteTopologyPatch(ContentKey, ContentNoteRangePatch) override { return {}; }
-    ContentCommitSnapshot commitNotesAndSegments(
-        ContentKey, std::vector<Note>, std::vector<PitchCorrectionSegment>, ContentEditRangeFrames,
-        std::vector<NoteRangeSeconds>, std::vector<int>) override { return {}; }
     ContentCommitSnapshot commitNotesAndSegmentsInRanges(
         ContentKey, std::vector<Note>, std::vector<PitchCorrectionSegment>,
-        const std::vector<ContentEditRangeFrames>&, std::vector<NoteRangeSeconds>,
-        std::vector<int>) override { return {}; }
+        const std::vector<F0FrameRange>&, std::vector<NoteRangeSeconds>) override { return {}; }
     ContentCommitSnapshot commitNotesAndSegmentsWithOriginalF0(
-        ContentKey, std::vector<Note>, std::vector<PitchCorrectionSegment>, ContentEditRangeFrames,
-        std::vector<NoteRangeSeconds>, std::vector<float>, std::optional<std::vector<F0FrameRange>>,
-        std::vector<int>) override { return {}; }
-    ContentEditCommitResult commitNotesAndSegmentsUndoable(
-        ContentKey, std::vector<Note>, std::vector<PitchCorrectionSegment>, ContentEditRangeFrames,
-        std::vector<NoteRangeSeconds>, std::vector<int>, const juce::String&) override { return {}; }
+        ContentKey, std::vector<Note>, std::vector<PitchCorrectionSegment>, F0FrameRange,
+        std::vector<NoteRangeSeconds>, std::vector<float>,
+        std::optional<std::vector<F0FrameRange>>) override { return {}; }
     ContentEditCommitResult commitNotesAndSegmentsUndoableInRanges(
         ContentKey, std::vector<Note>, std::vector<PitchCorrectionSegment>,
-        const std::vector<ContentEditRangeFrames>&, std::vector<NoteRangeSeconds>,
-        const juce::String&, std::vector<int>) override { return {}; }
-    ContentEditCommitResult commitNotesAndSegmentsWithUndoInRanges(
-        ContentKey, std::vector<Note>, std::vector<PitchCorrectionSegment>,
-        const std::vector<ContentEditRangeFrames>&, std::vector<NoteRangeSeconds>,
-        const juce::String&, std::vector<int>) override { return {}; }
+        const std::vector<F0FrameRange>&, std::vector<NoteRangeSeconds>,
+        const juce::String&) override { return {}; }
     std::unique_ptr<PianoRollEditAction> createPianoRollEditAction(
         ContentKey, const std::vector<Note>&, const std::vector<PitchCorrectionSegment>&,
-        ContentCommitSnapshot, const std::vector<ContentEditRangeFrames>&,
+        ContentCommitSnapshot, const std::vector<F0FrameRange>&,
         std::vector<NoteRangeSeconds>, const juce::String&) const override { return {}; }
     ContentAutoSnapPlan planAutoSnap(
         const EditableContentSnapshot&, const std::optional<std::vector<std::size_t>>&,
@@ -59,7 +46,85 @@ public:
     bool ensureTimeToolAnchorSeed(ContentKey) override { return false; }
     ContentCommitSnapshot commitVolumeEnvelope(ContentKey, AutomationLane) override { return {}; }
     bool commitVocalCleanup(ContentKey, VocalCleanup::Regions) override { return false; }
-    void republishPlaybackSource(ContentKey) override {}
+};
+
+// 记录替身：把每次提交记到 noteCommits，并用 entry 标明实际走的是哪个提交入口，
+// 让"提交走错入口"在条数相同的情况下也显式失败。
+class RecordingCommands final : public ContentEditCommandsStub
+{
+public:
+    enum class NoteEntry { InRanges, Undoable, WithOriginalF0 };
+
+    struct NoteCommit
+    {
+        ContentKey key;
+        std::vector<Note> notes;
+        std::vector<PitchCorrectionSegment> segments;
+        std::vector<F0FrameRange> writes;
+        std::vector<NoteRangeSeconds> noteRanges;
+        NoteEntry entry = NoteEntry::InRanges;
+    };
+
+    ContentKey lastKey;
+    std::vector<NoteCommit> noteCommits;
+    std::vector<Note> lastNotes;
+    std::vector<PitchCorrectionSegment> lastSegments;
+    std::vector<F0FrameRange> lastWrites;
+    std::vector<NoteRangeSeconds> lastNoteRanges;
+    int commits = 0;
+    std::vector<AutomationLane> committed;
+
+    ContentCommitSnapshot commitNotesAndSegmentsInRanges(
+        ContentKey key, std::vector<Note> notes, std::vector<PitchCorrectionSegment> segments,
+        const std::vector<F0FrameRange>& writes,
+        std::vector<NoteRangeSeconds> noteRanges) override
+    {
+        recordNoteCommit(NoteEntry::InRanges, key, std::move(notes), std::move(segments),
+                         writes, std::move(noteRanges));
+        return {};
+    }
+
+    ContentCommitSnapshot commitNotesAndSegmentsWithOriginalF0(
+        ContentKey key, std::vector<Note> notes, std::vector<PitchCorrectionSegment> segments,
+        F0FrameRange write, std::vector<NoteRangeSeconds> noteRanges,
+        std::vector<float>, std::optional<std::vector<F0FrameRange>>) override
+    {
+        recordNoteCommit(NoteEntry::WithOriginalF0, key, std::move(notes), std::move(segments),
+                         std::vector<F0FrameRange>{ write }, std::move(noteRanges));
+        return {};
+    }
+
+    ContentEditCommitResult commitNotesAndSegmentsUndoableInRanges(
+        ContentKey key, std::vector<Note> notes, std::vector<PitchCorrectionSegment> segments,
+        const std::vector<F0FrameRange>& writes,
+        std::vector<NoteRangeSeconds> noteRanges, const juce::String&) override
+    {
+        recordNoteCommit(NoteEntry::Undoable, key, std::move(notes), std::move(segments),
+                         writes, std::move(noteRanges));
+        return {};
+    }
+
+    ContentCommitSnapshot commitVolumeEnvelope(ContentKey key, AutomationLane envelope) override
+    {
+        lastKey = key;
+        committed.push_back(std::move(envelope));
+        return {};
+    }
+
+private:
+    void recordNoteCommit(NoteEntry entry, ContentKey key, std::vector<Note> notes,
+                          std::vector<PitchCorrectionSegment> segments,
+                          std::vector<F0FrameRange> writes,
+                          std::vector<NoteRangeSeconds> noteRanges)
+    {
+        lastKey = key;
+        noteCommits.push_back({ key, notes, segments, writes, noteRanges, entry });
+        lastNotes = std::move(notes);
+        lastSegments = std::move(segments);
+        lastWrites = std::move(writes);
+        lastNoteRanges = std::move(noteRanges);
+        ++commits;
+    }
 };
 
 } // namespace OpenTune::TestSupport

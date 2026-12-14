@@ -1,4 +1,3 @@
-
 #include "CaptureSession.h"
 
 #include "CapturePersistence.h"
@@ -25,13 +24,11 @@ namespace {
     };
 
     SegmentInfo makeSegmentInfo(const CaptureSegment& segment)
-
     {
         SegmentInfo info;
         info.contentKey = segment.contentKey;
         info.T_start = segment.T_start.load(std::memory_order_acquire);
         info.durationSeconds = segment.durationSeconds;
-        info.state = segment.getState();
         return info;
     }
 
@@ -67,7 +64,6 @@ void CaptureSession::prepareToPlay(double sampleRate, int maxBlockSize, int host
     // freeze replacement geometry.
     const bool playbackRateChanged = currentSampleRate_ != sampleRate;
     currentSampleRate_ = sampleRate;
-    currentMaxBlockSize_ = juce::jmax(0, maxBlockSize);
 
     // Clamp the declared host bus channel count to {1, 2}. This is the SOLE source
     // of truth for capture layout per channel-layout-policy spec.
@@ -75,7 +71,7 @@ void CaptureSession::prepareToPlay(double sampleRate, int maxBlockSize, int host
     const int clamped = (hostInputChannels >= 2) ? 2 : 1;
     const int oldChannels = captureChannels_.exchange(clamped, std::memory_order_acq_rel);
 
-    dryScratch_.setSize(clamped, juce::jmax(currentMaxBlockSize_, 512), false, true, false);
+    dryScratch_.setSize(clamped, juce::jmax(juce::jmax(0, maxBlockSize), 512), false, true, false);
 
     // Replacement geometry is frozen at the playback rate; publish it on first
     // configuration and whenever the device rate changes, so the audio thread
@@ -149,7 +145,6 @@ bool CaptureSession::armNewCapture()
     return !rejected;
 }
 
-
 void CaptureSession::stopCapture()
 {
     std::lock_guard<std::mutex> lock(mutableMutex_);
@@ -188,7 +183,6 @@ void CaptureSession::processBlock(juce::AudioBuffer<float>& buffer,
     const SegmentsView* view = viewRead.get();
     if (view == nullptr || view->snapshot.empty())
         return;  // No segments → dry pass-through
-
 
     const int numChannels = buffer.getNumChannels();
     const int numSamples = buffer.getNumSamples();
@@ -459,7 +453,6 @@ void CaptureSession::tick()
         }
     }
 
-
     // 3. Read Processing segments' F0 state directly from content owner.
     {
         std::vector<ContentKey> keysToRender;
@@ -509,9 +502,8 @@ void CaptureSession::tick()
     if (anyChange)
         publishSegmentsView();
 
-    // Retire source keys only after the requested view is actually current and
-    // every reader that could have loaded the previous view has exited.
-    if (collectPublishedView() && !publishedSegments_.hasPending()) {
+    // Retire source keys once all readers of previous views have exited.
+    if (collectPublishedView()) {
         if (bindings_.retireSegment) {
             for (const auto& key : pendingRetireKeys_)
                 bindings_.retireSegment(key);
@@ -563,7 +555,7 @@ void CaptureSession::onRenderFailed(ContentKey segmentContentKey, const juce::St
         for (auto& seg : mutableSegments_) {
             if (seg->contentKey == segmentContentKey) {
                 if (seg->getState() != SegmentState::Processing)
-                    return;
+                    break;
                 seg->setState(SegmentState::Failed);
                 failed = true;
                 break;
@@ -630,14 +622,19 @@ bool CaptureSession::commitSegmentF0Result(
     return true;
 }
 
-bool CaptureSession::applyNotes(ContentKey segmentContentKey, std::vector<Note> notes)
+bool CaptureSession::applyContent(ContentKey segmentContentKey,
+                                  std::optional<std::vector<Note>> notes,
+                                  std::shared_ptr<PitchCurve> pitchCurve)
 {
+    if (!notes.has_value() && pitchCurve == nullptr)
+        return true;
+
     std::lock_guard<std::mutex> lock(mutableMutex_);
     auto* seg = findMutableSegmentByContentKey(mutableSegments_, segmentContentKey);
     if (seg == nullptr || !seg->content)
         return false;
 
-    seg->content->applyNotes(std::move(notes));
+    seg->content->applyContent(std::move(notes), std::move(pitchCurve));
     return true;
 }
 
@@ -661,18 +658,6 @@ bool CaptureSession::applyVocalCleanup(ContentKey key, VocalCleanup::Regions reg
     seg->content->applyVocalCleanup(std::move(regions));
     return true;
 }
-
-bool CaptureSession::applyPitchCurve(ContentKey segmentContentKey, std::shared_ptr<PitchCurve> pitchCurve)
-{
-    std::lock_guard<std::mutex> lock(mutableMutex_);
-    auto* seg = findMutableSegmentByContentKey(mutableSegments_, segmentContentKey);
-    if (seg == nullptr || !seg->content || pitchCurve == nullptr)
-        return false;
-
-    seg->content->applyPitchCurve(std::move(pitchCurve));
-    return true;
-}
-
 bool CaptureSession::applyTimeGrid(ContentKey segmentContentKey, std::shared_ptr<const TimeGridSnapshot> grid)
 {
     std::lock_guard<std::mutex> lock(mutableMutex_);
@@ -697,6 +682,17 @@ bool CaptureSession::applyDetectedKey(ContentKey segmentContentKey, const Detect
         return false;
 
     seg->content->applyDetectedKey(detectedKey);
+    return true;
+}
+
+bool CaptureSession::applySilentGaps(ContentKey segmentContentKey, std::vector<SilentGap> silentGaps)
+{
+    std::lock_guard<std::mutex> lock(mutableMutex_);
+    auto* seg = findMutableSegmentByContentKey(mutableSegments_, segmentContentKey);
+    if (seg == nullptr || !seg->content)
+        return false;
+
+    seg->content->applySilentGaps(std::move(silentGaps));
     return true;
 }
 
@@ -790,29 +786,6 @@ std::vector<SegmentInfo> CaptureSession::listEditedSegments() const
     return result;
 }
 
-bool CaptureSession::resolveDisplaySegment(double hostTimeSeconds, SegmentInfo& out) const
-{
-    std::lock_guard<std::mutex> lock(mutableMutex_);
-    for (auto it = mutableSegments_.rbegin(); it != mutableSegments_.rend(); ++it) {
-        const auto& seg = **it;
-        if (seg.getState() == SegmentState::Edited
-            && seg.containsTime(hostTimeSeconds)) {
-            out = makeSegmentInfo(seg);
-            return true;
-        }
-    }
-
-    for (const auto& seg : mutableSegments_) {
-        if (seg->contentKey.objectId == activeDisplaySegmentId_
-            && seg->getState() == SegmentState::Edited) {
-            out = makeSegmentInfo(*seg);
-            return true;
-        }
-    }
-
-    return false;
-}
-
 uint64_t CaptureSession::getActiveDisplaySegmentId() const
 {
     std::lock_guard<std::mutex> lock(mutableMutex_);
@@ -843,7 +816,7 @@ uint64_t CaptureSession::testInjectEditedSegment(double T_start,
     {
         std::lock_guard<std::mutex> lock(mutableMutex_);
         auto seg = std::make_shared<CaptureSegment>();
-        id = segmentId > 0 ? segmentId : nextId();
+        id = segmentId;
         if (id > idCounter_)
             idCounter_ = id;
         seg->contentKey = ContentKey{DomainKind::RegularVST3Capture, id, 0};
@@ -878,7 +851,7 @@ uint64_t CaptureSession::testInjectProcessingSegment(double T_start,
     {
         std::lock_guard<std::mutex> lock(mutableMutex_);
         auto seg = std::make_shared<CaptureSegment>();
-        id = segmentId > 0 ? segmentId : nextId();
+        id = segmentId;
         if (id > idCounter_)
             idCounter_ = id;
         seg->contentKey = ContentKey{DomainKind::RegularVST3Capture, id, 0};
@@ -912,7 +885,7 @@ uint64_t CaptureSession::testInjectSegment(OpenTune::ContentState state,
     {
         std::lock_guard<std::mutex> lock(mutableMutex_);
         auto seg = std::make_shared<CaptureSegment>();
-        id = segmentId > 0 ? segmentId : nextId();
+        id = segmentId;
         if (id > idCounter_)
             idCounter_ = id;
         seg->contentKey = ContentKey{DomainKind::RegularVST3Capture, id, 0};
@@ -936,9 +909,6 @@ uint64_t CaptureSession::testInjectSegment(OpenTune::ContentState state,
 
 void CaptureSession::publishSegmentsView()
 {
-    // Message-thread only. First drain completed retirements and promote any
-    // coalesced publication, then construct the newest immutable view.
-    collectPublishedView();
     auto view = std::make_shared<SegmentsView>();
     {
         std::lock_guard<std::mutex> lock(mutableMutex_);
@@ -1008,9 +978,7 @@ void CaptureSession::publishSegmentsView()
     requestedKeys_ = std::move(nextKeys);
 
     publishedSegments_.publish(std::move(view));
-    if (!publishedSegments_.hasPending())
-        ++publishedViewCount_;
-    collectPublishedView();
+    ++publishedViewCount_;
 
     // 片段集合/状态已发布（消息线程唯一发布点）：置 Capture 位供编辑器心跳消费。
     notifyCaptureDiscreteState();
@@ -1024,13 +992,7 @@ void CaptureSession::notifyCaptureDiscreteState() const
 
 bool CaptureSession::collectPublishedView()
 {
-    const bool hadPending = publishedSegments_.hasPending();
-    const bool readersClear = publishedSegments_.collect();
-    if (publishedSegments_.hasPending())
-        return false;
-    if (hadPending)
-        ++publishedViewCount_;
-    return readersClear;
+    return publishedSegments_.collect();
 }
 
 bool CaptureSession::finalizePendingCapture(CaptureSegment& pending)
@@ -1134,7 +1096,6 @@ bool CaptureSession::finalizePendingCapture(CaptureSegment& pending)
             newSeg->creationOrder = newId;
             newSeg->captureSampleRate = pending.captureSampleRate;
             newSeg->captureChannels = pending.captureChannels;
-            newSeg->capacitySamples = pending.capacitySamples;
             newSeg->content = std::make_unique<OpenTune::CaptureSegmentContent>(newId);
             target = newSeg.get();
 
@@ -1154,8 +1115,7 @@ bool CaptureSession::finalizePendingCapture(CaptureSegment& pending)
         target->content->applyAudioBuffer(std::move(pcm), pending.captureSampleRate);
         target->content->applyOriginalF0State(OriginalF0State::Extracting);
         const auto snap = target->content->snapshotContent();
-        bindings_.publishPlaybackSource(target->contentKey, snap,
-                                        snap->audioBuffer, snap->audioSampleRate);
+        bindings_.publishPlaybackSource(target->contentKey, snap);
         target->setState(SegmentState::Processing);
 
         if (bindings_.refreshSegment)
@@ -1274,7 +1234,6 @@ void CaptureSession::trimOverlappedSegments(const std::vector<std::pair<int64_t,
                 newSeg->creationOrder = newId;
                 newSeg->captureSampleRate = seg->captureSampleRate;
                 newSeg->captureChannels = seg->captureChannels;
-                newSeg->capacitySamples = seg->capacitySamples;
                 newSeg->hostStartSample.store(keptStart, std::memory_order_release);
                 newSeg->hostSampleCount.store(count, std::memory_order_release);
                 newSeg->takeOriginHostSample = seg->takeOriginHostSample;
@@ -1323,8 +1282,7 @@ void CaptureSession::trimOverlappedSegments(const std::vector<std::pair<int64_t,
             const auto& newSeg = piece.segment;
             const auto snap = newSeg->content->snapshotContent();
             if (bindings_.publishPlaybackSource)
-                bindings_.publishPlaybackSource(newSeg->contentKey, snap,
-                                                snap->audioBuffer, snap->audioSampleRate);
+                bindings_.publishPlaybackSource(newSeg->contentKey, snap);
 
             switch (action.oldState) {
                 case SegmentState::Edited:

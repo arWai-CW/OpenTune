@@ -27,6 +27,7 @@
 #include "Utils/AudioEditingScheme.h"
 #include "Utils/ContentTimelineProjection.h"
 #include "Utils/PianoRollVisualPreferences.h"
+#include "Utils/PlayHeadState.h"
 #include "Utils/PitchCurve.h"
 #include "Utils/Note.h"
 #include "Utils/NoteGeneratorTypes.h"
@@ -65,7 +66,6 @@ class NoteAudition;
 class RenderCache;
 class AppPreferences;
 class OpenTuneAudioProcessor;
-struct PlayHeadState;
 
 struct PianoRollComponentTestProbe;
 
@@ -100,16 +100,10 @@ public:
         enum class ParameterTargetChangePolicy { Commit, Cancel };
 
         virtual ~Listener() = default;
-        virtual bool playheadPositionChangeRequested(double timeSeconds) = 0;
-        // Drag preview. The default commits immediately so standalone keeps a live seek.
-        virtual bool playheadPositionPreviewRequested(double timeSeconds)
-        {
-            return playheadPositionChangeRequested(timeSeconds);
-        }
-        virtual void playPauseToggleRequested() = 0;
-        virtual void stopPlaybackRequested() = 0;
+        virtual void playheadPositionChangeRequested(double timeSeconds) = 0;
+        virtual void playPauseToggleRequested() {}
+        virtual void stopPlaybackRequested() {}
         virtual void pitchCurveEdited(int startFrame, int endFrame) { (void)startFrame; (void)endFrame; }
-        virtual void noteOffsetChanged(size_t noteIndex, float oldOffset, float newOffset) { (void)noteIndex; (void)oldOffset; (void)newOffset; }
         virtual void contentEdited() {}
         virtual void autoTuneRequested() {}
         virtual void escapeKeyPressed() {}
@@ -202,8 +196,6 @@ public:
     ContentTimelineProjection activeContentProjection() const noexcept;
     WaveformMipmapCache& getWaveformMipmapCache() noexcept { return waveformMipmapCache_; }
 
-    /** [ARA 重构] 注入域内容所有者（替代 setContentProviders）。统一 ARA/Standalone/Capture 路径。 */
-
     void commitViewportRequest(TimelineViewportRequest req);
 
     /** 总览条导航入口：设置 userScrollHold_ 后走 commitViewportRequest 单一路径，
@@ -245,7 +237,6 @@ public:
     void setBpm(double bpm);
     void setTimeSignature(int numerator, int denominator);
     void setTimelineDisplayMode(TimelineDisplayMode mode);
-    TimelineDisplayMode getTimelineDisplayMode() const { return displayMode_; }
     void refreshLocalizedText();
     void setScrollMode(ScrollMode mode) {
         if (scrollMode_ == mode) return;
@@ -318,12 +309,6 @@ public:
         params.vibratoRate = currentVibratoRate_;
         return params;
     }
-    int findLineAnchorSegmentNear(int x, int y) const;
-
-    double getContentDurationSeconds() const;
-
-    /** 设置单内容投影；返回投影是否有变化。 */
-    bool setContentProjection(const ContentTimelineProjection& projection);
     void setTimelineContentPlacements(std::vector<TimelineContentPlacement> placements);
 
     void setPitchReferences(std::vector<PitchReferenceSnapshot> references);
@@ -510,8 +495,6 @@ private:
 
     bool tryConsumeInitialF0View(ContentKey contentKey);
 
-    enum class VibratoParam { Depth, Rate };
-
     juce::ScrollBar verticalScrollBar_{ true };
     SmallButton scrollModeToggleButton_;
     SmallButton timeUnitToggleButton_;
@@ -547,9 +530,6 @@ private:
     bool handlePointerShortcut(const KeyShortcutConfig::KeyBinding& binding);
 
     void onScrollVBlankCallback(double timestampSec);
-    double resolveDisplayedPlayheadSeconds(double seconds, bool playing, bool fromPendingSeek);
-    /** 播放头呈现唯一提交点：写呈现位置并按传入脏区 repaint（空脏区不 repaint）。 */
-    void commitPlayheadPresentation(double seconds, const juce::Rectangle<int>& dirtyArea);
     int getTimelineContentViewportWidth() const;
     int getTimelineContentViewportHeight() const;
 
@@ -592,7 +572,6 @@ private:
 
     void handleVerticalZoomWheel(const juce::MouseEvent& e, float deltaY);
     void handleHorizontalScrollWheel(float deltaX, float deltaY);
-    void handleVerticalScrollWheel(float deltaY);
     void handleHorizontalZoomWheel(const juce::MouseEvent& e, float deltaY);
 
     // OpenDyne drag zoom/pan
@@ -633,14 +612,12 @@ private:
     NoteInteractionDraft& getNoteDraft();
     const NoteInteractionDraft& getNoteDraft() const;
     void beginNoteDraft();
-    bool commitNoteDraft();
     void clearNoteDraft();
     ContentCommitSnapshot commitEditedContentNotesAndSegments(const EditableContentSnapshot& snapshot,
                                              const std::vector<Note>& notes,
                                              const std::vector<PitchCorrectionSegment>& segments,
                                              const std::vector<F0FrameRange>& affectedRanges,
-                                             const std::vector<NoteRangeSeconds>& noteRanges,
-                                             const std::vector<int>& joinAt);
+                                             const std::vector<NoteRangeSeconds>& noteRanges);
     // 提交成功后的唯一 UI 缓存同步段：notes 缓存、选区 trim、曲线、undo 描述、
     // revision、redraw 与参数目标通知，顺序固定。
     void applyCommittedContentEditSync(const ContentCommitSnapshot& committed);
@@ -667,7 +644,6 @@ private:
     const TimelineContentPlacement* findEditedPlacement() const noexcept;
     double sourceTimeToTimelineTime(double sourceSeconds) const;
     int  sourceTimeToX(double sourceSeconds) const;
-    double xToSourceTime(int x) const;
     SourceEditRange sourceEditRange() const;
 
 private:
@@ -814,10 +790,7 @@ private:
     float backgroundBrightness_ = 1.0f;
     juce::Colour correctedF0Colour_{0xFF1D6FC0};
     juce::Colour originalF0Colour_{0xFFC91B1E};
-    bool showOriginalF0_ = true;
-    bool showCorrectedF0_ = true;
     float currentRetuneSpeed_ = PitchControlConfig::kDefaultRetuneSpeedNormalized;
-    float currentPitchDriftScale_ = 1.0f;
     float currentVibratoDepth_ = PitchControlConfig::kDefaultVibratoDepth;
     float currentVibratoRate_ = PitchControlConfig::kDefaultVibratoRateHz;
 
@@ -876,9 +849,6 @@ private:
     // Undo support
     juce::String pendingUndoDescription_;
 
-    std::vector<PitchCorrectionSegment> getCurrentSegments() const;
-    
-
     bool applyTimelineContentPlacements(std::vector<TimelineContentPlacement> placements,
                                                 bool explicitContract);
     void deriveSingleTimelineContentPlacement();
@@ -900,8 +870,6 @@ private:
 
     static constexpr int pianoKeyWidth_ = 60;
     static constexpr int rulerHeight_ = 30;
-    static constexpr int timelineExtendedHitArea_ = 20;
-    static constexpr int dragThreshold_ = 5;
     
     PianoKeyAudition* pianoKeyAudition_ = nullptr;
     NoteAudition* noteAudition_ = nullptr;
@@ -951,14 +919,9 @@ private:
     // EQ 工具 cursor：构造函数初始化列表中从 ToolbarIcons::createEqIconImage 构造一次并 resolveCursor。
     juce::MouseCursor eqCursor_;
 
-    double playheadTimeForPaint_ = 0.0;
-    double lastDisplayedPlayheadSeconds_ = -1.0;
-    double pendingSeekTime_ = -1.0;  // -1.0 sentinel: no pending seek
-    double pendingSeekIssuedAtSeconds_ = 0.0;
-    double pendingSeekHostTimeAtGesture_ = 0.0;
-    uint64_t pendingSeekEpoch_ = 0;
-    bool pendingSeekHostBound_ = false;
-    bool pendingSeekHostWasPlaying_ = false;
+    PlayheadPresentationHold playheadPresentation_;
+    bool playheadIsPlayingForPaint_ = false;
+    PendingSeekState pendingSeek_;
     bool transportControlsEnabled_ = true;
     bool trackCaptureTint_ = false;
 

@@ -2,7 +2,7 @@
 
 # 本机控制 API 的产品边界
 
-本目录实现 OpenTune Standalone 的本机控制 API（OTCP v1，只监听 `127.0.0.1`）。它把产品已有的命令翻译成协议，
+本目录实现 OpenTune Standalone 的本机控制 API（OTCP v2，只监听 `127.0.0.1`）。它把产品已有的命令翻译成协议，
 自身不定义产品行为：每条规则只在产品侧实现一次，GUI 与 API 调用同一个入口、读同一个结果。
 
 ## 一、产品只看到两个接口、两个工厂和一次判空
@@ -43,16 +43,19 @@
 
 `ControlJobs` 没有 timer、没有专属线程、没有请求在等作业：
 
-- 创建时排入第一步；`start()` 之后的每个后续步骤来自产品事件——`ControlService::wakeJobs()` 由内容变更、
-  编辑完成、渲染完成、参考特征完成、worker 完成回调、保存/打开事务与偏好应用回调触发——或来自
-  `job.cancel` 的取消请求（`ControlJobs::cancel()` 直接唤醒），随后 `tick()` 对每个非终态作业推进一次。
+- 创建时排入第一步；`start()` 之后的每个后续步骤来自产品事件——`ControlService::wakeJobs()`（参考特征完成、
+  内容结构变更、导出就绪与导出结束、UI 忙闲变化与编辑器解绑）与注册给产品的 `wakeCallback`（渲染状态变化、
+  worker 与操作完成）——或来自 `job.cancel` 的取消请求（`ControlJobs::cancel()` 直接唤醒），随后 `tick()` 对
+  每个非终态作业推进一次。
 - 作业不在消息线程里跑长活：它把工作交给产品既有的线程（解码、F0 分析、渲染、保存 worker），自己的步骤
   读结果，并经产品命令提交状态（导入步骤、保存与打开的项目提交、偏好应用）。
 - `job.get` 与 `job.cancel` 是消息线程上的普通方法，**立即返回**：前者返回作业快照，后者返回
   `cancelRequested` 与请求后的快照。客户端自己决定何时再读；同一 `jobId` 的结果在终态后不变。
 - 终态（`succeeded` / `failed` / `cancelled`）不可再变。终态作业按 `limits.jobRetentionMs` 与
   `limits.jobRetentionCount` 保留，保留期用单调时钟计量；作业对象里的时间戳是墙上时间。
-- `app.quit` 在存在非终态作业时拒绝退出并给出忙原因（`activeKinds()`）——作业与产品之间唯一的额外约定。
+- `app.quit` 先只读检查退出能力、界面占用、不可取消的活跃作业和未保存的更改；拒绝时不取消作业。
+  预检通过即接受退出，主动取消可取消作业，并在消息线程同步推进每个已请求取消的作业一步。
+  回复后关闭控制服务，回收仍在收尾的作业并等待其线程退出。
 
 ## 五、撤销身份来自产品 `UndoManager`
 
@@ -87,9 +90,12 @@
 - 连接线程：认证、帧、参数形状校验、回复发送。
 - 消息线程：唯一能读改产品状态的地方（`ControlOpContext` 强制），也是作业推进的地方。
 - 本目录自建的线程只有监听器与连接线程（`ControlServer`：一个 accept 线程，每条连接一个线程）和
-  `ControlMessageThread` 的 deadline worker。请求由连接线程经 `juce::MessageManager::callAsync` 投递到
-  消息线程；deadline worker 落实 `limits.dispatchTimeoutMs`（排队上限：未开始的工作被回答
-  `TIMEOUT/dispatch_timeout`，之后不再运行），并派发完成回调。解码、分析、渲染、保存的线程都属于产品。
+  `ControlMessageThread` 的 deadline worker。消息线程方法（schema `x-otcp.mainThread` 为 true）由连接线程
+  经 `juce::MessageManager::callAsync` 投递到消息线程，deadline worker 落实 `limits.dispatchTimeoutMs`
+  （排队上限：未开始的工作被回答 `TIMEOUT/dispatch_timeout`，之后不再运行），并派发完成回调；声明
+  `x-otcp.mainThread` 为 false 的读方法（`app.getLog`）不经消息线程，直接在连接线程上 `executeOffMainThread`
+  读取实例事实，不参与消息线程排队与 `TIMEOUT`；同一上限也用作连接线程等待实例脱敏信息就绪的上界，超期回
+  `INTERNAL`。解码、分析、渲染、保存的线程都属于产品。
 - `steady_clock` 计量本目录的一切期限：排队期限、作业保留期、握手的 `limits.helloTimeoutMs`、连接的
   `limits.idleTimeoutMs` 与关闭时的冲刷期限；作业对象里的时间是墙上时间。
 - 网络层按 `kPollIntervalMs` 有界轮询：accept 循环与每条连接的 socket 等待都以它醒来。作业前进的信号只有

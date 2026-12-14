@@ -385,20 +385,7 @@ RangePlan buildRangePlan(r8b::CDSPResampler24& resampler, int64_t outputBegin,
 
 } // namespace
 
-ResamplingManager::ResamplingManager() {
-}
-
-ResamplingManager::~ResamplingManager() {
-}
-
 std::vector<float> ResamplingManager::downsampleForInference(
-    const float* input, size_t inputLength,
-    double inputSR, double targetSR
-) {
-    return resample(input, inputLength, inputSR, targetSR);
-}
-
-std::vector<float> ResamplingManager::upsampleForHost(
     const float* input, size_t inputLength,
     double inputSR, double targetSR
 ) {
@@ -523,16 +510,6 @@ PlaybackSampleGeometry::SampleSpan ResamplingManager::requiredInputRange(
     const RangePlan plan = buildRangePlan(resampler, requiredBegin, outputEnd);
 
     return { plan.firstInput, plan.supportEnd };
-}
-
-std::vector<float> ResamplingManager::resampleExactLength(
-    const float* input, size_t inputLength,
-    double inputSR, double targetSR, int outputLength)
-{
-    if (outputLength <= 0)
-        return {};
-
-    return resampleRange(input, inputLength, inputSR, targetSR, 0, 0, outputLength);
 }
 
 std::vector<float> ResamplingManager::resample(

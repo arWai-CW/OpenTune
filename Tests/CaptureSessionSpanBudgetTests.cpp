@@ -27,47 +27,26 @@ using OpenTune::Capture::SegmentState;
 
 struct Counters
 {
-    int publish = 0;
+    int publishCount = 0;
     int refresh = 0;
     int fullRender = 0;
-    int retire = 0;
     std::map<uint64_t, int> publishPerId;
 };
 
+// 统一 bindings 工厂：同时统计发布总数、按 id 发布数、刷新与整渲染次数。
 ProcessorBindings countingBindings(Counters& c)
 {
     ProcessorBindings b;
     b.publishPlaybackSource =
-        [&c](const ContentKey& key,
-             const std::shared_ptr<const OpenTune::EditableContentSnapshot>&,
-             const std::shared_ptr<const juce::AudioBuffer<float>>&,
-             double) {
-            ++c.publish;
+        [&c](const ContentKey& key, const std::shared_ptr<const OpenTune::EditableContentSnapshot>&) {
+            ++c.publishCount;
             ++c.publishPerId[key.objectId];
         };
     b.refreshSegment = [&c](ContentKey) { ++c.refresh; };
     b.requestFullRender = [&c](ContentKey) { ++c.fullRender; };
-    b.retireSegment = [&c](ContentKey) { ++c.retire; };
+    b.retireSegment = [](ContentKey) {};
     return b;
 }
-
-struct TestBindings
-{
-    int publishCount = 0;
-
-    ProcessorBindings make()
-    {
-        ProcessorBindings b;
-        b.publishPlaybackSource =
-            [this](const ContentKey&,
-                   const std::shared_ptr<const OpenTune::EditableContentSnapshot>&,
-                   const std::shared_ptr<const juce::AudioBuffer<float>>&,
-                   double) {
-                ++publishCount;
-            };
-        return b;
-    }
-};
 
 // Feed one block whose two channels hold distinguishable values.
 void feedBlock(CaptureSession& session,
@@ -113,8 +92,8 @@ const juce::AudioBuffer<float>* publishedAudio(const CaptureSegment& segment)
 
 bool testSpanBudgetExhaustionDropsWholeTake()
 {
-    TestBindings bindings;
-    CaptureSession session(bindings.make());
+    Counters counters;
+    CaptureSession session(countingBindings(counters));
     session.prepareToPlay(48000.0, 512, 2);
 
     // Tiny span capacity: 2 spans per take. Discontinuities come from gaps in
@@ -164,7 +143,7 @@ bool testSpanBudgetExhaustionDropsWholeTake()
         if (state == SegmentState::Capturing || state == SegmentState::Pending)
             return false;
     }
-    if (bindings.publishCount != 0)
+    if (counters.publishCount != 0)
         return false;  // no partial success result was published
 
     // Session is idle again; a new arm is possible.
@@ -173,8 +152,8 @@ bool testSpanBudgetExhaustionDropsWholeTake()
 
 bool testLoopRewindKeepsLastWritePerHostSample()
 {
-    TestBindings bindings;
-    CaptureSession session(bindings.make());
+    Counters counters;
+    CaptureSession session(countingBindings(counters));
     session.prepareToPlay(48000.0, 256, 2);
     if (!session.armNewCapture())
         return false;
@@ -199,15 +178,15 @@ bool testLoopRewindKeepsLastWritePerHostSample()
         if (seg->hostStartSample.load(std::memory_order_acquire) != 0
             || seg->hostSampleCount.load(std::memory_order_acquire) != 256)
             return false;
-        return bindings.publishCount == 1;
+        return counters.publishCount == 1;
     }
     return false;
 }
 
 bool testWindowWrapAroundReadWrite()
 {
-    TestBindings bindings;
-    CaptureSession session(bindings.make());
+    Counters counters;
+    CaptureSession session(countingBindings(counters));
     session.prepareToPlay(48000.0, 256, 2);
     if (!session.armNewCapture())
         return false;
@@ -246,8 +225,8 @@ bool testWindowWrapAroundReadWrite()
 
 bool testWindowOverflowEndsTakeAndKeepsWrittenContent()
 {
-    TestBindings bindings;
-    CaptureSession session(bindings.make());
+    Counters counters;
+    CaptureSession session(countingBindings(counters));
     session.prepareToPlay(1000.0, 1000, 2);
     if (!session.armNewCapture())
         return false;
@@ -284,8 +263,8 @@ bool testWindowOverflowEndsTakeAndKeepsWrittenContent()
 
 bool testDiscontinuityAppendsSpanAndContiguousExtends()
 {
-    TestBindings bindings;
-    CaptureSession session(bindings.make());
+    Counters counters;
+    CaptureSession session(countingBindings(counters));
     session.prepareToPlay(1000.0, 100, 2);
     session.testSetSpanCapacityOverride(4);
     if (!session.armNewCapture())
@@ -327,8 +306,8 @@ bool testDiscontinuityAppendsSpanAndContiguousExtends()
 
 bool testExplicitRecordingIgnoresExistingContent()
 {
-    TestBindings bindings;
-    CaptureSession session(bindings.make());
+    Counters counters;
+    CaptureSession session(countingBindings(counters));
     session.prepareToPlay(48000.0, 256, 2);
 
     // Existing Edited content covering the recording range.
@@ -500,8 +479,8 @@ bool testEditedStillReplacesPlaybackWhileProcessingDoesNot()
 
 bool testStopRequestSurvivesActiveWriter()
 {
-    TestBindings bindings;
-    CaptureSession session(bindings.make());
+    Counters counters;
+    CaptureSession session(countingBindings(counters));
     session.prepareToPlay(1000.0, 256, 1);
 
     // A: stop latched while the writer bit is held, retried by tick().
@@ -640,7 +619,7 @@ bool testRetireHappensAfterAudioReadersExitOnce()
     return true;
 }
 
-bool testRetireCoalescedPendingSegmentAfterReaderExit()
+bool testRetirePublishedSegmentAfterReaderExit()
 {
     CaptureSession archiveSource({});
     auto audio = std::make_shared<juce::AudioBuffer<float>>(2, 48000);
@@ -654,10 +633,7 @@ bool testRetireCoalescedPendingSegmentAfterReaderExit()
     std::vector<ContentKey> retired;
     ProcessorBindings bindings;
     bindings.publishPlaybackSource =
-        [&](const ContentKey& key,
-            const std::shared_ptr<const OpenTune::EditableContentSnapshot>&,
-            const std::shared_ptr<const juce::AudioBuffer<float>>&,
-            double) {
+        [&](const ContentKey& key, const std::shared_ptr<const OpenTune::EditableContentSnapshot>&) {
             published.push_back(key);
         };
     bindings.retireSegment = [&](ContentKey key) { retired.push_back(key); };
@@ -673,23 +649,35 @@ bool testRetireCoalescedPendingSegmentAfterReaderExit()
     const uint64_t countAfterRetiredViews = session.testPublishedViewCount();
 
     if (!session.deserialize(segmentArchive)
-        || session.testPublishedViewCount() != countAfterRetiredViews
+        || session.testPublishedViewCount() != countAfterRetiredViews + 1
         || published.size() != 1
         || published.front().objectId != 17) {
         return false;
     }
-    if (!session.deserialize(emptyArchive)
-        || session.testPublishedViewCount() != countAfterRetiredViews) {
+    auto segmentReader = session.testHoldPublishedView();
+    if (!segmentReader || segmentReader->snapshot.size() != 1
+        || segmentReader->snapshot.front()->contentKey.objectId != 17)
         return false;
-    }
+
+    if (!session.deserialize(emptyArchive)
+        || session.testPublishedViewCount() != countAfterRetiredViews + 2)
+        return false;
+    const auto emptyReader = session.testHoldPublishedView();
+    if (!emptyReader || !emptyReader->snapshot.empty())
+        return false;
 
     session.tick();
     if (!retired.empty())
         return false;
 
     reader = {};
+    segmentReader = {};
     session.tick();
-    return retired.size() == 1 && retired.front().objectId == 17;
+    if (retired.size() != 1 || retired.front().objectId != 17)
+        return false;
+    for (int i = 0; i < 4; ++i)
+        session.tick();
+    return retired.size() == 1;
 }
 
 bool testPublishCountTracksStructuralChanges()
@@ -977,11 +965,8 @@ bool testTrimmedSegmentSerializeRoundTrip()
     correction.startFrame = 0;
     correction.endFrame = 128;
     correction.f0Data.resize(128);
-    correction.baseF0Data.resize(128);
-    for (int i = 0; i < 128; ++i) {
+    for (int i = 0; i < 128; ++i)
         correction.f0Data[static_cast<size_t>(i)] = 100.0f + static_cast<float>(i);
-        correction.baseF0Data[static_cast<size_t>(i)] = 200.0f + static_cast<float>(i);
-    }
     curve->replaceCorrectionSegments({correction});
 
     auto state = makeContentState(128, 48000.0,
@@ -1016,7 +1001,7 @@ bool testTrimmedSegmentSerializeRoundTrip()
         if (seg->hostSampleCount.load(std::memory_order_acquire) != 64)
             return false;
 
-        // 切片曲线与 baseF0Data 必须随 v14 归档往返一致。
+        // 切片曲线必须随 v14 归档往返一致。
         const auto& restoredCurve = seg->content->content().analysis.pitchCurve;
         if (restoredCurve == nullptr)
             return false;
@@ -1026,13 +1011,10 @@ bool testTrimmedSegmentSerializeRoundTrip()
         const auto& restoredSegment = segments.front();
         if (restoredSegment.startFrame != 0 || restoredSegment.endFrame != 64)
             return false;
-        if (restoredSegment.f0Data.size() != 64 || restoredSegment.baseF0Data.size() != 64)
+        if (restoredSegment.f0Data.size() != 64)
             return false;
-        if (restoredSegment.f0Data.front() != 164.0f
-            || restoredSegment.f0Data.back() != 227.0f)
-            return false;
-        return restoredSegment.baseF0Data.front() == 264.0f
-            && restoredSegment.baseF0Data.back() == 327.0f;
+        return restoredSegment.f0Data.front() == 164.0f
+            && restoredSegment.f0Data.back() == 227.0f;
     }
     return false;
 }
@@ -1050,10 +1032,12 @@ bool testActiveDisplayFollowsTrimmedPiece()
                               0.0, 128.0 / 48000.0, 1, 48000.0);
     runTake(session, 64, 64, 0.9f, 48000.0);
 
-    OpenTune::Capture::SegmentInfo info;
-    // 回退分支：hostTimeSeconds 不命中任何 Edited 段（用远未来时刻）。
-    return session.resolveDisplaySegment(1e9, info)
-        && info.T_start == 0.0;
+    // 回退语义：活动显示片段指向保留的头部片段，起点仍为 0。
+    const auto activeId = session.getActiveDisplaySegmentId();
+    for (const auto& info : session.listEditedSegments())
+        if (info.contentKey.objectId == activeId)
+            return info.T_start == 0.0;
+    return false;
 }
 
 bool testApplyExternalEditCombinesAllOwners()
@@ -1084,7 +1068,6 @@ bool testApplyExternalEditCombinesAllOwners()
     correction.startFrame = 0;
     correction.endFrame = numSamples;
     correction.f0Data.assign(static_cast<size_t>(numSamples), 110.0f);
-    correction.baseF0Data.assign(static_cast<size_t>(numSamples), 220.0f);
     curve->replaceCorrectionSegments({correction});
 
     std::vector<OpenTune::Note> notes;
@@ -1186,8 +1169,8 @@ int main()
         std::fputs("FAIL: retire happens once after audio readers exit\n", stderr);
         ++failed;
     }
-    if (!testRetireCoalescedPendingSegmentAfterReaderExit()) {
-        std::fputs("FAIL: retire coalesced pending segment after reader exit\n", stderr);
+    if (!testRetirePublishedSegmentAfterReaderExit()) {
+        std::fputs("FAIL: retire published segment once after readers exit\n", stderr);
         ++failed;
     }
     if (!testPublishCountTracksStructuralChanges()) {

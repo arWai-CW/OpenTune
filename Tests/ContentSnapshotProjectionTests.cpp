@@ -11,14 +11,17 @@
 #include "../Source/Utils/PlaybackAudioReader.h"
 #include "../Source/Render/PlaybackReadSource.h"
 #include "../Source/Render/StretcherPool.h"
-#include "../Source/Inference/SoundTouchStretcher.h"
 #include "../Source/Utils/TimeCoordinate.h"
 #include "../Source/Utils/F0Timeline.h"
 #include "../Source/Utils/SourceWindow.h"
 #include "../Source/Utils/PlacementFade.h"
+#include "../Source/Utils/PitchUtils.h"
 #include "../Source/Content/ContentPatchGeometry.h"
+#include "../Source/DSP/AutoTunePitchShifter.h"
 #include "../Source/ARA/OpenTunePlaybackRenderer.h"
 #include "ContentEditCommandsStub.h"
+
+#include "TestAssert.h"
 
 #include <algorithm>
 #include <cmath>
@@ -31,7 +34,7 @@ namespace {
 
 bool nearlyEqual(double lhs, double rhs)
 {
-    return std::abs(lhs - rhs) <= 1.0e-9;
+    return OpenTune::TestSupport::nearlyEqual(lhs, rhs, 1.0e-9);
 }
 
 std::shared_ptr<OpenTune::PitchCurve> makeUsableOriginalF0Curve()
@@ -41,6 +44,79 @@ std::shared_ptr<OpenTune::PitchCurve> makeUsableOriginalF0Curve()
     curve->setSampleRate(16000.0);
     curve->setOriginalF0({440.0f, 441.0f, 442.0f});
     return curve;
+}
+
+bool testSnapSentinelLocksOnlyAuthoredNoteFrames()
+{
+    using namespace OpenTune;
+    PitchCurve curve;
+    curve.setHopSize(256);
+    curve.setSampleRate(16000.0);
+    curve.setOriginalF0(std::vector<float>(10, 440.0f));
+    EditableContentSnapshot before;
+    before.pitchCurve = curve.getSnapshot();
+    const auto timeline = F0Timeline::forCurve(*before.pitchCurve);
+    Note earlier;
+    earlier.startTime = 0.0;
+    earlier.endTime = timeline.timeAtFrame(4);
+    earlier.pitch = earlier.originalPitch = 440.0f;
+    earlier.retuneSpeed = 0.5f;
+    Note target = earlier;
+    target.startTime = timeline.timeAtFrame(2);
+    target.endTime = timeline.timeAtFrame(8);
+    target.retuneSpeed = -1.0f;
+    before.notes = {earlier, target};
+
+    const std::vector<std::size_t> targets{1};
+    const auto ranges = ContentEditCommands::noteFrameRanges(*before.pitchCurve, before.notes, targets);
+    auto calculationNotes = before.notes;
+    calculationNotes[1].retuneSpeed = 1.0f;
+    const auto plan = ContentEditCommands::planNoteCorrectionInRanges(
+        before, calculationNotes, ranges, {}, 1.0f, targets);
+    if (!plan || plan->segments.size() != 2)
+        return false;
+    const auto& overlap = plan->segments.front();
+    const auto& snapped = plan->segments.back();
+    if (overlap.parameterSnapshot.parametersAuthored || overlap.parameterSnapshot.retuneSpeed != 0.5f
+        || snapped.source != PitchCorrectionSegment::Source::NoteBased
+        || !snapped.parameterSnapshot.parametersAuthored || snapped.parameterSnapshot.retuneSpeed != 1.0f)
+        return false;
+
+    const auto track = buildSnapModeTrack(before.notes,
+        {{snapped.startFrame, snapped.endFrame, snapped.parameterSnapshot.retuneSpeed}},
+        timeline.secondsPerFrame(), 0, 10, before.pitchCurve->getOriginSeconds());
+    for (int frame = 0; frame < 10; ++frame)
+        if (track[frame] != (frame >= 4))
+            return false;
+    return true;
+}
+
+bool testMixedSelectionReadsOnlyTheEditTarget()
+{
+    using namespace OpenTune;
+    using namespace AudioEditingScheme;
+    auto curve = makeUsableOriginalF0Curve();
+    PitchCorrectionSegment first(0, 1, {440.0f}, PitchCorrectionSegment::Source::NoteBased);
+    PitchCorrectionSegment second(1, 2, {441.0f}, PitchCorrectionSegment::Source::NoteBased);
+    first.parameterSnapshot.retuneSpeed = 0.25f;
+    second.parameterSnapshot.retuneSpeed = 0.5f;
+    curve->replaceCorrectionSegments({first, second});
+    const auto snapshot = curve->getSnapshot();
+    std::vector<Note> notes(2);
+    notes[0].retuneSpeed = 0.75f;
+    notes[1].retuneSpeed = 1.0f;
+
+    for (const auto scheme : {Scheme::CorrectedF0Primary, Scheme::NotesPrimary}) {
+        const auto target = resolveParameterTarget({true, true}, scheme);
+        const auto value = selectedPitchParameters(scheme, {0}, {{0, 1}}, notes, snapshot.get());
+        const auto expected = target == ParameterTarget::FrameSelection
+            ? first.parameterSnapshot.retuneSpeed : notes[0].retuneSpeed;
+        if (!value || value->retuneSpeed != expected)
+            return false;
+    }
+    return !selectedPitchParameters(Scheme::CorrectedF0Primary, {0}, {{0, 2}}, notes, snapshot.get())
+        && !selectedPitchParameters(Scheme::CorrectedF0Primary, {0}, {{2, 3}}, notes, snapshot.get())
+        && !selectedPitchParameters(Scheme::NotesPrimary, {0, 1}, {{0, 1}}, notes, snapshot.get());
 }
 
 bool testErasedRangesSurviveContentSnapshotProjection()
@@ -221,35 +297,6 @@ bool testStretcherHandleSurvivesPoolRemoval()
     pool.remove(key);
     auto newHandle = pool.getOrCreate(key, 44100.0, 1);
     return newHandle != nullptr && newHandle != oldHandle;
-}
-
-// Capture retire 重置 active content 为默认 bootstrap（revision 1、timeGrid 非空），
-// revive 恢复记录并推进一次 contentRevision。
-bool testCaptureRetireReviveKeepsTimeGridAndAdvancesRevision()
-{
-    OpenTune::CaptureSegmentContent segment(7);
-    if (segment.content().contentRevision != 1)
-        return false;
-
-    juce::AudioBuffer<float> buffer(1, 64);
-    buffer.clear();
-    segment.applyAudioBuffer(buffer, 48000.0);
-
-    const uint64_t revisionBeforeRetire = segment.content().contentRevision;
-    if (revisionBeforeRetire == 0 || !segment.content().timeGrid)
-        return false;
-
-    segment.retireContent(segment.contentKey());
-
-    if (!segment.content().timeGrid || !segment.content().timeGrid->isIdentity())
-        return false;
-    if (segment.content().contentRevision != 1)
-        return false;
-
-    segment.reviveContent(segment.contentKey());
-
-    return segment.content().timeGrid != nullptr
-        && segment.content().contentRevision == revisionBeforeRetire + 1;
 }
 
 // zero-sample（duration 非正）音频不得把 timeGrid 写成 nullptr；
@@ -493,7 +540,14 @@ bool testTimeCoordinateSampleRateProjectBoundaries()
         return false;
 
     // 非整数比率走 round 语义：44100 -> 48000 的 100 号样本 = 108.84 -> 109。
-    return TC::sampleRateProject(100, 44100.0, 48000.0) == 109;
+    if (TC::sampleRateProject(100, 44100.0, 48000.0) != 109)
+        return false;
+
+    // 通用长度/诊断投影保持 1.8.3 的先除后乘，不允许被渲染边界修复带偏。
+    if (TC::sampleRateProject(8001, 32000.0, 16000.0) != 4000) return false;
+    if (TC::sampleRateProject(15, 44100.0, 22050.0) != 7) return false;
+
+    return true;
 }
 
 // F0Timeline: 负/超范围 clamp、rangeForTimes 的 floor 起点 + ceil 排他终点、半开区间。
@@ -1057,32 +1111,30 @@ public:
     int commitCount = 0;
     std::vector<OpenTune::Note> notesSeen;
     std::vector<OpenTune::NoteRangeSeconds> noteRangesSeen;
-    std::vector<OpenTune::ContentEditRangeFrames> writesSeen;
+    std::vector<OpenTune::F0FrameRange> writesSeen;
     std::vector<OpenTune::PitchCorrectionSegment> segmentsSeen;
-    std::vector<int> joinAtSeen;
 
     OpenTune::ContentEditCommitResult commitNotesAndSegmentsUndoableInRanges(
         OpenTune::ContentKey, std::vector<OpenTune::Note> notes,
         std::vector<OpenTune::PitchCorrectionSegment> segments,
-        const std::vector<OpenTune::ContentEditRangeFrames>& writes,
+        const std::vector<OpenTune::F0FrameRange>& writes,
         std::vector<OpenTune::NoteRangeSeconds> noteRanges,
-        const juce::String&, std::vector<int> joinAt) override
+        const juce::String&) override
     {
         ++commitCount;
         notesSeen = std::move(notes);
         noteRangesSeen = std::move(noteRanges);
         writesSeen = writes;
         segmentsSeen = std::move(segments);
-        joinAtSeen = std::move(joinAt);
         return {published, nullptr};
     }
 };
 
-bool testFrameParameterBakeKeepsNoteDomain()
+bool testSegmentParameterEditKeepsNoteDomain()
 {
     auto curve = makeUsableOriginalF0Curve();
     OpenTune::PitchCorrectionSegment segment(
-        0, 3, {300.0f, 301.0f, 302.0f}, OpenTune::PitchCorrectionSegment::Source::NoteBased);
+        0, 3, {300.0f, 301.0f, 302.0f}, OpenTune::PitchCorrectionSegment::Source::HandDraw);
     curve->replaceCorrectionSegments({segment});
 
     OpenTune::Note early;
@@ -1099,93 +1151,460 @@ bool testFrameParameterBakeKeepsNoteDomain()
     auto published = std::make_shared<const OpenTune::EditableContentSnapshot>(presented);
     RecordingBakeCommands commands;
     commands.published = published;
-    const auto result = OpenTune::ContentEditCommands::commitFrameParameterBake(
+    const auto result = OpenTune::ContentEditCommands::commitSegmentParameterEdit(
         &commands, OpenTune::ContentKey{OpenTune::DomainKind::StandaloneClip, 91, 0},
-        presented.pitchCurve, presented.notes, {{0, 3}}, presented, 0.5f, 0.0f, 7.5f, "Bake");
+        presented.pitchCurve, presented.notes, {{0, 3}},
+        OpenTune::AudioEditingScheme::ParameterId::VibratoDepth, 25.0f, 1.0f, "Edit segment");
 
     return result.status == OpenTune::ContentFrameParameterBakeResult::Status::Committed
         && commands.commitCount == 1
         && commands.notesSeen.empty()
         && commands.noteRangesSeen.empty()
         && commands.writesSeen.size() == 1
+        && commands.writesSeen[0].startFrame == 0
+        && commands.writesSeen[0].endFrameExclusive == 3
+        && commands.segmentsSeen.size() == 1
+        && !commands.segmentsSeen[0].parameterSnapshot.parametersAuthored
+        && commands.segmentsSeen[0].parameterSnapshot.vibratoDepth == 25.0f
         && published->notes.size() == 2
         && published->notesRevision == presented.notesRevision
         && published->noteTopologyInitialized == presented.noteTopologyInitialized;
 }
 
-// 两个不相交帧选区各自扩到同一手绘段后先取并集：写区只提交一次，
-// 撤销补丁与重放后的曲线里都不存在 startFrame 相同的重复段。
-bool testBakeMultiRangeNoDuplicateSegments()
+// 没有修正段载体就没有参数目标：不得凭空生成 F0 段。
+bool testSegmentParameterEditWithoutCarrierDoesNotWrite()
+{
+    auto curve = std::make_shared<OpenTune::PitchCurve>();
+    curve->setHopSize(256);
+    curve->setSampleRate(16000.0);
+    curve->setOriginalF0(std::vector<float>(100, 440.0f));
+
+    OpenTune::EditableContentSnapshot presented;
+    presented.pitchCurve = curve->getSnapshot();
+    presented.notes.clear();
+
+    auto published = std::make_shared<const OpenTune::EditableContentSnapshot>(presented);
+    RecordingBakeCommands commands;
+    commands.published = published;
+    const auto result = OpenTune::ContentEditCommands::commitSegmentParameterEdit(
+        &commands, OpenTune::ContentKey{OpenTune::DomainKind::StandaloneClip, 91, 0},
+        presented.pitchCurve, presented.notes, {{0, 100}},
+        OpenTune::AudioEditingScheme::ParameterId::VibratoDepth, 50.0f, 1.0f, "Edit segment");
+
+    return result.status == OpenTune::ContentFrameParameterBakeResult::Status::NoCorrection
+        && commands.commitCount == 0;
+}
+
+bool testAutoTuneWithoutNotesDoesNotWriteCurve()
+{
+    auto curve = std::make_shared<OpenTune::PitchCurve>();
+    curve->setHopSize(256);
+    curve->setSampleRate(16000.0);
+    curve->setOriginalF0(std::vector<float>(100, 440.0f));
+
+    OpenTune::EditableContentSnapshot snapshot;
+    snapshot.pitchCurve = curve->getSnapshot();
+    OpenTune::NoteGeneratorParams params;
+    params.policy.minDurationMs = 1000.0f;
+    const auto plan = OpenTune::ContentEditCommands::planAutoTuneRanges(
+        snapshot, {{0, 10}}, params, std::nullopt);
+    return !plan.has_value();
+}
+
+bool testAutoTunePreservesManualSegment()
+{
+    auto curve = std::make_shared<OpenTune::PitchCurve>();
+    curve->setSampleRate(16000.0);
+    curve->setHopSize(256);
+    curve->setOriginalF0(std::vector<float>(100, 200.0f));
+    OpenTune::PitchCorrectionSegment manual(
+        0, 100, std::vector<float>(100, 300.0f), OpenTune::PitchCorrectionSegment::Source::HandDraw);
+    curve->replaceCorrectionSegments({manual});
+
+    OpenTune::EditableContentSnapshot snapshot;
+    snapshot.pitchCurve = curve->getSnapshot();
+    const auto plan = OpenTune::ContentEditCommands::planAutoTuneRanges(
+        snapshot, {{40, 60}}, OpenTune::NoteGeneratorParams{}, std::nullopt);
+    if (!plan)
+        return false;
+    const auto manualIt = std::find_if(
+        plan->segments.begin(), plan->segments.end(),
+        [](const OpenTune::PitchCorrectionSegment& segment) {
+            return segment.source == OpenTune::PitchCorrectionSegment::Source::HandDraw;
+        });
+    return manualIt != plan->segments.end()
+        && manualIt->startFrame == 0
+        && manualIt->endFrame == 100
+        && std::any_of(plan->writes.begin(), plan->writes.end(),
+                       [](const OpenTune::F0FrameRange& write) {
+                           return write.startFrame == 0 && write.endFrameExclusive == 100;
+                       });
+}
+
+bool testSegmentParameterEditWritesWholeSegment()
 {
     auto curve = std::make_shared<OpenTune::PitchCurve>();
     curve->setSampleRate(16000.0);
     curve->setHopSize(256);
     curve->setOriginalF0(std::vector<float>(30, 200.0f));
-    OpenTune::PitchCorrectionSegment manualA(
+    OpenTune::PitchCorrectionSegment manual(
         0, 10, std::vector<float>(10, 300.0f), OpenTune::PitchCorrectionSegment::Source::HandDraw);
-    OpenTune::PitchCorrectionSegment autoSeg(
-        10, 20, std::vector<float>(10, 250.0f), OpenTune::PitchCorrectionSegment::Source::NoteBased);
-    OpenTune::PitchCorrectionSegment manualB(
-        20, 30, std::vector<float>(10, 320.0f), OpenTune::PitchCorrectionSegment::Source::HandDraw);
-    curve->replaceCorrectionSegments({manualA, autoSeg, manualB});
-
-    // 覆盖帧 15 的音符让 [15,16) 的烘焙真的产生变化（手绘帧只被扩展、不被重算）。
-    OpenTune::Note note;
-    note.startTime = 15.0 * 256.0 / 16000.0;
-    note.endTime = 17.0 * 256.0 / 16000.0;
-    note.pitch = 200.0f;
-    note.originalPitch = 200.0f;
+    manual.parameterSnapshot.retuneSpeed = 0.15f;
+    curve->replaceCorrectionSegments({manual});
 
     OpenTune::EditableContentSnapshot presented;
     presented.pitchCurve = curve->getSnapshot();
-    presented.notes = {note};
+    const OpenTune::ContentKey key{OpenTune::DomainKind::StandaloneClip, 91, 0};
+    using Parameter = OpenTune::AudioEditingScheme::ParameterId;
+    using Status = OpenTune::ContentFrameParameterBakeResult::Status;
+    const std::pair<Parameter, float> noChanges[] = {
+        {Parameter::RetuneSpeed, 1.0f},
+        {Parameter::VibratoDepth, manual.parameterSnapshot.vibratoDepth},
+        {Parameter::VibratoRate, manual.parameterSnapshot.vibratoRate},
+    };
+    for (const auto& [parameter, value] : noChanges) {
+        RecordingBakeCommands ignored;
+        const auto edit = OpenTune::ContentEditCommands::commitSegmentParameterEdit(
+            &ignored, key, presented.pitchCurve, presented.notes, {{2, 3}},
+            parameter, value, 1.0f, "Edit manual segment");
+        if (edit.status != Status::NoChange || !ignored.writesSeen.empty() || !ignored.segmentsSeen.empty()
+            || presented.pitchCurve->getCorrectionSegments().front().parameterSnapshot.parametersAuthored)
+            return false;
+    }
+
     RecordingBakeCommands commands;
     commands.published = std::make_shared<const OpenTune::EditableContentSnapshot>(presented);
-    const auto result = OpenTune::ContentEditCommands::commitFrameParameterBake(
-        &commands, OpenTune::ContentKey{OpenTune::DomainKind::StandaloneClip, 91, 0},
-        presented.pitchCurve, presented.notes, {{2, 3}, {8, 9}, {15, 16}}, presented,
-        0.5f, 0.0f, 7.5f, "Bake");
-    // 前两个选区都扩到整条手绘段 [0,10)：并集后只剩 [0,10) 与 [15,16) 两个写区。
+    const auto result = OpenTune::ContentEditCommands::commitSegmentParameterEdit(
+        &commands, key, presented.pitchCurve, presented.notes, {{2, 3}},
+        Parameter::VibratoDepth, 25.0f, 1.0f, "Edit segment");
+
+    if (!(result.status == Status::Committed
+          && commands.writesSeen.size() == 1
+          && commands.writesSeen[0].startFrame == 0
+          && commands.writesSeen[0].endFrameExclusive == 10
+          && commands.segmentsSeen.size() == 1
+          && commands.segmentsSeen[0].startFrame == 0
+          && commands.segmentsSeen[0].endFrame == 10
+          && !commands.segmentsSeen[0].parameterSnapshot.parametersAuthored
+          && commands.segmentsSeen[0].parameterSnapshot.vibratoDepth == 25.0f))
+        return false;
+
+    OpenTune::PitchCorrectionSegment legacyManual = manual;
+    legacyManual.parameterSnapshot.parametersAuthored = true;
+    curve->replaceCorrectionSegments({legacyManual});
+    presented.pitchCurve = curve->getSnapshot();
+    for (const auto& [parameter, value] : noChanges) {
+        RecordingBakeCommands ignored;
+        const auto edit = OpenTune::ContentEditCommands::commitSegmentParameterEdit(
+            &ignored, key, presented.pitchCurve, presented.notes, {{2, 3}},
+            parameter, value, 1.0f, "Edit legacy manual segment");
+        if (edit.status != Status::NoChange || !ignored.writesSeen.empty() || !ignored.segmentsSeen.empty())
+            return false;
+    }
+
+    RecordingBakeCommands legacyCommands;
+    legacyCommands.published = std::make_shared<const OpenTune::EditableContentSnapshot>(presented);
+    const auto legacyEdit = OpenTune::ContentEditCommands::commitSegmentParameterEdit(
+        &legacyCommands, key, presented.pitchCurve, presented.notes, {{2, 3}},
+        Parameter::VibratoDepth, 25.0f, 1.0f, "Edit legacy manual segment");
+    if (legacyEdit.status != Status::Committed
+        || legacyCommands.segmentsSeen.size() != 1
+        || legacyCommands.segmentsSeen[0].parameterSnapshot.parametersAuthored
+        || legacyCommands.segmentsSeen[0].parameterSnapshot.vibratoDepth != 25.0f)
+        return false;
+
+    OpenTune::PitchCorrectionSegment noneSegment(
+        0, 10, std::vector<float>(10, 300.0f), OpenTune::PitchCorrectionSegment::Source::None);
+    curve->replaceCorrectionSegments({noneSegment});
+    presented.pitchCurve = curve->getSnapshot();
+    RecordingBakeCommands noneCommands;
+    const auto noneEdit = OpenTune::ContentEditCommands::commitSegmentParameterEdit(
+        &noneCommands, key, presented.pitchCurve, presented.notes, {{2, 3}},
+        Parameter::VibratoDepth, 25.0f, 1.0f, "Edit none segment");
+    return noneEdit.status == Status::NoChange
+        && noneCommands.writesSeen.empty()
+        && noneCommands.segmentsSeen.empty();
+}
+
+// NoteBased 段连续参数编辑：该段 parameterSnapshot 是本段权威参数集，
+// 第二次编辑不得用音符存储值抹掉第一次的结果。
+bool testNoteBasedSegmentParameterEditsCompose()
+{
+    const OpenTune::F0Timeline timeline(10, 1000.0, 200);
+    OpenTune::Note note;
+    note.startTime = timeline.timeAtFrame(20);
+    note.endTime = timeline.timeAtFrame(100);
+    note.pitch = 220.0f;
+    note.originalPitch = 220.0f;
+    note.vibratoDepth = 0.0f;
+    note.vibratoRate = 5.0f;
+    const std::vector<OpenTune::Note> notes{note};
+
+    auto makeCurve = []() {
+        auto curve = std::make_shared<OpenTune::PitchCurve>();
+        curve->setHopSize(10);
+        curve->setSampleRate(1000.0);
+        curve->setOriginalF0(std::vector<float>(200, 220.0f));
+        return curve;
+    };
+
+    auto displayedCurve = makeCurve();
+    OpenTune::PitchCorrectionSegment initial(
+        20, 100, std::vector<float>(80, 220.0f),
+        OpenTune::PitchCorrectionSegment::Source::NoteBased);
+    initial.parameterSnapshot.retuneSpeed = 0.15f;
+    initial.parameterSnapshot.vibratoDepth = 0.0f;
+    initial.parameterSnapshot.vibratoRate = 5.0f;
+    displayedCurve->replaceCorrectionSegments({initial});
+
+    const OpenTune::ContentKey key{OpenTune::DomainKind::StandaloneClip, 91, 2};
+
+    RecordingBakeCommands commands1;
+    commands1.published = std::make_shared<const OpenTune::EditableContentSnapshot>();
+    const auto first = OpenTune::ContentEditCommands::commitSegmentParameterEdit(
+        &commands1, key, displayedCurve->getSnapshot(), notes, {{20, 100}},
+        OpenTune::AudioEditingScheme::ParameterId::VibratoDepth, 50.0f, 1.0f, "Edit depth");
+    if (!(first.status == OpenTune::ContentFrameParameterBakeResult::Status::Committed
+          && commands1.segmentsSeen.size() == 1
+          && commands1.segmentsSeen[0].parameterSnapshot.parametersAuthored
+          && commands1.segmentsSeen[0].parameterSnapshot.vibratoDepth == 50.0f))
+        return false;
+
+    using Parameter = OpenTune::AudioEditingScheme::ParameterId;
+    using Status = OpenTune::ContentFrameParameterBakeResult::Status;
+    auto unchangedValueCurve = makeCurve();
+    auto fullRetune = initial;
+    fullRetune.parameterSnapshot.retuneSpeed = 1.0f;
+    unchangedValueCurve->replaceCorrectionSegments({fullRetune});
+    const auto unauthored = unchangedValueCurve->getSnapshot();
+
+    RecordingBakeCommands split;
+    const auto ignored = OpenTune::ContentEditCommands::commitSegmentParameterEdit(
+        &split, key, unauthored, notes, {{20, 100}}, Parameter::NoteSplit, 50.0f, 1.0f, "Set note split");
+    if (ignored.status != Status::NoCorrection || !split.writesSeen.empty() || !split.segmentsSeen.empty()
+        || unauthored->getCorrectionSegments().front().parameterSnapshot.parametersAuthored)
+        return false;
+
+    // Each knob grants the entire parameter set once, even at its current value.
+    const auto& expected = fullRetune.parameterSnapshot;
+    const std::pair<Parameter, float> cases[] = {
+        {Parameter::RetuneSpeed, expected.retuneSpeed},
+        {Parameter::VibratoDepth, expected.vibratoDepth},
+        {Parameter::VibratoRate, expected.vibratoRate},
+    };
+    for (const auto& [parameter, value] : cases) {
+        RecordingBakeCommands sameValue;
+        sameValue.published = commands1.published;
+        const auto grant = OpenTune::ContentEditCommands::commitSegmentParameterEdit(
+            &sameValue, key, unauthored, notes, {{20, 100}}, parameter, value, 1.0f, "Set parameter");
+        if (grant.status != Status::Committed || sameValue.segmentsSeen.size() != 1)
+            return false;
+        const auto& granted = sameValue.segmentsSeen.front().parameterSnapshot;
+        if (!granted.parametersAuthored || granted.retuneSpeed != expected.retuneSpeed
+            || granted.vibratoDepth != expected.vibratoDepth || granted.vibratoRate != expected.vibratoRate)
+            return false;
+
+        unchangedValueCurve->replaceCorrectionSegments(sameValue.segmentsSeen);
+        RecordingBakeCommands repeated;
+        const auto repeat = OpenTune::ContentEditCommands::commitSegmentParameterEdit(
+            &repeated, key, unchangedValueCurve->getSnapshot(), notes, {{20, 100}},
+            parameter, value, 1.0f, "Set parameter");
+        if (repeat.status != Status::NoChange || !repeated.writesSeen.empty())
+            return false;
+    }
+
+    // 第二次编辑的展示曲线 = 第一次提交后的曲线（段快照 depth=50 生效）。
+    auto curveAfterFirst = makeCurve();
+    curveAfterFirst->replaceCorrectionSegments({commands1.segmentsSeen[0]});
+
+    RecordingBakeCommands commands2;
+    commands2.published = std::make_shared<const OpenTune::EditableContentSnapshot>();
+    const auto second = OpenTune::ContentEditCommands::commitSegmentParameterEdit(
+        &commands2, key, curveAfterFirst->getSnapshot(), notes, {{20, 100}},
+        OpenTune::AudioEditingScheme::ParameterId::VibratoRate, 6.0f, 1.0f, "Edit rate");
+    if (!(second.status == OpenTune::ContentFrameParameterBakeResult::Status::Committed
+          && commands2.segmentsSeen.size() == 1
+          && commands2.segmentsSeen[0].parameterSnapshot.vibratoDepth == 50.0f
+          && commands2.segmentsSeen[0].parameterSnapshot.vibratoRate == 6.0f))
+        return false;
+
+    float max = -1.0e30f;
+    float min = 1.0e30f;
+    for (const float value : commands2.segmentsSeen[0].f0Data) {
+        if (value <= 0.0f)
+            continue;
+        max = std::max(max, value);
+        min = std::min(min, value);
+    }
+    return max - min > 0.0f;
+}
+
+// 跨音区间 rate 编辑：按音符切分后每个提交片只属于一个音符，rate 统一变 6，
+// 各音符自己的 depth 不得被别的音符的快照回灌抹平（B 的 70 必须保留）。
+bool testCrossNoteSegmentRateEditPreservesPerNoteDepth()
+{
+    const OpenTune::F0Timeline timeline(10, 1000.0, 200);
+    OpenTune::Note noteA;
+    noteA.startTime = timeline.timeAtFrame(20);
+    noteA.endTime = timeline.timeAtFrame(60);
+    noteA.pitch = 220.0f;
+    noteA.originalPitch = 220.0f;
+    noteA.vibratoDepth = 0.0f;
+    noteA.vibratoRate = 5.0f;
+    OpenTune::Note noteB;
+    noteB.startTime = timeline.timeAtFrame(60);
+    noteB.endTime = timeline.timeAtFrame(100);
+    noteB.pitch = 220.0f;
+    noteB.originalPitch = 220.0f;
+    noteB.vibratoDepth = 70.0f;
+    noteB.vibratoRate = 5.0f;
+    const std::vector<OpenTune::Note> notes{noteA, noteB};
+
+    // 展示曲线 = 一次 NoteBased 重算的产物：按归属切出的每片单音符段。
+    auto curve = std::make_shared<OpenTune::PitchCurve>();
+    curve->setHopSize(10);
+    curve->setSampleRate(1000.0);
+    curve->setOriginalF0(std::vector<float>(200, 220.0f));
+    OpenTune::NoteCorrectionParams planParams;
+    planParams.followGlobalRetuneSpeed = 0.15f;
+    curve->applyCorrectionToRange(notes, 20, 100, planParams);
+    const auto displayed = curve->getSnapshot();
+    const auto displayedA = std::find_if(
+        displayed->getCorrectionSegments().begin(), displayed->getCorrectionSegments().end(),
+        [](const OpenTune::PitchCorrectionSegment& segment) {
+            return segment.startFrame == 20 && segment.endFrame == 60;
+        });
+    const auto displayedB = std::find_if(
+        displayed->getCorrectionSegments().begin(), displayed->getCorrectionSegments().end(),
+        [](const OpenTune::PitchCorrectionSegment& segment) {
+            return segment.startFrame == 60 && segment.endFrame == 100;
+        });
+    if (displayedA == displayed->getCorrectionSegments().end()
+        || displayedB == displayed->getCorrectionSegments().end())
+        return false;
+
+    const OpenTune::ContentKey key{OpenTune::DomainKind::StandaloneClip, 91, 3};
+    RecordingBakeCommands commands;
+    commands.published = std::make_shared<const OpenTune::EditableContentSnapshot>();
+    const auto result = OpenTune::ContentEditCommands::commitSegmentParameterEdit(
+        &commands, key, displayed, notes, {{20, 100}},
+        OpenTune::AudioEditingScheme::ParameterId::VibratoRate, 6.0f, 1.0f, "Edit rate");
     if (result.status != OpenTune::ContentFrameParameterBakeResult::Status::Committed
-        || commands.commitCount != 1
-        || commands.writesSeen.size() != 2
-        || commands.writesSeen[0].startFrame != 0
-        || commands.writesSeen[0].endFrameExclusive != 10
-        || commands.writesSeen[1].startFrame != 15
-        || commands.writesSeen[1].endFrameExclusive != 16)
+        || commands.segmentsSeen.size() != 2)
         return false;
 
-    // 撤销补丁按写区各切一次：同一段不会被两个写区重复收入。
-    std::vector<int> patchStarts;
-    for (const auto& write : commands.writesSeen) {
-        for (const auto& piece : OpenTune::clipSegmentsToFrameRange(
-                 presented.pitchCurve->getCorrectionSegments(), write.startFrame,
-                 write.endFrameExclusive))
-            patchStarts.push_back(piece.startFrame);
+    const OpenTune::PitchCorrectionSegment* pieceA = nullptr;
+    const OpenTune::PitchCorrectionSegment* pieceB = nullptr;
+    for (const auto& segment : commands.segmentsSeen) {
+        if (segment.startFrame == 20 && segment.endFrame == 60)
+            pieceA = &segment;
+        if (segment.startFrame == 60 && segment.endFrame == 100)
+            pieceB = &segment;
     }
-    std::sort(patchStarts.begin(), patchStarts.end());
-    if (std::adjacent_find(patchStarts.begin(), patchStarts.end()) != patchStarts.end())
+    if (pieceA == nullptr || pieceB == nullptr)
+        return false;
+    if (pieceA->parameterSnapshot.vibratoRate != 6.0f
+        || pieceA->parameterSnapshot.vibratoDepth != 0.0f)
+        return false;
+    if (pieceB->parameterSnapshot.vibratoRate != 6.0f
+        || pieceB->parameterSnapshot.vibratoDepth != 70.0f)
         return false;
 
-    // 提交核心的合并原语重放：按写区并集逐个替换，再按登记边界重接。
-    auto merged = presented.pitchCurve->getCorrectionSegments();
-    for (const auto& write : commands.writesSeen) {
-        merged = OpenTune::replaceSegmentsInFrameRange(
-            merged,
-            OpenTune::clipSegmentsToFrameRange(commands.segmentsSeen, write.startFrame,
-                                               write.endFrameExclusive),
-            write.startFrame,
-            write.endFrameExclusive);
-    }
-    merged = OpenTune::joinCorrectionSegmentsAtBoundaries(std::move(merged), commands.joinAtSeen);
+    auto spread = [](const OpenTune::PitchCorrectionSegment& segment) {
+        float max = -1.0e30f;
+        float min = 1.0e30f;
+        for (const float value : segment.f0Data) {
+            if (value <= 0.0f)
+                continue;
+            max = std::max(max, value);
+            min = std::min(min, value);
+        }
+        return max > 0.0f && min > 0.0f ? max - min : 0.0f;
+    };
+    return spread(*pieceA) == 0.0f && spread(*pieceB) > 0.0f;
+}
 
-    std::vector<int> starts;
-    starts.reserve(merged.size());
-    for (const auto& segment : merged)
-        starts.push_back(segment.startFrame);
-    std::sort(starts.begin(), starts.end());
-    return !merged.empty()
-        && std::adjacent_find(starts.begin(), starts.end()) == starts.end();
+bool testInitialNotesKeepContinuousDetectedPitchWithoutF0Correction()
+{
+    auto curve = std::make_shared<OpenTune::PitchCurve>();
+    curve->setHopSize(256);
+    curve->setSampleRate(16000.0);
+    curve->setOriginalF0(std::vector<float>(200, 442.0f));
+
+    OpenTune::EditableContentSnapshot snapshot;
+    snapshot.originalF0State = OpenTune::OriginalF0State::Ready;
+    snapshot.pitchCurve = curve->getSnapshot();
+    const auto patch = OpenTune::ContentEditCommands::planInitialNotesOnly(
+        snapshot, OpenTune::NoteGeneratorParams{});
+    if (!patch || patch->afterNotesInRange.size() != 1)
+        return false;
+
+    const auto& note = patch->afterNotesInRange.front();
+    const float expectedSemitoneHz = OpenTune::PitchUtils::midiToFreq(
+        69.0f, OpenTune::TuningConfig::currentTuningHz());
+    return std::abs(note.originalPitch - 442.0f) <= 1.0e-4f
+        && std::abs(note.pitch - 442.0f) <= 1.0e-4f
+        && note.originalPitch == note.pitch
+        && std::abs(note.pitch - expectedSemitoneHz) > 1.0f
+        && snapshot.pitchCurve->getCorrectionSegments().empty();
+}
+
+bool testAutoTuneWithoutScaleQuantizesToNearestSemitoneAndKeepsOriginalPitch()
+{
+    auto curve = std::make_shared<OpenTune::PitchCurve>();
+    curve->setHopSize(256);
+    curve->setSampleRate(16000.0);
+    curve->setOriginalF0(std::vector<float>(200, 442.0f));
+
+    OpenTune::EditableContentSnapshot snapshot;
+    snapshot.originalF0State = OpenTune::OriginalF0State::Ready;
+    snapshot.pitchCurve = curve->getSnapshot();
+    const auto plan = OpenTune::ContentEditCommands::planAutoTuneRanges(
+        snapshot, {{0, 200}}, OpenTune::NoteGeneratorParams{}, std::nullopt);
+    if (!plan || plan->notes.size() != 1)
+        return false;
+
+    const auto& note = plan->notes.front();
+    const float expectedA4Hz = OpenTune::PitchUtils::midiToFreq(
+        69.0f, OpenTune::TuningConfig::currentTuningHz());
+    return std::abs(note.originalPitch - 442.0f) <= 1.0e-4f
+        && std::abs(note.pitch - expectedA4Hz) <= 1.0e-3f
+        && !plan->segments.empty();
+}
+
+bool testAutoTuneWithScaleQuantizesIntoScalePitchClasses()
+{
+    auto curve = std::make_shared<OpenTune::PitchCurve>();
+    curve->setHopSize(256);
+    curve->setSampleRate(16000.0);
+    // 415.30 Hz (G#4 / Ab4, MIDI 68) is not in C Major {C, D, E, F, G, A, B}.
+    curve->setOriginalF0(std::vector<float>(200, 415.30f));
+
+    OpenTune::EditableContentSnapshot snapshot;
+    snapshot.originalF0State = OpenTune::OriginalF0State::Ready;
+    snapshot.pitchCurve = curve->getSnapshot();
+
+    OpenTune::ScaleSnapConfig cMajor;
+    cMajor.root = 0;
+    cMajor.mode = OpenTune::ScaleMode::Major;
+
+    const auto plan = OpenTune::ContentEditCommands::planAutoTuneRanges(
+        snapshot, {{0, 200}}, OpenTune::NoteGeneratorParams{}, cMajor);
+    if (!plan || plan->notes.size() != 1)
+        return false;
+
+    const auto& note = plan->notes.front();
+    const float tuningHz = OpenTune::TuningConfig::currentTuningHz();
+    const float snappedMidi = OpenTune::PitchUtils::freqToMidi(note.pitch, tuningHz);
+    const int roundedMidi = static_cast<int>(std::lround(snappedMidi));
+    const int pitchClass = ((roundedMidi % 12) + 12) % 12;
+    const auto mask = OpenTune::buildPitchClassMask(cMajor.mode, cMajor.root);
+
+    return std::abs(note.originalPitch - 415.30f) <= 1.0e-4f
+        && std::abs(snappedMidi - static_cast<float>(roundedMidi)) <= 1.0e-3f
+        && roundedMidi != 68
+        && mask[static_cast<std::size_t>(pitchClass)]
+        && !plan->segments.empty();
 }
 
 } // namespace
@@ -1237,12 +1656,6 @@ int main()
     if (!testStretcherHandleSurvivesPoolRemoval())
     {
         std::fputs("FAIL: stretcher handle lifetime across pool removal\n", stderr);
-        return 1;
-    }
-
-    if (!testCaptureRetireReviveKeepsTimeGridAndAdvancesRevision())
-    {
-        std::fputs("FAIL: Capture retire/revive TimeGrid and revision contract\n", stderr);
         return 1;
     }
 
@@ -1396,15 +1809,75 @@ int main()
         return 1;
     }
 
-    if (!testFrameParameterBakeKeepsNoteDomain())
+    if (!testSnapSentinelLocksOnlyAuthoredNoteFrames())
     {
-        std::fputs("FAIL: frame parameter bake keeps the note domain\n", stderr);
+        std::fputs("FAIL: SNAP sentinel must lock only authored note frames\n", stderr);
         return 1;
     }
 
-    if (!testBakeMultiRangeNoDuplicateSegments())
+    if (!testMixedSelectionReadsOnlyTheEditTarget())
     {
-        std::fputs("FAIL: multi-range bake produces no duplicate segments\n", stderr);
+        std::fputs("FAIL: mixed selection read must match the edit target\n", stderr);
+        return 1;
+    }
+
+    if (!testSegmentParameterEditKeepsNoteDomain())
+    {
+        std::fputs("FAIL: segment parameter edit keeps the note domain\n", stderr);
+        return 1;
+    }
+
+    if (!testSegmentParameterEditWithoutCarrierDoesNotWrite())
+    {
+        std::fputs("FAIL: segment parameter edit creates a carrierless segment\n", stderr);
+        return 1;
+    }
+
+    if (!testAutoTuneWithoutNotesDoesNotWriteCurve())
+    {
+        std::fputs("FAIL: AUTO writes F0 without generated notes\n", stderr);
+        return 1;
+    }
+
+    if (!testAutoTunePreservesManualSegment())
+    {
+        std::fputs("FAIL: AUTO does not preserve the manual segment carrier\n", stderr);
+        return 1;
+    }
+
+    if (!testSegmentParameterEditWritesWholeSegment())
+    {
+        std::fputs("FAIL: segment parameter edit does not cover the whole segment\n", stderr);
+        return 1;
+    }
+
+    if (!testNoteBasedSegmentParameterEditsCompose())
+    {
+        std::fputs("FAIL: consecutive NoteBased segment parameter edits must compose\n", stderr);
+        return 1;
+    }
+
+    if (!testCrossNoteSegmentRateEditPreservesPerNoteDepth())
+    {
+        std::fputs("FAIL: cross-note rate edit must preserve per-note depth\n", stderr);
+        return 1;
+    }
+
+    if (!testInitialNotesKeepContinuousDetectedPitchWithoutF0Correction())
+    {
+        std::fputs("FAIL: initial notes quantize pitch or write F0 correction\n", stderr);
+        return 1;
+    }
+
+    if (!testAutoTuneWithoutScaleQuantizesToNearestSemitoneAndKeepsOriginalPitch())
+    {
+        std::fputs("FAIL: AUTO without scale does not snap to nearest semitone or preserve originalPitch\n", stderr);
+        return 1;
+    }
+
+    if (!testAutoTuneWithScaleQuantizesIntoScalePitchClasses())
+    {
+        std::fputs("FAIL: AUTO with scale does not snap pitch into the active scale pitch classes\n", stderr);
         return 1;
     }
 

@@ -21,21 +21,6 @@ enum class Language
     TraditionalChinese,
     Count
 };
-
-inline juce::String getLanguageName(Language lang)
-{
-    switch (lang)
-    {
-        case Language::English:  return "English";
-        case Language::Chinese:  return "中文";
-        case Language::Japanese: return "日本語";
-        case Language::Russian:  return "Русский";
-        case Language::Spanish:  return "Español";
-        case Language::TraditionalChinese: return juce::String::fromUTF8("繁體中文");
-        default: return "English";
-    }
-}
-
 inline juce::String getLanguageNativeName(Language lang)
 {
     switch (lang)
@@ -167,12 +152,6 @@ private:
 
 namespace Loc {
 
-template<typename... Args>
-juce::String tr(const char* key, Args... args)
-{
-    return juce::String::fromUTF8(key);
-}
-
 namespace Keys {
 
 constexpr const char* kFile = "File";
@@ -195,6 +174,7 @@ constexpr const char* kSaveAndReturn = "Save and Return";
 constexpr const char* kExternalEditNeedsAudio = "Read audio before opening the external editor.";
 constexpr const char* kExternalEditUnavailable = "The OpenTune standalone editor was not found.";
 constexpr const char* kExternalEditCurveCorrupt = "The returned curve file is corrupt. The external edit session stays open — fix or save the curve in the standalone editor and try again.";
+constexpr const char* kExternalEditEqCorrupt = "The returned EQ settings are corrupt. The external edit session stays open — fix or save the EQ in the standalone editor and try again.";
 
 constexpr const char* kUndo = "Undo";
 constexpr const char* kRedo = "Redo";
@@ -235,10 +215,7 @@ constexpr const char* kRandomColor = "Random Color";
 constexpr const char* kTrackColor = "Track Color";
 constexpr const char* kDeleteTrack = "Delete Track";
 constexpr const char* kTheme = "Theme";
-constexpr const char* kThemeBlueBreeze = "Blue Breeze";
-constexpr const char* kThemeDarkBlueGrey = "Dark Blue-Grey";
 constexpr const char* kThemeAurora = "Aurora Glass";
-constexpr const char* kThemeOverdose = "升天 / Overdose";
 constexpr const char* kMouseTrail = "Mouse Trail";
 constexpr const char* kOff = "Off";
 constexpr const char* kReferenceTrack = "Pitch Reference Track";
@@ -302,12 +279,10 @@ constexpr const char* kAudioDeviceError = "Audio device error";
 constexpr const char* kAudioDeviceSwitchFailed = "Failed to switch audio device";
 constexpr const char* kAudioDeviceRestoreWarning = "ASIO sample rate restore failed; the switch continued.";
 constexpr const char* kEditing = "Editing";
-constexpr const char* kMouse = "Mouse";
 constexpr const char* kShortcuts = "Shortcuts";
 constexpr const char* kShortcutGeneral = "General";
 constexpr const char* kShortcutOpenTuneMode = "OpenTune Mode Shortcuts";
 constexpr const char* kShortcutOpenDyneMode = "OpenDyne Mode Shortcuts";
-constexpr const char* kLanguage = "Language";
 constexpr const char* kLanguageLabel = "Interface Language";
 constexpr const char* kAudioEditingScheme = "Audio Editing Scheme";
 constexpr const char* kSchemeOpenTune = "OpenTune";
@@ -334,7 +309,7 @@ constexpr const char* kRenderingPriority = "Rendering Priority";
 constexpr const char* kRendering = "Rendering";
 constexpr const char* kGpuFirst = "GPU First";
 constexpr const char* kCpuFirst = "CPU First";
-constexpr const char* kHybridMode = "Hybrid Mode";
+constexpr const char* kLightPitchMode = "Light Pitch Mode";
 constexpr const char* kModelsFolder = "Choose Models Folder…";
 constexpr const char* kModelsFolderRestart = "Restart OpenTune or the DAW to apply the models folder.";
 constexpr const char* kModelsFolderSaveFailed = "Could not save the models folder.";
@@ -387,11 +362,7 @@ constexpr const char* kToolLineAnchor = "Tool: Line Anchor";
 constexpr const char* kToolHandDraw = "Tool: Hand Draw";
 constexpr const char* kToolAutoTune = "Tool: AutoTune";
 constexpr const char* kToolTimeTool = "Tool: Time";
-constexpr const char* kToolPitch = "Tool: Pitch";
-constexpr const char* kToolModulation = "Tool: Modulation";
-constexpr const char* kToolDrift = "Tool: Drift";
 constexpr const char* kToolVolumeEnvelope = "Tool: Volume Envelope";
-constexpr const char* kToolScissors = "Tool: Scissors";
 constexpr const char* kCancelSelection = "Cancel Selection";
 constexpr const char* kToolODSelect = "Select";
 constexpr const char* kToolODPitch = "Pitch";
@@ -407,18 +378,12 @@ constexpr const char* kVibratoDepth = "Vib. Depth";
 constexpr const char* kVibratoRate = "Vib. Rate";
 constexpr const char* kNoteSplit = "Note Split";
 constexpr const char* kTools = "Tools";
-constexpr const char* kAuto = "Auto";
-constexpr const char* kSelect = "Select";
-constexpr const char* kDrawNotes = "Draw notes";
-constexpr const char* kLineAnchor = "Line anchor";
-constexpr const char* kHandDraw = "Hand draw pitch";
 
 constexpr const char* kPlay = "Play";
 constexpr const char* kPause = "Pause";
 constexpr const char* kLoop = "Loop";
 constexpr const char* kTapTempo = "Tap Tempo";
 constexpr const char* kRecord = "Record";
-constexpr const char* kTrackView = "Track View";
 constexpr const char* kPianoRollView = "Piano Roll View";
 
 constexpr const char* kTracks = "Tracks";
@@ -435,13 +400,15 @@ constexpr const char* kPitchShift = "Pitch Shift";
 constexpr const char* kPreferences = "Preferences";
 constexpr const char* kUntitled = "Untitled";
 constexpr const char* kTrackPrefix = "Track ";
-constexpr const char* kClip = "Clip";
 constexpr const char* kImportAudioDialog = "Import Audio";
 constexpr const char* kImportFailed = "Import Failed";
 constexpr const char* kExportFailed = "Export Failed";
 constexpr const char* kOpenProjectDialog = "Open Project";
 constexpr const char* kAutoDialog = "AUTO";
 constexpr const char* kAudioImportInProgress = "Audio import is already in progress. Please try again later.";
+constexpr const char* kUnsupportedFileType = "Unsupported file type.\nSupported extensions: {0}";
+constexpr const char* kImportFileNotFound = "The selected audio file could not be found.";
+constexpr const char* kImportReadFailed = "Failed to read the audio file.";
 constexpr const char* kMultipleFilesDetected = "Multiple files detected. Only the first file will be imported.";
 constexpr const char* kImportCountTrimmed = "Only {0} tracks are available after the current track. Extra files were not queued.";
 constexpr const char* kAudioImportPreprocessingFailed = "Audio import preprocessing failed. Please try again.";
@@ -482,7 +449,6 @@ constexpr const char* kAnalysisHintAnalyzing = "Analyzing audio...";
 constexpr const char* kAnalysisHintFailed = "Audio analysis failed.";
 constexpr const char* kAutoNeedsActiveAra = "AUTO needs an active ARA audio modification.";
 constexpr const char* kOriginalF0 = "OriginalF0";
-constexpr const char* kOriginalF0NotReady = "OriginalF0 is not ready.";
 constexpr const char* kOriginalF0Extracting = "OriginalF0 is being extracted. Please retry in a moment.";
 constexpr const char* kOriginalF0ExtractionFailed = "OriginalF0 extraction failed for this clip. Re-import the audio to regenerate OriginalF0.";
 constexpr const char* kOriginalF0FailureTitle = "Original Pitch Analysis Failed";
@@ -498,15 +464,14 @@ constexpr const char* kAutoOriginalF0NotReady = "AUTO needs OriginalF0 to be rea
 constexpr const char* kAutoCannotReadCurveSnapshot = "AUTO cannot read the current pitch-curve snapshot.";
 constexpr const char* kAutoNeedsOriginalF0 = "AUTO needs non-empty OriginalF0 data.";
 constexpr const char* kAutoCannotMapF0Timeline = "AUTO cannot map this clip to an F0 timeline.";
-constexpr const char* kAutoNeedsSelection = "AUTO needs a selected note, F0 range, or selection area.";
 constexpr const char* kAutoTargetRangeEmpty = "AUTO target range is empty.";
 constexpr const char* kAutoCouldNotApply = "AUTO could not be applied.";
 constexpr const char* kRenderFailure = "Render Failure";
-constexpr const char* kRenderFailed = "Render failed";
 constexpr const char* kRenderFailureDetail = "Render failed; dry audio may be used. Reason: {0}";
 constexpr const char* kProjectRootNodeInvalid = "Root node is not {0}";
 constexpr const char* kUnsupportedProjectFormat = "Unsupported project format version: {0} (supported {1}-{2})";
 constexpr const char* kProjectInvalidDynamicEq = "Project contains invalid dynamic EqSettings";
+constexpr const char* kProjectInvalidPitchAnalysis = "Project contains an invalid pitch analysis snapshot";
 constexpr const char* kProjectMissingSettings = "Project is missing required ProjectSettings node";
 constexpr const char* kProjectSettingsMissingTimeSignature = "ProjectSettings is missing required timeSignatureNumerator or timeSignatureDenominator";
 constexpr const char* kProjectFileNotFound = "Project file not found: {0}";
@@ -518,8 +483,6 @@ constexpr const char* kProjectNoMediaDirectory = "Cannot copy media: no media di
 constexpr const char* kProjectMediaDirectoryCreateFailed = "Failed to create media directory: {0}";
 constexpr const char* kProjectSourceFileNotFoundForCopy = "Source file not found for copy: {0}";
 constexpr const char* kProjectMediaCopyFailed = "Failed to copy media file: {0} -> {1}";
-constexpr const char* kPitchEditing = "Pitch editing";
-constexpr const char* kSplitNotes = "Split notes";
 constexpr const char* kEraser = "Eraser";
 
         constexpr const char* kClose = "Close";
@@ -528,11 +491,6 @@ constexpr const char* kEraser = "Eraser";
         constexpr const char* kReplayOnboarding = "Replay onboarding";
         constexpr const char* kUserGuide = "User Guide...";
         constexpr const char* kAbout = "About OpenTune";
-
-constexpr const char* kMouseSelectTool = "Mouse Select Tool";
-constexpr const char* kDrawNoteTool = "Draw Note Tool";
-constexpr const char* kLineAnchorTool = "Line Anchor Tool";
-constexpr const char* kHandDrawTool = "Hand Draw Tool";
 
 // Tooltip descriptions (with shortcuts where applicable)
 constexpr const char* kTooltipPlay = "Play";
@@ -563,14 +521,6 @@ constexpr const char* kTooltipRetuneSpeed = "Retune Speed - Controls how fast pi
 constexpr const char* kTooltipVibratoDepth = "Vibrato Depth - Controls vibrato amplitude";
 constexpr const char* kTooltipVibratoRate = "Vibrato Rate - Controls vibrato speed";
 constexpr const char* kTooltipNoteSplit = "Note Split - Threshold for splitting notes";
-constexpr const char* kTooltipPitchModulation = "Modulation - Vibrato Depth";
-constexpr const char* kTooltipPitchDrift = "Drift - Pitch Drift Correction";
-
-constexpr const char* kTooltipEqMaximize = "Expand EQ Editor";
-constexpr const char* kTooltipEqMinimize = "Collapse to Preview";
-constexpr const char* kTooltipEqBypass = "Toggle EQ Bypass";
-constexpr const char* kTooltipEqRemove = "Remove EQ from Note";
-constexpr const char* kTooltipEqClose = "Close EQ Editor";
 
 }
 
@@ -617,6 +567,7 @@ inline juce::String get(Language lang, const char* key)
         { Keys::kExternalEditNeedsAudio, "Read audio before opening the external editor.", "请先读取音频，再打开外部编辑器。", "外部エディタを開く前にオーディオを読み込んでください。", "Сначала загрузите аудио.", "Lee el audio antes de abrir el editor externo." },
         { Keys::kExternalEditUnavailable, "The OpenTune standalone editor was not found.", "没有找到 OpenTune 独立编辑器。", "OpenTune スタンドアロンが見つかりません。", "Автономный редактор OpenTune не найден.", "No se encontró el editor independiente de OpenTune." },
         { Keys::kExternalEditCurveCorrupt, "The returned curve file is corrupt. The external edit session stays open — fix or save the curve in the standalone editor and try again.", "返回的曲线文件已损坏。外部编辑会话保持打开，请在独立编辑器中修复或重新保存曲线后重试。", "返されたカーブファイルが破損しています。外部編集セッションは開いたままです。スタンドアロンエディターで曲線を修復または保存し直して、再試行してください。", "Файл кривой повреждён. Сессия внешнего редактирования остаётся открытой — исправьте или сохраните кривую заново в автономном редакторе и повторите попытку.", "El archivo de curva devuelto está dañado. La sesión de edición externa permanece abierta: corrija o vuelva a guardar la curva en el editor independiente e inténtelo de nuevo." },
+        { Keys::kExternalEditEqCorrupt, "The returned EQ settings are corrupt. The external edit session stays open — fix or save the EQ in the standalone editor and try again.", "返回的 EQ 设置已损坏。外部编辑会话保持打开，请在独立编辑器中修复或重新保存 EQ 后重试。", "返された EQ 設定が破損しています。外部編集セッションは開いたままです。スタンドアロンエディターで EQ を修復または保存し直して、再試行してください。", "Настройки EQ повреждены. Сессия внешнего редактирования остаётся открытой — исправьте или сохраните EQ заново в автономном редакторе и повторите попытку.", "La configuración de EQ devuelta está dañada. La sesión de edición externa permanece abierta: corrija o vuelva a guardar el EQ en el editor independiente e inténtelo de nuevo." },
         { Keys::kUndo, "Undo", "撤销", "元に戻す", "Отменить", "Deshacer" },
         { Keys::kRedo, "Redo", "重做", "やり直す", "Повтор", "Rehacer" },
         { Keys::kRestoreSelectedNotes, "Restore Selected Notes", "还原所选音符", "選択したノートを元に戻す", "Восстановить выбранные ноты", "Restaurar notas seleccionadas" },
@@ -654,10 +605,7 @@ inline juce::String get(Language lang, const char* key)
         { Keys::kTrackColor, "Track Color", "轨道颜色", "トラック色", "Цвет дорожки", "Color pista" },
         { Keys::kDeleteTrack, "Delete Track", "删除轨道", "トラックを削除", "Удалить дорожку", "Eliminar pista" },
         { Keys::kTheme, "Theme", "主题", "テーマ", "Тема", "Tema" },
-        { Keys::kThemeBlueBreeze, "Blue Breeze", "蓝色清风", "ブルーブリーズ", "Голубой бриз", "Brisa azul" },
-        { Keys::kThemeDarkBlueGrey, "Dark Blue-Grey", "深蓝灰", "ダークブルーグレー", "Тёмно-синий серый", "Azul-gris oscuro" },
         { Keys::kThemeAurora, "Aurora Glass", "极光玻璃", "オーロラグラス", "Аврора", "Aurora cristal" },
-        { Keys::kThemeOverdose, "Overdose", "升天", "オーバードーズ", "Передозировка", "Sobredosis" },
         { Keys::kMouseTrail, "Mouse Trail", "鼠标轨迹", "マウストレイル", "След мыши", "Ratón" },
         { Keys::kOff, "Off", "关闭", "オフ", "Выкл", "Apagado" },
         { Keys::kReferenceTrack, "Pitch Reference Track", "音高参考轨", "ピッチ参照トラック", "Дорожка-ориентир высоты тона", "Pista de referencia tonal" },
@@ -722,12 +670,10 @@ inline juce::String get(Language lang, const char* key)
         { Keys::kAudioDeviceSwitchFailed, "Failed to switch audio device", "音频设备切换失败", "オーディオデバイスの切り替えに失敗しました", "Не удалось переключить аудиоустройство", "Error al cambiar el dispositivo de audio" },
         { Keys::kAudioDeviceRestoreWarning, "ASIO sample rate restore failed; the switch continued.", "ASIO 采样率恢复失败，已继续切换。", "ASIO のサンプルレート復元に失敗しました。切り替えは続行しました。", "Не удалось восстановить частоту ASIO; переключение продолжено.", "No se pudo restaurar la frecuencia de ASIO; el cambio continuó." },
         { Keys::kEditing, "Editing", "编辑", "編集", "Редактирование", "Edicion" },
-        { Keys::kMouse, "Mouse", "鼠标", "マウス", "Мышь", "Ratón" },
         { Keys::kShortcuts, "Shortcuts", "快捷键", "ショートカット", "Сочетания клавиш", "Atajos de teclado" },
         { Keys::kShortcutGeneral, "General", "通用", "一般", "Общие", "General" },
         { Keys::kShortcutOpenTuneMode, "OpenTune Mode Shortcuts", "OpenTune 模式快捷键", "OpenTune モードのショートカット", "Сочетания OpenTune", "Atajos del modo OpenTune" },
         { Keys::kShortcutOpenDyneMode, "OpenDyne Mode Shortcuts", "OpenDyne 模式快捷键", "OpenDyne モードのショートカット", "Сочетания OpenDyne", "Atajos del modo OpenDyne" },
-        { Keys::kLanguage, "Language", "语言", "言語", "Язык", "Idioma" },
         { Keys::kLanguageLabel, "Interface Language", "界面语言", "インターフェース言語", "Язык", "Idioma" },
         { Keys::kAudioEditingScheme, "Audio Editing Scheme", "音频编辑方案", "音声編集方式", "Схема аудиоредактирования", "Esquema de edicion de audio" },
         { Keys::kSchemeOpenTune, "OpenTune", "OpenTune", "OpenTune", "OpenTune", "OpenTune" },
@@ -754,7 +700,7 @@ inline juce::String get(Language lang, const char* key)
         { Keys::kRendering, "Rendering", "渲染中", "レンダリング中", "Рендеринг", "Renderizando" },
         { Keys::kGpuFirst, "GPU First", "GPU 优先", "GPU 優先", "GPU приоритет", "GPU primero" },
         { Keys::kCpuFirst, "CPU First", "CPU 优先", "CPU 優先", "CPU приоритет", "CPU primero" },
-        { Keys::kHybridMode, "Hybrid Mode: Small corrections use DSP, large corrections use vocoder", "混合模式:小修用dsp，大修用声码器", "ハイブリッドモード：小さな修正はDSP、大きな修正はボコーダー", "Гибридный режим: небольшие коррекции через DSP, большие через вокодер", "Modo híbrido: correcciones pequeñas con DSP, grandes con vocoder" },
+        { Keys::kLightPitchMode, "Light Pitch Mode: keeps timbre for small offsets and formants for large offsets", "轻量修音模式：偏移量小时保持音质，偏移量大时保持共振峰", "ライトピッチモード：オフセットが小さいときは音質を保ち、大きいときはフォルマントを保ちます", "Режим лёгкой коррекции высоты: малое смещение сохраняет тембр, большое сохраняет форманты", "Modo de tono ligero: con desviaciones pequeñas conserva el timbre y con desviaciones grandes los formantes" },
         { Keys::kModelsFolder, "Choose Models Folder…", "选择模型文件夹…", "モデルフォルダーを選択…", "Выбрать папку моделей…", "Elegir carpeta de modelos…" },
         { Keys::kModelsFolderRestart, "Restart OpenTune or the DAW to apply the models folder.", "重启 OpenTune 或 DAW 以应用模型文件夹。", "モデルフォルダーを適用するには OpenTune または DAW を再起動してください。", "Перезапустите OpenTune или DAW, чтобы сменить папку моделей.", "Reinicia OpenTune o el DAW para aplicar la carpeta de modelos." },
         { Keys::kModelsFolderSaveFailed, "Could not save the models folder.", "无法保存模型文件夹。", "モデルフォルダーを保存できませんでした。", "Не удалось сохранить папку моделей.", "No se pudo guardar la carpeta de modelos." },
@@ -820,18 +766,13 @@ inline juce::String get(Language lang, const char* key)
         { Keys::kVibratoRate, "Vib. Rate", "颤音速率", "ビブラート速度", "Скор. вибрато", "Tasa vibrato" },
         { Keys::kNoteSplit, "Note Split", "音符分割", "ノート分割", "Разд. нот", "Div. notas" },
         { Keys::kTools, "Tools", "工具", "ツール", "Инструменты", "Herram." },
-        { Keys::kAuto, "Auto", "自动", "オート", "Авто", "Auto" },
-        { Keys::kSelect, "Select", "选择", "選択", "Выбор", "Selec." },
-        { Keys::kDrawNotes, "Draw notes", "绘制音符", "ノートを描画", "Рисовать ноты", "Dib. notas" },
-        { Keys::kLineAnchor, "Line anchor", "锚点", "ラインアンカー", "Якорь", "Ancla línea" },
-        { Keys::kHandDraw, "Hand draw pitch", "手绘音高", "手描きピッチ", "Рисование высоты", "Dib. tono" },
         
         { Keys::kPlay, "Play", "播放", "再生", "Старт", "Reprod." },
         { Keys::kPause, "Pause", "暂停", "一時停止", "Пауза", "Pausar" },
         { Keys::kLoop, "Loop", "循环", "ループ", "Цикл", "Bucle" },
         { Keys::kTapTempo, "Tap Tempo", "敲击节拍", "タップテンポ", "Тап темп", "Tap tempo" },
         { Keys::kRecord, "Record", "读取音频", "読み込み", "Загрузить", "Cargar" },
-        { Keys::kTrackView, "Track View", "轨道视图", "トラックビュー", "Вид дорожки", "Vista pista" },
+        { Keys::kTooltipTrackView, "Track View", "轨道视图", "トラックビュー", "Вид дорожки", "Vista pista" },
         { Keys::kPianoRollView, "Piano Roll View", "钢琴卷帘视图", "ピアノロールビュー", "Вид пиано-ролла", "Vista piano" },
         
         { Keys::kTracks, "Tracks", "轨道", "トラック", "Дорожки", "Pistas" },
@@ -846,11 +787,13 @@ inline juce::String get(Language lang, const char* key)
         { Keys::kKeyScale, "Key Scale", "调式音阶", "キースケール", "Гамма тональности", "Escala tonal" },
         { Keys::kUntitled, "Untitled", "未命名", "無題", "Без названия", "Sin título" },
         { Keys::kTrackPrefix, "Track ", "轨道 ", "トラック ", "Дорожка ", "Pista " },
-        { Keys::kClip, "Clip", "片段", "クリップ", "Клип", "Clip" },
         { Keys::kImportAudioDialog, "Import Audio", "导入音频", "オーディオをインポート", "Импорт аудио", "Importar audio" },
         { Keys::kOpenProjectDialog, "Open Project", "打开工程", "プロジェクトを開く", "Открыть проект", "Abrir proyecto" },
         { Keys::kAutoDialog, "AUTO", "AUTO", "AUTO", "AUTO", "AUTO" },
         { Keys::kAudioImportInProgress, "Audio import is already in progress. Please try again later.", "音频导入正在进行中，请稍后再试。", "オーディオのインポートは既に進行中です。後でもう一度お試しください。", "Импорт аудио уже выполняется. Повторите попытку позже.", "La importación de audio ya está en curso. Inténtalo de nuevo más tarde." },
+        { Keys::kUnsupportedFileType, "Unsupported file type.\nSupported extensions: {0}", "不支持的文件类型。\n支持的扩展名：{0}", "サポートされていないファイル形式です。\n対応する拡張子：{0}", "Неподдерживаемый тип файла.\nПоддерживаемые расширения: {0}", "Tipo de archivo no compatible.\nExtensiones compatibles: {0}" },
+        { Keys::kImportFileNotFound, "The selected audio file could not be found.", "找不到所选的音频文件。", "選択したオーディオファイルが見つかりません。", "Выбранный аудиофайл не найден.", "No se encontró el archivo de audio seleccionado." },
+        { Keys::kImportReadFailed, "Failed to read the audio file.", "无法读取音频文件。", "オーディオファイルを読み込めませんでした。", "Не удалось прочитать аудиофайл.", "No se pudo leer el archivo de audio." },
         { Keys::kMultipleFilesDetected, "Multiple files detected. Only the first file will be imported.", "检测到多个文件。只会导入第一个文件。", "複数のファイルが検出されました。最初のファイルのみインポートされます。", "Обнаружено несколько файлов. Будет импортирован только первый файл.", "Se detectaron varios archivos. Solo se importará el primero." },
         { Keys::kImportCountTrimmed, "Only {0} tracks are available after the current track. Extra files were not queued.", "当前轨道之后只有 {0} 条可用轨道，多余文件未加入队列。", "現在のトラック以降で使用できるトラックは {0} 個だけです。余分なファイルはキューに追加されませんでした。", "После текущей дорожки доступно только {0} дорожек. Лишние файлы не добавлены в очередь.", "Solo hay {0} pistas disponibles después de la pista actual. Los archivos adicionales no se añadieron a la cola." },
         { Keys::kAudioImportPreprocessingFailed, "Audio import preprocessing failed. Please try again.", "音频导入预处理失败，请重试。", "オーディオのインポート前処理に失敗しました。もう一度お試しください。", "Не удалось выполнить предварительную обработку импорта аудио. Повторите попытку.", "Falló el preprocesamiento de la importación de audio. Inténtalo de nuevo." },
@@ -895,7 +838,6 @@ inline juce::String get(Language lang, const char* key)
         { Keys::kAutoCannotReadCurveSnapshot, "AUTO cannot read the current pitch-curve snapshot.", "AUTO 无法读取当前音高曲线快照。", "AUTOは現在のピッチカーブスナップショットを読み込めません。", "AUTO не может прочитать текущий снимок кривой высоты тона.", "AUTO no puede leer la instantánea actual de la curva de tono." },
         { Keys::kAutoNeedsOriginalF0, "AUTO needs non-empty original pitch data.", "AUTO 需要非空的原始音高数据。", "AUTOには空でない元のピッチデータが必要です。", "Для AUTO нужны непустые данные исходной высоты тона.", "AUTO necesita datos de tono original no vacíos." },
         { Keys::kAutoCannotMapF0Timeline, "AUTO cannot map this clip to an F0 timeline.", "AUTO 无法将此片段映射到 F0 时间线。", "AUTOはこのクリップをF0タイムラインにマッピングできません。", "AUTO не может сопоставить этот клип с временной шкалой F0.", "AUTO no puede asignar este clip a una línea de tiempo F0." },
-        { Keys::kAutoNeedsSelection, "AUTO needs a selected note, F0 range, or selection area.", "AUTO 需要选中的音符、F0 范围或选区。", "AUTOには選択したノート、F0範囲、または選択領域が必要です。", "Для AUTO нужна выбранная нота, диапазон F0 или область выделения.", "AUTO necesita una nota, un rango F0 o un área seleccionada." },
         { Keys::kAutoTargetRangeEmpty, "AUTO target range is empty.", "AUTO 目标范围为空。", "AUTOの対象範囲が空です。", "Целевой диапазон AUTO пуст.", "El rango objetivo de AUTO está vacío." },
         { Keys::kAutoCouldNotApply, "AUTO could not be applied.", "无法应用 AUTO。", "AUTOを適用できませんでした。", "Не удалось применить AUTO.", "No se pudo aplicar AUTO." },
         
@@ -905,20 +847,13 @@ inline juce::String get(Language lang, const char* key)
         { Keys::kReplayOnboarding, "Replay onboarding", "重新进入上手引导", "オンボーディングを再表示", "Повторить обучение", "Repetir introducción" },
         { Keys::kAbout, "About OpenTune", "关于", "OpenTune について", "О программе", "Acerca de OpenTune" },
         { Keys::kUserGuide, "User Guide...", "用户手册...", "ユーザーガイド...", "Руководство пользователя...", "Manual de usuario..." },
-        
-        { Keys::kMouseSelectTool, "Mouse Select Tool", "鼠标选择工具", "マウス選択ツール", "Инструмент выбора", "Herram. selec." },
-        { Keys::kDrawNoteTool, "Draw Note Tool", "绘制音符工具", "ノート描画ツール", "Рисование нот", "Herram. dibujo" },
-        { Keys::kLineAnchorTool, "Line Anchor Tool", "锚点工具", "ラインアンカーツール", "Инструмент якоря", "Herram. ancla" },
-        { Keys::kHandDrawTool, "Hand Draw Tool", "手绘工具", "手描きツール", "Рисование", "Herram. libre" },
 
         { Keys::kTooltipPlay, "Play", "播放", "再生", "Воспроизведение", "Reproducir" },
         { Keys::kTooltipPause, "Pause", "暂停", "一時停止", "Пауза", "Pausar" },
         { Keys::kTooltipStop, "Stop", "停止", "停止", "Стоп", "Detener" },
         { Keys::kTooltipLoop, "Loop", "循环", "ループ", "Цикл", "Bucle" },
         { Keys::kTooltipRecord, "Read Audio", "读取音频", "オーディオ読み込み", "Загрузить аудио", "Leer audio" },
-        { Keys::kTooltipTrackView, "Track View", "轨道视图", "トラックビュー", "Вид дорожек", "Vista de pistas" },
         { Keys::kTooltipPianoRollView, "Piano Roll View", "钢琴卷帘视图", "ピアノロールビュー", "Пианоролл", "Vista piano roll" },
-        { Keys::kTooltipTapTempo, "Tap Tempo", "敲击节拍", "タップテンポ", "Тап-темп", "Tap tempo" },
         { Keys::kTooltipFile, "File Menu", "文件菜单", "ファイルメニュー", "Меню Файл", "Menú Archivo" },
         { Keys::kTooltipEdit, "Edit Menu", "编辑菜单", "編集メニュー", "Меню Правка", "Menú Editar" },
         { Keys::kTooltipView, "View Menu", "视图菜单", "表示メニュー", "Меню Вид", "Menú Ver" },
@@ -939,18 +874,7 @@ inline juce::String get(Language lang, const char* key)
         { Keys::kTooltipVibratoDepth, "Vibrato Depth - Controls vibrato amplitude", "颤音深度 - 控制颤音幅度", "ビブラート深さ - ビブラートの振幅を制御", "Глубина вибрато - амплитуда вибрато", "Prof. vibrato - Controla la amplitud" },
         { Keys::kTooltipVibratoRate, "Vibrato Rate - Controls vibrato speed", "颤音速率 - 控制颤音频率", "ビブラート速度 - ビブラートの速さを制御", "Скорость вибрато - частота вибрато", "Tasa vibrato - Controla la velocidad" },
         { Keys::kTooltipNoteSplit, "Note Split - Threshold for splitting notes", "音符分割 - 控制音符分割阈值", "ノート分割 - ノート分割の閾値を制御", "Разделение нот - порог разделения", "Div. notas - Umbral de división" },
-        { Keys::kTooltipPitchModulation, "Modulation - Vibrato Depth", "颤音深度调制", "モジュレーション - ビブラート深度", "Модуляция - глубина вибрато", "Modulación - profundidad de vibrato" },
-        { Keys::kTooltipPitchDrift, "Drift - Pitch Drift Correction", "漂移修正", "ドリフト - ピッチドリフト補正", "Дрейф - коррекция дрейфа", "Deriva - corrección de deriva" },
-        { Keys::kTooltipEqMaximize, "Expand EQ Editor", "展开EQ编辑器", "EQエディタを展開", "Развернуть редактор EQ", "Expandir editor EQ" },
-        { Keys::kTooltipEqMinimize, "Collapse to Preview", "收起为预览", "プレビューに折りたたむ", "Свернуть в предпросмотр", "Colapsar a vista previa" },
-        { Keys::kTooltipEqBypass, "Toggle EQ Bypass", "切换EQ旁通", "EQバイパス切替", "Переключить обход EQ", "Alternar bypass EQ" },
-        { Keys::kTooltipEqRemove, "Remove EQ from Note", "删除音符的EQ处理", "ノートからEQを削除", "Удалить EQ из ноты", "Eliminar EQ de la nota" },
-        { Keys::kTooltipEqClose, "Close EQ Editor", "关闭EQ编辑器", "EQエディタを閉じる", "Закрыть редактор EQ", "Cerrar editor EQ" },
-        { Keys::kToolPitch, "Pitch", "音高", "ピッチ", "Высота тона", "Tono" },
-        { Keys::kToolModulation, "Modulation", "调制", "モジュレーション", "Модуляция", "Modulación" },
-        { Keys::kToolDrift, "Drift", "漂移", "ドリフト", "Дрейф", "Deriva" },
         { Keys::kToolVolumeEnvelope, "Volume Envelope", "音量包络", "ボリュームエンベロープ", "Огибающая громкости", "Sobre volumen" },
-        { Keys::kToolScissors, "Scissors", "剪刀", "ハサミ", "Ножницы", "Tijeras" },
         { "Choose your editing workflow", "Choose your editing workflow", "选择编辑工作流", "編集ワークフローを選択", "Выберите рабочий процесс редактирования", "Elige tu flujo de edición" },
         { "OpenTune edits notes; OpenDyne edits waveform blobs. The choice really switches the editor, and you can change it later in Options > Editing.", "OpenTune edits notes; OpenDyne edits waveform blobs. The choice really switches the editor, and you can change it later in Options > Editing.", "OpenTune 编辑音符；OpenDyne 编辑波形块。此选择会切换编辑器，之后可在“选项 > 编辑”中更改。", "OpenTuneはノートを編集し、OpenDyneは波形ブロブを編集します。この選択でエディターが実際に切り替わり、後から「オプション > 編集」で変更できます。", "OpenTune редактирует ноты, а OpenDyne — волновые блоки. Выбор действительно переключает редактор, и позже его можно изменить в разделе «Настройки > Редактирование».", "OpenTune edita notas; OpenDyne edita bloques de forma de onda. La elección cambia realmente el editor y puedes cambiarla después en Opciones > Edición." },
         { "Not now", "Not now", "暂不选择", "今は選択しない", "Не сейчас", "Ahora no" },
@@ -1010,21 +934,6 @@ inline juce::String get(Language lang, const char* key)
         { "Formant Shift", "Formant Shift", "共振峰移调", "フォルマントシフト", "Сдвиг формант", "Ajuste de formantes" },
         { "Reset", "Reset", "重置", "リセット", "Сбросить", "Restablecer" },
         { "Confirm", "Confirm", "确认", "確定", "Подтвердить", "Confirmar" },
-        { "Opening file...", "Opening file...", "正在打开文件...", "ファイルを開いています...", "Открытие файла...", "Abriendo archivo..." },
-        { "Could not open this audio file.\n", "Could not open this audio file.\n", "无法打开该音频文件。\n", "このオーディオファイルを開けません。\n", "Не удалось открыть аудиофайл.\n", "No se pudo abrir este archivo de audio.\n" },
-        { "File: ", "File: ", "文件：", "ファイル：", "Файл: ", "Archivo: " },
-        { "Extension: ", "Extension: ", "扩展名：", "拡張子：", "Расширение: ", "Extensión: " },
-        { "Exists: ", "Exists: ", "存在：", "存在：", "Существует: ", "Existe: " },
-        { "File size: ", "File size: ", "文件大小：", "ファイルサイズ：", "Размер файла: ", "Tamaño del archivo: " },
-        { "bytes", "bytes", "字节", "バイト", "байт", "bytes" },
-        { "Stream accessible: ", "Stream accessible: ", "可开流：", "ストリームを開ける：", "Поток доступен: ", "Flujo accesible: " },
-        { "Supported formats: ", "Supported formats: ", "当前支持：", "対応形式：", "Поддерживаемые форматы: ", "Formatos compatibles: " },
-        { "No audio decoders are registered in this environment.", "No audio decoders are registered in this environment.", "当前环境未注册可用音频解码器。", "この環境には利用可能なオーディオデコーダーが登録されていません。", "В этой среде не зарегистрированы аудиодекодеры.", "No hay decodificadores de audio registrados en este entorno." },
-        { "Registered decoders: ", "Registered decoders: ", "已注册解码器：", "登録済みデコーダー：", "Зарегистрированные декодеры: ", "Decodificadores registrados: " },
-        { "Container diagnostics: ", "Container diagnostics: ", "容器诊断：", "コンテナ診断：", "Диагностика контейнера: ", "Diagnóstico del contenedor: " },
-        { "Reading audio data...", "Reading audio data...", "正在读取音频数据...", "オーディオデータを読み込んでいます...", "Чтение аудиоданных...", "Leyendo datos de audio..." },
-        { "Loading complete", "Loading complete", "加载完成", "読み込み完了", "Загрузка завершена", "Carga completada" },
-        { "Failed to read audio data. The file may be corrupted or use an unsupported encoding.", "Failed to read audio data. The file may be corrupted or use an unsupported encoding.", "读取音频数据失败，文件可能损坏或编码不受支持。", "オーディオデータを読み込めませんでした。ファイルが破損しているか、未対応のエンコード形式の可能性があります。", "Не удалось прочитать аудиоданные. Файл может быть повреждён или иметь неподдерживаемую кодировку.", "No se pudieron leer los datos de audio. El archivo puede estar dañado o usar una codificación no compatible." },
         { "Create output file failed", "Could not create the output file", "无法创建输出文件", "出力ファイルを作成できませんでした", "Не удалось создать выходной файл", "No se pudo crear el archivo de salida" },
         { "Unable to create WAV writer", "Unable to create WAV writer", "无法创建 WAV 写入器", "WAVライターを作成できませんでした", "Не удалось создать средство записи WAV", "No se pudo crear el escritor de archivos WAV" },
         { "Placement audio is unavailable", "Placement audio is unavailable", "片段音频不可用", "クリップのオーディオを利用できません", "Аудио клипа недоступно", "El audio del clip no está disponible" },
@@ -1033,7 +942,6 @@ inline juce::String get(Language lang, const char* key)
         { "Clip audio length is zero", "Clip audio length is zero", "片段音频长度为零", "クリップのオーディオ長がゼロです", "Длительность аудио клипа равна нулю", "La duración de audio del clip es cero" },
         { " has no audio clips", " has no audio clips", " 没有音频片段", "にオーディオクリップがありません", " не содержит аудиоклипов", " no tiene clips de audio" },
         { "Total audio length is zero or invalid", "Total audio length is zero or invalid", "音频总长度为零或无效", "オーディオの合計長がゼロまたは無効です", "Общая длительность аудио равна нулю или недопустима", "La duración total del audio es cero o no válida" },
-        { Keys::kOriginalF0NotReady, "Original Pitch is not ready.", "原始音高尚未就绪。", "元のピッチの準備ができていません。", "Исходная высота тона не готова.", "El tono original no está listo." },
         { "Processing audio", "Processing audio", "正在处理音频", "オーディオを処理しています", "Обработка аудио", "Procesando audio" },
         { "About {0} s left", "About {0} s left", "约剩 {0} 秒", "残り約 {0} 秒", "Около {0} с", "Quedan unos {0} s" },
         { "Playback uses the original pitch until rendering finishes.", "Playback uses the original pitch until rendering finishes.", "音高将变为原始音高，渲染结束后恢复。", "レンダリング完了までは元のピッチで再生されます。", "До завершения рендеринга воспроизводится исходная высота тона.", "Hasta que termine el renderizado se reproduce el tono original." },
@@ -1049,13 +957,10 @@ inline juce::String get(Language lang, const char* key)
         { "Rendering (", "Rendering (", "渲染中 (", "レンダリング中 (", "Рендеринг (", "Renderizando (" },
         { "Failed to start OriginalF0 analysis.", "Failed to start Original Pitch analysis.", "未能启动原始音高分析。", "元のピッチの解析を開始できませんでした。", "Не удалось запустить анализ исходной высоты тона.", "No se pudo iniciar el análisis del tono original." },
         { Keys::kRenderFailure, "Render Failure", "渲染失败", "レンダリング失敗", "Ошибка рендеринга", "Error de renderizado" },
-        { Keys::kRenderFailed, "Render failed", "渲染失败", "レンダリングに失敗しました", "Ошибка рендеринга", "Falló el renderizado" },
         { Keys::kRenderFailureDetail, "Render failed for content {0} in domain {1}; dry audio may be used. Reason: {2}", "内容 {0}（域 {1}）渲染失败，可能使用干声。原因：{2}", "ドメイン {1} のコンテンツ {0} のレンダリングに失敗しました。ドライ音声が使用される場合があります。理由：{2}", "Не удалось отрендерить объект {0} в домене {1}; может использоваться необработанный звук. Причина: {2}", "Falló el renderizado del contenido {0} en el dominio {1}; puede usarse audio sin procesar. Motivo: {2}" },
         { "AUTO corrects pitch by snapping to nearby scale notes.", "AUTO corrects pitch by snapping to nearby scale notes.", "自动修音（吸附到临近音阶）", "AUTOで近くの音階にスナップしてピッチを補正", "AUTO корректирует высоту тона, привязывая её к ближайшим ступеням гаммы.", "AUTO corrige el tono ajustándolo a las notas cercanas de la escala." },
         { Keys::kPitchShift, "Pitch Shift", "整体移调", "全体のピッチを移調", "Транспонирование", "Transposición" },
         { Keys::kPreferences, "Preferences", "偏好设置", "環境設定", "Настройки", "Preferencias" },
-        { Keys::kPitchEditing, "Pitch editing", "音高编辑", "ピッチ編集", "Редактирование высоты тона", "Edición de tono" },
-        { Keys::kSplitNotes, "Split notes", "切割音符", "ノートを分割", "Разделить ноты", "Dividir notas" },
         { "EQ frequency equalizer", "EQ frequency equalizer", "EQ 频率均衡", "EQ周波数イコライザー", "Частотный эквалайзер EQ", "Ecualizador de frecuencia EQ" },
         { "Collapse to preview", "Collapse to preview", "收起为预览", "プレビューに折りたたむ", "Свернуть в предпросмотр", "Contraer a vista previa" },
         { "Expand EQ editor", "Expand EQ editor", "展开EQ编辑器", "EQエディターを展開", "Развернуть редактор EQ", "Expandir editor EQ" },
@@ -1198,6 +1103,7 @@ inline juce::String get(Language lang, const char* key)
         { Keys::kProjectRootNodeInvalid, "Root node is not {0}", "根节点不是 {0}", "ルートノードが{0}ではありません", "Корневой узел не является {0}", "El nodo raíz no es {0}" },
         { Keys::kUnsupportedProjectFormat, "Unsupported project format version: {0} (supported {1}-{2})", "不支持的工程格式版本：{0}（支持 {1}-{2}）", "サポートされていないプロジェクト形式のバージョンです：{0}（サポート範囲 {1}-{2}）", "Неподдерживаемая версия формата проекта: {0} (поддерживается {1}-{2})", "Versión de formato de proyecto no compatible: {0} (compatible con {1}-{2})" },
         { Keys::kProjectInvalidDynamicEq, "Project contains invalid dynamic EqSettings", "工程包含无效的动态 EqSettings", "プロジェクトに無効な動的EqSettingsが含まれています", "Проект содержит недопустимые динамические EqSettings", "El proyecto contiene EqSettings dinámicos no válidos" },
+        { Keys::kProjectInvalidPitchAnalysis, "Project contains an invalid pitch analysis snapshot", "工程音高分析无效", "プロジェクトのピッチ解析データが無効です", "Некорректные данные анализа высоты тона", "Datos de análisis de tono no válidos" },
         { Keys::kProjectMissingSettings, "Project is missing required ProjectSettings node", "工程缺少必需的 ProjectSettings 节点", "プロジェクトに必須のProjectSettingsノードがありません", "В проекте отсутствует обязательный узел ProjectSettings", "Falta el nodo ProjectSettings obligatorio del proyecto" },
         { Keys::kProjectSettingsMissingTimeSignature, "ProjectSettings is missing required timeSignatureNumerator or timeSignatureDenominator", "ProjectSettings 缺少必需的 timeSignatureNumerator 或 timeSignatureDenominator", "ProjectSettingsに必須のtimeSignatureNumeratorまたはtimeSignatureDenominatorがありません", "В ProjectSettings отсутствует обязательный timeSignatureNumerator или timeSignatureDenominator", "Falta timeSignatureNumerator o timeSignatureDenominator obligatorio en ProjectSettings" },
         { Keys::kProjectFileNotFound, "Project file not found: {0}", "找不到工程文件：{0}", "プロジェクトファイルが見つかりません：{0}", "Файл проекта не найден: {0}", "No se encontró el archivo de proyecto: {0}" },
@@ -1288,7 +1194,6 @@ inline juce::String format(const juce::String& pattern,
 }
 
 #define LOC(key) OpenTune::Loc::get(OpenTune::Loc::Keys::key)
-#define LOC_KEY(key) OpenTune::Loc::get(key)
 #define LOC_RAW(key) OpenTune::Loc::get(OpenTune::LocalizationManager::getInstance().resolveLanguage(), key)
 
 }

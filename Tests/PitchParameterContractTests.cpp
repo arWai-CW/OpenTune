@@ -14,11 +14,7 @@
 #include <cmath>
 #include <cstdio>
 
-static int failures = 0;
-static void check(bool ok, const char* message)
-{
-    if (!ok) { std::fprintf(stderr, "FAIL: %s\n", message); ++failures; }
-}
+#include "TestAssert.h"
 
 // Note 默认值与 PitchControlConfig 常量一致；常量关系锁定。
 static void testNoteDefaultsMatchConfigConstants()
@@ -85,7 +81,9 @@ static void testResolveParameterTarget()
     using namespace OpenTune::AudioEditingScheme;
 
     check(resolveParameterTarget({true, true}) == ParameterTarget::SelectedNotes,
-          "hasSelectedNotes takes priority over hasFrameSelection");
+          "NotesPrimary keeps selected notes ahead of frame selection");
+    check(resolveParameterTarget({true, true}, Scheme::CorrectedF0Primary) == ParameterTarget::FrameSelection,
+          "CorrectedF0Primary gives explicit frame selection priority over visual notes");
     check(resolveParameterTarget({false, true}) == ParameterTarget::FrameSelection,
           "frame selection alone resolves to FrameSelection");
     check(resolveParameterTarget({false, false}) == ParameterTarget::None,
@@ -116,7 +114,7 @@ static void testErasedRangesBlockGapFill()
 static void testOrdinaryGapsStillUseLogInterpolation()
 {
     std::vector<float> f0{440.0f, 0.0f, 660.0f};
-    OpenTune::fillF0GapsForVocoder(f0);
+    OpenTune::fillF0GapsForVocoder(f0, {});
     check(std::abs(f0[1] - std::sqrt(440.0f * 660.0f)) < 0.01f,
           "ordinary gap still uses log-domain interpolation");
 }

@@ -13,7 +13,6 @@ namespace OpenTune {
 namespace {
 
 constexpr const char* kSharedLanguageKey = "shared.language";
-constexpr const char* kSharedThemeKey = "shared.theme.activeTheme";
 constexpr const char* kSharedAudioEditingSchemeKey = "shared.audioEditing.scheme";
 constexpr const char* kSharedOpenDyneMixKey = "shared.audioEditing.openDyneMix";
 constexpr const char* kSharedPianoRollNoteNameModeKey = "shared.pianoRoll.noteNameMode";
@@ -36,7 +35,6 @@ constexpr const char* kSharedSnapEnabledKey = "shared.snap.enabled";
 constexpr const char* kSharedSnapModeKey = "shared.snap.mode";
 constexpr const char* kSharedTrackColorModeKey = "shared.trackColor.mode";
 constexpr const char* kSharedLightPitchCorrectionEnabledKey = "shared.rendering.lightPitchCorrection";
-constexpr const char* kSharedF0ModelTypeKey = "shared.f0.modelType";
 constexpr const char* kLegacyCustomModelsDirectoryKey = "shared.models.customDirectory";
 constexpr const char* kSharedTimelineDisplayModeKey = "shared.timeline.displayMode";
 constexpr const char* kSharedTuningHzKey = "shared.tuning.hz";
@@ -165,26 +163,6 @@ Language languageFromToken(const juce::String& token)
     return Language::Chinese;
 }
 
-const char* toThemeToken(ThemeId theme)
-{
-    switch (theme) {
-        case ThemeId::BlueBreeze: return "blue-breeze";
-        case ThemeId::DarkBlueGrey: return "dark-blue-grey";
-        case ThemeId::Aurora: return "aurora";
-        case ThemeId::Overdose: return "overdose";
-    }
-
-    return "aurora";
-}
-
-ThemeId themeFromToken(const juce::String& token)
-{
-    if (token == "blue-breeze") return ThemeId::BlueBreeze;
-    if (token == "dark-blue-grey") return ThemeId::DarkBlueGrey;
-    if (token == "overdose") return ThemeId::Overdose;
-    return ThemeId::Aurora;
-}
-
 const char* toAudioEditingSchemeToken(AudioEditingScheme::Scheme scheme)
 {
     switch (scheme) {
@@ -268,21 +246,6 @@ RenderingPriority renderingPriorityFromToken(const juce::String& token)
 {
     if (token == "cpu-first") return RenderingPriority::CpuFirst;
     return RenderingPriority::GpuFirst;
-}
-
-static juce::String toF0ModelTypeToken(F0ModelType type)
-{
-    switch (type) {
-        case F0ModelType::FCPE: return "fcpe";
-    }
-    return "fcpe";
-}
-
-static F0ModelType fromF0ModelTypeToken(const juce::String& token)
-{
-    if (token == "fcpe") return F0ModelType::FCPE;
-    if (token == "rmvpe") return F0ModelType::FCPE;  // legacy: migrate to FCPE
-    return F0ModelType::FCPE;
 }
 
 const char* toTrackColorModeToken(TrackColorMode mode)
@@ -478,7 +441,6 @@ AppPreferencesState loadStateFromProperties(const juce::PropertiesFile& properti
         state.shared.language = languageFromSystemLocale();
 #endif
     state.shared.language = languageFromToken(properties.getValue(kSharedLanguageKey, toLanguageToken(state.shared.language)));
-    state.shared.theme = themeFromToken(properties.getValue(kSharedThemeKey, toThemeToken(state.shared.theme)));
     state.shared.audioEditingScheme = audioEditingSchemeFromToken(
         properties.getValue(kSharedAudioEditingSchemeKey, toAudioEditingSchemeToken(state.shared.audioEditingScheme)));
     // 向下相容迁移：旧配置文件 notes-primary + openDyneMix=true 即旧的混合模式，
@@ -543,8 +505,6 @@ AppPreferencesState loadStateFromProperties(const juce::PropertiesFile& properti
     state.shared.accessibilityModeEnabled = properties.getBoolValue(
         kSharedAccessibilityModeEnabledKey,
         state.shared.accessibilityModeEnabled);
-    state.shared.f0ModelType = fromF0ModelTypeToken(
-        properties.getValue(kSharedF0ModelTypeKey, toF0ModelTypeToken(state.shared.f0ModelType)));
     state.shared.suppressEqRemoveConfirmation = properties.getBoolValue(
         kSharedEqSuppressRemoveConfirmationKey,
         state.shared.suppressEqRemoveConfirmation);
@@ -599,7 +559,6 @@ AppPreferencesState loadStateFromProperties(const juce::PropertiesFile& properti
 void writeStateToProperties(juce::PropertiesFile& properties, const AppPreferencesState& state)
 {
     properties.setValue(kSharedLanguageKey, toLanguageToken(state.shared.language));
-    properties.setValue(kSharedThemeKey, toThemeToken(state.shared.theme));
     properties.setValue(kSharedAudioEditingSchemeKey, toAudioEditingSchemeToken(state.shared.audioEditingScheme));
     // 混合模式已独立为 scheme token；移除旧布尔键，避免迁移用户切回纯 OpenDyne
     // 后重启时再次被旧键强制迁回 Mix，也避免旧版读取时误开混合模式。
@@ -635,8 +594,6 @@ void writeStateToProperties(juce::PropertiesFile& properties, const AppPreferenc
                         state.shared.noteTransposePreviewEnabled);
     properties.setValue(kSharedAccessibilityModeEnabledKey,
                         state.shared.accessibilityModeEnabled);
-    properties.setValue(kSharedF0ModelTypeKey,
-                        toF0ModelTypeToken(state.shared.f0ModelType));
     properties.setValue(kSharedEqSuppressRemoveConfirmationKey,
                         state.shared.suppressEqRemoveConfirmation);
     properties.setValue(kSharedOnboardingShownKey, state.shared.onboardingShown);
@@ -670,7 +627,7 @@ void writeStateToProperties(juce::PropertiesFile& properties, const AppPreferenc
 
 bool ProcessingPreferenceDelta::any() const noexcept
 {
-    return tuning || scheme || hybrid || experimental || priority || f0 || accessibilityMode;
+    return tuning || scheme || lightPitch || experimental || priority || f0 || accessibilityMode;
 }
 
 bool ProcessingPreferenceDelta::needsJob() const noexcept
@@ -703,7 +660,7 @@ ProcessingPreferenceDelta computeProcessingPreferenceDelta(const ProcessingPrefe
     ProcessingPreferenceDelta delta;
     delta.tuning = patch.tuningHz && *patch.tuningHz != state.tuningHz;
     delta.scheme = patch.audioEditingScheme && *patch.audioEditingScheme != state.audioEditingScheme;
-    delta.hybrid = patch.lightPitchCorrectionEnabled
+    delta.lightPitch = patch.lightPitchCorrectionEnabled
                    && *patch.lightPitchCorrectionEnabled != state.lightPitchCorrectionEnabled;
     delta.experimental = patch.experimentalFeaturesEnabled
                          && *patch.experimentalFeaturesEnabled != state.experimentalFeaturesEnabled;
@@ -720,7 +677,7 @@ ProcessingPreferenceDelta diffProcessingPreferenceStates(const ProcessingPrefere
     ProcessingPreferenceDelta delta;
     delta.tuning = before.tuningHz != after.tuningHz;
     delta.scheme = before.audioEditingScheme != after.audioEditingScheme;
-    delta.hybrid = before.lightPitchCorrectionEnabled != after.lightPitchCorrectionEnabled;
+    delta.lightPitch = before.lightPitchCorrectionEnabled != after.lightPitchCorrectionEnabled;
     delta.experimental = before.experimentalFeaturesEnabled != after.experimentalFeaturesEnabled;
     delta.priority = before.renderingPriority != after.renderingPriority;
     delta.f0 = before.f0ModelType != after.f0ModelType;
@@ -786,8 +743,10 @@ ProcessingPreferenceApplyResult applyProcessingPreferencePatch(
     }
     if (result.delta.scheme)
         preferences.setAudioEditingScheme(*patch.audioEditingScheme);
-    if (result.delta.hybrid) {
+    if (result.delta.lightPitch) {
         preferences.setLightPitchCorrectionEnabled(*patch.lightPitchCorrectionEnabled);
+        // 开关改变路由参数：旧 PCM 立即作废、播放退回干声，并立即排队整段重算，
+        // 重算完成后恢复湿声。入队瞬间的开关值随 RenderJob 一起定型。
         runtimeOperations.invalidateAllContentCaches();
     }
     if (result.delta.experimental)
@@ -884,17 +843,6 @@ void AppPreferences::load()
     if (migrateShortcutSchema || hasLegacyVisualPreference || hasLegacyVocoderWeight)
         userSettings->saveIfNeeded();
     TuningConfig::setCurrentTuningHz(state_.shared.tuning.tuningHz);
-}
-
-void AppPreferences::save()
-{
-    const std::lock_guard<std::mutex> lock(mutex_);
-    saveLocked();
-}
-
-void AppPreferences::flush()
-{
-    save();
 }
 
 void AppPreferences::setLanguage(Language language)
@@ -1243,12 +1191,6 @@ void AppPreferences::setGridStyle(PianoGridStyle gridStyle)
     const std::lock_guard<std::mutex> lock(mutex_);
     state_.shared.gridStyle = gridStyle;
     saveLocked();
-}
-
-PianoGridStyle AppPreferences::getGridStyle() const
-{
-    const std::lock_guard<std::mutex> lock(mutex_);
-    return state_.shared.gridStyle;
 }
 
 TimelineDisplayMode AppPreferences::getTimelineDisplayMode() const

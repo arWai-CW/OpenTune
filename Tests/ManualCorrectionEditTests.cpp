@@ -1,5 +1,8 @@
 #include "Utils/ManualCorrectionEdit.h"
+#include "Utils/PitchCurve.h"
 #include "PluginProcessor.h"
+#include "ProcessorFixture.h"
+#include "TestAssert.h"
 #include "Utils/NoteDraftEdit.h"
 #include "Utils/UndoManager.h"
 #include <algorithm>
@@ -8,15 +11,14 @@
 #include <memory>
 #include <vector>
 
-#include <juce_gui_basics/juce_gui_basics.h>
-
 namespace {
 
 using namespace OpenTune;
+using OpenTune::TestSupport::ProcessorFixture;
 
 bool near(float actual, float expected, float tolerance = 0.001f)
 {
-    return std::abs(actual - expected) <= tolerance;
+    return OpenTune::TestSupport::nearlyEqual(actual, expected, tolerance);
 }
 
 bool checkHandDrawStrokeDirectionAndNonMidpoints()
@@ -94,11 +96,6 @@ bool checkEditableGapsAndOperationMetadata()
     const std::vector<float> drawnF0{ 90.0f, 201.0f, 202.0f, 203.0f, 0.0f,
                                       205.0f, -1.0f, 207.0f, 208.0f, 209.0f, 210.0f };
     std::vector<int> queriedFrames;
-    PitchCorrectionSegment::ParameterSnapshot parameters;
-    parameters.retuneSpeed = 0.25f;
-    parameters.vibratoDepth = 0.4f;
-    parameters.vibratoRate = 6.0f;
-    parameters.pitchDriftScale = 0.7f;
 
     const auto ops = planManualCorrectionOps(
         AudioEditingScheme::Scheme::NotesPrimary,
@@ -108,8 +105,7 @@ bool checkEditableGapsAndOperationMetadata()
             queriedFrames.push_back(frame);
             return drawnF0[static_cast<std::size_t>(frame)];
         },
-        PitchCorrectionSegment::Source::HandDraw,
-        parameters);
+        PitchCorrectionSegment::Source::HandDraw);
 
     if (ops.size() != 3
         || ops[0].startFrame != 1 || ops[0].endFrameExclusive != 3
@@ -125,11 +121,7 @@ bool checkEditableGapsAndOperationMetadata()
         return false;
 
     for (const auto& op : ops) {
-        if (op.source != PitchCorrectionSegment::Source::HandDraw
-            || !near(op.parameterSnapshot.retuneSpeed, parameters.retuneSpeed)
-            || !near(op.parameterSnapshot.vibratoDepth, parameters.vibratoDepth)
-            || !near(op.parameterSnapshot.vibratoRate, parameters.vibratoRate)
-            || !near(op.parameterSnapshot.pitchDriftScale, parameters.pitchDriftScale))
+        if (op.source != PitchCorrectionSegment::Source::HandDraw)
             return false;
     }
     return true;
@@ -238,18 +230,96 @@ bool checkEmptyPlans()
     return emptySource.empty() && emptyRange.empty();
 }
 
-// ── 处理器级事务（纯曲线提交 / 手工段撤销重接）────────────────────────────────
-
-struct ProcessorFixture
+// 锚点是几何点：跨 UV 的段只提交 voiced 子段，UV 帧永远不写 corrected F0。
+bool checkLineAnchorOpsSkipUvFrames()
 {
-    juce::ScopedJuceInitialiser_GUI juceInitialiser;
-    OpenTuneAudioProcessor processor;
+    const std::vector<float> originalF0{ 100.0f, 100.0f, 0.0f, 0.0f, 200.0f, 200.0f };
+    const auto curve = std::make_shared<const PitchCurveSnapshot>(
+        originalF0,
+        std::vector<float>(originalF0.size(), 1.0f),
+        std::vector<PitchCorrectionSegment>{},
+        160,
+        16000.0);
+    const auto timeline = F0Timeline::forCurve(*curve);
+    const float retuneSpeed = 0.73f;
 
-    ProcessorFixture()
-    {
-        processor.prepareToPlay(44100.0, 512);
+    // t=0.05 恰是帧 5 的边界：区间按 exclusiveFrameAt 取 [4,5)，帧 2/3 不出现。
+    const auto ops = planLineAnchorOps(
+        AudioEditingScheme::Scheme::CorrectedF0Primary,
+        originalF0,
+        timeline,
+        LineAnchor{ 0.0, 100.0f },
+        LineAnchor{ 0.05, 400.0f },
+        retuneSpeed);
+
+    if (ops.size() != 2)
+        return false;
+    if (ops[0].startFrame != 0 || ops[0].endFrameExclusive != 2
+        || ops[0].f0Data.size() != 2)
+        return false;
+    if (ops[1].startFrame != 4 || ops[1].endFrameExclusive != 5
+        || ops[1].f0Data.size() != 1)
+        return false;
+    for (const auto& op : ops) {
+        if (op.source != PitchCorrectionSegment::Source::LineAnchor)
+            return false;
+        if (op.parameterSnapshot.retuneSpeed != retuneSpeed)
+            return false;
+        for (int frame = op.startFrame; frame < op.endFrameExclusive; ++frame) {
+            if (frame == 2 || frame == 3)
+                return false;  // 帧 2/3 是 UV，不得写入
+        }
     }
-};
+    return true;
+}
+
+// 整段 UV：ops 为空，几何链由调用方继续推进。
+bool checkLineAnchorOpsAllUvIsEmpty()
+{
+    const std::vector<float> originalF0{ 100.0f, 100.0f, 0.0f, 0.0f, 200.0f, 200.0f };
+    const auto curve = std::make_shared<const PitchCurveSnapshot>(
+        originalF0,
+        std::vector<float>(originalF0.size(), 1.0f),
+        std::vector<PitchCorrectionSegment>{},
+        160,
+        16000.0);
+    const auto timeline = F0Timeline::forCurve(*curve);
+
+    const auto ops = planLineAnchorOps(
+        AudioEditingScheme::Scheme::CorrectedF0Primary,
+        originalF0,
+        timeline,
+        LineAnchor{ 0.025, 100.0f },
+        LineAnchor{ 0.035, 400.0f },
+        1.0f);
+    return ops.empty();
+}
+
+// 同一帧的两个锚点仍产生一段单帧 ops（nonEmptyRangeForTimes 的保底单帧语义）。
+bool checkLineAnchorOpsSameFrameIsSingleFrame()
+{
+    const std::vector<float> originalF0{ 100.0f, 100.0f, 0.0f, 0.0f, 200.0f, 200.0f };
+    const auto curve = std::make_shared<const PitchCurveSnapshot>(
+        originalF0,
+        std::vector<float>(originalF0.size(), 1.0f),
+        std::vector<PitchCorrectionSegment>{},
+        160,
+        16000.0);
+    const auto timeline = F0Timeline::forCurve(*curve);
+
+    const auto ops = planLineAnchorOps(
+        AudioEditingScheme::Scheme::CorrectedF0Primary,
+        originalF0,
+        timeline,
+        LineAnchor{ 0.0, 100.0f },
+        LineAnchor{ 0.0, 400.0f },
+        1.0f);
+    return ops.size() == 1
+        && ops[0].startFrame == 0 && ops[0].endFrameExclusive == 1
+        && ops[0].f0Data.size() == 1;
+}
+
+// ── 处理器级事务（纯曲线提交 / 写区段撤销回写）────────────────────────────────
 
 ContentKey createCurveClip(OpenTuneAudioProcessor& processor,
                            int hopSize, double sampleRate, int frameCount,
@@ -296,20 +366,16 @@ bool sameF0Data(const std::vector<float>& left, const std::vector<float>& right)
     return true;
 }
 
-bool checkManualCorrectionUndoRestoresSingleSegment()
+bool checkManualCorrectionUndoRestoresWriteRegionF0()
 {
     ProcessorFixture fixture;
     auto& processor = fixture.processor;
     const int frameCount = 100;
     std::vector<float> initialF0(static_cast<std::size_t>(frameCount));
-    std::vector<float> initialBase(static_cast<std::size_t>(frameCount));
-    for (int i = 0; i < frameCount; ++i) {
+    for (int i = 0; i < frameCount; ++i)
         initialF0[static_cast<std::size_t>(i)] = 300.0f + static_cast<float>(i);
-        initialBase[static_cast<std::size_t>(i)] = 200.0f + static_cast<float>(i);
-    }
     PitchCorrectionSegment initial(0, frameCount, initialF0,
                                    PitchCorrectionSegment::Source::HandDraw);
-    initial.baseF0Data = initialBase;
     Note note;
     note.startTime = 0.0;
     note.endTime = 1.0;
@@ -342,14 +408,20 @@ bool checkManualCorrectionUndoRestoresSingleSegment()
         std::cerr << "hand draw must be undoable\n";
         return false;
     }
+    // 撤销只回放写区 [40,60) 内的段：段界保持三段，写区外逐值不变、写区内恢复原值。
     const auto restored = processor.getContentSnapshot(key);
     const auto& segments = restored->pitchCurve->getCorrectionSegments();
-    if (segments.size() != 1
-        || segments[0].startFrame != 0
-        || segments[0].endFrame != frameCount
-        || !sameF0Data(segments[0].f0Data, initialF0)
-        || !sameF0Data(segments[0].baseF0Data, initialBase)) {
-        std::cerr << "undo must rejoin the manual segment value identical\n";
+    if (segments.size() != 3
+        || segments[0].startFrame != 0 || segments[0].endFrame != 40
+        || segments[1].startFrame != 40 || segments[1].endFrame != 60
+        || segments[2].startFrame != 60 || segments[2].endFrame != frameCount
+        || !sameF0Data(segments[0].f0Data,
+                       std::vector<float>(initialF0.begin(), initialF0.begin() + 40))
+        || !sameF0Data(segments[1].f0Data,
+                       std::vector<float>(initialF0.begin() + 40, initialF0.begin() + 60))
+        || !sameF0Data(segments[2].f0Data,
+                       std::vector<float>(initialF0.begin() + 60, initialF0.end()))) {
+        std::cerr << "undo must restore the write region's F0 values\n";
         return false;
     }
     return true;
@@ -411,21 +483,17 @@ bool checkPureCurveCommitKeepsNoteDomain()
         && after.pitchCurve->getCorrectionSegments()[0].endFrame == 30;
 }
 
-// 手绘覆盖 [40,60) 后 undo 回单段，redo 必须回到三段，两向段界与 f0 数据逐值一致。
+// 手绘覆盖 [40,60) 后 undo 回写区原值，redo 必须回到手绘值，两向段界与 f0 数据逐值一致。
 bool testManualCorrectionRedoRestoresThreeSegments()
 {
     ProcessorFixture fixture;
     auto& processor = fixture.processor;
     const int frameCount = 100;
     std::vector<float> initialF0(static_cast<std::size_t>(frameCount));
-    std::vector<float> initialBase(static_cast<std::size_t>(frameCount));
-    for (int i = 0; i < frameCount; ++i) {
+    for (int i = 0; i < frameCount; ++i)
         initialF0[static_cast<std::size_t>(i)] = 300.0f + static_cast<float>(i);
-        initialBase[static_cast<std::size_t>(i)] = 200.0f + static_cast<float>(i);
-    }
     PitchCorrectionSegment initial(0, frameCount, initialF0,
                                    PitchCorrectionSegment::Source::HandDraw);
-    initial.baseF0Data = initialBase;
     Note note;
     note.startTime = 0.0;
     note.endTime = 1.0;
@@ -448,7 +516,8 @@ bool testManualCorrectionRedoRestoresThreeSegments()
         return false;
     }
 
-    const auto checkThreeSegments = [&](const std::shared_ptr<const EditableContentSnapshot>& snapshot) {
+    const auto checkSegments = [&](const std::shared_ptr<const EditableContentSnapshot>& snapshot,
+                                   bool drawnMiddle) {
         if (snapshot == nullptr || snapshot->pitchCurve == nullptr)
             return false;
         const auto& segments = snapshot->pitchCurve->getCorrectionSegments();
@@ -460,17 +529,16 @@ bool testManualCorrectionRedoRestoresThreeSegments()
             return false;
         if (!sameF0Data(segments[0].f0Data,
                         std::vector<float>(initialF0.begin(), initialF0.begin() + 40))
-            || !sameF0Data(segments[1].f0Data, std::vector<float>(20, 500.0f))
             || !sameF0Data(segments[2].f0Data,
-                           std::vector<float>(initialF0.begin() + 60, initialF0.end()))
-            || !sameF0Data(segments[0].baseF0Data,
-                           std::vector<float>(initialBase.begin(), initialBase.begin() + 40))
-            || !sameF0Data(segments[2].baseF0Data,
-                           std::vector<float>(initialBase.begin() + 60, initialBase.end())))
+                           std::vector<float>(initialF0.begin() + 60, initialF0.end())))
             return false;
-        return true;
+        return sameF0Data(segments[1].f0Data,
+                          drawnMiddle
+                              ? std::vector<float>(20, 500.0f)
+                              : std::vector<float>(initialF0.begin() + 40,
+                                                   initialF0.begin() + 60));
     };
-    if (!checkThreeSegments(drawn.contentSnapshot)) {
+    if (!checkSegments(drawn.contentSnapshot, true)) {
         std::cerr << "hand draw must split the manual segment into three pieces\n";
         return false;
     }
@@ -480,14 +548,8 @@ bool testManualCorrectionRedoRestoresThreeSegments()
         std::cerr << "hand draw must be undoable\n";
         return false;
     }
-    const auto restored = processor.getContentSnapshot(key);
-    const auto& joined = restored->pitchCurve->getCorrectionSegments();
-    if (joined.size() != 1
-        || joined[0].startFrame != 0
-        || joined[0].endFrame != frameCount
-        || !sameF0Data(joined[0].f0Data, initialF0)
-        || !sameF0Data(joined[0].baseF0Data, initialBase)) {
-        std::cerr << "undo must rejoin the manual segment value identical\n";
+    if (!checkSegments(processor.getContentSnapshot(key), false)) {
+        std::cerr << "undo must restore the write region's F0 values\n";
         return false;
     }
 
@@ -495,7 +557,7 @@ bool testManualCorrectionRedoRestoresThreeSegments()
         std::cerr << "hand draw must be redoable\n";
         return false;
     }
-    if (!checkThreeSegments(processor.getContentSnapshot(key))) {
+    if (!checkSegments(processor.getContentSnapshot(key), true)) {
         std::cerr << "redo must restore the three hand-drawn pieces\n";
         return false;
     }
@@ -580,7 +642,7 @@ bool testFrameEmptyShortNoteParameterEditCommits()
     const auto before = processor.getContentSnapshot(key);
     const auto edit = processor.editSelectedNoteParameter(
         key, {0}, before->notesRevision,
-        AudioEditingScheme::ParameterId::RetuneSpeed, 0.8f, 0.15f, 0.0f, 7.5f,
+        AudioEditingScheme::ParameterId::RetuneSpeed, 0.8f, 0.15f,
         "Edit note");
     if (edit.status != AudioEditingScheme::ParameterEditStatus::Applied
         || !edit.changed || !edit.affectedRanges.empty() || edit.contentSnapshot == nullptr) {
@@ -615,6 +677,253 @@ bool testFrameEmptyShortNoteParameterEditCommits()
     return restored->notes.size() == 1
         && restored->notes[0].retuneSpeed == 0.15f
         && restored->notesRevision > after.notesRevision;
+}
+
+// ── 规划级数值语义：line-anchor 内核的数值契约 ──────────────────────────────────
+// 下列用例都经由 planLineAnchorOps（提交与预览共用的唯一规划入口）断言 f0Data 的
+// 实际数值，而不是直接调用内核。期望值由物理语义直接写出：半音偏移一律用
+// 12 * log2(f / ref) 表达，并与 kLineAnchorShapeCapSemitones 显式比较。
+
+// 两个频率之间的音程（半音）：一个八度 = 12。
+constexpr float kSemitonesPerOctave = 12.0f;
+
+float semitoneOffset(float freq, float referenceFreq)
+{
+    return kSemitonesPerOctave * std::log2(freq / referenceFreq);
+}
+
+// hop=160、sr=16000 → 每帧 0.01s，与测试里 timeAtFrame 的时间轴一致。
+std::shared_ptr<const PitchCurveSnapshot> makeTimelineCurve(const std::vector<float>& originalF0)
+{
+    return std::make_shared<const PitchCurveSnapshot>(
+        originalF0,
+        std::vector<float>(originalF0.size(), 1.0f),
+        std::vector<PitchCorrectionSegment>{},
+        160,
+        16000.0);
+}
+
+// 1) 半音上限生效：目标锚点线钉在稳定音高上，某帧原始 F0 偏离趋势 6 半音（远超上限）。
+//    该帧残差被钳到 ±3 半音，再按 (1-retuneSpeed) 传递：retuneSpeed=0.5 时规划值
+//    相对稳定音高只偏 +1.5 半音；若不钳制则会偏 0.5*5.6=2.8 半音。
+bool checkLineAnchorCapClampsLargeTargetDeviation()
+{
+    const float baseHz = 261.6256f;  // ≈ MIDI 60
+    const int frameCount = 15;
+    const int spikeFrame = 7;        // 0..14 的质心帧，单点离群不改变趋势斜率
+    std::vector<float> originalF0(static_cast<std::size_t>(frameCount), baseHz);
+    originalF0[static_cast<std::size_t>(spikeFrame)] = baseHz * std::pow(2.0f, 6.0f / 12.0f);
+
+    const auto curve = makeTimelineCurve(originalF0);
+    const auto timeline = F0Timeline::forCurve(*curve);
+    const float retuneSpeed = 0.5f;
+    const auto ops = planLineAnchorOps(
+        AudioEditingScheme::Scheme::CorrectedF0Primary,
+        originalF0,
+        timeline,
+        LineAnchor{ timeline.timeAtFrame(0), baseHz },
+        LineAnchor{ timeline.timeAtFrame(frameCount), baseHz },
+        retuneSpeed);
+
+    if (ops.size() != 1
+        || ops[0].startFrame != 0 || ops[0].endFrameExclusive != frameCount
+        || static_cast<int>(ops[0].f0Data.size()) != frameCount) {
+        std::cerr << "cap test: unexpected op layout\n";
+        return false;
+    }
+
+    // 期望值用写死的 3.0（= kLineAnchorShapeCapSemitones 在 HEAD 的数值）独立表达，而不是
+    // 从常量读取：若有人把常量 3 改成 2，内核偏移会变 1.0，与这里写死的 1.5 不符即失败。
+    const float pinnedCapSemitones = 3.0f;
+    const float offset = semitoneOffset(ops[0].f0Data[static_cast<std::size_t>(spikeFrame)], baseHz);
+    const float expectedCapped = (1.0f - retuneSpeed) * pinnedCapSemitones;  // 1.5
+    const float expectedUncapped = (1.0f - retuneSpeed) * 5.6f;             // 2.8（钳位失效时）
+    if (!near(offset, expectedCapped, 0.02f)) {
+        std::cerr << "cap test FAILED: offset should clamp to " << expectedCapped
+                  << " semitones (uncapped " << expectedUncapped << ")\n";
+        return false;
+    }
+    if (offset > kLineAnchorShapeCapSemitones + 1e-4f) {
+        std::cerr << "cap test FAILED: offset " << offset << " exceeds cap "
+                  << kLineAnchorShapeCapSemitones << "\n";
+        return false;
+    }
+    return true;
+}
+
+// 2) 八度离群点不引发八度跳变：原始 F0 某帧高整整一个八度（+12 半音），目标线仍在
+//    稳定音高上，retuneSpeed=0（最大程度保留原始形状）。上限生效时该帧规划值只偏
+//    +3 半音，绝不跟随离群点跳到 +12 半音。
+bool checkLineAnchorOctaveOutlierDoesNotJump()
+{
+    const float baseHz = 261.6256f;  // ≈ MIDI 60
+    const int frameCount = 15;
+    const int octaveFrame = 7;
+    std::vector<float> originalF0(static_cast<std::size_t>(frameCount), baseHz);
+    originalF0[static_cast<std::size_t>(octaveFrame)] = baseHz * 2.0f;  // +12 半音
+
+    const auto curve = makeTimelineCurve(originalF0);
+    const auto timeline = F0Timeline::forCurve(*curve);
+    const auto ops = planLineAnchorOps(
+        AudioEditingScheme::Scheme::CorrectedF0Primary,
+        originalF0,
+        timeline,
+        LineAnchor{ timeline.timeAtFrame(0), baseHz },
+        LineAnchor{ timeline.timeAtFrame(frameCount), baseHz },
+        0.0f);
+
+    if (ops.size() != 1
+        || ops[0].startFrame != 0 || ops[0].endFrameExclusive != frameCount) {
+        std::cerr << "octave-outlier test: unexpected op layout\n";
+        return false;
+    }
+
+    // 期望值写死为 3.0（= kLineAnchorShapeCapSemitones 在 HEAD 的数值），不看常量：
+    // 常量若从 3 改 2，内核偏移变 2.0，与写死的 3.0 不符即失败。
+    const float pinnedCapSemitones = 3.0f;
+    const float offset = semitoneOffset(ops[0].f0Data[static_cast<std::size_t>(octaveFrame)], baseHz);
+    if (!near(offset, pinnedCapSemitones, 0.02f)) {
+        std::cerr << "octave-outlier test FAILED: expected +" << pinnedCapSemitones
+                  << " semitones\n";
+        return false;
+    }
+    if (offset > kLineAnchorShapeCapSemitones + 1e-4f) {
+        std::cerr << "octave-outlier test FAILED: offset " << offset
+                  << " exceeds kLineAnchorShapeCapSemitones\n";
+        return false;
+    }
+    if (std::abs(offset - 12.0f) < 0.5f) {
+        std::cerr << "octave-outlier test FAILED: planned pitch followed the outlier to +12\n";
+        return false;
+    }
+    const float neighbourOffset =
+        semitoneOffset(ops[0].f0Data[static_cast<std::size_t>(octaveFrame - 1)], baseHz);
+    if (neighbourOffset > kLineAnchorShapeCapSemitones + 1e-4f
+        || neighbourOffset < -kLineAnchorShapeCapSemitones - 1e-4f) {
+        std::cerr << "octave-outlier test FAILED: neighbour offset " << neighbourOffset
+                  << " exceeds cap\n";
+        return false;
+    }
+    return true;
+}
+
+// 3) 源形状保持：16 帧原始 F0 = 2 半音线性上坡（每帧 k=2/15 半音）+ 一段关于中轴
+//    对称的起伏 w(f)=A*((f-7.5)^2 - 21.25)。w 关于 {1,f} 正交，故最小二乘趋势恰为
+//    线性上坡本身，残差即 w（|w|<2 半音，不触上限）。目标锚点取“同一条上坡整体上移
+//    Δ=5 半音”，retuneSpeed=0。规划结果应等于原始 F0 整体上移 5 半音：形状逐帧保留、
+//    整体平移到目标附近——两件事同时被断言。
+bool checkLineAnchorPreservesSourceShapeAndShifts()
+{
+    const float baseHz = 261.6256f;
+    const int frameCount = 16;
+    const float k = 2.0f / 15.0f;   // 半音/帧
+    const float wiggleAmp = 0.05f;
+    const float shiftSemis = 5.0f;
+
+    std::vector<float> originalF0;
+    originalF0.reserve(static_cast<std::size_t>(frameCount));
+    for (int frame = 0; frame < frameCount; ++frame) {
+        const float f = static_cast<float>(frame);
+        const float linear = k * f;
+        const float wiggle = wiggleAmp * ((f - 7.5f) * (f - 7.5f) - 21.25f);
+        originalF0.push_back(baseHz * std::pow(2.0f, (linear + wiggle) / 12.0f));
+    }
+
+    const auto curve = makeTimelineCurve(originalF0);
+    const auto timeline = F0Timeline::forCurve(*curve);
+    // 目标线 = 线性上坡 + shiftSemis：帧 0 处 5 半音；帧 16（t=1）处 5 + 16k 半音。
+    const float leftTargetHz = baseHz * std::pow(2.0f, shiftSemis / 12.0f);
+    const float rightTargetHz = baseHz * std::pow(2.0f, (shiftSemis + 16.0f * k) / 12.0f);
+    const auto ops = planLineAnchorOps(
+        AudioEditingScheme::Scheme::CorrectedF0Primary,
+        originalF0,
+        timeline,
+        LineAnchor{ timeline.timeAtFrame(0), leftTargetHz },
+        LineAnchor{ timeline.timeAtFrame(frameCount), rightTargetHz },
+        0.0f);
+
+    if (ops.size() != 1
+        || ops[0].startFrame != 0 || ops[0].endFrameExclusive != frameCount
+        || static_cast<int>(ops[0].f0Data.size()) != frameCount) {
+        std::cerr << "shape test: unexpected op layout\n";
+        return false;
+    }
+
+    // (a) 整体平移：每一帧都应是原始值上移 shiftSemis 半音。
+    for (int frame = 0; frame < frameCount; ++frame) {
+        const float shift = semitoneOffset(ops[0].f0Data[static_cast<std::size_t>(frame)],
+                                           originalF0[static_cast<std::size_t>(frame)]);
+        if (!near(shift, shiftSemis, 0.05f)) {
+            std::cerr << "shape test FAILED: frame " << frame << " shifted " << shift
+                      << " semitones, expected " << shiftSemis << "\n";
+            return false;
+        }
+    }
+
+    // (b) 形状保留（端点）：以首帧为零点，末帧相对偏移 = 原线性上坡的 2 半音。
+    const float endOffset = semitoneOffset(
+        ops[0].f0Data[static_cast<std::size_t>(frameCount - 1)], ops[0].f0Data[0]);
+    const float originalEndOffset = semitoneOffset(
+        originalF0[static_cast<std::size_t>(frameCount - 1)], originalF0[0]);
+    if (!near(endOffset, originalEndOffset, 0.02f) || !near(endOffset, 2.0f, 0.05f)) {
+        std::cerr << "shape test FAILED: end offset " << endOffset << " semitones, expected "
+                  << originalEndOffset << " (original) / 2 (rise)\n";
+        return false;
+    }
+
+    // (c) 形状保留（中段起伏）：以首帧为零点，第 7 帧的相对偏移与原始一致。
+    const float midOffset = semitoneOffset(ops[0].f0Data[7], ops[0].f0Data[0]);
+    const float originalMidOffset = semitoneOffset(originalF0[7], originalF0[0]);
+    if (!near(midOffset, originalMidOffset, 0.02f)) {
+        std::cerr << "shape test FAILED: mid offset " << midOffset << " semitones, expected "
+                  << originalMidOffset << "\n";
+        return false;
+    }
+    return true;
+}
+
+// 4) 边界：锚点只选 [5,15)，20 帧全 voiced。ops 只能覆盖这 10 帧，区间外
+//    （0..4 与 15..19）不得被任何 op 触及 —— 钉住“只改写区”契约。
+bool checkLineAnchorLeavesFramesOutsideAnchorRangeUntouched()
+{
+    const int frameCount = 20;
+    std::vector<float> originalF0;
+    originalF0.reserve(static_cast<std::size_t>(frameCount));
+    for (int frame = 0; frame < frameCount; ++frame)
+        originalF0.push_back(200.0f + 5.0f * static_cast<float>(frame));
+
+    const auto curve = makeTimelineCurve(originalF0);
+    const auto timeline = F0Timeline::forCurve(*curve);
+    const int writeStart = 5;
+    const int writeEnd = 15;
+    const auto ops = planLineAnchorOps(
+        AudioEditingScheme::Scheme::CorrectedF0Primary,
+        originalF0,
+        timeline,
+        LineAnchor{ timeline.timeAtFrame(writeStart), originalF0[static_cast<std::size_t>(writeStart)] },
+        LineAnchor{ timeline.timeAtFrame(writeEnd), originalF0[static_cast<std::size_t>(writeEnd)] },
+        0.5f);
+
+    if (ops.size() != 1
+        || ops[0].startFrame != writeStart
+        || ops[0].endFrameExclusive != writeEnd
+        || static_cast<int>(ops[0].f0Data.size()) != writeEnd - writeStart) {
+        std::cerr << "boundary test FAILED: ops must cover exactly the anchor range\n";
+        return false;
+    }
+
+    std::vector<bool> covered(static_cast<std::size_t>(frameCount), false);
+    for (const auto& op : ops)
+        for (int frame = op.startFrame; frame < op.endFrameExclusive; ++frame)
+            covered[static_cast<std::size_t>(frame)] = true;
+    for (int frame = 0; frame < frameCount; ++frame) {
+        const bool inWriteRegion = frame >= writeStart && frame < writeEnd;
+        if (covered[static_cast<std::size_t>(frame)] != inWriteRegion) {
+            std::cerr << "boundary test FAILED: frame " << frame << " coverage mismatch\n";
+            return false;
+        }
+    }
+    return true;
 }
 
 } // namespace
@@ -661,8 +970,20 @@ int main()
         std::cerr << "Manual correction empty-plan check failed\n";
         return 1;
     }
-    if (!checkManualCorrectionUndoRestoresSingleSegment()) {
-        std::cerr << "Manual correction undo rejoin check failed\n";
+    if (!checkLineAnchorOpsSkipUvFrames()) {
+        std::cerr << "Line-anchor ops must skip unvoiced frames\n";
+        return 1;
+    }
+    if (!checkLineAnchorOpsAllUvIsEmpty()) {
+        std::cerr << "Line-anchor ops over an all-unvoiced span must be empty\n";
+        return 1;
+    }
+    if (!checkLineAnchorOpsSameFrameIsSingleFrame()) {
+        std::cerr << "Line-anchor ops for two same-frame anchors must be one single-frame op\n";
+        return 1;
+    }
+    if (!checkManualCorrectionUndoRestoresWriteRegionF0()) {
+        std::cerr << "Manual correction undo write-region F0 check failed\n";
         return 1;
     }
     if (!checkPureCurveCommitKeepsNoteDomain()) {
@@ -679,6 +1000,22 @@ int main()
     }
     if (!testNoteDraftChangedRangesExcludeGaps()) {
         std::cerr << "Note draft changed-range gap check failed\n";
+        return 1;
+    }
+    if (!checkLineAnchorCapClampsLargeTargetDeviation()) {
+        std::cerr << "Line-anchor semitone cap check failed\n";
+        return 1;
+    }
+    if (!checkLineAnchorOctaveOutlierDoesNotJump()) {
+        std::cerr << "Line-anchor octave-outlier check failed\n";
+        return 1;
+    }
+    if (!checkLineAnchorPreservesSourceShapeAndShifts()) {
+        std::cerr << "Line-anchor source-shape preservation check failed\n";
+        return 1;
+    }
+    if (!checkLineAnchorLeavesFramesOutsideAnchorRangeUntouched()) {
+        std::cerr << "Line-anchor write-region boundary check failed\n";
         return 1;
     }
     return 0;

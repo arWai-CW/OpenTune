@@ -35,7 +35,7 @@ struct ImportRequest {
     std::optional<double> startTimelineSec;
     bool focus = true;
     bool generateNotes = false;
-    std::optional<NoteGeneratorParams> noteParams;  // 隐式生成时的 UI 当前值
+    NoteGeneratorParams noteParams;
 };
 
 struct ImportError {                     // 产品侧错误，API 映射为作业错误对象
@@ -49,9 +49,9 @@ struct ImportPlan {                      // 预览与执行共用，提交前一
     int firstTrackId = 0;
     int acceptedCount = 0;               // 将被接受的文件数
     int trimmedCount = 0;                // 因容量被截断的文件数
-    // 请求本身不可执行（显式 trackId 不存在）：拒绝对待整次调用，不产生项结果。
+    // 显式 trackId 不存在：Control API 在创建作业前拒绝整次调用。
     std::optional<ImportError> rejection;
-    // 每个文件都失败的原因（newTrack 已无空槽）：项结果照常产生，counts 全零、不计 trimmed（§5.5）。
+    // newTrack 已无空槽：全部计为失败，不计 trimmed。
     std::optional<ImportError> itemRejection;
 };
 
@@ -85,7 +85,8 @@ public:
     ImportOperation(const ImportOperation&) = delete;
     ImportOperation& operator=(const ImportOperation&) = delete;
 
-    void start();                       // 消息线程：求 planImport，按判定启动首个解码；拒绝时 finished() 立即为 true
+    void start();                       // 消息线程：未预检的请求在此求值
+    void start(ImportPlan plan);        // 已预检的请求直接执行同一份计划
     void step();                        // 消息线程：提交已完成解码的项，再启动下一项
     void cancel();                      // 消息线程：两次提交之间生效
     bool finished() const;
@@ -94,7 +95,6 @@ public:
     int failedCount() const;
     int trimmedCount() const;
     std::vector<int> revealedTracks() const;
-    const std::optional<ImportError>& rejection() const;
     void setWakeCallback(std::function<void()> wake);
 
 private:
@@ -143,22 +143,6 @@ struct ExportPlan {
     std::vector<ContentInput> contentInputs;
 };
 
-enum class ExportPlanStatus {
-    Current,
-    Changed,
-    TargetGone,
-    ContentUnavailable
-};
-
-/** Build and validate plans on the message thread. Current means the plan still matches
-    the live target, mix, contents and the exact source/content inputs captured for playback. */
-ExportPlan buildExportPlan(OpenTuneAudioProcessor& processor, const ExportTarget& target);
-ExportPlanStatus validateExportPlan(OpenTuneAudioProcessor& processor, const ExportPlan& plan);
-bool writeExportWav(const ExportPlan& plan,
-                    const juce::File& file,
-                    Language language,
-                    juce::String& error);
-
 enum class ExportFailure {
     None,
     ContentUnavailable,
@@ -176,33 +160,6 @@ enum class ExportFailure {
     DestinationUnavailable,
     TargetExists,
     WriteFailed
-};
-
-struct ExportReadiness {
-    enum class State {
-        Wait,
-        Ready,
-        Dry,
-        Fail
-    };
-    State state = State::Wait;
-    const char* dryReason = "";
-    ExportFailure failure = ExportFailure::None;
-};
-
-class ExportReadinessTracker {
-public:
-    explicit ExportReadinessTracker(bool allowDry);
-    ~ExportReadinessTracker();
-
-    ExportReadinessTracker(const ExportReadinessTracker&) = delete;
-    ExportReadinessTracker& operator=(const ExportReadinessTracker&) = delete;
-
-    ExportReadiness classify(OpenTuneAudioProcessor& processor, ContentKey key);
-
-private:
-    struct State;
-    std::unique_ptr<State> state_;
 };
 
 enum class ExportDestinationPolicy {

@@ -1,13 +1,9 @@
 #include "../Source/Utils/PianoRollVisualPreferences.h"
-#include "../Source/Utils/NoteGeneratorTypes.h"
+#include "../Source/Utils/ScaleSnap.h"
 #include <cstdio>
 
 using namespace OpenTune;
-static int failures = 0;
-static void check(bool ok, const char* message)
-{
-    if (!ok) { std::fprintf(stderr, "FAIL: %s\n", message); ++failures; }
-}
+#include "TestAssert.h"
 
 static void testPhysicalKeyMap()
 {

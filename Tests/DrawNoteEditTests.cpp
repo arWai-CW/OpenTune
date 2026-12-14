@@ -8,6 +8,8 @@
 #include <utility>
 #include <vector>
 
+#include "TestAssert.h"
+
 namespace {
 
 using namespace OpenTune;
@@ -44,7 +46,7 @@ Note makeDrawnNote(double start, double end, float pitch)
 
 bool near(float left, float right)
 {
-    return std::abs(left - right) < 0.001f;
+    return OpenTune::TestSupport::nearlyEqual(left, right, 0.001);
 }
 
 bool sameNote(const Note& left, const Note& right)
@@ -205,43 +207,74 @@ bool checkPitchRangePlanAndEmptyCurveNotePatch()
 {
     auto snapshot = makeSnapshot({ makeNote(1.0, 2.0, 220.0f) });
     std::vector<float> originalF0(40, 440.0f);
-    PitchCorrectionSegment existing(0, 40, std::vector<float>(40, 440.0f),
-                                    PitchCorrectionSegment::Source::HandDraw);
     snapshot.pitchCurve = std::make_shared<const PitchCurveSnapshot>(
         originalF0, std::vector<float>(40, 0.0f),
-        std::vector<PitchCorrectionSegment>{ existing }, 1, 1.0);
+        std::vector<PitchCorrectionSegment>{}, 1, 1.0);
     const auto plan = planDrawNoteEdit(snapshot, makeInput(10.0, 12.0, 493.88f), 12);
     const F0Timeline timeline(1, 1.0, 40);
-    NoteGeneratorParams params;
-    params.retuneSpeed = 0.42f;
-    params.vibratoDepth = 0.11f;
-    params.vibratoRate = 5.3f;
     const auto correction = ContentEditCommands::planNoteCorrectionInRanges(
-        snapshot, plan.afterNotes, { timeline.rangeForTimes(10.0, 12.0) }, plan.noteRanges, params);
+        snapshot, plan.afterNotes, { timeline.rangeForTimes(10.0, 12.0) }, plan.noteRanges, 0.42f);
     if (!plan.pitchCurveEdited
-        || plan.affectedRange.startFrame != 0
-        // 范围扩展到完整覆盖相交的手工段：HandDraw [0,40) 整体穿过提交机器。
-        || plan.affectedRange.endFrameExclusive != 40
+        || plan.affectedRange.startFrame != 10
+        || plan.affectedRange.endFrameExclusive != 12
         || !correction
         || correction->segments.size() != 1
-        || correction->segments[0].startFrame != 0
-        || correction->segments[0].endFrame != 40
-        || correction->segments[0].f0Data.size() != 40
+        || correction->segments[0].startFrame != 10
+        || correction->segments[0].endFrame != 12
+        || correction->segments[0].f0Data.size() != 2
+        || correction->segments[0].source != PitchCorrectionSegment::Source::NoteBased
         || plan.segmentsToCommit.size() != 1
-        || plan.segmentsToCommit[0].startFrame != 0
-        || plan.segmentsToCommit[0].endFrame != 40
-        || plan.segmentsToCommit[0].f0Data.size() != 40
-        || plan.segmentsToCommit[0].source != PitchCorrectionSegment::Source::HandDraw)
+        || plan.segmentsToCommit[0].startFrame != 10
+        || plan.segmentsToCommit[0].endFrame != 12
+        || plan.segmentsToCommit[0].f0Data.size() != 2
+        || plan.segmentsToCommit[0].source != PitchCorrectionSegment::Source::NoteBased)
+        return false;
+
+    // 手工段整体跨过音符帧体：写区扩到整段，段不被切开。
+    auto manualSnapshot = snapshot;
+    PitchCorrectionSegment manual(
+        0, 40, std::vector<float>(40, 440.0f), PitchCorrectionSegment::Source::HandDraw);
+    manualSnapshot.pitchCurve = std::make_shared<const PitchCurveSnapshot>(
+        originalF0, std::vector<float>(40, 0.0f),
+        std::vector<PitchCorrectionSegment>{ manual }, 1, 1.0);
+    const auto manualPlan = planDrawNoteEdit(
+        manualSnapshot, makeInput(10.0, 12.0, 493.88f), 12);
+    if (manualPlan.affectedRange.startFrame != 0
+        || manualPlan.affectedRange.endFrameExclusive != 40
+        || manualPlan.segmentsToCommit.size() != 1
+        || manualPlan.segmentsToCommit[0].startFrame != 0
+        || manualPlan.segmentsToCommit[0].endFrame != 40
+        || manualPlan.segmentsToCommit[0].source != PitchCorrectionSegment::Source::HandDraw)
         return false;
 
     auto emptyCurveSnapshot = makeSnapshot();
     emptyCurveSnapshot.pitchCurve = std::make_shared<const PitchCurveSnapshot>(
         std::vector<float>{}, std::vector<float>{}, std::vector<PitchCorrectionSegment>{}, 1, 1.0);
     const auto noteOnly = planDrawNoteEdit(emptyCurveSnapshot, makeInput(10.0, 12.0), 12);
-    return !noteOnly.pitchCurveEdited
+    if (!(!noteOnly.pitchCurveEdited
         && noteOnly.beforePatch.affectedRange.startSeconds == 10.0
         && noteOnly.beforePatch.affectedRange.endSeconds == 12.0
-        && noteOnly.afterPatch.afterNotesInRange.size() == 1;
+        && noteOnly.afterPatch.afterNotesInRange.size() == 1))
+        return false;
+
+    // 音符字段完全相同的重画仍必须重算 F0：锚点/手绘改过曲线后，重画不能 NoChange。
+    auto sameNoteSnapshot = makeSnapshot({ makeDrawnNote(2.0, 3.0, 440.0f) });
+    sameNoteSnapshot.pitchCurve = std::make_shared<const PitchCurveSnapshot>(
+        std::vector<float>(400, 440.0f), std::vector<float>(400, 0.0f),
+        std::vector<PitchCorrectionSegment>{
+            PitchCorrectionSegment(0, 400, std::vector<float>(400, 440.0f),
+                                   PitchCorrectionSegment::Source::LineAnchor) },
+        10, 1000.0);
+    const auto sameNote = planDrawNoteEdit(sameNoteSnapshot, makeInput(2.0, 3.0), 12);
+    const auto sameNoteStale = planDrawNoteEdit(sameNoteSnapshot, makeInput(2.0, 3.0), 13);
+    return sameNote.status == DrawNotePlanStatus::Ready
+        && sameNote.pitchCurveEdited
+        && sameNote.noteRanges.empty()
+        && !sameNote.segmentsToCommit.empty()
+        && sameNoteStale.status == DrawNotePlanStatus::Ready
+        && sameNoteStale.pitchCurveEdited
+        && sameNoteStale.noteRanges.empty()
+        && !sameNoteStale.segmentsToCommit.empty();
 }
 
 bool checkStaleRevision()
@@ -361,11 +394,20 @@ bool checkMixDisjointNoteChanges()
         || exactRanges[1].endFrameExclusive != 74)
         return false;
 
-    const auto mix = curve.applyCorrectionToRange(after, 24, 74, 1.0f, 0.42f, 0.0f, 7.5f, 1.0f, &exactRanges);
-    const auto normal = PitchCurve::fromSnapshot(manual)->applyCorrectionToRange(after, 24, 74, 1.0f, 0.42f, 0.0f, 7.5f);
+    NoteCorrectionParams params;
+    params.sourcePitchRatio = 1.0f;
+    params.followGlobalRetuneSpeed = 0.42f;
+    PitchCorrectionSegment::ParameterSnapshot explicitParams;
+    explicitParams.retuneSpeed = 0.42f;
+    explicitParams.vibratoDepth = 0.0f;
+    explicitParams.vibratoRate = 7.5f;
+    explicitParams.pitchDriftScale = 1.0f;
+    params.explicitParameters = explicitParams;
+    const auto mix = curve.applyCorrectionToRange(after, 24, 74, params, &exactRanges);
+    const auto normal = PitchCurve::fromSnapshot(manual)->applyCorrectionToRange(after, 24, 74, params);
     auto noteOnlyCurve = PitchCurve::fromSnapshot(manual);
     noteOnlyCurve->replaceCorrectionSegments({});
-    const auto noteOnly = noteOnlyCurve->applyCorrectionToRange(after, 24, 74, 1.0f, 0.42f, 0.0f, 7.5f);
+    const auto noteOnly = noteOnlyCurve->applyCorrectionToRange(after, 24, 74, params);
     const auto effectiveAt = [](const PitchCurveSnapshot& snapshot, int frame) {
         float value = -1.0f;
         snapshot.forEachEffectiveF0Span(frame, frame + 1, 1.0f, [&](int, const float* values, int, float gain) {

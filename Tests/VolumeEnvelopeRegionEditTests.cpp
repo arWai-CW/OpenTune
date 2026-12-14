@@ -176,33 +176,6 @@ bool checkStatuses()
     return true;
 }
 
-class RecordingCommands final : public ContentEditCommandsStub
-{
-public:
-    ContentKey lastKey;
-    std::vector<AutomationLane> committed;
-
-    bool replaceContentNotesForFullMutation(ContentKey, std::vector<Note>) override { return false; }
-    ContentCommitSnapshot commitNoteTopologyPatch(ContentKey, ContentNoteRangePatch) override { return {}; }
-    ContentCommitSnapshot commitNotesAndSegments(
-        ContentKey, std::vector<Note>, std::vector<PitchCorrectionSegment>, ContentEditRangeFrames,
-        std::vector<NoteRangeSeconds>, std::vector<int>) override { return {}; }
-    ContentCommitSnapshot commitNotesAndSegmentsWithOriginalF0(
-        ContentKey, std::vector<Note>, std::vector<PitchCorrectionSegment>, ContentEditRangeFrames,
-        std::vector<NoteRangeSeconds>, std::vector<float>, std::optional<std::vector<F0FrameRange>>,
-        std::vector<int>) override { return {}; }
-    TimeGridReplayResult replaceTimeGridIfCurrent(ContentKey,
-        const std::shared_ptr<const TimeGridSnapshot>&,
-        std::shared_ptr<const TimeGridSnapshot>) override { return TimeGridReplayResult::Missing; }
-    bool applyPitchShiftState(ContentKey, const PitchShiftEditState&) override { return false; }
-    ContentCommitSnapshot commitVolumeEnvelope(ContentKey key, AutomationLane envelope) override
-    {
-        lastKey = key;
-        committed.push_back(envelope);
-        return {};
-    }
-};
-
 bool checkUndoRedoUsesBoundContentKey()
 {
     const ContentKey key{ DomainKind::StandaloneClip, 91, 4 };

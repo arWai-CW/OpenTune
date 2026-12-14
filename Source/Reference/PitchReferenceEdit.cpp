@@ -117,19 +117,19 @@ PianoRollComponent::AutoTuneApplyResult PianoRollComponent::moveTuneToPitchRefer
     // collectNotePitchShiftSpans/shiftManualCorrectionSegments，該機制本就
     // 為本功能預留），避免手畫線與音符目標音高脫節，保留混用體驗。
     auto correction = ContentEditCommands::planNoteCorrectionInRanges(
-        *snapshot, notePlan.notes, ranges, noteRanges, autoTuneParams,
+        *snapshot, notePlan.notes, ranges, noteRanges, autoTuneParams.retuneSpeed, {},
         /*preserveManualOutsideEdits=*/false, nullptr,
         /*shiftManualWithPitchMoves=*/true);
     if (!correction)
         return { AutoTuneApplyStatus::NoChange };
 
-    std::vector<ContentEditRangeFrames> writes;
+    std::vector<F0FrameRange> writes;
     writes.reserve(correction->writes.size());
     for (const auto& write : correction->writes)
-        writes.push_back({write.startFrame, write.endFrameExclusive});
+        writes.push_back(write);
     auto edit = contentCommands_->commitNotesAndSegmentsUndoableInRanges(
         editedContentKey_, std::move(notePlan.notes), std::move(correction->segments),
-        writes, noteRanges, LOC(kMoveTuneToPitchReference), correction->joinAt);
+        writes, noteRanges, LOC(kMoveTuneToPitchReference));
     if (edit.snapshot == nullptr)
         return { AutoTuneApplyStatus::NoContent };
 

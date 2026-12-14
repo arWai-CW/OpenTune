@@ -55,7 +55,7 @@ public:
     // 常量
     // ============================================================================
 
-    static constexpr int kCurrentProjectFormatVersion = 8; // v8: persist erased pitch-analysis ranges
+    static constexpr int kCurrentProjectFormatVersion = 9; // v9: persist pitch curve origin seconds
     static constexpr int kMinimumProjectFormatVersion = 3;
     static constexpr const char* kRootNodeName = "OpenTuneProject";
     static constexpr const char* kProjectFormatVersionAttr = "projectFormatVersion";
@@ -81,7 +81,7 @@ private:
     static ProjectContentEntry::TimeGridEntry timeGridFromValueTree(const juce::ValueTree& tree);
     static std::vector<ProjectPlacementEntry> placementsFromValueTree(const juce::ValueTree& tree);
     static std::vector<ProjectContentEntry::SilentGapEntry> silentGapsFromValueTree(const juce::ValueTree& tree);
-    static ProjectContentEntry::ReferenceFeatureEntry referenceFeaturesFromValueTree(const juce::ValueTree& tree, int formatVersion);
+    static ProjectContentEntry::ReferenceFeatureEntry referenceFeaturesFromValueTree(const juce::ValueTree& tree);
     static AutomationLane volumeEnvelopeFromValueTree(const juce::ValueTree& tree);
 
     // 子节点序列化

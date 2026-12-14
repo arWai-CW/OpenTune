@@ -10,6 +10,10 @@
 #include <memory>
 #include <vector>
 
+#if JucePlugin_Enable_ARA
+#include "OpenTuneDocumentController.h"
+#endif
+
 namespace OpenTune {
 
 // JUCE ARA playback semantics: realtime calls render only while the host is
@@ -21,25 +25,22 @@ inline bool shouldRenderPlaybackBlock(juce::AudioProcessor::Realtime realtime,
 }
 
 #if JucePlugin_Enable_ARA
-class OpenTuneDocumentController;
 class ContentRenderService;
-class NotePitchAudition;
 struct OpenTunePlaybackRendererTestAccess;
 class OpenTunePlaybackRenderer : public juce::ARAPlaybackRenderer,
                                  private juce::AsyncUpdater
 {
 public:
     OpenTunePlaybackRenderer(ARA::PlugIn::DocumentController* araDc,
-                             OpenTuneDocumentController* docController);
-    using juce::ARAPlaybackRenderer::ARAPlaybackRenderer;
+                             OpenTuneDocumentController* docController,
+                             NotePitchAudition::SuppressionView auditionSuppression);
 
     // Published projection of one playback region. The semantic time fields are
     // immutable snapshots of the authoritative owner values; the placement is
     // the fixed integer mapping derived from them at the plan's target rate.
     struct PlaybackRegionRenderItem
     {
-        juce::ARAPlaybackRegion* playbackRegion{nullptr};
-        ContentKey contentKey;
+        uint64_t regionId{0};
         double startInPlaybackTime{0.0};
         double endInPlaybackTime{0.0};
         double startInModificationTime{0.0};
@@ -53,7 +54,6 @@ public:
         // Slices with a real predecessor share its fixed D. Predecessors are
         // resolved by source provenance and exact shared boundaries, not by
         // adjacency in the sorted plan.
-        uint32_t continuityGroup{0};
         PlaybackSampleGeometry::Placement placement;
         PlaybackSampleGeometry::Placement nativePlacement;
         bool readsNativeTiming{false};
@@ -72,11 +72,11 @@ public:
     ~OpenTunePlaybackRenderer() override;
 
     void refreshRenderPlanFromDocument();
-    void collectPlaybackSnapshots();
+    void applyPendingSampleRateUpdate();
 
     // Message-thread pure projection: orders items by playback position,
-    // resolves each item's actual predecessor, assigns continuity groups, and
-    // derives the fixed mapping at targetSampleRate. Exposed for contract tests.
+    // resolves each item's actual predecessor, and derives the fixed mapping at
+    // targetSampleRate. Exposed for contract tests.
     static void assignContinuityAndPlacements(
         std::vector<PlaybackRegionRenderItem>& items,
         double targetSampleRate);
@@ -101,7 +101,6 @@ private:
     friend struct OpenTunePlaybackRendererTestAccess;
 
     static_assert(std::atomic<double>::is_always_lock_free);
-    static_assert(std::atomic<const NotePitchAudition*>::is_always_lock_free);
     static_assert(std::atomic<int>::is_always_lock_free,
                   "ARA render plan handoff must be lock-free");
 
@@ -159,13 +158,11 @@ private:
 
     std::atomic<double> hostSampleRate_{0.0};
     std::atomic<double> pendingRenderPlanSampleRate_{0.0};
-    int numChannels_ = 2;
-    int maximumSamplesPerBlock_ = 512;
     juce::AudioBuffer<float> playbackScratch_;
 
     OpenTuneDocumentController* documentController_ = nullptr;
     std::shared_ptr<ContentRenderService> contentRenderService_;
-    std::atomic<const NotePitchAudition*> notePitchAudition_{nullptr};
+    NotePitchAudition::SuppressionView auditionSuppression_;
 
     PlanPublication planPublication_;
     // Debug-only pin for the single audio thread that owns readerSlot_.

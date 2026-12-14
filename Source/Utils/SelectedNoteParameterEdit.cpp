@@ -15,8 +15,6 @@ std::optional<SelectedNoteParameterPatch> planSelectedNoteParameterEdit(
     AudioEditingScheme::ParameterId parameterId,
     float value,
     float retuneSpeedDefault,
-    float vibratoDepthDefault,
-    float vibratoRateDefault,
     bool preserveManualOutsideEdits,
     bool shiftManualWithPitchMoves)
 {
@@ -61,11 +59,13 @@ std::optional<SelectedNoteParameterPatch> planSelectedNoteParameterEdit(
     SelectedNoteParameterPatch patch;
     patch.contentKey = contentKey;
     patch.changed = !valuePlan.changedPositions.empty();
-    if (!patch.changed)
-        return patch;
-
     patch.afterNotes = std::move(valuePlan.notes);
-    // N = 被改音符旧秒区 ∪ 新秒区：参数编辑不改拓扑，两侧秒区相同。
+
+    // N 只在 note 字段实际变化时非空；参数值相同也要重算 F0，不能被字段相等挡住。
+    std::vector<std::size_t> targetPositions;
+    targetPositions.reserve(request.edits.size());
+    for (const auto& edit : request.edits)
+        targetPositions.push_back(edit.position);
     for (const auto position : valuePlan.changedPositions) {
         const auto& before = snapshot.notes[position];
         const auto& after = patch.afterNotes[position];
@@ -73,25 +73,21 @@ std::optional<SelectedNoteParameterPatch> planSelectedNoteParameterEdit(
                                     std::max(before.endTime, after.endTime)});
     }
 
-    // 每个被改音符各自的精确帧界：逐音符重算曲线，不做首尾包络。
+    // 每个目标音符各自的精确帧界：逐音符重算曲线，不做首尾包络。
     const auto ranges = ContentEditCommands::noteFrameRanges(
-        *curveSnapshot, patch.afterNotes, valuePlan.changedPositions);
+        *curveSnapshot, patch.afterNotes, targetPositions);
     if (ranges.empty())
         return patch; // 帧空短音没有曲线写区：按 N 纯音符提交
 
-    NoteGeneratorParams params;
-    params.retuneSpeed = retuneSpeedDefault;
-    params.vibratoDepth = vibratoDepthDefault;
-    params.vibratoRate = vibratoRateDefault;
     const auto correction = ContentEditCommands::planNoteCorrectionInRanges(
-        snapshot, patch.afterNotes, ranges, patch.noteRanges, params, preserveManualOutsideEdits,
-        nullptr, shiftManualWithPitchMoves);
+        snapshot, patch.afterNotes, ranges, patch.noteRanges, retuneSpeedDefault, {},
+        preserveManualOutsideEdits, nullptr, shiftManualWithPitchMoves);
     if (!correction)
         return patch;
 
     patch.afterSegments = correction->segments;
     patch.affectedRanges = correction->writes;
-    patch.joinAt = correction->joinAt;
+    patch.changed = true;
     return patch;
 }
 

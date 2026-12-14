@@ -2,7 +2,6 @@
 #include "RenderCache.h"
 #include "../DSP/ResamplingManager.h"
 #include "../Utils/PlaybackSampleGeometry.h"
-#include "../Utils/TimeCoordinate.h"
 
 #include <algorithm>
 #include <cmath>
@@ -16,12 +15,7 @@ std::shared_ptr<const juce::AudioBuffer<float>> makeTrackedPcm(juce::AudioBuffer
 {
     auto* pcm = new juce::AudioBuffer<float>(std::move(audio));
     const size_t bytes = static_cast<size_t>(pcm->getNumSamples()) * pcm->getNumChannels() * sizeof(float);
-    auto& current = RenderCache::globalCacheCurrentBytes();
-    const size_t currentBytes = current.fetch_add(bytes, std::memory_order_relaxed) + bytes;
-    auto& peak = RenderCache::globalCachePeakBytes();
-    size_t observed = peak.load(std::memory_order_relaxed);
-    while (currentBytes > observed
-           && !peak.compare_exchange_weak(observed, currentBytes, std::memory_order_relaxed)) {}
+    RenderCache::globalCacheCurrentBytes().fetch_add(bytes, std::memory_order_relaxed);
 
     return std::shared_ptr<const juce::AudioBuffer<float>>(
         pcm, [bytes](const juce::AudioBuffer<float>* value) {
@@ -54,10 +48,10 @@ void TimeStretchCache::prepareEntry(Entry& entry, double targetSr)
 
     const int64_t canonicalLength = entry.canonicalAudio->getNumSamples();
     const int64_t canonicalEnd = entry.firstCanonicalOutputSample + canonicalLength;
-    const int64_t preparedBegin = TimeCoordinate::sampleRateProject(
+    const int64_t preparedBegin = PlaybackSampleGeometry::projectRenderBoundary(
         entry.firstCanonicalOutputSample, entry.sampleRate, targetSr);
     const int64_t preparedEnd =
-        TimeCoordinate::sampleRateProject(canonicalEnd, entry.sampleRate, targetSr);
+        PlaybackSampleGeometry::projectRenderBoundary(canonicalEnd, entry.sampleRate, targetSr);
     const int64_t outputLength = preparedEnd - preparedBegin;
     if (outputLength <= 0
         || outputLength > static_cast<int64_t>(std::numeric_limits<int>::max()))
@@ -317,11 +311,13 @@ void TimeStretchCache::clear()
     readerMap_.collect();
 }
 
-void TimeStretchCache::collectPlaybackSnapshots()
+bool TimeStretchCache::collectPlaybackSnapshots()
 {
     std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
-    if (lock.owns_lock())
-        readerMap_.collect();
+    if (!lock.owns_lock())
+        return true;
+    readerMap_.collect();
+    return readerMap_.retiredCount() > 0;
 }
 
 } // namespace OpenTune

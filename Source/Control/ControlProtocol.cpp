@@ -15,7 +15,7 @@ struct MethodCapability
     const char* capability;
 };
 
-// Every method defined by protocol version 1.
+// Every method defined by protocol version 2.
 constexpr MethodCapability kMethods[] = {
     {"session.hello", "session.v1"},
     {"session.info", "session.v1"},
@@ -155,9 +155,9 @@ bool validateHelloParams(const JsonValue& params, std::string& detail)
 std::string sanitizeDetail(std::string_view detail)
 {
     std::string out;
-    out.reserve(detail.size() < 1024 ? detail.size() : 1024);
+    out.reserve(detail.size() < kControlMaxDetailBytes ? detail.size() : kControlMaxDetailBytes);
     for (const char c : detail) {
-        if (out.size() == 1024)
+        if (out.size() == kControlMaxDetailBytes)
             break;
         const auto u = static_cast<unsigned char>(c);
         out += (u >= 0x20 && u <= 0x7E) ? c : '?';
@@ -340,10 +340,6 @@ bool controlErrorRetryable(std::string_view kind, std::string_view reason)
         && (reason == "f0_failed" || reason == "f0_empty" || reason == "grid_not_seeded"
             || reason == "export_dry_stretched"))
         return false;
-    // The vocoder was still being loaded when the wait ran out; asking again can succeed. Not so for
-    // vocoder_load_failed (the load ended and failed: the same weight fails again), which keeps the default, false.
-    if (kind == "MODEL_UNAVAILABLE" && reason == "vocoder_not_ready")
-        return true;
     return controlErrorRetryableByDefault(kind);
 }
 
