@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <limits>
@@ -357,8 +358,11 @@ bool check (bool value, const char* name)
 // Drains the queued render terminal deliveries: the stopper lands behind them.
 void pumpMessageQueue()
 {
-    juce::MessageManager::callAsync([] { juce::MessageManager::getInstance()->stopDispatchLoop(); });
-    juce::MessageManager::getInstance()->runDispatchLoop();
+    // JUCE 的 stopDispatchLoop 會永久锁存 quitMessagePosted/quitMessageReceived：
+    // 第一次之後所有 post() 被拒、runDispatchLoop 立即退出。這個測試需要多次
+    // pump，因此永遠不能投 quit 訊息。改用 runDispatchLoopUntil 的固定窗口：
+    // FIFO 保證窗口開始前排好的訊息全部投遞，窗口期間晚到的跨線程投遞也能趕上。
+    juce::MessageManager::getInstance()->runDispatchLoopUntil(150);
 }
 
 bool verifyNoteResetMenu(OpenTune::OpenTuneAudioProcessor& processor,
@@ -552,7 +556,7 @@ bool verifyNoteResetMenu(OpenTune::OpenTuneAudioProcessor& processor,
         || !controller.applyOriginalF0ToModification(key, curve))
         return false;
     roll.setProcessor(nullptr);
-    roll.setAudioEditingScheme(AudioEditingScheme::Scheme::NotesPrimary, true);
+    roll.setAudioEditingScheme(AudioEditingScheme::Scheme::Mix);
     roll.setProcessor(&processor);
     PianoRollComponentTestProbe::refresh(roll);
     PianoRollComponentTestProbe::select(roll, 0);
@@ -1497,7 +1501,8 @@ bool runRenderWorkSignalRegression(OpenTune::OpenTuneDocumentController& control
     pumpMessageQueue();
 
     {
-        const auto settledSignals = signalsFor(settledKey);        const auto stats = settledCache->getChunkStats();
+        const auto settledSignals = signalsFor(settledKey);
+        const auto stats = settledCache->getChunkStats();
         expect(stats.pending == 0 && stats.running == 0,
                "render_settlement_did_not_settle_the_plan");
         const auto workChanges = std::count(settledSignals.begin(), settledSignals.end(),
@@ -3601,9 +3606,6 @@ bool runShutdownScenario()
             [&](OpenTune::F0ExtractionService::Result&& result) {
                 mailboxReason = result.errorMessage;
                 ++mailboxDelivered;
-                juce::MessageManager::callAsync([] {
-                    juce::MessageManager::getInstance()->stopDispatchLoop();
-                });
             });
         if (check(submitResult == OpenTune::F0ExtractionService::SubmitResult::Accepted,
                   "processor_mailbox_regression_submit_rejected")
@@ -3611,7 +3613,13 @@ bool runShutdownScenario()
                    dispatcherRan.store(true, std::memory_order_release);
                }), "message_dispatch_post_failed"))
         {
-            juce::MessageManager::getInstance()->runDispatchLoop();
+            // 泵到兩個投遞都落地為止（worker 線程的 mailbox 投遞晚於迴圈開始），
+            // 永遠不投 quit 訊息——JUCE 的 quit 旗標永久锁存，見 pumpMessageQueue。
+            const auto dispatchDeadline = std::chrono::steady_clock::now()
+                + std::chrono::milliseconds(2000);
+            while (std::chrono::steady_clock::now() < dispatchDeadline
+                   && !(mailboxDelivered == 1 && dispatcherRan.load(std::memory_order_acquire)))
+                juce::MessageManager::getInstance()->runDispatchLoopUntil(50);
             mailboxPassed = check(mailboxDelivered == 1 && committed == 0
                                       && mailboxReason == "dispatcher rejection regression",
                                   "processor_mailbox_did_not_deliver_failed_result");
@@ -3735,6 +3743,19 @@ bool runZeroRoleScenario()
 int runChild(int argc, char** argv)
 {
     const std::string scenario = argc > 1 ? argv[1] : "document";
+
+    // 測試文件的 persistentID 每次執行相同，備份目錄名（文件名+來源 ID 的 hash）
+    // 因此跨執行碰撞：上次執行留下的 .otedits 會被 analysis evidence recovery 當成
+    // 「此 clip 曾分析過」的證據，污染本次執行的初始狀態。僅在 ctest 注入的隔離
+    // OPENTUNE_DATA_DIR 存在時才清除（生產使用者資料永遠不碰）。
+    if (const auto dataDir = juce::SystemStats::getEnvironmentVariable("OPENTUNE_DATA_DIR", {});
+        juce::File::isAbsolutePath(dataDir))
+    {
+        const auto backups = juce::File(dataDir).getChildFile("Backups");
+        if (backups.isDirectory())
+            backups.deleteRecursively();
+    }
+
     OpenTuneTest::trace("ARALifecycleContractTests", "process_begin", {
         {"watchdogMs", OpenTuneTest::jsonNumber(OpenTuneTest::lifecycleWatchdogApprovalTimeoutMs)}
     });

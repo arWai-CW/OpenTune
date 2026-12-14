@@ -254,6 +254,8 @@ private:
     void applyUiZoomIfNeeded();
     // §5.1：挂入默认 StandaloneFilterWindow 且 peer 可用后，按 OpenTune.settings 恢复外层窗口几何（仅一次）。
     void restoreStandaloneWindowGeometryOnce();
+    /** 心跳驅動：外層視窗尺寸穩定後寫入 settings，避免非正常關閉遺失視窗大小。 */
+    void flushStableStandaloneWindowSize();
     void showPreferencesDialog();
     void syncSharedAppPreferences();
     void syncTrackColorsToPanel();
@@ -370,6 +372,10 @@ private:
 
     // §5.1：外层窗口几何只在 peer/顶层可用后恢复一次，不在 resized 重入
     bool standaloneWindowGeometryRestored_ = false;
+    // 視窗大小持久化防抖狀態：尺寸變化重置穩定計數，連續穩定才落盤。
+    juce::Point<int> lastSavedWindowSize_{0, 0};
+    juce::Point<int> pendingWindowSize_{0, 0};
+    int windowSizeStableTicks_ = 0;
 
     ThemeId appliedThemeId_ = ThemeId::Aurora;
     Language appliedLanguage_ = Language::Chinese;

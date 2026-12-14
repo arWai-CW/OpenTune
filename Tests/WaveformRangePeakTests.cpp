@@ -366,7 +366,9 @@ int main()
             const int64_t rightStart = bigSamples * 2 / 3;
             const int64_t rightEnd = rightStart + bigSamples / 4;
             warm.requestPreheat(rightStart, rightEnd, 1);
-            warm.buildIncremental(1.0);
+            // 小预算：窗口一拍内必然只建一部分（单批上限 64K 样本远小于窗口），
+            // 与机器速度无关地构造「部分已建 + 仍欠债」的跳转前状态。
+            warm.buildIncremental(0.1);
 
             const auto& lvl = warm.getLevel(0);
             const auto maskAtJump = lvl.builtMask;
@@ -377,6 +379,14 @@ int main()
                 rightPartiallyBuilt = lvl.isBuilt(b);
             check(rightPartiallyBuilt && warm.hasPreheatDebt(),
                   "right window partially built and still owes debt before jump");
+
+            // 窗口区块严格先于回填：欠债期间窗口外不得有任何区块（回填冻结）。
+            bool outsideUntouched = true;
+            const int64_t totalBlocks = static_cast<int64_t>(lvl.peaks.size());
+            for (int64_t b = 0; b < totalBlocks && outsideUntouched; ++b)
+                if ((b < r0 || b >= r1) && lvl.isBuilt(b))
+                    outsideUntouched = false;
+            check(outsideUntouched, "backfill frozen while preheat debt is owed");
 
             const int64_t leftStart = bigSamples / 12;
             const int64_t leftEnd = leftStart + bigSamples / 12;
@@ -490,18 +500,33 @@ int main()
                 return count;
             };
 
+            // 反饥饿契约（与机器速度无关）：每个 key 欠债未清的拍内，该 key 必有
+            // 进展——份额轮转保证先到的 key 不吃满整拍。用小预算强制多拍清偿，
+            // 使轮转在快慢机器上都可观察；若某 key 一拍内清偿，其后续拍本就无债，
+            // 不再要求进展。
             int64_t prevA = builtInWindow(*cache.get(keyA), winA0, winA1);
             int64_t prevB = builtInWindow(*cache.get(keyB), winB0, winB1);
-            for (int beat = 0; beat < 3; ++beat)
+            const int64_t windowBlocksA = (winA1 + spp0 - 1) / spp0 - winA0 / spp0;
+            const int64_t windowBlocksB = (winB1 + spp0 - 1) / spp0 - winB0 / spp0;
+            int beatsProgressed = 0;
+            bool rotationHolds = true;
+            for (int beat = 0; beat < 64 && cache.hasPreheatDebt(); ++beat)
             {
-                cache.buildIncremental(1.0);
+                cache.buildIncremental(0.2);
                 const int64_t nowA = builtInWindow(*cache.get(keyA), winA0, winA1);
                 const int64_t nowB = builtInWindow(*cache.get(keyB), winB0, winB1);
-                check(nowA > prevA && nowB > prevB,
-                      "both debtors progress within one beat (share rotation)");
+                if (prevA < windowBlocksA && nowA == prevA)
+                    rotationHolds = false;
+                if (prevB < windowBlocksB && nowB == prevB)
+                    rotationHolds = false;
+                if (nowA > prevA && nowB > prevB)
+                    ++beatsProgressed;
                 prevA = nowA;
                 prevB = nowB;
             }
+            check(rotationHolds, "both debtors progress within one beat (share rotation)");
+            check(beatsProgressed >= 2, "share rotation spans multiple beats");
+            check(!cache.hasPreheatDebt(), "both debtors clear their windows");
         }
 
         // 移除最后一个未完成 key 立即刷新完成标志：稳态直接生效，

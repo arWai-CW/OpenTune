@@ -326,6 +326,19 @@ OpenTuneAudioProcessorEditor::OpenTuneAudioProcessorEditor(OpenTuneAudioProcesso
         });
     contentRoot_.addChildComponent(*onboardingOverlay_);
 
+    // 記憶的 PianoRoll 縮放倍率：僅構造時套用一次（之後使用者縮放會更新記憶值）。
+    // 使用者調整縮放 → 防抖後持久化；下次開啟編輯器優先於自動 fit。
+    pianoRoll_.onZoomMemoryChanged = [this](const PianoRollComponent::ZoomMemory& zoom) {
+        appPreferences_.setRememberedPianoRollZoom(zoom.pixelsPerSecond, zoom.pixelsPerSemitone);
+    };
+    {
+        std::optional<double> rememberedPps;
+        std::optional<float> rememberedPst;
+        appPreferences_.getRememberedPianoRollZoom(rememberedPps, rememberedPst);
+        if (rememberedPps.has_value() || rememberedPst.has_value())
+            pianoRoll_.applyRememberedZoomMemory(rememberedPps, rememberedPst);
+    }
+
     // Upstream 59387696 dropped the per-tick preference sync and left no call here, so a
     // new editor stayed in the default scheme: OpenDyne users got the classic mode, F1-F6
     // went to the host and Read Audio made no notes (user test). Apply the saved state once.
@@ -386,6 +399,9 @@ OpenTuneAudioProcessorEditor::~OpenTuneAudioProcessorEditor()
             view->removeListener(this);
     }
 #endif
+    // 結清未發送的縮放記憶通知：析构前最後一次寫入，避免尾值遺失。
+    pianoRoll_.flushZoomMemoryNotification();
+    pianoRoll_.onZoomMemoryChanged = nullptr;
     preferencesDialog_.reset();
     onboardingOverlay_.reset();
     // Save current viewport state before teardown — unconditionally,
@@ -552,7 +568,7 @@ void OpenTuneAudioProcessorEditor::syncSharedAppPreferences()
         applyThemeToEditor(sharedPreferences.theme);
 
     const bool wasOpenDyne = pianoRoll_.isOpenDyne();
-    pianoRoll_.setAudioEditingScheme(sharedPreferences.audioEditingScheme, sharedPreferences.openDyneMixEnabled);
+    pianoRoll_.setAudioEditingScheme(sharedPreferences.audioEditingScheme);
     if (!wasOpenDyne && pianoRoll_.isOpenDyne() && processorRef_.getCaptureSession() != nullptr)
         processorRef_.initializeLocalNoteTopology(pianoRoll_.editedContentKey(), pianoRoll_.getCurrentAutoTuneParams());
     pianoRoll_.setZoomSensitivity(sharedPreferences.zoomSensitivity);
@@ -578,7 +594,7 @@ void OpenTuneAudioProcessorEditor::syncSharedAppPreferences()
     pianoRoll_.setExperimentalFeaturesEnabled(enableTimeTool);
     parameterPanel_.setExperimentalFeaturesEnabled(enableTimeTool);
     parameterPanel_.setOpenDyneMode(AudioEditingScheme::usesNotesPrimaryScheme(sharedPreferences.audioEditingScheme),
-                                   sharedPreferences.openDyneMixEnabled);
+                                   sharedPreferences.audioEditingScheme == AudioEditingScheme::Scheme::Mix);
     parameterPanel_.setActiveTool(static_cast<int>(pianoRoll_.getCurrentTool()));
 }
 
@@ -2192,8 +2208,13 @@ OpenTuneAudioProcessorEditor::syncContentProjectionToPianoRoll()
     presentedPlacementIdentity_ = sync.activePlacementIdentity;
 
     if (syncBuffer != nullptr) {
-        const int rootNote = static_cast<int>(detectedKey.root);
-        const int scaleType = OpenTune::scaleToUiScaleType(detectedKey.scale);
+        // 僅手動選擇的調式才回顯；自動偵測/未設置一律保持半音階（Chromatic），
+        // 不被自動偵測結果切去 Major/Minor。
+        DetectedKey uiKey = detectedKey;
+        if (uiKey.origin != Origin::Manual)
+            uiKey.scale = Scale::Chromatic;
+        const int rootNote = static_cast<int>(uiKey.root);
+        const int scaleType = OpenTune::scaleToUiScaleType(uiKey.scale);
 
         // 仅当 ContentKey 或 detectedKey 映射出的 root/type 与观察基线不同才回显；
         // 基线是 content 观察值而非 UI 显示值：手动设置未持久化时不会被回读覆盖。

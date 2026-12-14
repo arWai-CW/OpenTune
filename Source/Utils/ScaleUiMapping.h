@@ -92,9 +92,15 @@ inline std::optional<ScaleSnapConfig> makeScaleSnapConfigFromUi(int rootNote, in
 
 /**
  * DetectedKey → ScaleSnapConfig（F0 完成链整段 AUTO 唯一映射入口）。
- * Chromatic 或未知 scale 返回 nullopt，表示不做音阶吸附。
+ * Chromatic 或未知 scale 返回 nullopt，表示不做音阶吸附（量化到最近半音）。
+ *
+ * 产品规则：僅手動選擇的調式（Origin::Manual）才產生調式 SNAP；
+ * 自動偵測（Automatic）或未設置（Unset）一律回傳 nullopt——吸附到最近半音，
+ * 不會把非調內音拉去 C Major。序列化的 DetectedKey 本身不受影響（唯讀正規化）。
  */
 inline std::optional<ScaleSnapConfig> makeScaleSnapConfig(const DetectedKey& key) {
+    if (key.origin != Origin::Manual)
+        return std::nullopt;
     return makeScaleSnapConfigFromUi(static_cast<int>(key.root), scaleToUiScaleType(key.scale));
 }
 

@@ -7,15 +7,26 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+#else
+#include <csignal>
+#include <chrono>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #endif
 
 namespace OpenTuneTest {
 
 inline constexpr unsigned long lifecycleWatchdogApprovalTimeoutMs = 3000;
 
-#if defined(_WIN32)
-
 namespace detail {
+
+inline void watchdogFailure(const char* testName)
+{
+    trace(testName, "watchdog_failure");
+}
+
+#if defined(_WIN32)
 
 inline std::wstring wideArg(const char* value)
 {
@@ -74,12 +85,11 @@ inline std::wstring commandLine(int argc, char** argv, const std::wstring& execu
     return result;
 }
 
-inline void watchdogFailure(const char* testName)
-{
-    trace(testName, "watchdog_failure");
-}
+#endif // _WIN32 detail helpers
 
 } // namespace detail
+
+#if defined(_WIN32)
 
 template <typename ChildMain>
 int run(int argc, char** argv, const char* testName, ChildMain childMain)
@@ -143,11 +153,72 @@ int run(int argc, char** argv, const char* testName, ChildMain childMain)
 
 #else
 
-// Other platforms deliberately execute the scenario directly; no watchdog is provided.
+// POSIX: fork+exec a real child process exactly as on Windows. 每個 scenario 進程
+// 完全隔離是合約的一部分：shutdown scenario 會關閉 process-wide 的
+// ProcessRenderRuntime / F0 runtime singleton，殘留狀態進入後續 scenario 會讓
+// 所有跨線程投遞被拒絕（rejected）——同進程順序執行必敗。
+// 額外帶 watchdog：逾時的 child 被 SIGKILL，父進程回報失敗而不是 hang。
 template <typename ChildMain>
-int run(int argc, char** argv, const char*, ChildMain childMain)
+int run(int argc, char** argv, const char* testName, ChildMain childMain)
 {
-    return childMain(argc, argv);
+    for (int index = 1; index < argc; ++index)
+        if (std::string(argv[index]) == "--opentune-lifecycle-child")
+            return childMain(argc, argv);
+
+    // child 重跑自身並帶隔離旗標；childMain 在 exec 後的新進程入口攔截它。
+    std::vector<std::string> args;
+    args.push_back(argv[0]);
+    for (int index = 1; index < argc; ++index)
+        args.emplace_back(argv[index]);
+    args.emplace_back("--opentune-lifecycle-child");
+
+    std::vector<char*> execArgv;
+    execArgv.reserve(args.size() + 1);
+    for (auto& arg : args)
+        execArgv.push_back(arg.data());
+    execArgv.push_back(nullptr);
+
+    const pid_t child = fork();
+    if (child < 0)
+    {
+        detail::watchdogFailure(testName);
+        return 1;
+    }
+    if (child == 0)
+    {
+        // stdout/stderr 直接繼承：失敗 trace 與成功 JSON 走原通道。
+        execv(execArgv[0], execArgv.data());
+        _exit(127);
+    }
+
+    // 逾時 watchdog：每次 waitpid(WNOHANG) 後睡 10ms，超過批准時限就殺掉。
+    const auto deadline = std::chrono::steady_clock::now()
+        + std::chrono::milliseconds(lifecycleWatchdogApprovalTimeoutMs);
+    int status = 0;
+    for (;;)
+    {
+        const pid_t result = waitpid(child, &status, WNOHANG);
+        if (result == child)
+            break;
+        if (result < 0)
+        {
+            detail::watchdogFailure(testName);
+            return 1;
+        }
+        if (std::chrono::steady_clock::now() >= deadline)
+        {
+            detail::watchdogFailure(testName);
+            kill(child, SIGKILL);
+            waitpid(child, &status, 0);
+            return 1;
+        }
+        usleep(10000);
+    }
+
+    if (WIFEXITED(status))
+        return WEXITSTATUS(status);
+    detail::watchdogFailure(testName);
+    return 1;
 }
 
 #endif

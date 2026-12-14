@@ -5,9 +5,10 @@
 namespace OpenTune {
 namespace {
 const char* kTitle = "Choose your editing workflow";
-const char* kMessage = "OpenTune edits notes; OpenDyne edits waveform blobs. The choice really switches the editor, and you can change it later in Options > Editing.";
+const char* kMessage = "OpenTune draws pitch over notes; OpenDyne edits waveform blobs; Mix combines both toolsets. The choice really switches the editor, and you can change it later in Options > Editing.";
 const char* kOpenTune = "OpenTune";
 const char* kOpenDyne = "OpenDyne";
+const char* kMix = "Mix";
 const char* kLater = "Not now";
 const char* kPrevious = "Previous";
 const char* kNext = "Next";
@@ -55,19 +56,22 @@ OnboardingOverlayComponent::~OnboardingOverlayComponent()
 
 bool OnboardingOverlayComponent::isOpenDyne() const noexcept { return scheme_ == AudioEditingScheme::Scheme::NotesPrimary; }
 
+bool OnboardingOverlayComponent::isMixMode() const noexcept { return scheme_ == AudioEditingScheme::Scheme::Mix; }
+
 bool OnboardingOverlayComponent::isStepApplicable(Step step) const noexcept
 {
     if (step == Step::TrackView)
         return environment_ == Environment::Standalone;
     const auto value = static_cast<int>(step);
+    // 混合模式同时具备音符工具与画线工具：两套引导步骤都适用。
     if (value >= static_cast<int>(Step::OtDrawNote) && value <= static_cast<int>(Step::OtHandDraw))
-        return !isOpenDyne();
+        return !isOpenDyne() || isMixMode();
     if (value >= static_cast<int>(Step::OdPitch) && value <= static_cast<int>(Step::OdScissors))
-        return isOpenDyne();
+        return isOpenDyne() || isMixMode();
     if (value >= static_cast<int>(Step::OtRetuneSpeed) && value <= static_cast<int>(Step::OtVibratoRate))
-        return !isOpenDyne();
+        return !isOpenDyne() || isMixMode();
     if (step == Step::OdPitchGrid)
-        return isOpenDyne();
+        return isOpenDyne() || isMixMode();
     return true;
 }
 
@@ -97,13 +101,33 @@ void OnboardingOverlayComponent::start()
 void OnboardingOverlayComponent::showWorkflowChoice()
 {
     const auto current = scheme_;
-    const auto other = isOpenDyne() ? AudioEditingScheme::Scheme::CorrectedF0Primary : AudioEditingScheme::Scheme::NotesPrimary;
+    const auto labelOf = [](AudioEditingScheme::Scheme scheme) {
+        switch (scheme) {
+            case AudioEditingScheme::Scheme::NotesPrimary: return kOpenDyne;
+            case AudioEditingScheme::Scheme::Mix: return kMix;
+            default: return kOpenTune;
+        }
+    };
     juce::Component::SafePointer<OnboardingOverlayComponent> safeThis(this);
+    auto makeEntry = [safeThis, &labelOf](AudioEditingScheme::Scheme scheme, bool primary) {
+        return ConfirmDialogContent::ButtonSpec{
+            text(labelOf(scheme)),
+            [safeThis, scheme] { if (safeThis != nullptr) safeThis->chooseScheme(scheme); },
+            primary
+        };
+    };
+    std::vector<ConfirmDialogContent::ButtonSpec> buttons;
+    buttons.push_back(makeEntry(current, true));
+    // 其余两种模式各给一个入口，顺序固定 OpenTune / OpenDyne / Mix。
+    for (const auto scheme : { AudioEditingScheme::Scheme::CorrectedF0Primary,
+                               AudioEditingScheme::Scheme::NotesPrimary,
+                               AudioEditingScheme::Scheme::Mix }) {
+        if (scheme != current)
+            buttons.push_back(makeEntry(scheme, false));
+    }
+    buttons.push_back({ text(kLater), [safeThis] { if (safeThis != nullptr) safeThis->finish(); } });
     auto* content = new ConfirmDialogContent(
-        text(kTitle), text(kMessage),
-        { { text(isOpenDyne() ? kOpenDyne : kOpenTune), [safeThis, current] { if (safeThis != nullptr) safeThis->chooseScheme(current); }, true },
-          { text(isOpenDyne() ? kOpenTune : kOpenDyne), [safeThis, other] { if (safeThis != nullptr) safeThis->chooseScheme(other); } },
-          { text(kLater), [safeThis] { if (safeThis != nullptr) safeThis->finish(); } } },
+        text(kTitle), text(kMessage), buttons,
         [safeThis] { if (safeThis != nullptr && !safeThis->choiceResolved_) safeThis->finish(); },
         /*centreButtons=*/ true);
     ConfirmDialogContent::launch(content, &contentRoot_);

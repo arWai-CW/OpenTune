@@ -317,6 +317,9 @@ Result<JsonValue> runEditNotes(ControlOpContext& context, const EditNotesParams&
 
     auto& processor = context.processor();
     auto commands = processor.getContentCommands();
+    // 混合模式：音符升降（pitchOffset 变化）时手绘/线锚段随音符平移。
+    const bool shiftManualWithPitchMoves = AudioEditingScheme::followsManualSegmentsWithNotePitch(
+        processor.getAppPreferences().getAudioEditingScheme());
     const auto beforeWorld = controlCaptureWorldVersions(context);
     ControlWriteEnvelope envelope(context);
     envelope.touchContent(ref.contentId);
@@ -389,7 +392,7 @@ Result<JsonValue> runEditNotes(ControlOpContext& context, const EditNotesParams&
         } else {
             const auto correction = ContentEditCommands::planNoteCorrectionInRanges(
                 planning, working, ranges, std::move(opNoteRanges),
-                productNoteGenerationDefaults(context));
+                productNoteGenerationDefaults(context), false, nullptr, shiftManualWithPitchMoves);
             if (!correction) {
                 working = previous;
                 continue;

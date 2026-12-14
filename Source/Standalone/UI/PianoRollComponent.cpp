@@ -303,7 +303,7 @@ PianoRollToolHandler::Context PianoRollComponent::buildToolHandlerContext() {
         if (processor_ == nullptr || !editedContentKey_.isValid())
             return DrawNoteCommitResult{};
         auto edit = input;
-        edit.preserveManualOutsideEdits = openDyneMixEnabled_;
+        edit.preserveManualOutsideEdits = isMixMode();
         return processor_->drawNote(
             editedContentKey_, edit, expectedNotesRevision, std::move(description));
     };
@@ -364,7 +364,10 @@ PianoRollToolHandler::Context PianoRollComponent::buildToolHandlerContext() {
             params.vibratoRate = currentVibratoRate_;
             result = processor_->commitNoteBasedCorrectionDraft(
                 editedContentKey_, expectedNotesRevision, notes, ranges, params,
-                pendingUndoDescription_.isNotEmpty() ? pendingUndoDescription_ : LOC(kEdit));
+                pendingUndoDescription_.isNotEmpty() ? pendingUndoDescription_ : LOC(kEdit),
+                // 混合模式：手工段不靠编辑范围外牺牲保留（传 false），而是全程保留
+                // 并在音符 pitchOffset 变化时经 shiftManualWithPitchMoves 随音符升降。
+                false, nullptr, nullptr, isMixMode());
         }
 
         interactionState_.noteDraft.clear();
@@ -513,8 +516,11 @@ PianoRollToolHandler::Context PianoRollComponent::buildToolHandlerContext() {
         params.retuneSpeed = currentRetuneSpeed_;
         params.vibratoDepth = currentVibratoDepth_;
         params.vibratoRate = currentVibratoRate_;
+        // 混合模式：手绘/线锚段在编辑范围外原位保留，且音符 pitchOffset 变化时随音符
+        // 平移；预览与提交共用本 planner，最终提交走同一组 shiftManual 语义。
+        const bool shiftManual = isMixMode();
         return ContentEditCommands::planNoteCorrectionInRanges(
-            *snapshot, notes, ranges, noteRanges, params, openDyneMixEnabled_);
+            *snapshot, notes, ranges, noteRanges, params, shiftManual, nullptr, shiftManual);
     };
     toolCtx.applyAutoSnap = [this](const std::vector<std::size_t>& targets,
                                    const ScaleSnapConfig& scaleSnap,
@@ -525,7 +531,7 @@ PianoRollToolHandler::Context PianoRollComponent::buildToolHandlerContext() {
         if (snapshot == nullptr)
             return false;
         const auto plan = contentCommands_->planAutoSnap(
-            *snapshot, targets, scaleSnap, getCurrentAutoTuneParams(), openDyneMixEnabled_);
+            *snapshot, targets, scaleSnap, getCurrentAutoTuneParams(), false, isMixMode());
         if (plan.status != ContentAutoSnapPlan::Status::Commit)
             return false;
         pendingUndoDescription_ = description;
@@ -702,7 +708,7 @@ PianoRollToolHandler::Context PianoRollComponent::buildToolHandlerContext() {
     toolCtx.setMouseCursor = [this](const juce::MouseCursor& c) { setMouseCursor(c); };
     toolCtx.grabKeyboardFocus = [this]() { grabKeyboardFocus(); };
     toolCtx.getAudioEditingScheme = [this]() { return audioEditingScheme_; };
-    toolCtx.isOpenDyneMixEnabled = [this]() { return openDyneMixEnabled_; };
+    toolCtx.isOpenDyneMixEnabled = [this]() { return isMixMode(); };
     toolCtx.notifyPlayheadChange = [this](double time, bool commit) {
         // 手势基准全部在发出宿主调用之前采样：监听器可能同步改变播放态/位置。
         const uint64_t seekEpoch = playHeadState_.presentationEpoch.load(std::memory_order_acquire);
@@ -1018,8 +1024,11 @@ void PianoRollComponent::resetNotes(const NoteResetTarget& target, const NoteRes
         ? processor_->commitNoteDraft(target.key, target.notesRevision, plan.notes, entry.label)
         : processor_->commitNoteBasedCorrectionDraft(
             target.key, target.notesRevision, plan.notes, ranges, params,
-            entry.label, openDyneMixEnabled_, nextGrid,
-            !manualReplacementRanges.empty() ? &manualReplacementRanges : nullptr);
+            // 混合模式下 preserveManualOutsideEdits 传 false：手工段由 manualCovered 机制
+            // 全程保留，音符升降通过 shiftManualWithPitchMoves 平移，不再走编辑范围内牺牲路径。
+            entry.label, false, nextGrid,
+            !manualReplacementRanges.empty() ? &manualReplacementRanges : nullptr,
+            isMixMode());
     if (result.status == OpenTuneAudioProcessor::NoteDraftCommitStatus::Applied) {
         cachedNotes_ = result.contentSnapshot->notes;
         lastKnownNotesRevision_ = result.contentSnapshot->notesRevision;
@@ -3215,6 +3224,10 @@ void PianoRollComponent::paint(juce::Graphics& g)
         juce::Graphics::ScopedSaveState baseSave(g);
         g.drawImage(staticSurface_, 0, 0, getWidth(), getHeight(),
                     0, 0, staticSurface_.getWidth(), staticSurface_.getHeight(), false);
+        // vocal cleanup 背景染色：音高网格之上、波形/音符之下，非 time view 才绘制。
+        // 区域數量少且每次內容變更都會 repaint，逐幀直接填充的成本可忽略。
+        if (!isTimeView())
+            drawCleanupBackground(g);
         // 波形是时间参考，画在音高网格之上、音符之下，不参与垂直滚动。
         g.drawImage(waveformSurface_, 0, 0, vpW, vpH,
                     0, 0, waveformSurface_.getWidth(), waveformSurface_.getHeight(), false);
@@ -4144,7 +4157,8 @@ AudioEditingScheme::ParameterEditResult PianoRollComponent::editParameter(AudioE
             currentVibratoDepth_,
             currentVibratoRate_,
             LOC_RAW("Edit note"),
-            openDyneMixEnabled_);
+            false,
+            isMixMode());
         result.status = edit.status;
         result.changed = edit.changed;
         if (edit.status != AudioEditingScheme::ParameterEditStatus::Applied || !edit.changed) {
@@ -4973,10 +4987,13 @@ bool PianoRollComponent::tryConsumeInitialF0View(ContentKey contentKey)
     }
 
     if (highestMidi > lowestMidi) {
-        // +2 semitones padding: +1 for highest note's top half, +1 for lowest note's bottom half
-        const float midiSpan = highestMidi - lowestMidi + 2.0f;
-        pixelsPerSemitone_ = juce::jlimit(kMinPixelsPerSemitone, kMaxPixelsPerSemitone,
-                                          static_cast<float>(contentHeight) / midiSpan);
+        if (!zoomMemoryActive_) {
+            // 無記憶縮放時：依可見音符範圍自動決定垂直縮放（+2 semitones padding）。
+            // 有記憶縮放時絕不可覆蓋 pixelsPerSemitone_，僅置中捲動。
+            const float midiSpan = highestMidi - lowestMidi + 2.0f;
+            pixelsPerSemitone_ = juce::jlimit(kMinPixelsPerSemitone, kMaxPixelsPerSemitone,
+                                              static_cast<float>(contentHeight) / midiSpan);
+        }
         verticalScrollOffset_ = (maxMidi_ - highestMidi - 1.0f) * pixelsPerSemitone_;
     } else {
         const float startMidi = mapper.freqToMidi(startFrequency);
@@ -5094,6 +5111,73 @@ void PianoRollComponent::onHeartbeatTick()
     // 像素已与当前相机一致，不强制放脏 repaint
     if (zoomDeadlineTicks_ > 0)
         --zoomDeadlineTicks_;
+
+    // 縮放記憶通知防抖（trailing edge）：連續滾輪/pinch 期間只重置計時，停止後才發送。
+    dispatchZoomMemoryIfDue();
+}
+
+void PianoRollComponent::notifyZoomMemoryChanged()
+{
+    // 打點：標記有待發送通知並重置冷卻。約 20 tick ≈ 0.8s（25Hz 心跳）的 trailing edge。
+    zoomMemoryNotifyPending_ = true;
+    zoomMemoryCooldownTicks_ = 20;
+}
+
+void PianoRollComponent::dispatchZoomMemoryIfDue()
+{
+    if (!zoomMemoryNotifyPending_)
+        return;
+    if (zoomMemoryCooldownTicks_ > 0) {
+        --zoomMemoryCooldownTicks_;
+        return;
+    }
+    zoomMemoryNotifyPending_ = false;
+    zoomMemoryActive_ = true;
+    if (onZoomMemoryChanged)
+        onZoomMemoryChanged({ camera_.pixelsPerSecond, pixelsPerSemitone_ });
+}
+
+void PianoRollComponent::flushZoomMemoryNotification()
+{
+    // 立即結清未發送的縮放記憶通知（Editor 析构前呼叫）。
+    if (!zoomMemoryNotifyPending_)
+        return;
+    zoomMemoryNotifyPending_ = false;
+    zoomMemoryCooldownTicks_ = 0;
+    zoomMemoryActive_ = true;
+    if (onZoomMemoryChanged)
+        onZoomMemoryChanged({ camera_.pixelsPerSecond, pixelsPerSemitone_ });
+}
+
+void PianoRollComponent::applyRememberedZoomMemory(std::optional<double> pixelsPerSecond,
+                                                   std::optional<float> pixelsPerSemitone)
+{
+    // 套用記憶的縮放倍率：設標記阻止 fitToScreen()/初始 F0 定位覆蓋縮放。
+    // 自身不發通知（此為還原而非使用者新操作）。垂直捲動偏移由既有邏輯另行處理。
+    bool applied = false;
+    if (pixelsPerSecond.has_value() && *pixelsPerSecond > 0.0) {
+        auto camera = camera_;
+        camera.pixelsPerSecond = TimelineViewportPolicy::normalisePixelsPerSecond(
+            *pixelsPerSecond, TimelineViewportRequest::ViewKind::PianoRoll);
+        activateTimelineCamera(camera);
+        applied = true;
+    }
+    if (pixelsPerSemitone.has_value() && *pixelsPerSemitone > 0.0f) {
+        pixelsPerSemitone_ = juce::jlimit(kMinPixelsPerSemitone, kMaxPixelsPerSemitone,
+                                          *pixelsPerSemitone);
+        staticDirty_ = true;
+        contentDirty_ = true;
+        applied = true;
+    }
+    if (!applied)
+        return;
+    zoomMemoryActive_ = true;
+    userHasManuallyZoomed_ = true;
+    // 記憶縮放代表既有使用者意圖：清除 pending 初始定位，避免异步 F0 Ready 覆蓋。
+    if (pendingInitialF0ViewContentKey_ == editedContentKey_)
+        pendingInitialF0ViewContentKey_ = ContentKey{};
+    updateScrollBars();
+    repaint();
 }
 
 void PianoRollComponent::onScrollVBlankCallback(double timestampSec)
@@ -5395,16 +5479,14 @@ void PianoRollComponent::restoreViewportState(const ViewportState& state)
     repaint();
 }
 
-void PianoRollComponent::setAudioEditingScheme(AudioEditingScheme::Scheme scheme, bool mixEnabled)
+void PianoRollComponent::setAudioEditingScheme(AudioEditingScheme::Scheme scheme)
 {
     const bool nowOpenDyne = AudioEditingScheme::usesNotesPrimaryScheme(scheme);
-    mixEnabled = nowOpenDyne && mixEnabled;
-    if (audioEditingScheme_ == scheme && openDyneMixEnabled_ == mixEnabled)
+    if (audioEditingScheme_ == scheme)
         return;
 
     const bool wasOpenDyne = isOpenDyne();
     audioEditingScheme_ = scheme;
-    openDyneMixEnabled_ = mixEnabled;
 
     dismissToolPopup();
     stopNotePitchAudition();
@@ -6035,6 +6117,8 @@ void PianoRollComponent::updateFingerPinch() {
         - (mid.y - static_cast<float>(rulerHeight_));
     if (g.pinchZoomsTime || g.pinchZoomsPitch)
         extendZoomPreview();
+    if (g.pinchZoomsTime || g.pinchZoomsPitch)
+        notifyZoomMemoryChanged();
     applyViewportFromGesture(visibleStart, pps, scrollY);
 }
 
@@ -6241,6 +6325,7 @@ void PianoRollComponent::handleVerticalZoomAt(float zoomFactor, float contentY) 
     // 冻结图 = 上次 paint 的完整提交，未提交的相机增量由预览状态对变换精确吸收
     extendZoomPreview();
 
+    notifyZoomMemoryChanged();
     updateScrollBars();
     repaint();
 }
@@ -6371,6 +6456,8 @@ void PianoRollComponent::updateOpenDyneZoomPan(const juce::MouseEvent& e) {
         return;
 
     extendZoomPreview();
+    notifyZoomMemoryChanged();
+    userHasManuallyZoomed_ = true;
     if (axis == AxisLockState::Axis::Horizontal) {
         // 时间轴：保持锚点时间在鼠标 X 下
         const double zoomFactorH = std::exp(dx * 0.005);
@@ -6487,6 +6574,8 @@ void PianoRollComponent::fitToNote(const Note& note) {
     staticDirty_ = true;
     contentDirty_ = true;
 
+    notifyZoomMemoryChanged();
+    userHasManuallyZoomed_ = true;
     updateScrollBars();
     repaint();
 }
@@ -6560,6 +6649,8 @@ void PianoRollComponent::fitToAllNotes() {
     staticDirty_ = true;
     contentDirty_ = true;
 
+    notifyZoomMemoryChanged();
+    userHasManuallyZoomed_ = true;
     updateScrollBars();
     repaint();
 }
@@ -6639,6 +6730,8 @@ void PianoRollComponent::fitToSelectedNotes()
     staticDirty_ = true;
     contentDirty_ = true;
 
+    notifyZoomMemoryChanged();
+    userHasManuallyZoomed_ = true;
     updateScrollBars();
     repaint();
 }
@@ -6652,6 +6745,7 @@ void PianoRollComponent::beginZoomPreviewAt(int anchorViewportX, double zoomFact
 
     extendZoomPreview();
     userHasManuallyZoomed_ = true;
+    notifyZoomMemoryChanged();
     // 恢复 restoreViewportState 的既有契约：手动缩放意图优先于异步初始定位
     if (pendingInitialF0ViewContentKey_ == editedContentKey_)
         pendingInitialF0ViewContentKey_ = ContentKey{};
@@ -7330,7 +7424,7 @@ PianoRollComponent::AutoTuneApplyResult PianoRollComponent::applyAutoSnapToAllNo
                 targets->push_back(static_cast<std::size_t>(index));
     }
     const auto plan = contentCommands_->planAutoSnap(
-        *contentSnapshot, targets, scaleSnap, getCurrentAutoTuneParams(), openDyneMixEnabled_);
+        *contentSnapshot, targets, scaleSnap, getCurrentAutoTuneParams(), false, isMixMode());
     if (plan.status == ContentAutoSnapPlan::Status::NoChange)
         return { AutoTuneApplyStatus::NoChange };
     if (plan.status == ContentAutoSnapPlan::Status::EmptyRange)

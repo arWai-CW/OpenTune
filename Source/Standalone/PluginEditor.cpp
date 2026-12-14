@@ -560,7 +560,8 @@ DetectedKey OpenTuneAudioProcessorEditor::resolveScaleForPlacementContent(int tr
                                                                                   juce::String* sourceOut) const
 {
     const auto defaultKey = []() {
-        DetectedKey k;  // C Major, 0.0 confidence, origin=Unset —— 无检测信息的兜底显示值
+        DetectedKey k;  // 无检测信息的兜底显示值：永远預設半音階（Chromatic），不自動套用偵測調式
+        k.scale = Scale::Chromatic;
         return k;
     };
 
@@ -573,7 +574,8 @@ DetectedKey OpenTuneAudioProcessorEditor::resolveScaleForPlacementContent(int tr
     if (contentKey.isValid()) {
         auto snap = processorRef_.getContentSnapshot(contentKey);
         const DetectedKey detectedKey = snap ? snap->detectedKey : DetectedKey{};
-        if (detectedKey.origin != Origin::Unset) {
+        // 僅手動選擇的調式才套用；自動偵測結果一律退回半音階（Chromatic），不強切 Major/Minor
+        if (detectedKey.origin == Origin::Manual) {
             if (sourceOut) *sourceOut = "content";
             return detectedKey;
         }
@@ -880,6 +882,19 @@ OpenTuneAudioProcessorEditor::OpenTuneAudioProcessorEditor(OpenTuneAudioProcesso
     pianoRoll_.setShowPianoKeyboard(appPreferences_.getState().shared.pianoRollVisualPreferences.showPianoKeyboard);
     pianoRoll_.setScaleAssistEnabled(appPreferences_.getState().shared.pianoRollVisualPreferences.scaleAssistEnabled);
     pianoRoll_.setGridStyle(appPreferences_.getState().shared.gridStyle);
+
+    // 記憶的 PianoRoll 縮放倍率：僅構造時套用一次（之後使用者縮放會更新記憶值）。
+    // 使用者調整縮放 → 防抖後持久化；下次啟動優先於自動 fit/初始 F0 定位。
+    pianoRoll_.onZoomMemoryChanged = [this](const PianoRollComponent::ZoomMemory& zoom) {
+        appPreferences_.setRememberedPianoRollZoom(zoom.pixelsPerSecond, zoom.pixelsPerSemitone);
+    };
+    {
+        std::optional<double> rememberedPps;
+        std::optional<float> rememberedPst;
+        appPreferences_.getRememberedPianoRollZoom(rememberedPps, rememberedPst);
+        if (rememberedPps.has_value() || rememberedPst.has_value())
+            pianoRoll_.applyRememberedZoomMemory(rememberedPps, rememberedPst);
+    }
     
     // PianoRoll and ArrangementView read presented position from processor-owned
     // PlayHeadState via getPresentedPositionSeconds(); no second forwarding path needed.
@@ -1061,6 +1076,10 @@ OpenTuneAudioProcessorEditor::~OpenTuneAudioProcessorEditor()
     // Withdraw the editor's side of the control API before releasing editor state.
     uiControlBridge_.reset();
     appPreferences_.setOnRecentProjectsChanged({});
+
+    // 結清未發送的縮放記憶通知：析构前最後一次寫入，避免尾值遺失。
+    pianoRoll_.flushZoomMemoryNotification();
+    pianoRoll_.onZoomMemoryChanged = nullptr;
 
     parameterPanel_.commitPendingEdits();
     processorRef_.setPlacementChangedCallback({});
@@ -1954,6 +1973,47 @@ void OpenTuneAudioProcessorEditor::restoreStandaloneWindowGeometryOnce()
 #endif
 }
 
+void OpenTuneAudioProcessorEditor::flushStableStandaloneWindowSize()
+{
+#if !JUCE_IOS
+    auto* window = dynamic_cast<juce::StandaloneFilterWindow*>(getTopLevelComponent());
+    if (window == nullptr)
+        return;
+    const juce::Point<int> size{ window->getWidth(), window->getHeight() };
+    if (size.x <= 0 || size.y <= 0)
+        return;
+
+    // 尺寸與最後已寫值相同：重置防抖狀態，無需動作。
+    if (size == lastSavedWindowSize_) {
+        pendingWindowSize_ = size;
+        windowSizeStableTicks_ = 0;
+        return;
+    }
+
+    if (size != pendingWindowSize_) {
+        pendingWindowSize_ = size;
+        windowSizeStableTicks_ = 1;
+        return;
+    }
+
+    // 連續穩定心跳數達闕才寫入：resize 拖曳期間連續變化不落盤。
+    constexpr int kStableTicksRequired = 10;  // ≈0.33s @ 30Hz 心跳
+    if (++windowSizeStableTicks_ < kStableTicksRequired)
+        return;
+
+    if (auto* holder = juce::StandalonePluginHolder::getInstance())
+        if (auto* props = holder->settings.get()) {
+            props->setValue("windowWidth", size.x);
+            props->setValue("windowHeight", size.y);
+            // holder settings 執行期實際為 PropertiesFile（StandaloneApp 以 PropertySet* 注入）：
+            // 直接落盤，不依賴關閉時的 saveIfNeeded。
+            if (auto* propertiesFile = dynamic_cast<juce::PropertiesFile*>(props))
+                propertiesFile->saveIfNeeded();
+        }
+    lastSavedWindowSize_ = size;
+#endif
+}
+
 void OpenTuneAudioProcessorEditor::applyUiZoomIfNeeded()
 {
     const auto zoomDecision = resolveEditorUiZoomDecision(processorRef_.getUiZoomPercent(),
@@ -2021,6 +2081,10 @@ void OpenTuneAudioProcessorEditor::timerCallback()
                                        pianoRoll_.timelinePolicyViewportWidth(),
                                        pianoRoll_.audioSampleRate());
     }
+
+    // 視窗大小持久化：尺寸變化後連續心跳穩定才寫入，避免 resize 拖曳期間狂寫磁碟，
+    // 並避免非正常關閉遺失（既有實作僅析构時寫一次）。
+    flushStableStandaloneWindowSize();
 
 // Update playhead position from processor (presented position via local PlayHeadState projection)
     double currentPositionSeconds = processorRef_.getPosition();
@@ -2240,7 +2304,7 @@ void OpenTuneAudioProcessorEditor::syncSharedAppPreferences()
     if (appliedThemeId_ != effectiveTheme)
         applyThemeToEditor(effectiveTheme);
 
-    pianoRoll_.setAudioEditingScheme(sharedPreferences.audioEditingScheme, sharedPreferences.openDyneMixEnabled);
+    pianoRoll_.setAudioEditingScheme(sharedPreferences.audioEditingScheme);
     pianoRoll_.setExperimentalFeaturesEnabled(experimentalFeaturesEnabled);
     pianoRoll_.setZoomSensitivity(sharedPreferences.zoomSensitivity);
     pianoRoll_.setNoteNameMode(visualPreferences.noteNameMode);
@@ -2255,7 +2319,7 @@ void OpenTuneAudioProcessorEditor::syncSharedAppPreferences()
     menuBar_.setScaleAssistEnabled(visualPreferences.scaleAssistEnabled);
     parameterPanel_.setExperimentalFeaturesEnabled(experimentalFeaturesEnabled);
     parameterPanel_.setOpenDyneMode(AudioEditingScheme::usesNotesPrimaryScheme(sharedPreferences.audioEditingScheme),
-                                   sharedPreferences.openDyneMixEnabled);
+                                   sharedPreferences.audioEditingScheme == AudioEditingScheme::Scheme::Mix);
     parameterPanel_.setActiveTool(static_cast<int>(pianoRoll_.getCurrentTool()));
     arrangementView_.setZoomSensitivity(sharedPreferences.zoomSensitivity);
     menuBar_.setNoteNameMode(visualPreferences.noteNameMode);
@@ -2327,9 +2391,12 @@ void OpenTuneAudioProcessorEditor::syncActiveContentFromProcessor(int trackId,
         pianoRoll_.requestInitialF0View(contentKey);
 
     if (hasPlacement) {
-        const DetectedKey resolvedKey = snap && snap->detectedKey.origin != Origin::Unset
+        // 僅手動選擇的調式才套用；自動偵測/未設置一律保持半音階（Chromatic）
+        DetectedKey resolvedKey = snap && snap->detectedKey.origin == Origin::Manual
             ? snap->detectedKey
             : DetectedKey{};
+        if (resolvedKey.origin != Origin::Manual)
+            resolvedKey.scale = Scale::Chromatic;
         const int resolvedRootNote = static_cast<int>(resolvedKey.root);
         const int resolvedScaleType = OpenTune::scaleToUiScaleType(resolvedKey.scale);
         if (initializeSelection || resolvedRootNote != lastResolvedScaleRootNote_

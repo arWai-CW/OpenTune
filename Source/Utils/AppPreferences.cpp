@@ -42,6 +42,15 @@ constexpr const char* kSharedTimelineDisplayModeKey = "shared.timeline.displayMo
 constexpr const char* kSharedTuningHzKey = "shared.tuning.hz";
 constexpr const char* kSharedGridStyleKey = "shared.pianoRoll.gridStyle";
 constexpr const char* kSharedWholeNoteMoveSnapModeKey = "shared.pianoRoll.wholeNoteMoveSnapMode";
+constexpr const char* kSharedRememberedPixelsPerSecondKey = "shared.pianoRoll.rememberedPixelsPerSecond";
+constexpr const char* kSharedRememberedPixelsPerSemitoneKey = "shared.pianoRoll.rememberedPixelsPerSemitone";
+// 記憶縮放倍率的合法範圍：與 TimelineViewportPolicy::kMin/MaxPixelsPerSecond 及
+// PianoRollComponent::kMin/MaxPixelsPerSemitone 保持一致（此處重複硬編，避免 Utils 反向依賴 UI 層）。
+constexpr double kRememberedPixelsPerSecondMin = 10.0;
+constexpr double kRememberedPixelsPerSecondMax = 1000.0;
+constexpr float kRememberedPixelsPerSemitoneMin = 5.0f;
+constexpr float kRememberedPixelsPerSemitoneMax = 400.0f;
+
 constexpr const char* kSharedNoteTransposePreviewEnabledKey = "shared.editing.noteTransposePreview";
 constexpr const char* kSharedOutOfScaleDragEnabledKey = "shared.editing.outOfScaleDrag";
 constexpr const char* kSharedAccessibilityModeEnabledKey = "shared.editing.accessibilityMode";
@@ -181,6 +190,7 @@ const char* toAudioEditingSchemeToken(AudioEditingScheme::Scheme scheme)
     switch (scheme) {
         case AudioEditingScheme::Scheme::CorrectedF0Primary: return "corrected-f0-primary";
         case AudioEditingScheme::Scheme::NotesPrimary: return "notes-primary";
+        case AudioEditingScheme::Scheme::Mix: return "mix";
     }
 
     return "corrected-f0-primary";
@@ -190,6 +200,9 @@ AudioEditingScheme::Scheme audioEditingSchemeFromToken(const juce::String& token
 {
     if (token == "notes-primary") {
         return AudioEditingScheme::Scheme::NotesPrimary;
+    }
+    if (token == "mix") {
+        return AudioEditingScheme::Scheme::Mix;
     }
 
     return AudioEditingScheme::Scheme::CorrectedF0Primary;
@@ -468,7 +481,12 @@ AppPreferencesState loadStateFromProperties(const juce::PropertiesFile& properti
     state.shared.theme = themeFromToken(properties.getValue(kSharedThemeKey, toThemeToken(state.shared.theme)));
     state.shared.audioEditingScheme = audioEditingSchemeFromToken(
         properties.getValue(kSharedAudioEditingSchemeKey, toAudioEditingSchemeToken(state.shared.audioEditingScheme)));
-    state.shared.openDyneMixEnabled = properties.getBoolValue(kSharedOpenDyneMixKey, state.shared.openDyneMixEnabled);
+    // 向下相容迁移：旧配置文件 notes-primary + openDyneMix=true 即旧的混合模式，
+    // 自动迁移为平级的 Mix 模式。新文件写入 token "mix" 时不再写布尔键，
+    // 布尔键缺失不会误迁移纯 OpenDyne。
+    if (state.shared.audioEditingScheme == AudioEditingScheme::Scheme::NotesPrimary
+        && properties.getBoolValue(kSharedOpenDyneMixKey, false))
+        state.shared.audioEditingScheme = AudioEditingScheme::Scheme::Mix;
     state.shared.pianoRollVisualPreferences.noteNameMode = noteNameModeFromToken(
         properties.getValue(kSharedPianoRollNoteNameModeKey,
                             toNoteNameModeToken(state.shared.pianoRollVisualPreferences.noteNameMode)));
@@ -532,6 +550,22 @@ AppPreferencesState loadStateFromProperties(const juce::PropertiesFile& properti
         state.shared.suppressEqRemoveConfirmation);
     state.shared.onboardingShown = properties.getBoolValue(kSharedOnboardingShownKey, state.shared.onboardingShown);
     state.shared.demoTourConsumed = properties.getBoolValue(kSharedDemoTourConsumedKey, state.shared.demoTourConsumed);
+    // 記憶的 PianoRoll 縮放倍率：僅鍵存在且為有限數時採用，並 clamp 到合法範圍。
+    state.shared.rememberedPixelsPerSecond.reset();
+    if (properties.containsKey(kSharedRememberedPixelsPerSecondKey)) {
+        const double pps = properties.getDoubleValue(kSharedRememberedPixelsPerSecondKey, 0.0);
+        if (std::isfinite(pps) && pps > 0.0)
+            state.shared.rememberedPixelsPerSecond = juce::jlimit(
+                kRememberedPixelsPerSecondMin, kRememberedPixelsPerSecondMax, pps);
+    }
+    state.shared.rememberedPixelsPerSemitone.reset();
+    if (properties.containsKey(kSharedRememberedPixelsPerSemitoneKey)) {
+        const double pst = properties.getDoubleValue(kSharedRememberedPixelsPerSemitoneKey, 0.0);
+        if (std::isfinite(pst) && pst > 0.0)
+            state.shared.rememberedPixelsPerSemitone = juce::jlimit(
+                kRememberedPixelsPerSemitoneMin, kRememberedPixelsPerSemitoneMax, static_cast<float>(pst));
+    }
+
     state.shared.snap.enabled = properties.getBoolValue(kSharedSnapEnabledKey, false);
     state.shared.snap.mode = static_cast<SnapSettings::Mode>(
         properties.getIntValue(kSharedSnapModeKey, static_cast<int>(SnapSettings::Mode::Off)));
@@ -567,7 +601,8 @@ void writeStateToProperties(juce::PropertiesFile& properties, const AppPreferenc
     properties.setValue(kSharedLanguageKey, toLanguageToken(state.shared.language));
     properties.setValue(kSharedThemeKey, toThemeToken(state.shared.theme));
     properties.setValue(kSharedAudioEditingSchemeKey, toAudioEditingSchemeToken(state.shared.audioEditingScheme));
-    properties.setValue(kSharedOpenDyneMixKey, state.shared.openDyneMixEnabled);
+    // 混合模式已独立为 scheme token；布尔键仅作旧文件迁移输入，不再写出，
+    // 避免新版写出的文件被旧版读取时误开混合模式。
     properties.setValue(kSharedPianoRollNoteNameModeKey,
                         toNoteNameModeToken(state.shared.pianoRollVisualPreferences.noteNameMode));
     properties.setValue(kSharedPianoRollShowUnvoicedFramesKey,
@@ -605,6 +640,15 @@ void writeStateToProperties(juce::PropertiesFile& properties, const AppPreferenc
                         state.shared.suppressEqRemoveConfirmation);
     properties.setValue(kSharedOnboardingShownKey, state.shared.onboardingShown);
     properties.setValue(kSharedDemoTourConsumedKey, state.shared.demoTourConsumed);
+    if (state.shared.rememberedPixelsPerSecond.has_value())
+        properties.setValue(kSharedRememberedPixelsPerSecondKey, *state.shared.rememberedPixelsPerSecond);
+    else
+        properties.removeValue(kSharedRememberedPixelsPerSecondKey);
+    if (state.shared.rememberedPixelsPerSemitone.has_value())
+        properties.setValue(kSharedRememberedPixelsPerSemitoneKey, static_cast<double>(*state.shared.rememberedPixelsPerSemitone));
+    else
+        properties.removeValue(kSharedRememberedPixelsPerSemitoneKey);
+
     properties.setValue(kSharedSnapEnabledKey, state.shared.snap.enabled);
     properties.setValue(kSharedSnapModeKey, static_cast<int>(state.shared.snap.mode));
     properties.setValue(kSharedTrackColorModeKey, toTrackColorModeToken(state.shared.trackColorMode));
@@ -1135,18 +1179,32 @@ bool AppPreferences::getOutOfScaleDragEnabled() const
     return state_.shared.outOfScaleDragEnabled;
 }
 
-void AppPreferences::setOpenDyneMixEnabled(bool enabled)
-{
-    const std::lock_guard<std::mutex> lock(mutex_);
-    state_.shared.openDyneMixEnabled = enabled;
-    saveLocked();
-}
-
 void AppPreferences::setAccessibilityModeEnabled(bool enabled)
 {
     const std::lock_guard<std::mutex> lock(mutex_);
     state_.shared.accessibilityModeEnabled = enabled;
     saveLocked();
+}
+
+void AppPreferences::setRememberedPianoRollZoom(double pixelsPerSecond, float pixelsPerSemitone)
+{
+    const std::lock_guard<std::mutex> lock(mutex_);
+    if (!std::isfinite(pixelsPerSecond) || !std::isfinite(pixelsPerSemitone)
+        || pixelsPerSecond <= 0.0 || pixelsPerSemitone <= 0.0f)
+        return;  // 無效輸入直接拒絕，不覆蓋既有記憶值
+    state_.shared.rememberedPixelsPerSecond = juce::jlimit(
+        kRememberedPixelsPerSecondMin, kRememberedPixelsPerSecondMax, pixelsPerSecond);
+    state_.shared.rememberedPixelsPerSemitone = juce::jlimit(
+        kRememberedPixelsPerSemitoneMin, kRememberedPixelsPerSemitoneMax, pixelsPerSemitone);
+    saveLocked();
+}
+
+void AppPreferences::getRememberedPianoRollZoom(std::optional<double>& pixelsPerSecond,
+                                                std::optional<float>& pixelsPerSemitone) const
+{
+    const std::lock_guard<std::mutex> lock(mutex_);
+    pixelsPerSecond = state_.shared.rememberedPixelsPerSecond;
+    pixelsPerSemitone = state_.shared.rememberedPixelsPerSemitone;
 }
 
 bool AppPreferences::getAccessibilityModeEnabled() const

@@ -243,6 +243,7 @@ constexpr const char* kMouseTrail = "Mouse Trail";
 constexpr const char* kOff = "Off";
 constexpr const char* kReferenceTrack = "Pitch Reference Track";
 constexpr const char* kTuneToPitchReference = "Tune to Pitch Reference";
+constexpr const char* kMoveTuneToPitchReference = "Move Tune to Pitch Reference";
 constexpr const char* kAlignTimingToReference = "Align Timing to Reference";
 constexpr const char* kAlignTimingTo = "Align Timing to…";
 constexpr const char* kRestoreOriginalTiming = "Restore Original Timing";
@@ -251,6 +252,7 @@ constexpr const char* kNoTimingClips = "No eligible target or reference clips.";
 constexpr const char* kNoTimingRestore = "No safe timing changes to restore.";
 constexpr const char* kReferenceToolbarLabel = "Guide";
 constexpr const char* kTuneReferenceToolbarLabel = "Tune";
+constexpr const char* kMoveTuneReferenceToolbarLabel = "Move Tune";
 constexpr const char* kAlignReferenceToolbarLabel = "Align";
 constexpr const char* kTimingGentle = "Gentle (Harmony)";
 constexpr const char* kTimingTight = "Tight (Double)";
@@ -300,6 +302,7 @@ constexpr const char* kLanguageLabel = "Interface Language";
 constexpr const char* kAudioEditingScheme = "Audio Editing Scheme";
 constexpr const char* kSchemeOpenTune = "OpenTune";
 constexpr const char* kSchemeOpenDyne = "OpenDyne";
+constexpr const char* kSchemeMix = "Mix";
 constexpr const char* kOpenDyneMix = "Mix: Tune drawing tools";
 constexpr const char* kGridStyle = "Grid Style";
 constexpr const char* kGridStylePianoLanes = "Piano Lanes";
@@ -649,6 +652,8 @@ inline juce::String get(Language lang, const char* key)
         { Keys::kOff, "Off", "关闭", "オフ", "Выкл", "Apagado" },
         { Keys::kReferenceTrack, "Pitch Reference Track", "音高参考轨", "ピッチ参照トラック", "Дорожка-ориентир высоты тона", "Pista de referencia tonal" },
         { Keys::kTuneToPitchReference, "Tune to Pitch Reference", "按音高参考轨修音", "参照トラックに合わせて補正", "Коррекция по опорной дорожке", "Afinar según la pista de referencia" },
+        { Keys::kMoveTuneToPitchReference, "Move Tune to Pitch Reference", "移动修音至参考轨", "補正を参照トラックへ移動", "Сместить коррекцию к опорной дорожке", "Mover afinación a la pista de referencia" },
+        { "Mixed", "Mixed", "混合", "混合", "Смешанное", "Mezclado" },
         { Keys::kAlignTimingToReference, "Align Timing to Reference", "按参考轨对齐时序", "参照トラックにタイミングを合わせる", "Выровнять по опорной дорожке", "Alinear con la pista de referencia" },
         { Keys::kAlignTimingTo, "Align Timing to…", "对齐时序到…", "タイミングの参照先…", "Выровнять по…", "Alinear con…" },
         { Keys::kRestoreOriginalTiming, "Restore Original Timing", "恢复原始时序", "元のタイミングに戻す", "Восстановить исходный ритм", "Restaurar el ritmo original" },
@@ -657,6 +662,7 @@ inline juce::String get(Language lang, const char* key)
         { Keys::kNoTimingRestore, "No safe timing changes to restore.", "没有可安全恢复的时序更改。", "安全に元に戻せるタイミング変更がありません。", "Нет изменений ритма, которые можно безопасно отменить.", "No hay cambios de ritmo que se puedan restaurar de forma segura." },
         { Keys::kReferenceToolbarLabel, "Guide", "参考轨", "参照", "Опора", "Guía" },
         { Keys::kTuneReferenceToolbarLabel, "Tune", "修音", "補正", "Тон", "Afinar" },
+        { Keys::kMoveTuneReferenceToolbarLabel, "Move Tune", "移动修音", "補正移動", "Сдвиг", "Mover" },
         { Keys::kAlignReferenceToolbarLabel, "Align", "对齐", "同期", "Ритм", "Alinear" },
         { Keys::kTimingGentle, "Gentle (Harmony)", "柔和（和声）", "ゆるめ（ハーモニー）", "Мягко (гармония)", "Suave (armonía)" },
         { Keys::kTimingTight, "Tight (Double)", "紧密（叠唱）", "タイト（ダブル）", "Плотно (дабл)", "Preciso (doble)" },
@@ -706,6 +712,7 @@ inline juce::String get(Language lang, const char* key)
         { Keys::kAudioEditingScheme, "Audio Editing Scheme", "音频编辑方案", "音声編集方式", "Схема аудиоредактирования", "Esquema de edicion de audio" },
         { Keys::kSchemeOpenTune, "OpenTune", "OpenTune", "OpenTune", "OpenTune", "OpenTune" },
         { Keys::kSchemeOpenDyne, "OpenDyne", "OpenDyne", "OpenDyne", "OpenDyne", "OpenDyne" },
+        { Keys::kSchemeMix, "Mix", "混合模式", "ミックス", "Микс", "Mix" },
         { Keys::kOpenDyneMix, "Mix: Tune drawing tools", "混合模式：Tune 绘制工具", "Mix：Tune の描画ツール", "Микс: инструменты рисования Tune", "Mix: herramientas de dibujo de Tune" },
         { Keys::kGridStyle, "Grid Style", "网格样式", "グリッドスタイル", "Стиль сетки", "Estilo de cuadricula" },
         { Keys::kGridStylePianoLanes, "Piano Lanes", "钢琴键槽", "ピアノレーン", "Клавиши пианино", "Teclas de piano" },

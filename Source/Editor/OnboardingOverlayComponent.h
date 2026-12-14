@@ -85,6 +85,7 @@ private:
     int stepIndex() const noexcept;
     int stepCount() const noexcept;
     bool isOpenDyne() const noexcept;
+    bool isMixMode() const noexcept;
     bool isStepApplicable(Step step) const noexcept;
 
     AppPreferences& appPreferences_;

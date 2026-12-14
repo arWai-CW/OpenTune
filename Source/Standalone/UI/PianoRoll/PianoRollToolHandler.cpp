@@ -1625,8 +1625,7 @@ void PianoRollToolHandler::switchToolFromKeyboard(ToolId tool)
 
 bool PianoRollToolHandler::allowsTuneDrawingTools() const
 {
-    return AudioEditingScheme::allowsTuneDrawingTools(
-        ctx_.getAudioEditingScheme(), ctx_.isOpenDyneMixEnabled && ctx_.isOpenDyneMixEnabled());
+    return AudioEditingScheme::allowsTuneDrawingTools(ctx_.getAudioEditingScheme());
 }
 
 void PianoRollToolHandler::moveSelectedNotesPitchByKeyboard(int direction, bool fineCents, bool resetToSung,

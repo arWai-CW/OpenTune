@@ -967,7 +967,8 @@ void OpenTuneAudioProcessor::initializeRuntimeStateOnce()
             const std::optional<std::vector<std::size_t>>& targets,
             const ScaleSnapConfig& scaleSnap,
             const NoteGeneratorParams& params,
-            bool preserveManualOutsideEdits) const override
+            bool preserveManualOutsideEdits,
+            bool shiftManualWithPitchMoves) const override
         {
             ContentAutoSnapPlan plan;
             plan.notes = snapshot.notes;
@@ -1069,7 +1070,7 @@ void OpenTuneAudioProcessor::initializeRuntimeStateOnce()
 
             const auto correction = planNoteCorrectionInRanges(
                 snapshot, calculationNotes, targetRanges, std::move(noteRanges), params,
-                preserveManualOutsideEdits);
+                preserveManualOutsideEdits, nullptr, shiftManualWithPitchMoves);
             if (!correction) {
                 plan.status = ContentAutoSnapPlan::Status::EmptyRange;
                 return plan;
@@ -5212,7 +5213,8 @@ SelectedNoteParameterEditResult OpenTuneAudioProcessor::editSelectedNoteParamete
     float vibratoDepthDefault,
     float vibratoRateDefault,
     juce::String undoDescription,
-    bool preserveManualOutsideEdits)
+    bool preserveManualOutsideEdits,
+    bool shiftManualWithPitchMoves)
 {
     SelectedNoteParameterEditResult result;
     auto* messageManager = juce::MessageManager::getInstanceWithoutCreating();
@@ -5229,7 +5231,8 @@ SelectedNoteParameterEditResult OpenTuneAudioProcessor::editSelectedNoteParamete
     }
     const auto patch = planSelectedNoteParameterEdit(
         *contentCommands_, key, *snapshot, selectedNoteIndices, expectedNotesRevision, parameterId, value,
-        retuneSpeedDefault, vibratoDepthDefault, vibratoRateDefault, preserveManualOutsideEdits);
+        retuneSpeedDefault, vibratoDepthDefault, vibratoRateDefault, preserveManualOutsideEdits,
+        shiftManualWithPitchMoves);
     if (!patch) {
         if (snapshot->notesRevision != expectedNotesRevision) {
             result.status = AudioEditingScheme::ParameterEditStatus::Failed;
@@ -5505,7 +5508,8 @@ OpenTuneAudioProcessor::NoteDraftCommitResult OpenTuneAudioProcessor::commitNote
     juce::String undoDescription,
     bool preserveManualOutsideEdits,
     std::shared_ptr<const TimeGridSnapshot> resetTimeGrid,
-    const std::vector<F0FrameRange>* manualReplacementRanges)
+    const std::vector<F0FrameRange>* manualReplacementRanges,
+    bool shiftManualWithPitchMoves)
 {
     NoteDraftCommitResult result;
     auto* messageManager = juce::MessageManager::getInstanceWithoutCreating();
@@ -5537,7 +5541,7 @@ OpenTuneAudioProcessor::NoteDraftCommitResult OpenTuneAudioProcessor::commitNote
     // N = 真正变动记录（旧 ∪ 新）的各条秒区：未改动的间隙不进入 N。
     const auto correction = ContentEditCommands::planNoteCorrectionInRanges(
         *snapshot, workingNotes, ranges, draftPlan.changedNoteRanges, params,
-        preserveManualOutsideEdits, manualReplacementRanges);
+        preserveManualOutsideEdits, manualReplacementRanges, shiftManualWithPitchMoves);
     if (!correction && (resetTimeGrid == nullptr || !ranges.empty()))
         return result;
 

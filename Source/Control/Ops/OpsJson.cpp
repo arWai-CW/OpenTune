@@ -74,7 +74,11 @@ const char* controlLanguageTag(Language language)
 
 const char* controlEditingSchemeName(AudioEditingScheme::Scheme scheme)
 {
-    return scheme == AudioEditingScheme::Scheme::NotesPrimary ? "openDyne" : "openTune";
+    switch (scheme) {
+        case AudioEditingScheme::Scheme::NotesPrimary: return "openDyne";
+        case AudioEditingScheme::Scheme::Mix: return "mix";
+        default: return "openTune";
+    }
 }
 
 JsonValue controlProcessingJson(const SharedPreferencesState& preferences, const ControlProcessingRuntime* runtime)

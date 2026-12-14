@@ -306,7 +306,8 @@ std::optional<ContentCorrectionRangesPlan> ContentEditCommands::planNoteCorrecti
     const std::vector<F0FrameRange>& ranges,
     std::vector<NoteRangeSeconds> noteRanges,
     const NoteGeneratorParams& params, bool preserveManualOutsideEdits,
-    const std::vector<F0FrameRange>* manualReplacementRanges)
+    const std::vector<F0FrameRange>* manualReplacementRanges,
+    bool shiftManualWithPitchMoves)
 {
     if (before.pitchCurve == nullptr)
         return std::nullopt;
@@ -327,6 +328,17 @@ std::optional<ContentCorrectionRangesPlan> ContentEditCommands::planNoteCorrecti
     }
     const auto mergeable = mergeFrameRanges(std::move(affected));
     auto scratch = PitchCurve::fromSnapshot(before.pitchCurve);
+    if (shiftManualWithPitchMoves) {
+        // 混合模式：音符 pitchOffset 变化的帧区内，手绘/线锚段随音符一起升降。
+        // 平移先于 NoteBased 重算——重算依赖原音高在边界处的连续性，事后平移
+        // 会在 span 边界留下错位；且 manualCovered 讓位掩碼随平移后的段重算，
+        // 与旧行为一致。平移段全部落在写区内（音符帧体扩展覆盖），隨 plan.segments
+        // 一并提交，撤销天然还原。
+        const auto spans = collectNotePitchShiftSpans(before.notes, notes, timeline);
+        if (!spans.empty())
+            scratch->replaceCorrectionSegments(
+                shiftManualCorrectionSegments(scratch->getSnapshot()->getCorrectionSegments(), spans));
+    }
     const float pitchRatio = static_cast<float>(before.pitchShiftSettings.getPitchRatio());
     ContentCorrectionRangesPlan plan;
     plan.noteRanges = std::move(noteRanges);

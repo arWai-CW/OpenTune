@@ -1115,6 +1115,253 @@ bool testTuneNoOpWithoutVoicedOverlapOrPitchChanges()
         && noVoicedOverlap.hasClipOverlap && !noVoicedOverlap.hasVoicedOverlap && noVoicedOverlap.segments.empty()
         && equal.hasClipOverlap && equal.hasVoicedOverlap && equal.segments.empty();
 }
+
+// ── 移動式跟參考軌修音（planPitchReferenceNoteCorrection） ──────────
+// 測試曲線一律 hopSize=1、sampleRate=4（0.25 秒/幀），內容與時間線一對一。
+// 音符 start/endTime 以秒計（內容域），幀 f 的中心時間為 f·0.25 秒。
+
+Note makeMoveTuneNote(double startSeconds, double endSeconds, float pitch,
+                      float originalPitch, float pitchOffset = 0.0f,
+                      float retuneSpeed = 1.0f, float driftScale = 1.0f)
+{
+    Note note;
+    note.startTime = startSeconds;
+    note.endTime = endSeconds;
+    note.pitch = pitch;
+    note.originalPitch = originalPitch;
+    note.pitchOffset = pitchOffset;
+    note.retuneSpeed = retuneSpeed;
+    note.pitchDriftScale = driftScale;
+    return note;
+}
+
+// 目標音符整體偏低時，pitchOffset 應被平移到參考軌的音高中心。
+bool testMoveTuneAlignsPitchOffsetToReference()
+{
+    const auto grid = TimeGridSnapshot::makeIdentity(5.0);
+    // 20 幀常數 200 Hz；音符覆幀 2..6（0.5–1.5 秒），pitch 即為中心音高。
+    auto target = PitchReferenceSnapshot{{0.0, 5.0, 0.0, 5.0}, grid,
+        makeCurve(std::vector<float>(20, 200.0f))};
+    target.notes.push_back(makeMoveTuneNote(0.5, 1.5, 200.0f, 200.0f));
+    // 參考軌常數 220 Hz ≈ 目標上方 1.65 半音（同音級，無八度問題）。
+    const PitchReferenceSnapshot reference{{0.0, 5.0, 0.0, 5.0}, grid,
+        makeCurve(std::vector<float>(20, 220.0f))};
+
+    const auto result = planPitchReferenceNoteCorrection(target, {reference}, {}, 1.0f);
+    if (!result.hasClipOverlap || !result.hasVoicedOverlap || result.plans.size() != 1)
+        return false;
+    const auto& plan = result.plans[0];
+    const double expected = 12.0 * std::log2(220.0 / 200.0);
+    return plan.changed && std::abs(plan.pitchOffset - expected) < 0.05
+        && plan.deltaSemitones > 1.5f
+        && result.notes[plan.noteIndex].pitchOffset == plan.pitchOffset;
+}
+
+// 已對齊時不應產生任何變化（誤差已在容差內，無實質改善）。
+bool testMoveTuneNoOpWhenAlreadyAligned()
+{
+    const auto grid = TimeGridSnapshot::makeIdentity(5.0);
+    auto target = PitchReferenceSnapshot{{0.0, 5.0, 0.0, 5.0}, grid,
+        makeCurve(std::vector<float>(20, 200.0f))};
+    target.notes.push_back(makeMoveTuneNote(0.5, 1.5, 200.0f, 200.0f));
+    const PitchReferenceSnapshot reference{{0.0, 5.0, 0.0, 5.0}, grid,
+        makeCurve(std::vector<float>(20, 200.0f))};
+
+    const auto result = planPitchReferenceNoteCorrection(target, {reference}, {}, 1.0f);
+    return result.hasClipOverlap && result.hasVoicedOverlap && result.plans.empty()
+        && result.notes[0].pitchOffset == 0.0f
+        && result.notes[0].pitchDriftScale == 1.0f;
+}
+
+// 參考軌平滑無飄移時，pitchDriftScale 應被自動壓低（低頻走勢被壓平）。
+bool testMoveTuneReducesDriftScaleForSmoothReference()
+{
+    const auto grid = TimeGridSnapshot::makeIdentity(5.0);
+    std::vector<float> targetF0(20, 200.0f);
+    // 音符幀 2..17（0.5–4.5 秒）：線性下飄約 3 半音。
+    for (int f = 2; f <= 17; ++f) {
+        const double phase = static_cast<double>(f - 2) / 15.0;
+        targetF0[static_cast<size_t>(f)] = static_cast<float>(200.0 * std::pow(2.0, -3.0 * phase / 12.0));
+    }
+    auto target = PitchReferenceSnapshot{{0.0, 5.0, 0.0, 5.0}, grid, makeCurve(targetF0)};
+    // pitch 設為音符中段的實際頻率：dev 反映走勢而非常數偏移。
+    target.notes.push_back(makeMoveTuneNote(0.5, 4.5, 174.0f, 174.0f, 0.0f, 0.0f, 1.0f));
+    // 參考軌常數 174 Hz（無飄移）。
+    const PitchReferenceSnapshot reference{{0.0, 5.0, 0.0, 5.0}, grid,
+        makeCurve(std::vector<float>(20, 174.0f))};
+
+    const auto result = planPitchReferenceNoteCorrection(target, {reference}, {}, 0.0f);
+    if (!result.hasVoicedOverlap || result.plans.size() != 1)
+        return false;
+    const auto& plan = result.plans[0];
+    return plan.changed && plan.pitchDriftScale < 0.9f
+        && result.notes[plan.noteIndex].pitchDriftScale == plan.pitchDriftScale;
+}
+
+// 參考軌有較大走勢時，pitchDriftScale 應被放大以逼近參考線條。
+bool testMoveTuneBoostsDriftScaleForDriftingReference()
+{
+    const auto grid = TimeGridSnapshot::makeIdentity(5.0);
+    std::vector<float> targetF0(20, 200.0f);
+    std::vector<float> referenceF0(20, 200.0f);
+    // 目標緩慢下飄 1 半音，參考下飄 2 半音：最佳 s ≈ 2。
+    for (int f = 2; f <= 17; ++f) {
+        const double phase = static_cast<double>(f - 2) / 15.0;
+        targetF0[static_cast<size_t>(f)] = static_cast<float>(200.0 * std::pow(2.0, -1.0 * phase / 12.0));
+        referenceF0[static_cast<size_t>(f)] = static_cast<float>(200.0 * std::pow(2.0, -2.0 * phase / 12.0));
+    }
+    auto target = PitchReferenceSnapshot{{0.0, 5.0, 0.0, 5.0}, grid, makeCurve(targetF0)};
+    target.notes.push_back(makeMoveTuneNote(0.5, 4.5, 196.0f, 196.0f, 0.0f, 0.0f, 1.0f));
+    const PitchReferenceSnapshot reference{{0.0, 5.0, 0.0, 5.0}, grid, makeCurve(referenceF0)};
+
+    const auto result = planPitchReferenceNoteCorrection(target, {reference}, {}, 0.0f);
+    if (!result.hasVoicedOverlap || result.plans.size() != 1)
+        return false;
+    return result.plans[0].pitchDriftScale > 1.2f;
+}
+
+// 目標有顫音而參考平滑時，音高調製（retuneSpeed）應被推高以壓平波動。
+bool testMoveTuneRaisesRetuneSpeedForSmoothReference()
+{
+    const auto grid = TimeGridSnapshot::makeIdentity(10.0);
+    std::vector<float> targetF0(40, 200.0f);
+    // 音符幀 2..37（0.5–9.5 秒）：±0.5 半音的慢顫音（retune 初值 0 = 全保留）。
+    for (int f = 2; f <= 37; ++f) {
+        const double phase = 2.0 * 3.14159265358979323846 * (f - 2) / 12.0;
+        targetF0[static_cast<size_t>(f)] = static_cast<float>(200.0 * std::pow(2.0, 0.5 * std::sin(phase) / 12.0));
+    }
+    auto target = PitchReferenceSnapshot{{0.0, 10.0, 0.0, 10.0}, grid, makeCurve(targetF0)};
+    target.notes.push_back(makeMoveTuneNote(0.5, 9.5, 200.0f, 200.0f, 0.0f, 0.0f, 1.0f));
+    const PitchReferenceSnapshot reference{{0.0, 10.0, 0.0, 10.0}, grid,
+        makeCurve(std::vector<float>(40, 200.0f))};
+
+    const auto result = planPitchReferenceNoteCorrection(target, {reference}, {}, 0.0f);
+    if (!result.hasVoicedOverlap || result.plans.size() != 1)
+        return false;
+    return result.plans[0].retuneSpeed > 0.9f;
+}
+
+// 無參考軌 / 無重疊 / 參考全無聲：音符保持原樣。
+bool testMoveTuneNoOpWithoutOverlap()
+{
+    const auto grid = TimeGridSnapshot::makeIdentity(5.0);
+    auto target = PitchReferenceSnapshot{{0.0, 5.0, 0.0, 5.0}, grid,
+        makeCurve(std::vector<float>(20, 200.0f))};
+    target.notes.push_back(makeMoveTuneNote(0.5, 1.5, 200.0f, 200.0f));
+    const PitchReferenceSnapshot adjacent{{6.0, 5.0, 0.0, 5.0}, grid,
+        makeCurve(std::vector<float>(20, 300.0f))};
+    const PitchReferenceSnapshot unvoiced{{0.0, 5.0, 0.0, 5.0}, grid,
+        makeCurve(std::vector<float>(20, 0.0f))};
+
+    const auto none = planPitchReferenceNoteCorrection(target, {}, {}, 1.0f);
+    const auto noClip = planPitchReferenceNoteCorrection(target, {adjacent}, {}, 1.0f);
+    const auto noVoiced = planPitchReferenceNoteCorrection(target, {unvoiced}, {}, 1.0f);
+    return !none.hasClipOverlap && none.plans.empty()
+        && !noClip.hasClipOverlap && noClip.plans.empty()
+        && noVoiced.hasClipOverlap && !noVoiced.hasVoicedOverlap && noVoiced.plans.empty()
+        && noVoiced.notes[0].pitchOffset == 0.0f;
+}
+
+// 選取範圍外的音符不受影響。
+bool testMoveTuneRespectsSelectionRanges()
+{
+    const auto grid = TimeGridSnapshot::makeIdentity(10.0);
+    auto target = PitchReferenceSnapshot{{0.0, 10.0, 0.0, 10.0}, grid,
+        makeCurve(std::vector<float>(40, 200.0f))};
+    target.notes.push_back(makeMoveTuneNote(0.5, 1.5, 200.0f, 200.0f));
+    target.notes.push_back(makeMoveTuneNote(7.5, 9.5, 200.0f, 200.0f));
+    const PitchReferenceSnapshot reference{{0.0, 10.0, 0.0, 10.0}, grid,
+        makeCurve(std::vector<float>(40, 220.0f))};
+
+    // 只選第一個音符的幀體（幀 2..6）。
+    const auto result = planPitchReferenceNoteCorrection(target, {reference}, {{2, 7}}, 1.0f);
+    if (!result.hasVoicedOverlap || result.plans.size() != 1)
+        return false;
+    return result.plans[0].noteIndex == 0
+        && result.notes[1].pitchOffset == 0.0f && !result.notes[1].dirty;
+}
+
+
+// 音色保留（反退化）：參考軌有同等幅度顫音時，retune 必須保持低值，
+// 不能把歌手的顫音壓平——這是移動式修音相對於強硬模式的核心承諾。
+bool testMoveTunePreservesVibratoWhenReferenceWobbles()
+{
+    const auto grid = TimeGridSnapshot::makeIdentity(10.0);
+    std::vector<float> targetF0(40, 200.0f);
+    for (int f = 2; f <= 37; ++f) {
+        const double phase = 2.0 * 3.14159265358979323846 * (f - 2) / 12.0;
+        targetF0[static_cast<size_t>(f)] = static_cast<float>(200.0 * std::pow(2.0, 0.5 * std::sin(phase) / 12.0));
+    }
+    auto target = PitchReferenceSnapshot{{0.0, 10.0, 0.0, 10.0}, grid, makeCurve(targetF0)};
+    target.notes.push_back(makeMoveTuneNote(0.5, 9.5, 200.0f, 200.0f, 0.0f, 0.0f, 1.0f));
+    // 參考軌同幅度顫音但相位隨機（相差半個週期）：能量比擬合應給 k≈1。
+    std::vector<float> refF0(40, 200.0f);
+    for (int f = 2; f <= 37; ++f) {
+        const double phase = 2.0 * 3.14159265358979323846 * (f - 2) / 12.0 + 3.14159265358979323846;
+        refF0[static_cast<size_t>(f)] = static_cast<float>(200.0 * std::pow(2.0, 0.5 * std::sin(phase) / 12.0));
+    }
+    const PitchReferenceSnapshot reference{{0.0, 10.0, 0.0, 10.0}, grid, makeCurve(refF0)};
+
+    const auto result = planPitchReferenceNoteCorrection(target, {reference}, {}, 0.0f);
+    // 波形已匹配時應無改善空間（no-op），或即使介入 retune 也必須保持低位。
+    if (result.plans.empty())
+        return true;
+    return result.plans.size() == 1 && result.plans[0].retuneSpeed < 0.3f;
+}
+
+// 調製縮放：參考顫音幅度只有目標一半時，retune 應落在中間值
+//（部分壓平），而非全壓或完全不動。
+bool testMoveTuneScalesModulationToMatchReferenceAmplitude()
+{
+    const auto grid = TimeGridSnapshot::makeIdentity(10.0);
+    std::vector<float> targetF0(40, 200.0f);
+    for (int f = 2; f <= 37; ++f) {
+        const double phase = 2.0 * 3.14159265358979323846 * (f - 2) / 12.0;
+        targetF0[static_cast<size_t>(f)] = static_cast<float>(200.0 * std::pow(2.0, 0.5 * std::sin(phase) / 12.0));
+    }
+    auto target = PitchReferenceSnapshot{{0.0, 10.0, 0.0, 10.0}, grid, makeCurve(targetF0)};
+    target.notes.push_back(makeMoveTuneNote(0.5, 9.5, 200.0f, 200.0f, 0.0f, 0.0f, 1.0f));
+    std::vector<float> refF0(40, 200.0f);
+    for (int f = 2; f <= 37; ++f) {
+        const double phase = 2.0 * 3.14159265358979323846 * (f - 2) / 12.0;
+        refF0[static_cast<size_t>(f)] = static_cast<float>(200.0 * std::pow(2.0, 0.25 * std::sin(phase) / 12.0));
+    }
+    const PitchReferenceSnapshot reference{{0.0, 10.0, 0.0, 10.0}, grid, makeCurve(refF0)};
+
+    const auto result = planPitchReferenceNoteCorrection(target, {reference}, {}, 0.0f);
+    if (result.plans.size() != 1)
+        return false;
+    // k = 1 - retune 應約為 0.5，即 retune 在 (0.2, 0.8) 的中間區間。
+    return result.plans[0].retuneSpeed > 0.2f && result.plans[0].retuneSpeed < 0.8f;
+}
+
+// 八度連續性：相鄰音符的最終平移量不能無故跳一個八度。
+bool testMoveTuneOctaveContinuityAcrossNotes()
+{
+    const auto grid = TimeGridSnapshot::makeIdentity(10.0);
+    auto target = PitchReferenceSnapshot{{0.0, 10.0, 0.0, 10.0}, grid,
+        makeCurve(std::vector<float>(40, 200.0f))};
+    // 兩個相鄰音符：第一個 200 Hz，第二個略偏低 190 Hz。
+    target.notes.push_back(makeMoveTuneNote(0.5, 1.5, 200.0f, 200.0f));
+    target.notes.push_back(makeMoveTuneNote(7.5, 9.5, 200.0f, 200.0f));
+    // 參考軌：第一音 240 Hz（+3.16 半音），第二音 400/1.65≈242 Hz 差一個八度
+    // 的追蹤錯誤情境——這裡用 480 Hz（高八度的 +3.16 半音），canonicalize 後
+    // 仍應包回 +3.16 半音，與第一音符的平移量連續。
+    std::vector<float> referenceF0(40, 240.0f);
+    for (int f = 30; f < 40; ++f)
+        referenceF0[static_cast<size_t>(f)] = 480.0f;
+    const PitchReferenceSnapshot reference{{0.0, 10.0, 0.0, 10.0}, grid, makeCurve(referenceF0)};
+
+    const auto result = planPitchReferenceNoteCorrection(target, {reference}, {}, 1.0f);
+    if (result.plans.size() != 2)
+        return false;
+    const double firstShift = result.plans[0].deltaSemitones;
+    const double secondShift = result.plans[1].deltaSemitones;
+    // 兩個音符的平移量差距不得接近一個八度（連續性保護生效）。
+    return std::abs(firstShift - secondShift) < 6.0
+        && std::abs(result.plans[0].pitchOffset) < 6.5f
+        && std::abs(result.plans[1].pitchOffset) < 6.5f;
+}
 } // namespace
 
 int main()
@@ -1213,6 +1460,46 @@ int main()
     }
     if (!testReferenceFirstSelectionStillFocusesTheSelectedTarget()) {
         std::fputs("FAIL: A reference selected first must not steal focus from the selected target\n", stderr);
+        return 1;
+    }
+    if (!testMoveTuneAlignsPitchOffsetToReference()) {
+        std::fputs("FAIL: Move-tune aligns pitchOffset to the reference center\n", stderr);
+        return 1;
+    }
+    if (!testMoveTuneNoOpWhenAlreadyAligned()) {
+        std::fputs("FAIL: Move-tune is a no-op when already aligned\n", stderr);
+        return 1;
+    }
+    if (!testMoveTuneReducesDriftScaleForSmoothReference()) {
+        std::fputs("FAIL: Move-tune reduces pitchDriftScale for a smooth reference\n", stderr);
+        return 1;
+    }
+    if (!testMoveTuneBoostsDriftScaleForDriftingReference()) {
+        std::fputs("FAIL: Move-tune boosts pitchDriftScale for a drifting reference\n", stderr);
+        return 1;
+    }
+    if (!testMoveTuneRaisesRetuneSpeedForSmoothReference()) {
+        std::fputs("FAIL: Move-tune raises retuneSpeed (modulation) for a smooth reference\n", stderr);
+        return 1;
+    }
+    if (!testMoveTuneNoOpWithoutOverlap()) {
+        std::fputs("FAIL: Move-tune leaves notes untouched without voiced overlap\n", stderr);
+        return 1;
+    }
+    if (!testMoveTuneRespectsSelectionRanges()) {
+        std::fputs("FAIL: Move-tune respects the selection ranges\n", stderr);
+        return 1;
+    }
+    if (!testMoveTuneOctaveContinuityAcrossNotes()) {
+        std::fputs("FAIL: Move-tune keeps adjacent note shifts octave-continuous\n", stderr);
+        return 1;
+    }
+    if (!testMoveTunePreservesVibratoWhenReferenceWobbles()) {
+        std::fputs("FAIL: Move-tune preserves vibrato when the reference also wobbles\n", stderr);
+        return 1;
+    }
+    if (!testMoveTuneScalesModulationToMatchReferenceAmplitude()) {
+        std::fputs("FAIL: Move-tune scales modulation toward reference amplitude\n", stderr);
         return 1;
     }
     std::puts("PitchReference tests passed.");

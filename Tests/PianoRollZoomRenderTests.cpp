@@ -646,7 +646,7 @@ bool verifyToolSelectionBar()
     PianoRollComponent roll(playhead, undo, {}, false);
     roll.setSize(1000, 600);
     // mix off：Draw 組僅 HandDraw/Eraser 兩成員，覆蓋最嚴格的折疊假設。
-    roll.setAudioEditingScheme(AudioEditingScheme::Scheme::NotesPrimary, false);
+    roll.setAudioEditingScheme(AudioEditingScheme::Scheme::NotesPrimary);
     roll.setExperimentalFeaturesEnabled(true);
     const auto popup = [&] { return roll.findChildWithID("pianoRollToolSelectionBar"); };
     const auto event = [](juce::Component& target, juce::Point<int> position, juce::Point<int> down,
@@ -999,7 +999,7 @@ bool verifyNoteResetControls()
     UndoManager undo;
     PianoRollComponent roll(playhead, undo, {}, false);
     roll.setSize(1000, 600);
-    roll.setAudioEditingScheme(AudioEditingScheme::Scheme::NotesPrimary, true);
+    roll.setAudioEditingScheme(AudioEditingScheme::Scheme::Mix);
     roll.setExperimentalFeaturesEnabled(true);
     roll.setProcessor(&processor);
     roll.setContentCommands(processor.getContentCommands());
