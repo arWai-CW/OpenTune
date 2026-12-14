@@ -599,6 +599,63 @@ bool runRenderCacheCapacityContract()
     return passed;
 }
 
+bool runVocoderContextInvalidationContract()
+{
+    using namespace OpenTune;
+    constexpr int hop = RenderChunkPlanner::kRenderHopSize;
+    constexpr int frameCount = 1600;
+    auto service = std::make_shared<ContentRenderService>();
+    const ContentKey key{DomainKind::StandaloneClip, 902, 0};
+    auto cache = service->getOrCreateRenderCache(key);
+    auto audio = std::make_shared<juce::AudioBuffer<float>>(1, frameCount * hop);
+    audio->clear();
+    const std::vector<float> f0(frameCount, 220.0f);
+    const std::vector<float> confidence(frameCount, 1.0f);
+    auto snapshot = std::make_shared<EditableContentSnapshot>();
+    snapshot->contentRevision = 1;
+    snapshot->pitchShiftSettings.semitone = 1;
+    snapshot->pitchCurve = std::make_shared<const PitchCurveSnapshot>(
+        f0, confidence, std::vector<PitchCorrectionSegment>{}, hop, RenderCache::kSampleRate);
+
+    PlaybackReadSource source;
+    source.contentKey = key;
+    source.canonicalBuffer = audio;
+    source.canonicalSampleRate = RenderCache::kSampleRate;
+    int owner = 0;
+    service->attachExecutionLease({&owner, nullptr, [](RenderJob& job) {
+        runChunkCompletion(*job.renderCache, job.startSample, job.endSampleExclusive,
+            std::nullopt, job.targetRevision);
+    }});
+    service->pauseRenderWorker();
+    service->submitRenderRequest(key, source, snapshot, {{0, audio->getNumSamples()}});
+    const auto initial = cache->getPendingJobs();
+    bool passed = checkRenderContract(initial.size() == 3, "vocoder_context_plan_has_three_chunks");
+    if (passed)
+    {
+        service->resumeRenderWorker();
+        service->drainRenderWorker();
+        passed = checkRenderContract(cache->isCanonicalSettled(), "vocoder_context_initial_plan_settled");
+        service->pauseRenderWorker();
+
+        const int editFrame = static_cast<int>(initial[1].startSample / hop) - 8;
+        auto edited = std::make_shared<EditableContentSnapshot>(*snapshot);
+        ++edited->contentRevision;
+        edited->pitchCurve = std::make_shared<const PitchCurveSnapshot>(
+            f0, confidence, std::vector<PitchCorrectionSegment>{
+                {editFrame, editFrame + 1, {250.0f}, PitchCorrectionSegment::Source::HandDraw}},
+            hop, RenderCache::kSampleRate);
+        service->submitRenderRequest(key, source, edited, {{editFrame * hop, (editFrame + 1) * hop}});
+        const auto pending = cache->getPendingJobs();
+        passed = checkRenderContract(
+            pending.size() == 2
+                && pending[0].startSample == initial[0].startSample
+                && pending[1].startSample == initial[1].startSample,
+            "vocoder_context_requeues_next_chunk_but_not_distant_chunk") && passed;
+    }
+    service->detachExecutionLease(&owner);
+    return passed;
+}
+
 // 队列满（kMaxQueueDepth）时，新 revision 的 reconcile 必须原地替换排队项并让
 // worker 执行最新 revision，不产生 failed chunk。
 bool runQueuedRevisionReplacementAtCapacityContract()
@@ -1243,6 +1300,8 @@ int runChild(int argc, char** argv)
     if (! runRenderCacheCompletionContract())
         return 1;
     if (!runVocoderInferenceErrorMappingContract())
+        return 1;
+    if (!runVocoderContextInvalidationContract())
         return 1;
     if (!runQueuedRevisionReplacementAtCapacityContract())
         return 1;

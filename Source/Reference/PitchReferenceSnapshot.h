@@ -83,6 +83,7 @@ PitchReferenceNoteCorrection planPitchReferenceNoteCorrection(
     const PitchReferenceSnapshot& target,
     const std::vector<PitchReferenceSnapshot>& references,
     const std::vector<F0FrameRange>& ranges,
-    float retuneSpeedDefault);
+    float retuneSpeedDefault,
+    const std::vector<int>& selectedNoteIndices = {});
 
 } // namespace OpenTune

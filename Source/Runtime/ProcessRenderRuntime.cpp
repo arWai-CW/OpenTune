@@ -7,6 +7,7 @@
 #include "../DSP/MelSpectrogram.h"
 #include "../DSP/NoteEqProcessor.h"
 #include "../Inference/VocoderDomain.h"
+#include "../Inference/VocoderPitchConditioning.h"
 #include "../Render/RenderChunkPlanner.h"
 #include "../Utils/AccelerationDetector.h"
 #include "../Utils/AppLogger.h"
@@ -14,7 +15,6 @@
 #include "../Utils/ModelPathResolver.h"
 #include "../Utils/LocalizationManager.h"
 #include "../Utils/PitchCurve.h"
-#include "../Utils/F0GapFill.h"
 #include "../Utils/TimeCoordinate.h"
 #include "ProcessF0Runtime.h"
 
@@ -1682,8 +1682,6 @@ void ProcessRenderRuntime::processChunkRenderJob(std::shared_ptr<ContentRenderSe
     auto pitchCurve = contentSnap->pitchCurve;
 
     std::vector<float> monoAudio;
-    std::vector<float> vocoderF0;
-    std::vector<float> vocoderUv;
     // Vocoder 發布的 crossfade pad（非 vocoder 路徑恆為 0，格式輸出不變）。
     int64_t pubPadLead = 0;
     int64_t pubPadTrail = 0;
@@ -2005,12 +2003,11 @@ void ProcessRenderRuntime::processChunkRenderJob(std::shared_ptr<ContentRenderSe
         // padding 瞬態。發布時只保留短 crossfade pad（renderer 端 clamp 於
         // RenderCache::kBoundaryCrossfadeHalfWindowSamples），深延伸僅供
         // 推理、不進入 RenderCache。
-        auto vocoderSourceF0 = materializeEffectiveF0Range(
+        const auto preFillF0 = materializeEffectiveF0Range(
             *contentSnap, 0, static_cast<int>(originalF0.size()));
-        const auto preFillF0 = vocoderSourceF0;
         constexpr int kVocoderLeadMinFrames = 16;
-        constexpr int kVocoderLeadMaxFrames = 129; // ≈1.5s @ hop 512/44.1k
-        constexpr int kVocoderTrailFrames = 32;
+        constexpr int kVocoderLeadMaxFrames = RenderChunkPlanner::kVocoderLeadMaxFrames;
+        constexpr int kVocoderTrailFrames = RenderChunkPlanner::kVocoderTrailFrames;
         const double maxLeadSeconds = static_cast<double>(kVocoderLeadMaxFrames) * hopDuration;
         int leadFramesDesired = kVocoderLeadMaxFrames;
         if (!preFillF0.empty() && decision.trueStartSeconds > melTimelineStart)
@@ -2109,54 +2106,9 @@ void ProcessRenderRuntime::processChunkRenderJob(std::shared_ptr<ContentRenderSe
         auto conditioning = std::move(conditioningResult).value();
         const int actualFrames = static_cast<int>(conditioning.size() / conditioningConfig.nMels);
 
-        // Gap filling remains the ordinary vocoder's complete-timeline conditioning rule.
-        // vocoderSourceF0 / preFillF0 已在上方推理延伸規劃時建立。
-        OpenTune::fillF0GapsForVocoder(vocoderSourceF0, pitchCurve->getErasedRanges());
-
-        vocoderF0.assign(static_cast<size_t>(actualFrames), 0.0f);
-        vocoderUv.assign(static_cast<size_t>(actualFrames), 0.0f);
-        // 帧号由时间线的乘法判据给出，插值小数在同一网格上取：
-        // 连续帧位置在最坏情况会落到 -1 ULP，用它判断越界会把合法帧误丢。
-        for (int i = 0; i < actualFrames; ++i)
-        {
-            const double melTimeSec = TimeCoordinate::stepsToSeconds(i, hopDuration, extInferStartSeconds);
-            // 半开覆盖 [timeAtFrame(0), timeAtFrame(end))：覆盖外不插值，按静音条件化。
-            if (melTimeSec < melTimelineStart || melTimeSec >= melTimelineEnd)
-                continue;
-            const int globalIdx0 = melTimeline.frameAtOrBefore(melTimeSec);
-            const int srcIdx0 = globalIdx0 - f0StartFrame;
-            if (srcIdx0 < 0 || srcIdx0 >= numF0Frames)
-                continue;
-            const int srcIdx1 = std::min(srcIdx0 + 1, numF0Frames - 1);
-            const double frac = TimeCoordinate::secondsToStepPosition(
-                melTimeSec - melTimeline.timeAtFrame(globalIdx0), melTimeline.secondsPerFrame());
-            const int globalIdx1 = f0StartFrame + srcIdx1;
-            const bool erased0 = isErased(globalIdx0);
-            const bool erased1 = isErased(globalIdx1);
-            const float f0_0 = erased0 ? 0.0f : (globalIdx0 >= 0
-                && globalIdx0 < static_cast<int>(vocoderSourceF0.size())
-                ? vocoderSourceF0[static_cast<size_t>(globalIdx0)] : 0.0f);
-            const float f0_1 = erased1 ? 0.0f : (globalIdx1 >= 0
-                && globalIdx1 < static_cast<int>(vocoderSourceF0.size())
-                ? vocoderSourceF0[static_cast<size_t>(globalIdx1)] : 0.0f);
-            if (erased0 || erased1)
-                vocoderF0[static_cast<size_t>(i)] = 0.0f;
-            else if (f0_0 > 0.0f && f0_1 > 0.0f)
-                vocoderF0[static_cast<size_t>(i)] =
-                    static_cast<float>(std::exp(std::log(f0_0) * (1.0 - frac) + std::log(f0_1) * frac));
-            else if (f0_0 > 0.0f)
-                vocoderF0[static_cast<size_t>(i)] = f0_0;
-            else if (f0_1 > 0.0f)
-                vocoderF0[static_cast<size_t>(i)] = f0_1;
-
-            const bool voiced0 = globalIdx0 >= 0
-                && globalIdx0 < static_cast<int>(preFillF0.size())
-                && preFillF0[static_cast<size_t>(globalIdx0)] > 0.0f;
-            const bool voiced1 = globalIdx1 >= 0
-                && globalIdx1 < static_cast<int>(preFillF0.size())
-                && preFillF0[static_cast<size_t>(globalIdx1)] > 0.0f;
-            vocoderUv[static_cast<size_t>(i)] = (erased0 || erased1) ? 0.0f : ((voiced0 || voiced1) ? 1.0f : 0.0f);
-        }
+        const auto pitchConditioning = makeVocoderPitchConditioning(
+            melTimeline, preFillF0, pitchCurve->getErasedRanges(),
+            extInferStartSeconds, hopDuration, actualFrames);
 
         // ---- 阶段 A：执行（持执行权；此处不做任何逐样本后处理）----
         std::vector<float> synthAudio;
@@ -2191,9 +2143,9 @@ void ProcessRenderRuntime::processChunkRenderJob(std::shared_ptr<ContentRenderSe
                 return;
             }
 
-            AppLogger::log("VocoderTrace: run start f0_frames=" + juce::String(vocoderF0.size()));
+            AppLogger::log("VocoderTrace: run start f0_frames=" + juce::String(pitchConditioning.f0.size()));
             auto synth = domain->synthesize(
-                vocoderF0, vocoderUv,
+                pitchConditioning.f0, pitchConditioning.voiced,
                 conditioning.empty() ? nullptr : conditioning.data(), conditioning.size());
             AppLogger::log("VocoderTrace: run end samples="
                 + juce::String(static_cast<juce::int64>(synth.ok() ? synth.value().size() : 0)));

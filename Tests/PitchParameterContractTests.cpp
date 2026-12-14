@@ -9,6 +9,7 @@
 #include "Utils/PitchUtils.h"
 #include "Utils/AudioEditingScheme.h"
 #include "Utils/F0GapFill.h"
+#include "Inference/VocoderPitchConditioning.h"
 
 #include <cmath>
 #include <cstdio>
@@ -129,6 +130,31 @@ static void testGapFillIsIndependentOnEachSideOfErasedRange()
     check(f0[2] == 0.0f, "erased boundary remains zero");
 }
 
+static void testVocoderPitchConditioningAcrossChunkBoundary()
+{
+    const OpenTune::F0Timeline timeline(8, 1024.0, 14, 0.125);
+    const std::vector<float> effectiveF0{
+        0.0f, 0.0f, 0.0f, 220.0f, 221.0f, 222.0f, 223.0f,
+        224.0f, 225.0f, 226.0f, 227.0f, 228.0f, 229.0f, 230.0f};
+    const double start = timeline.timeAtFrame(0);
+    const double hop = timeline.secondsPerFrame();
+    const auto left = OpenTune::makeVocoderPitchConditioning(timeline, effectiveF0, {}, start, hop, 9);
+    const auto right = OpenTune::makeVocoderPitchConditioning(timeline, effectiveF0, {}, start, hop, 15);
+    constexpr int rightCoreStart = 7;
+    check(right.voiced[0] == 0.0f && right.voiced[1] == 0.0f,
+          "gap-filled pitch does not voice the silence before the onset");
+    for (int i = 3; i < rightCoreStart; ++i) {
+        check(std::abs(right.f0[i] - effectiveF0[i]) < 0.01f && right.voiced[i] == 1.0f,
+              "right chunk retains pitch and voicing throughout sustained-note pre-roll");
+    }
+    for (size_t i = 0; i < left.f0.size(); ++i)
+        check(left.f0[i] == right.f0[i] && left.voiced[i] == right.voiced[i],
+              "both chunks receive identical pitch conditioning from the shared onset");
+    check(right.f0[13] > 0.0f && right.voiced[13] == 1.0f
+          && right.f0[14] == 0.0f && right.voiced[14] == 0.0f,
+          "pitch and voicing stop at the half-open analysis boundary");
+}
+
 int main()
 {
     std::printf("PitchParameterContractTests:\n");
@@ -140,6 +166,7 @@ int main()
     testErasedRangesBlockGapFill();
     testOrdinaryGapsStillUseLogInterpolation();
     testGapFillIsIndependentOnEachSideOfErasedRange();
+    testVocoderPitchConditioningAcrossChunkBoundary();
     if (failures == 0) { std::printf("All tests passed.\n"); return 0; }
     std::fprintf(stderr, "%d test(s) FAILED.\n", failures);
     return 1;
