@@ -676,6 +676,7 @@ void ReferenceEditor::syncOverlay(const juce::ARARegionSequence* focusedTrack, C
     std::vector<PitchReferenceSnapshot> references;
     std::vector<ReferenceLeadIsolation::Input> unknown;
     std::vector<ReferenceLeadIsolation::Input> pendingIsolation;
+    bool waitingForOriginalPitch = false;
     harmonyInputs_.clear();
     if (dc != nullptr && pitchReferenceTrack_ != nullptr)
     {
@@ -685,6 +686,9 @@ void ReferenceEditor::syncOverlay(const juce::ARARegionSequence* focusedTrack, C
             if (!region.contentProjection.isValid())
                 continue;
             const auto content = dc->readContentSnapshot(region.contentKey);
+            if (content != nullptr && (content->originalF0State == OriginalF0State::NotRequested
+                                       || content->originalF0State == OriginalF0State::Extracting))
+                waitingForOriginalPitch = true;
             if (content == nullptr || content->timeGrid == nullptr
                 || content->pitchCurve == nullptr || content->pitchCurve->isEmpty())
                 continue;
@@ -725,13 +729,13 @@ void ReferenceEditor::syncOverlay(const juce::ARARegionSequence* focusedTrack, C
         else
             ++it;
     pianoRoll_.setPitchReferences(std::move(references));
-    if (harmonyInputs_.empty() && isolatingLead_)
+    if (harmonyInputs_.empty() && !waitingForOriginalPitch && isolatingLead_)
         cancelLeadAnalysis();
     if (!unknown.empty() && leadRun_ == nullptr)
         startLeadAnalysis(std::move(unknown), false);
     else if (!pendingIsolation.empty() && leadRun_ == nullptr)
         startLeadAnalysis(std::move(pendingIsolation), true);
-    else if (leadRun_ == nullptr && useIsolatedLead_ && !hasUsableIsolatedLead())
+    else if (leadRun_ == nullptr && useIsolatedLead_ && !waitingForOriginalPitch && !hasUsableIsolatedLead())
         useIsolatedLead_ = false;
     refreshControls();
 }
@@ -936,7 +940,7 @@ void ReferenceEditor::startLeadAnalysis(std::vector<ReferenceLeadIsolation::Inpu
                 && !rememberLeadModelPath(model.file))
                 AppLogger::warn("[ReferenceLead] Could not save model path");
             if (isolate)
-                safe->useIsolatedLead_ = !failed && safe->hasUsableIsolatedLead();
+                safe->useIsolatedLead_ = !failed && (safe->useIsolatedLead_ || safe->hasUsableIsolatedLead());
             safe->syncOverlay(safe->lastFocusedTrack_, safe->lastActiveContent_);
             if (isolate && modelLoadFailed)
                 safe->promptForLeadModel(LOC(kLeadIsolationModelInvalid));
