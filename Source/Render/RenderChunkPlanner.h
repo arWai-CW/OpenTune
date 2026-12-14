@@ -19,6 +19,8 @@ public:
     // 共用。独立于 F0 提取 frame hop 与 Vocoder 内部 hop，是 Stage1 渲染的
     // 固定常数，无第二来源。
     static constexpr int kRenderHopSize = 512;
+    static constexpr int kVocoderLeadMaxFrames = 129;
+    static constexpr int kVocoderTrailFrames = 32;
 
     struct ChunkRange
     {

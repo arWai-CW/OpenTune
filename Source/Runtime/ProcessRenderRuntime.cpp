@@ -2006,8 +2006,8 @@ void ProcessRenderRuntime::processChunkRenderJob(std::shared_ptr<ContentRenderSe
         const auto preFillF0 = materializeEffectiveF0Range(
             *contentSnap, 0, static_cast<int>(originalF0.size()));
         constexpr int kVocoderLeadMinFrames = 16;
-        constexpr int kVocoderLeadMaxFrames = 129; // ≈1.5s @ hop 512/44.1k
-        constexpr int kVocoderTrailFrames = 32;
+        constexpr int kVocoderLeadMaxFrames = RenderChunkPlanner::kVocoderLeadMaxFrames;
+        constexpr int kVocoderTrailFrames = RenderChunkPlanner::kVocoderTrailFrames;
         const double maxLeadSeconds = static_cast<double>(kVocoderLeadMaxFrames) * hopDuration;
         int leadFramesDesired = kVocoderLeadMaxFrames;
         if (!preFillF0.empty() && decision.trueStartSeconds > melTimelineStart)

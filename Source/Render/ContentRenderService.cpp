@@ -261,6 +261,26 @@ bool ContentRenderService::enqueueRender(
     for (const auto& range : chunkRanges)
         fullPlan.push_back({range.startSample, range.endSampleExclusive});
 
+    auto dependencyRanges = requestRanges;
+    if (job.contentSnapshot->hasUsableOriginalF0())
+    {
+        const auto& curve = job.contentSnapshot->pitchCurve;
+        constexpr int64_t leadSamples =
+            RenderChunkPlanner::kVocoderLeadMaxFrames * RenderChunkPlanner::kRenderHopSize;
+        constexpr int64_t trailSamples =
+            RenderChunkPlanner::kVocoderTrailFrames * RenderChunkPlanner::kRenderHopSize;
+        const int64_t interpolationSamples = TimeCoordinate::secondsToSamplesCeil(
+            TimeCoordinate::secondsPerFrameFor(curve->getHopSize(), curve->getSampleRate()),
+            RenderCache::kSampleRate);
+        for (auto& range : dependencyRanges)
+        {
+            if (range.empty())
+                continue;
+            range.begin = std::max<int64_t>(0, range.begin - trailSamples - interpolationSamples);
+            range.end = std::min(contentSampleCount, range.end + leadSamples);
+        }
+    }
+
     // A new Stage1 batch supersedes every derived Stage2 result once, not per chunk.
     // Only invalidate when state actually changed — a no-op reconcile must not destroy
     // existing TimeStretchCache entries.
@@ -270,7 +290,7 @@ bool ContentRenderService::enqueueRender(
     renderWorker_.reconcileAndSyncStage1Queue(job, [&]() {
         const auto reconcileResult = job.renderCache->reconcileFullPlanAndRequest(
             fullPlan,
-            requestRanges,
+            dependencyRanges,
             job.contentSnapshot->contentRevision);
 
         stateChanged = reconcileResult.stateChanged;
