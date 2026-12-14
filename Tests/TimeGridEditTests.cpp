@@ -5,6 +5,7 @@
 #include "Utils/TimeGridEdit.h"
 #include "Utils/LegacyNoteGenerator.h"
 #include "Utils/PitchUtils.h"
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 #include <limits>
@@ -864,6 +865,120 @@ bool checkDeleteSelectedHandleAndEndpoints()
         && missing.snapshot == nullptr;
 }
 
+// 構造含多個非端點 handle 的網格（中間帶 warp，便於驗證刪除不影響保留 handle）。
+std::shared_ptr<const TimeGridSnapshot> batchDeleteGrid()
+{
+    return grid({
+        handle(51, 0.0, 0.0, HandleKind::ClipStart),
+        handle(52, 0.3, 0.32),
+        handle(53, 0.6, 0.55),
+        handle(54, 0.9, 0.9),
+        handle(55, 1.5, 1.5, HandleKind::ClipEnd)
+    });
+}
+
+// 驗證網格基本不變量：嚴格遞增、端點位置、總時長守恆。
+bool gridInvariantsHold(const TimeGridSnapshot& snapshot)
+{
+    const auto& handles = snapshot.handles();
+    if (handles.size() < 2 || handles.front().kind != HandleKind::ClipStart
+        || handles.back().kind != HandleKind::ClipEnd
+        || handles.front().source_seconds != 0.0 || handles.front().output_seconds != 0.0)
+        return false;
+    for (size_t i = 1; i < handles.size(); ++i) {
+        if (handles[i].source_seconds <= handles[i - 1].source_seconds
+            || handles[i].output_seconds <= handles[i - 1].output_seconds)
+            return false;
+    }
+    for (size_t i = 1; i + 1 < handles.size(); ++i)
+        if (handles[i].isEndpoint())
+            return false;
+    return std::abs(handles.back().source_seconds - handles.back().output_seconds) < 1e-9;
+}
+
+bool checkBatchDeleteMultipleValidHandles()
+{
+    const auto original = batchDeleteGrid();
+    if (original == nullptr)
+        return false;
+    const auto result = planTimeGridDeleteMany(original, {52, 54});
+    if (result.status != TimeGridDeleteStatus::Deleted || result.snapshot == nullptr)
+        return false;
+
+    // 應刪除 52、54，保留 51、53、55。
+    const auto& handles = result.snapshot->handles();
+    if (handles.size() != 3 || handles[0].id != 51 || handles[1].id != 53 || handles[2].id != 55)
+        return false;
+    if (result.deletedHandleIds.size() != 2)
+        return false;
+    const auto deleted = std::vector<uint64_t>(result.deletedHandleIds);
+    if (std::find(deleted.begin(), deleted.end(), 52) == deleted.end()
+        || std::find(deleted.begin(), deleted.end(), 54) == deleted.end())
+        return false;
+
+    // 保留 handle 的 source/output（stretch 關係）不得改變。
+    if (handles[1].source_seconds != 0.6 || std::abs(handles[1].output_seconds - 0.55) > 1e-12)
+        return false;
+    if (!gridInvariantsHold(*result.snapshot))
+        return false;
+    // 原快照不得被修改。
+    return original->handles().size() == 5;
+}
+
+bool checkBatchDeleteAdjacentHandles()
+{
+    const auto original = batchDeleteGrid();
+    const auto result = planTimeGridDeleteMany(original, {52, 53, 54});
+    if (result.status != TimeGridDeleteStatus::Deleted || result.snapshot == nullptr)
+        return false;
+    const auto& handles = result.snapshot->handles();
+    // 只剩兩個端點，映射回歸 identity。
+    return handles.size() == 2
+        && handles[0].kind == HandleKind::ClipStart
+        && handles[1].kind == HandleKind::ClipEnd
+        && result.snapshot->isIdentity()
+        && result.deletedHandleIds.size() == 3
+        && gridInvariantsHold(*result.snapshot);
+}
+
+bool checkBatchDeleteMixedValidEndpointAndUnknown()
+{
+    const auto original = batchDeleteGrid();
+    // 52 有效；51/55 是端點；99 不存在；0 是無效佔位；重複 ID 52 不得造成二次刪除。
+    const auto result = planTimeGridDeleteMany(original, {52, 51, 55, 99, 0, 52});
+    if (result.status != TimeGridDeleteStatus::Deleted || result.snapshot == nullptr)
+        return false;
+    const auto& handles = result.snapshot->handles();
+    if (handles.size() != 4 || result.deletedHandleIds.size() != 1
+        || result.deletedHandleIds[0] != 52)
+        return false;
+    // 端點必須仍在原位。
+    if (handles.front().id != 51 || handles.back().id != 55)
+        return false;
+    return gridInvariantsHold(*result.snapshot);
+}
+
+bool checkBatchDeleteOnlyEndpointsOrUnknownIsNotApplied()
+{
+    const auto original = batchDeleteGrid();
+    const auto endpointsOnly = planTimeGridDeleteMany(original, {51, 55});
+    const auto unknownOnly = planTimeGridDeleteMany(original, {98, 99});
+    const auto mixed = planTimeGridDeleteMany(original, {51, 99});
+    const auto empty = planTimeGridDeleteMany(original, {});
+    const auto nullGrid = planTimeGridDeleteMany(nullptr, {52});
+    return endpointsOnly.status == TimeGridDeleteStatus::Endpoint
+        && endpointsOnly.snapshot == nullptr
+        && endpointsOnly.deletedHandleIds.empty()
+        && unknownOnly.status == TimeGridDeleteStatus::NotFound
+        && unknownOnly.snapshot == nullptr
+        && mixed.status == TimeGridDeleteStatus::Endpoint
+        && mixed.snapshot == nullptr
+        && empty.status == TimeGridDeleteStatus::NotFound
+        && empty.snapshot == nullptr
+        && nullGrid.status == TimeGridDeleteStatus::NotFound
+        && nullGrid.snapshot == nullptr;
+}
+
 bool checkResetRestoresSourceTimingAndPreservesHandles()
 {
     auto handles = insertGrid()->handles();
@@ -1136,6 +1251,23 @@ int main()
         std::cerr << "TimeGrid selected-handle delete failed\n";
         return 1;
     }
+    if (!checkBatchDeleteMultipleValidHandles()) {
+        std::cerr << "TimeGrid batch delete of multiple valid handles failed\n";
+        return 1;
+    }
+    if (!checkBatchDeleteAdjacentHandles()) {
+        std::cerr << "TimeGrid batch delete of adjacent handles failed\n";
+        return 1;
+    }
+    if (!checkBatchDeleteMixedValidEndpointAndUnknown()) {
+        std::cerr << "TimeGrid batch delete with mixed endpoint/unknown ids failed\n";
+        return 1;
+    }
+    if (!checkBatchDeleteOnlyEndpointsOrUnknownIsNotApplied()) {
+        std::cerr << "TimeGrid batch delete of endpoint/unknown-only ids was wrongly applied\n";
+        return 1;
+    }
+    std::cout << "TimeGrid batch delete removes multiple non-endpoint handles in one validated snapshot.\n";
     if (!checkResetRestoresSourceTimingAndPreservesHandles()) {
         std::cerr << "TimeGrid reset failed\n";
         return 1;

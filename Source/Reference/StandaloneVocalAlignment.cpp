@@ -170,8 +170,7 @@ void StandaloneVocalAlignment::align(int targetTrack, int guideTrack)
                     projections.push_back(guide.placement.contentKey == target.clip.placement.contentKey
                         ? ContentTimelineProjection{} : guide.projection);
                 const char* rejection = nullptr;
-                const auto chosen = firstMatchingTimingGuide(target.clip.projection, projections,
-                    maximumVocalAnalysisSeconds, [&](size_t guide) {
+                const auto chosen = firstMatchingTimingGuide(target.clip.projection, projections, [&](size_t guide) {
                         target.analysis = analyzeVocalAlignment(featuresFor(target.clip), featuresFor(guides[guide]));
                         for (size_t i = 0; i < target.probes.size(); ++i)
                             target.probes[i] = target.plan(*target.clip.snapshot->timeGrid,

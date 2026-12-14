@@ -867,7 +867,8 @@ public:
         float vibratoDepthDefault,
         float vibratoRateDefault,
         juce::String undoDescription = "Edit note",
-        bool preserveManualOutsideEdits = false);
+        bool preserveManualOutsideEdits = false,
+        bool shiftManualWithPitchMoves = false);
     struct SelectedNoteEqEditResult
     {
         SelectedNoteEqEditStatus status = SelectedNoteEqEditStatus::Failed;
@@ -929,7 +930,9 @@ public:
         juce::String undoDescription,
         bool preserveManualOutsideEdits = false,
         std::shared_ptr<const TimeGridSnapshot> resetTimeGrid = nullptr,
-        const std::vector<F0FrameRange>* manualReplacementRanges = nullptr);
+        const std::vector<F0FrameRange>* manualReplacementRanges = nullptr,
+        // 混合模式：音符 pitchOffset 变化时，区间内的手绘/线锚段随音符一起升降。
+        bool shiftManualWithPitchMoves = false);
     DrawNoteCommitResult drawNote(
         ContentKey key,
         const DrawNoteEditInput& input,

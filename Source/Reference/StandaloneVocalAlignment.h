@@ -21,7 +21,7 @@ inline ContentTimelineProjection standaloneTimingProjection(const TimeGridSnapsh
 
 template <typename Accept>
 std::optional<size_t> firstMatchingTimingGuide(const ContentTimelineProjection& target,
-    const std::vector<ContentTimelineProjection>& guides, double maximumOverlap, Accept accept)
+    const std::vector<ContentTimelineProjection>& guides, Accept accept)
 {
     std::vector<std::pair<double, size_t>> ranked;
     for (size_t i = 0; i < guides.size(); ++i) {
@@ -29,7 +29,7 @@ std::optional<size_t> firstMatchingTimingGuide(const ContentTimelineProjection& 
             continue;
         const auto length = std::min(target.timelineEndSeconds(), guides[i].timelineEndSeconds())
             - std::max(target.timelineStartSeconds, guides[i].timelineStartSeconds);
-        if (length >= minimumTimingOverlapSeconds && length <= maximumOverlap)
+        if (length >= minimumTimingOverlapSeconds)
             ranked.emplace_back(length, i);
     }
     std::stable_sort(ranked.begin(), ranked.end(),

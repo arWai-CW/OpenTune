@@ -686,7 +686,10 @@ Result<JsonValue> runSnapNotes(ControlOpContext& context, const AutoTuneParams& 
     ControlWriteEnvelope envelope(context);
     envelope.touchContent(ref.contentId);
     const juce::String description = snapDescription();
-    const auto plan = commands->planAutoSnap(*ref.snapshot, targets, scaleSnap, generator);
+    // 混合模式：吸附改 pitchOffset，手绘/线锚段随音符平移。
+    const bool shiftManual = AudioEditingScheme::followsManualSegmentsWithNotePitch(
+        processor.getAppPreferences().getAudioEditingScheme());
+    const auto plan = commands->planAutoSnap(*ref.snapshot, targets, scaleSnap, generator, false, shiftManual);
     const bool changed = plan.status == ContentAutoSnapPlan::Status::Commit;
     std::vector<Note> afterNotes = plan.notes;
     std::string revisionAfter = versions.revision();

@@ -58,6 +58,7 @@ ReferenceEditor::ReferenceEditor(OpenTuneAudioProcessor& processor, juce::Compon
       syncPlacement_(std::move(syncPlacement)),
       referenceTrackButton_(LOC(kReferenceTrack), ToolbarIcons::getTracksIcon()),
       tuneToReferenceButton_(LOC(kTuneToPitchReference), ToolbarIcons::getAutoTuneIcon()),
+      moveTuneToReferenceButton_(LOC(kMoveTuneToPitchReference), ToolbarIcons::getAutoTuneIcon()),
       alignTimingButton_(LOC(kAlignTimingToReference), ToolbarIcons::getTimeToolIcon()),
       isolateLeadButton_(LOC(kIsolateLead), ToolbarIcons::getAutoTuneIcon()),
       leadModelPath_(readLeadModelPath())
@@ -75,9 +76,11 @@ ReferenceEditor::ReferenceEditor(OpenTuneAudioProcessor& processor, juce::Compon
         menu.showMenuAsync(options);
     };
     tuneToReferenceButton_.onClick = [this] { tuneToPitchReference(); };
+    moveTuneToReferenceButton_.onClick = [this] { moveTuneToPitchReference(); };
     alignTimingButton_.onClick = [this] { alignTimingToPitchReference(); };
     isolateLeadButton_.onClick = [this] { toggleLeadIsolation(); };
-    for (auto* button : { &referenceTrackButton_, &tuneToReferenceButton_, &alignTimingButton_, &isolateLeadButton_ })
+    for (auto* button : { &referenceTrackButton_, &tuneToReferenceButton_, &moveTuneToReferenceButton_,
+                          &alignTimingButton_, &isolateLeadButton_ })
         topBar_.addToolAction(*button);
     refreshControls();
 }
@@ -105,6 +108,10 @@ void ReferenceEditor::extendTransportMenu(int menuIndex, juce::PopupMenu& menu)
         menu.addItem(LOC(kTuneToPitchReference), pitchReferenceTrack_ != nullptr, false, [safeEditor] {
             if (safeEditor != nullptr)
                 safeEditor->tuneToPitchReference();
+        });
+        menu.addItem(LOC(kMoveTuneToPitchReference), pitchReferenceTrack_ != nullptr, false, [safeEditor] {
+            if (safeEditor != nullptr)
+                safeEditor->moveTuneToPitchReference();
         });
         menu.addItem(LOC(kAlignTimingToReference), canAlignTimingToReference(), false, [safeEditor] {
             if (safeEditor != nullptr)
@@ -162,10 +169,22 @@ juce::PopupMenu ReferenceEditor::createPitchReferenceMenu()
         if (safeThis != nullptr)
             safeThis->setPitchReferenceTrack(nullptr);
     });
+    // 排除規則：sequence 內任何 region 屬於當前編輯 scope（piano roll 已經在顯示
+    // 它們）就整條排除。scope 可跨 sequence（多 item 編輯）；focused 只是 scope
+    // 的第一個 region 所在 sequence，單靠 track == focused 會漏排其他已在顯示的軌。
+    std::vector<const juce::ARARegionSequence*> scopeSequences;
+    for (auto* region : resolveScope_()) {
+        if (auto* sequence = region != nullptr ? region->getRegionSequence() : nullptr)
+            if (std::find(scopeSequences.begin(), scopeSequences.end(), sequence) == scopeSequences.end())
+                scopeSequences.push_back(sequence);
+    }
+    const auto intersectsScope = [&scopeSequences](const juce::ARARegionSequence* track) {
+        return std::find(scopeSequences.begin(), scopeSequences.end(), track) != scopeSequences.end();
+    };
     int index = 0;
     for (auto* track : document->getRegionSequences()) {
         ++index;
-        if (track == focused || track->getPlaybackRegions().empty())
+        if (intersectsScope(track) || track->getPlaybackRegions().empty())
             continue;
 
         references.addItem(juce::String(index) + ". " + referenceTrackName(*track), true, track == pitchReferenceTrack_,
@@ -220,11 +239,14 @@ void ReferenceEditor::refreshControls()
             + (hasReference ? referenceTrackName(*pitchReferenceTrack_) : LOC(kOff));
         const auto tuneTitle = LOC(kTuneToPitchReference);
         const auto alignTitle = LOC(kAlignTimingToReference);
+        const auto moveTuneTitle = LOC(kMoveTuneToPitchReference);
         referenceTrackButton_.setToolbarLabel(LOC(kReferenceToolbarLabel));
         tuneToReferenceButton_.setToolbarLabel(LOC(kTuneReferenceToolbarLabel));
+        moveTuneToReferenceButton_.setToolbarLabel(LOC(kMoveTuneReferenceToolbarLabel));
         alignTimingButton_.setToolbarLabel(LOC(kAlignReferenceToolbarLabel));
         referenceTrackButton_.setTitle(referenceTitle);
         tuneToReferenceButton_.setTitle(tuneTitle);
+        moveTuneToReferenceButton_.setTitle(moveTuneTitle);
         alignTimingButton_.setTitle(alignTitle);
 
         const auto chooseReference = LOC_RAW("Choose a reference track first.");
@@ -233,6 +255,9 @@ void ReferenceEditor::refreshControls()
         tuneToReferenceButton_.setEnabled(hasReference);
         tuneToReferenceButton_.setAlpha(hasReference ? 1.0f : 0.55f);
         tuneToReferenceButton_.setTooltip(hasReference ? tuneTitle : chooseReference);
+        moveTuneToReferenceButton_.setEnabled(hasReference);
+        moveTuneToReferenceButton_.setAlpha(hasReference ? 1.0f : 0.55f);
+        moveTuneToReferenceButton_.setTooltip(hasReference ? moveTuneTitle : chooseReference);
         alignTimingButton_.setEnabled(canAlign);
         alignTimingButton_.setAlpha(canAlign ? 1.0f : 0.55f);
         alignTimingButton_.setTooltip(!hasReference ? chooseReference
@@ -253,6 +278,14 @@ void ReferenceEditor::setPitchReferenceTrack(juce::ARARegionSequence* track)
     if (pitchReferenceTrack_ != nullptr)
         pitchReferenceTrack_->addListener(this);
     pianoRoll_.setPitchReferences({});
+    // 使用者選了參考軌就是希望看到它的音高參考線：若軌上 clip 尚未分析
+    // （從未 Read、或文件 rebind 丟失分析後只被物化），此處主動觸發分析。
+    // 已分析/分析中的 clip 會在 requestReadAudioForPlaybackRegion 內提前返回。
+    if (auto* dc = processorRef_.getDocumentController()) {
+        if (pitchReferenceTrack_ != nullptr)
+            for (auto* region : pitchReferenceTrack_->getPlaybackRegions())
+                dc->requestReadAudioForPlaybackRegion(region);
+    }
     refreshControls();
     if (auto* dc = processorRef_.getDocumentController())
         dc->presentationChanges().sendChangeMessage();
@@ -269,6 +302,33 @@ void ReferenceEditor::tuneToPitchReference()
         return;
     }
     const auto result = pianoRoll_.tuneToPitchReference();
+    if (result.applied())
+        a11y::announce(pianoRoll_, title);
+    else if (result.status == PianoRollComponent::AutoTuneApplyStatus::NoChange)
+        OpenTune::ConfirmDialogContent::showMessage(&contentRoot_, title,
+            LOC_RAW("The selected pitch already matches the reference."));
+    else {
+        auto detail = result.message();
+        if (sync.focusedAraTrack != nullptr && sync.activePlacementIdentity) {
+            detail += "\n\n" + Loc::format(LOC_RAW("Active clip: {0} @ {1} s"),
+                referenceTrackName(*sync.focusedAraTrack),
+                juce::String(sync.activePlacementIdentity->projection.timelineStartSeconds, 2));
+        }
+        OpenTune::ConfirmDialogContent::showMessage(&contentRoot_, title, detail);
+    }
+}
+
+void ReferenceEditor::moveTuneToPitchReference()
+{
+    parameterPanel_.commitPendingEdits();
+    const auto sync = syncPlacement_();
+    const auto title = LOC(kMoveTuneToPitchReference);
+    if (pitchReferenceTrack_ != nullptr && pitchReferenceTrack_ == sync.focusedAraTrack) {
+        OpenTune::ConfirmDialogContent::showMessage(&contentRoot_, title,
+            LOC_RAW("Select the clip you want to tune in the DAW, not the reference track."));
+        return;
+    }
+    const auto result = pianoRoll_.moveTuneToPitchReference();
     if (result.applied())
         a11y::announce(pianoRoll_, title);
     else if (result.status == PianoRollComponent::AutoTuneApplyStatus::NoChange)
@@ -421,12 +481,6 @@ void ReferenceEditor::alignTimingToPitchReference()
             maxOverlap = std::max(maxOverlap, overlap);
             if (overlap < minimumTimingOverlapSeconds || overlap <= bestOverlap)
                 continue;
-            if (overlap > maximumVocalAnalysisSeconds) {
-                if (overlap >= previousMax)
-                    referenceRejection = "overlap exceeds the " + juce::String(static_cast<int>(maximumVocalAnalysisSeconds))
-                        + " s timing analysis limit";
-                continue;
-            }
             if (auto candidate = load(guide, rejection); candidate.snapshot) {
                 bestGuide = std::move(candidate);
                 bestOverlap = overlap;
@@ -683,6 +737,8 @@ void ReferenceEditor::syncOverlay(const juce::ARARegionSequence* focusedTrack, C
     harmonyInputs_.clear();
     if (dc != nullptr && pitchReferenceTrack_ != nullptr)
     {
+        const bool showReferences = activeContent.isValid() && pitchReferenceTrack_ != focusedTrack;
+        const auto scope = showReferences ? resolveScope_() : std::vector<juce::ARAPlaybackRegion*>{};
         for (const auto& region : dc->getPlaybackRegionProjectionsFor(pitchReferenceTrack_->getPlaybackRegions()))
         {
             if (!region.contentProjection.isValid())
@@ -724,7 +780,8 @@ void ReferenceEditor::syncOverlay(const juce::ARARegionSequence* focusedTrack, C
                 leadPitchPending = useIsolatedLead_ && entry.harmony.value_or(true)
                     && entry.isolatedPitch == nullptr;
             }
-            if (activeContent.isValid() && pitchReferenceTrack_ != focusedTrack && region.contentKey != activeContent)
+            if (showReferences && region.contentKey != activeContent
+                && std::find(scope.begin(), scope.end(), region.playbackRegion) == scope.end())
                 references.push_back({region.contentProjection, content->timeGrid, std::move(curve),
                     static_cast<float>(content->pitchShiftSettings.getPitchRatio()), {}, leadPitchPending});
         }

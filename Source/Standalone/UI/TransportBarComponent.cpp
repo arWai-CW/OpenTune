@@ -1372,7 +1372,7 @@ TransportBarComponent::TransportBarComponent()
     {
         scaleTypeSelector_.addItem(kScaleTypeNames[i], i + 1);
     }
-    scaleTypeSelector_.setSelectedId(1, juce::dontSendNotification);
+    scaleTypeSelector_.setSelectedId(3, juce::dontSendNotification); // 預設半音階（Chromatic）
     scaleTypeSelector_.onChange = [this] { onScaleChanged(); };
     scaleTypeSelector_.setColour(juce::ComboBox::backgroundColourId, UIColors::backgroundLight);
     scaleTypeSelector_.setColour(juce::ComboBox::textColourId, UIColors::textPrimary);

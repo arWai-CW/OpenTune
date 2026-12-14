@@ -1,5 +1,6 @@
 #include "AraEditBackup.h"
 #include "../ARA/OpenTuneDocumentController.h"
+#include "../ARA/AraContentArchive.h"
 #include "../Utils/AppLogger.h"
 #include "../Utils/AtomicFileCommit.h"
 
@@ -222,6 +223,79 @@ bool writeBackup(const juce::File& directory, const juce::MemoryBlock& bytes, ju
     for (int i = 29; i < previous.size(); ++i)
         rotated = previous.getReference(i).deleteFile() && rotated;
     return rotated;
+}
+
+std::unordered_map<juce::String, BackupAnalysisEvidence> loadNewestBackupAnalysisEvidence(const juce::File& directory)
+{
+    std::unordered_map<juce::String, BackupAnalysisEvidence> result;
+    try
+    {
+        if (directory == juce::File{} || !directory.isDirectory())
+            return result;
+        const auto backups = backupsIn(directory);
+        if (backups.isEmpty())
+            return result;
+
+        constexpr juce::int64 maxEvidenceBytes = 256 * 1024 * 1024;
+        juce::FileInputStream input(backups.getReference(0));
+        if (!input.openedOk() || input.getTotalLength() > maxEvidenceBytes)
+            return result;
+
+        // 與 writeArchive 相同的容器格式：magic、version、bindingCount，
+        // 每筆記錄為 modification persistentID 與 XML 字串。此處只做淺層解析，
+        // 不跑 restoreAudioModificationContent 的完整驗證——證據只用來回答
+        // 「曾經分析過嗎」，答案錯誤的代價至多是一次多餘的 F0 重新分析。
+        juce::BufferedInputStream buffered(input, 65536);
+        const int magic = buffered.readInt();
+        const int version = buffered.readInt();
+        const int bindingCount = buffered.readInt();
+        if (buffered.isExhausted()
+            || magic != AraContentArchive::kContainerMagic
+            || version < AraContentArchive::kVersionMin
+            || version > AraContentArchive::kVersion
+            || bindingCount < 0 || bindingCount > AraContentArchive::kMaxRecords)
+            return result;
+
+        for (int i = 0; i < bindingCount; ++i)
+        {
+            const auto archivedId = buffered.readString();
+            const auto xmlString = buffered.readString();
+            if (buffered.isExhausted())
+                break;
+            const auto xml = juce::XmlDocument::parse(xmlString);
+            if (xml == nullptr || !xml->hasTagName("AudioModificationContent"))
+                continue;
+
+            BackupAnalysisEvidence evidence;
+            if (const auto* sourceWindow = xml->getChildByName("SourceWindow"))
+            {
+                evidence.parentSourcePersistentId = sourceWindow->getStringAttribute("sourcePersistentId");
+                evidence.windowStartSeconds = sourceWindow->getDoubleAttribute("startSeconds");
+                evidence.windowEndSeconds = sourceWindow->getDoubleAttribute("endSeconds");
+            }
+            if (const auto* analysis = xml->getChildByName("AnalysisState"))
+            {
+                const int f0State = analysis->getIntAttribute("originalF0State");
+                // v10 continuation 寫成 NotRequested+flag；較舊版本以
+                // Extracting/Ready state 直接表達曾進行分析。
+                const bool pending = analysis->getBoolAttribute("analysisContinuationPending", false)
+                    || f0State == static_cast<int>(OriginalF0State::Extracting);
+                evidence.analysisEvidence = pending
+                    || f0State == static_cast<int>(OriginalF0State::Ready);
+                if (analysis->hasAttribute("numSamples"))
+                {
+                    evidence.numSamples = analysis->getStringAttribute("numSamples").getLargeIntValue();
+                    evidence.numChannels = analysis->getIntAttribute("numChannels");
+                    evidence.sourceSampleRate = analysis->getDoubleAttribute("sourceSampleRate");
+                }
+            }
+            if (archivedId.isNotEmpty() && evidence.analysisEvidence
+                && evidence.parentSourcePersistentId.isNotEmpty())
+                result[archivedId] = evidence;
+        }
+    }
+    catch (...) {}
+    return result;
 }
 
 bool ArchiveCapture::coversDocument(OpenTuneDocumentController& controller,

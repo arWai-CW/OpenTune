@@ -292,6 +292,9 @@ OpenTuneAudioProcessorEditor::OpenTuneAudioProcessorEditor(OpenTuneAudioProcesso
     contentRoot_.addAndMakeVisible(renderBadge_);
     renderBadge_.setVisible(false);
 
+    contentRoot_.addChildComponent(analysisStateHint_);
+    analysisStateHint_.setOnReadAudio([this] { recordRequested(); });
+
     contentCommands_ = processorRef_.getContentCommands();
     pianoRoll_.setProcessor(&processorRef_);
     pianoRoll_.setContentCommands(contentCommands_);
@@ -322,6 +325,19 @@ OpenTuneAudioProcessorEditor::OpenTuneAudioProcessorEditor(OpenTuneAudioProcesso
             pianoRoll_.grabKeyboardFocus();
         });
     contentRoot_.addChildComponent(*onboardingOverlay_);
+
+    // 記憶的 PianoRoll 縮放倍率：僅構造時套用一次（之後使用者縮放會更新記憶值）。
+    // 使用者調整縮放 → 防抖後持久化；下次開啟編輯器優先於自動 fit。
+    pianoRoll_.onZoomMemoryChanged = [this](const PianoRollComponent::ZoomMemory& zoom) {
+        appPreferences_.setRememberedPianoRollZoom(zoom.pixelsPerSecond, zoom.pixelsPerSemitone);
+    };
+    {
+        std::optional<double> rememberedPps;
+        std::optional<float> rememberedPst;
+        appPreferences_.getRememberedPianoRollZoom(rememberedPps, rememberedPst);
+        if (rememberedPps.has_value() || rememberedPst.has_value())
+            pianoRoll_.applyRememberedZoomMemory(rememberedPps, rememberedPst);
+    }
 
     // Upstream 59387696 dropped the per-tick preference sync and left no call here, so a
     // new editor stayed in the default scheme: OpenDyne users got the classic mode, F1-F6
@@ -383,6 +399,9 @@ OpenTuneAudioProcessorEditor::~OpenTuneAudioProcessorEditor()
             view->removeListener(this);
     }
 #endif
+    // 結清未發送的縮放記憶通知：析构前最後一次寫入，避免尾值遺失。
+    pianoRoll_.flushZoomMemoryNotification();
+    pianoRoll_.onZoomMemoryChanged = nullptr;
     preferencesDialog_.reset();
     onboardingOverlay_.reset();
     // Save current viewport state before teardown — unconditionally,
@@ -489,6 +508,17 @@ void OpenTuneAudioProcessorEditor::resized()
     if (onboardingOverlay_ == nullptr || !onboardingOverlay_->isActive())
         renderBadge_.toFront(false);
 
+    // Unanalyzed-clip hint: non-modal banner centered at the top of the piano roll.
+    {
+        const auto rollBounds = pianoRoll_.getBounds();
+        const int hintWidth = juce::jmin(560, juce::jmax(220, rollBounds.getWidth() - 48));
+        analysisStateHint_.setBounds(rollBounds.getCentreX() - hintWidth / 2,
+                                     rollBounds.getY() + 8,
+                                     hintWidth, 44);
+    }
+    if (onboardingOverlay_ == nullptr || !onboardingOverlay_->isActive())
+        analysisStateHint_.toFront(false);
+
     if (onboardingOverlay_ != nullptr)
     {
         onboardingOverlay_->updateLayout();
@@ -538,7 +568,7 @@ void OpenTuneAudioProcessorEditor::syncSharedAppPreferences()
         applyThemeToEditor(sharedPreferences.theme);
 
     const bool wasOpenDyne = pianoRoll_.isOpenDyne();
-    pianoRoll_.setAudioEditingScheme(sharedPreferences.audioEditingScheme, sharedPreferences.openDyneMixEnabled);
+    pianoRoll_.setAudioEditingScheme(sharedPreferences.audioEditingScheme);
     if (!wasOpenDyne && pianoRoll_.isOpenDyne() && processorRef_.getCaptureSession() != nullptr)
         processorRef_.initializeLocalNoteTopology(pianoRoll_.editedContentKey(), pianoRoll_.getCurrentAutoTuneParams());
     pianoRoll_.setZoomSensitivity(sharedPreferences.zoomSensitivity);
@@ -564,7 +594,7 @@ void OpenTuneAudioProcessorEditor::syncSharedAppPreferences()
     pianoRoll_.setExperimentalFeaturesEnabled(enableTimeTool);
     parameterPanel_.setExperimentalFeaturesEnabled(enableTimeTool);
     parameterPanel_.setOpenDyneMode(AudioEditingScheme::usesNotesPrimaryScheme(sharedPreferences.audioEditingScheme),
-                                   sharedPreferences.openDyneMixEnabled);
+                                   sharedPreferences.audioEditingScheme == AudioEditingScheme::Scheme::Mix);
     parameterPanel_.setActiveTool(static_cast<int>(pianoRoll_.getCurrentTool()));
 }
 
@@ -911,6 +941,7 @@ void OpenTuneAudioProcessorEditor::languageChanged(Language newLanguage)
     topBar_.refreshLocalizedText();
     parameterPanel_.refreshLocalizedText();
     pianoRoll_.refreshLocalizedText();
+    analysisStateHint_.refreshLocalizedText();
 #if JucePlugin_Enable_ARA
     referenceEditor_->refreshControls();
 #endif
@@ -935,17 +966,47 @@ std::vector<juce::ARAPlaybackRegion*>
 OpenTuneAudioProcessorEditor::resolveContentScopeRegions() const
 {
 #if JucePlugin_Enable_ARA
-    // ARA 角色分派：PlaybackRenderer 实例使用宿主分配的 regions；
-    // 只有 EditorView 的实例使用宿主选择（直接选择，其次有效选择）。
-    // 选择命中分配列表时排到首位，作为当前编辑目标。
+    // Focus 語意（使用者定調：selection 優先，fallback 固定）：
+    //  1. 宿主直接 selection 非空 → 以 selection 為 scope，並記為 sticky。
+    //     不使用 getEffectivePlaybackRegions：REAPER 在無選擇時會回退到全部
+    //     regions，focus 會被「文件第一個 clip」劫持。
+    //  2. selection 為空 → 沿用 sticky scope（等效於固定在 editor 開啟時的
+    //     軌道/clip，不隨 selection 清空而漂移）。
+    //  3. sticky 也沒有 → assigned regions（playback renderer 實例）。
     auto* view = getARAEditorView();
     auto selectedRegions = view != nullptr
         ? view->getViewSelection().getPlaybackRegions<juce::ARAPlaybackRegion>()
         : std::vector<juce::ARAPlaybackRegion*>{};
-    if (selectedRegions.empty() && view != nullptr)
-        selectedRegions = view->getViewSelection().getEffectivePlaybackRegions<juce::ARAPlaybackRegion>();
 
-    return resolveEditorPlaybackScope(processorRef_.getAssignedPlaybackRegions(), selectedRegions);
+    const auto assigned = processorRef_.getAssignedPlaybackRegions();
+    const auto* dc = processorRef_.getDocumentController();
+    const auto aliveOnly = [dc](std::vector<juce::ARAPlaybackRegion*> regions) {
+        if (dc == nullptr)
+            return std::vector<juce::ARAPlaybackRegion*>{};
+        const auto projections = dc->getPlaybackRegionProjectionsFor(regions);
+        std::vector<juce::ARAPlaybackRegion*> alive;
+        alive.reserve(projections.size());
+        for (const auto& projection : projections)
+            alive.push_back(projection.playbackRegion);
+        return alive;
+    };
+
+    std::vector<juce::ARAPlaybackRegion*> scope;
+    if (!selectedRegions.empty()) {
+        scope = aliveOnly(selectedRegions);
+        stickyScopeRegions_ = scope;
+    } else if (!stickyScopeRegions_.empty()) {
+        scope = aliveOnly(stickyScopeRegions_);
+        if (scope.empty())
+            stickyScopeRegions_.clear();
+        else
+            stickyScopeRegions_ = scope;
+    }
+    if (scope.empty() && !assigned.empty()) {
+        scope = aliveOnly(assigned);
+    }
+
+    return scope;
 #else
     return {};
 #endif
@@ -1058,6 +1119,7 @@ void OpenTuneAudioProcessorEditor::refreshAraPresentation()
     syncPresentedContentRevisions(sync.activeContentKey, snapshot.get());
     showOriginalF0Failures(processorRef_.getDocumentController()->takeOriginalF0FailureEvents());
     syncOriginalF0Overlay();
+    updateAnalysisStateHint();
 }
 
 void OpenTuneAudioProcessorEditor::updateOriginalF0OverlayProgress()
@@ -1098,6 +1160,23 @@ void OpenTuneAudioProcessorEditor::syncOriginalF0Overlay()
     originalF0OverlayPercent_ = 0;
     autoRenderOverlay_.setVisible(false);
 }
+
+void OpenTuneAudioProcessorEditor::updateAnalysisStateHint()
+{
+    auto state = OriginalF0State::Ready;
+    if (!araPresentation_.isRegularVst3Capture && araPresentation_.hasActiveContent()
+        && araPresentation_.activeContentKey.domainKind == DomainKind::ARAAudioModification) {
+        if (const auto* dc = processorRef_.getDocumentController())
+            state = dc->readOriginalF0State(araPresentation_.activeContentKey);
+    }
+
+    // The full-screen overlay already reports an in-progress Read; the passive
+    // banner would only duplicate it, so keep the hint hidden while it shows.
+    if (autoRenderOverlay_.isVisible())
+        state = OriginalF0State::Ready;
+
+    analysisStateHint_.setState(state);
+}
 #endif
 
 void OpenTuneAudioProcessorEditor::readScopeAudio()
@@ -1136,18 +1215,21 @@ OpenTuneAudioProcessorEditor::resolveCurrentContentSync()
 #if JucePlugin_Enable_ARA
     if (const auto* dc = processorRef_.getDocumentController()) {
         const auto projections = dc->getPlaybackRegionProjectionsFor(resolveContentScopeRegions());
+        // focusedAraTrack 只依賴 scope 的排序，不依賴內容有效性：若改由第一個
+        // valid projection 決定，未分析/未物化 clip 會讓 focus 漂移到其他軌，
+        // 參考軌選單便無法正確排除自身（會列出自己、漏列正確的 focused 軌）。
+        if (!projections.empty() && projections.front().playbackRegion != nullptr)
+            sync.focusedAraTrack = projections.front().playbackRegion->getRegionSequence();
         juce::ARAPlaybackRegion* activeRegion = nullptr;
         std::vector<const juce::ARAPlaybackRegion*> placedRegions;
         for (const auto& region : projections) {
             if (!region.contentKey.isValid() || !region.contentProjection.isValid())
                 continue;
             const auto* track = region.playbackRegion->getRegionSequence();
-            if (activeRegion == nullptr) {
-                activeRegion = region.playbackRegion;
-                sync.focusedAraTrack = track;
-            }
             if (track != sync.focusedAraTrack)
                 continue;
+            if (activeRegion == nullptr)
+                activeRegion = region.playbackRegion;
             placedRegions.push_back(region.playbackRegion);
             sync.placements.push_back(makePlacement(region.contentKey, region.contentProjection,
                 region.displayColour.value_or(UIColors::noteBlock)));
@@ -2122,8 +2204,13 @@ OpenTuneAudioProcessorEditor::syncContentProjectionToPianoRoll()
     presentedPlacementIdentity_ = sync.activePlacementIdentity;
 
     if (syncBuffer != nullptr) {
-        const int rootNote = static_cast<int>(detectedKey.root);
-        const int scaleType = OpenTune::scaleToUiScaleType(detectedKey.scale);
+        // 僅手動選擇的調式才回顯；自動偵測/未設置一律保持半音階（Chromatic），
+        // 不被自動偵測結果切去 Major/Minor。
+        DetectedKey uiKey = detectedKey;
+        if (uiKey.origin != Origin::Manual)
+            uiKey.scale = Scale::Chromatic;
+        const int rootNote = static_cast<int>(uiKey.root);
+        const int scaleType = OpenTune::scaleToUiScaleType(uiKey.scale);
 
         // 仅当 ContentKey 或 detectedKey 映射出的 root/type 与观察基线不同才回显；
         // 基线是 content 观察值而非 UI 显示值：手动设置未持久化时不会被回读覆盖。

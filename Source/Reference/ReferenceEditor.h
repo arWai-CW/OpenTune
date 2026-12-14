@@ -44,6 +44,7 @@ private:
     bool canAlignTimingToReference() const;
     void setPitchReferenceTrack(juce::ARARegionSequence*);
     void tuneToPitchReference();
+    void moveTuneToPitchReference();
     void alignTimingToPitchReference();
     void restoreOriginalClipTiming();
     void toggleLeadIsolation();
@@ -67,7 +68,7 @@ private:
     FocusedTrack focusedTrack_;
     SyncPlacement syncPlacement_;
 
-    UnifiedToolbarButton referenceTrackButton_, tuneToReferenceButton_, alignTimingButton_;
+    UnifiedToolbarButton referenceTrackButton_, tuneToReferenceButton_, moveTuneToReferenceButton_, alignTimingButton_;
     UnifiedToolbarButton isolateLeadButton_;
     juce::ARARegionSequence* pitchReferenceTrack_ = nullptr;
     std::unique_ptr<juce::ThreadPool> timingAlignmentWorker_;

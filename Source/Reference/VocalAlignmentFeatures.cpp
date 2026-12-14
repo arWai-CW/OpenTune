@@ -12,6 +12,10 @@ constexpr double hop = 0.01;
 constexpr int maxShift = 35;
 constexpr int stride = 2 * maxShift + 1;
 constexpr float unreachable = std::numeric_limits<float>::infinity();
+// 長重疊區間切成分析視窗；視窗間保留重疊帶以便縫合 landmark。
+constexpr double analysisWindowSeconds = maximumVocalAnalysisSeconds;
+constexpr double windowBlendSeconds = 2.0;
+constexpr double mergeToleranceSeconds = 0.03;
 
 struct Frame
 {
@@ -205,26 +209,31 @@ float salience(const Frame& frame)
     return std::max(std::abs(frame.edge), 0.7f * frame.flux);
 }
 
-} // namespace
-
-TimingCorrespondences analyzeVocalAlignment(const VocalAlignmentInput& target,
-                                           const VocalAlignmentInput& guide)
+struct WindowedLandmark
 {
-    TimingCorrespondences result;
+    TimingOnset target;
+    std::optional<double> referenceTimelineSeconds;
+    float score = 0.0f;
+};
+
+struct WindowResult
+{
+    std::vector<WindowedLandmark> landmarks;
+    const char* rejection = nullptr;
+};
+
+// 分析一個長度不超過 analysisWindowSeconds 的視窗；landmark 的 target 時間是
+// 來源音訊秒數、reference 時間是絕對時間軸秒數，與整段重疊分析一致。
+WindowResult analyzeWindow(const VocalAlignmentInput& target, const VocalAlignmentInput& guide,
+                           double windowBegin, int count)
+{
+    WindowResult window;
     const auto reject = [&](const char* reason) {
-        result.rejection = reason;
-        return result;
+        window.rejection = reason;
+        return window;
     };
-    if (target.grid.empty() || guide.grid.empty() || !target.placement.isValid() || !guide.placement.isValid())
-        return reject("invalid timing grid or placement");
-    result.overlap = {std::max(target.placement.timelineStartSeconds, guide.placement.timelineStartSeconds),
-        std::min(target.placement.timelineEndSeconds(), guide.placement.timelineEndSeconds())};
-    const auto length = result.overlap.end - result.overlap.begin;
-    if (!(length >= minimumTimingOverlapSeconds && length <= maximumVocalAnalysisSeconds))
-        return reject("overlap is outside the timing analysis limits");
-    const int count = static_cast<int>(length / hop);
-    const auto a = extract(target, result.overlap.begin, count);
-    const auto b = extract(guide, result.overlap.begin, count);
+    const auto a = extract(target, windowBegin, count);
+    const auto b = extract(guide, windowBegin, count);
     if (a.empty() || b.empty())
         return reject("no usable vocal energy in the overlap");
 
@@ -259,6 +268,7 @@ TimingCorrespondences analyzeVocalAlignment(const VocalAlignmentInput& target,
     const auto path = trace(a, b, offset);
     if (path.empty())
         return reject("no monotone vocal match");
+    const double begin = windowBegin;
     Evidence evidence;
     for (size_t i = 0; i < path.size(); ++i)
         evidence.add(a[i], b[static_cast<size_t>(path[i])]);
@@ -320,14 +330,12 @@ TimingCorrespondences analyzeVocalAlignment(const VocalAlignmentInput& target,
     }), candidates.end());
     if (candidates.size() < 2 || candidates.back().frame - candidates.front().frame < 18)
         return reject("too few distinctive vocal transitions");
-
-    // Keep the strongest transitions first, then recover chronological order for the grid planner.
     std::stable_sort(candidates.begin(), candidates.end(),
         [](const auto& lhs, const auto& rhs) { return lhs.score > rhs.score; });
     std::vector<Candidate> sparse;
     const auto sourceAt = [&](int frame) {
         return target.grid.tauInverse(target.placement.projectTimelineTimeToContent(
-            result.overlap.begin + (frame + 0.5) * hop));
+            begin + (frame + 0.5) * hop));
     };
     for (const auto& candidate : candidates) {
         const auto position = std::lower_bound(sparse.begin(), sparse.end(), candidate.frame,
@@ -341,12 +349,121 @@ TimingCorrespondences analyzeVocalAlignment(const VocalAlignmentInput& target,
             sparse.insert(position, candidate);
     }
     for (const auto& candidate : sparse)
-        result.landmarks.push_back({{sourceAt(candidate.frame), a[static_cast<size_t>(candidate.frame)].balance > 0.42f},
-            result.overlap.begin + (candidate.guide + 0.5) * hop});
+        window.landmarks.push_back({{sourceAt(candidate.frame), a[static_cast<size_t>(candidate.frame)].balance > 0.42f},
+            begin + (candidate.guide + 0.5) * hop, candidate.score});
     for (const auto onset : unmatchedStarts)
-        result.landmarks.push_back({{sourceAt(onset), false}, std::nullopt});
+        window.landmarks.push_back({{sourceAt(onset), false}, std::nullopt, 0.0f});
+    return window;
+}
+
+} // namespace
+
+TimingCorrespondences analyzeVocalAlignment(const VocalAlignmentInput& target,
+                                           const VocalAlignmentInput& guide)
+{
+    TimingCorrespondences result;
+    const auto reject = [&](const char* reason) {
+        result.rejection = reason;
+        return result;
+    };
+    if (target.grid.empty() || guide.grid.empty() || !target.placement.isValid() || !guide.placement.isValid())
+        return reject("invalid timing grid or placement");
+    result.overlap = {std::max(target.placement.timelineStartSeconds, guide.placement.timelineStartSeconds),
+        std::min(target.placement.timelineEndSeconds(), guide.placement.timelineEndSeconds())};
+    const auto length = result.overlap.end - result.overlap.begin;
+    if (!(length >= minimumTimingOverlapSeconds))
+        return reject("overlap is outside the timing analysis limits");
+
+    // 長重疊分段分析：每個視窗獨立跑 DTW，無聲或不可靠的片段直接跳過，
+    // landmark 在視窗間的重疊帶會重複，縫合時以 30ms 容差去重。
+    std::vector<std::pair<double, int>> windows;
+    for (double begin = result.overlap.begin; begin + minimumTimingOverlapSeconds <= result.overlap.end;) {
+        double end = std::min(begin + analysisWindowSeconds, result.overlap.end);
+        if (!windows.empty() && end - windows.back().first < analysisWindowSeconds + minimumTimingOverlapSeconds)
+            windows.back().second = static_cast<int>((end - windows.back().first) / hop);
+        else
+            windows.emplace_back(begin, static_cast<int>((end - begin) / hop));
+        if (end >= result.overlap.end)
+            break;
+        begin = end - windowBlendSeconds;
+    }
+
+    std::vector<WindowedLandmark> matched;
+    std::vector<WindowedLandmark> unmatched;
+    size_t silent = 0;
+    const char* failure = nullptr;
+    for (const auto& [begin, count] : windows) {
+        auto window = analyzeWindow(target, guide, begin, count);
+        if (window.rejection != nullptr) {
+            const bool quiet = juce::String(window.rejection).contains("vocal energy");
+            if (quiet)
+                ++silent;
+            else if (failure == nullptr)
+                failure = window.rejection;
+            continue;
+        }
+        for (auto& landmark : window.landmarks) {
+            auto& store = landmark.referenceTimelineSeconds ? matched : unmatched;
+            const auto existing = std::find_if(store.begin(), store.end(), [&](const auto& other) {
+                return std::abs(other.target.sourceSeconds - landmark.target.sourceSeconds) < mergeToleranceSeconds;
+            });
+            if (existing == store.end())
+                store.push_back(landmark);
+            else if (landmark.score > existing->score)
+                *existing = landmark;
+        }
+    }
+
+    // 對齊前先剔除孤立的 landmark：真正的人聲時差在樂句內是連貫的，
+    // 相鄰音節間隱含的時間縮放比例應該接近 1:1；分析噪聲的錯配則是零星、
+    // 比例極端的。附近沒有其他 landmark 可比對時保留原樣。
+    const auto referenceAt = [&](const WindowedLandmark& landmark) {
+        return *landmark.referenceTimelineSeconds;
+    };
+    for (size_t i = 0; i < matched.size();) {
+        const auto& landmark = matched[i];
+        bool supported = false, crowded = false;
+        for (size_t j = 0; j < matched.size(); ++j) {
+            if (j == i)
+                continue;
+            const auto& other = matched[j];
+            const double spacing = other.target.sourceSeconds - landmark.target.sourceSeconds;
+            if (std::abs(spacing) > 1.5)
+                continue;
+            crowded = true;
+            if (std::abs(spacing) < 0.02)
+                continue;
+            const double referenceSpacing = referenceAt(other) - referenceAt(landmark);
+            // spacing 與 referenceSpacing 同號時比例為正（單調映射），
+            // 用比例比較避免負間距翻轉邊界。
+            const double ratio = referenceSpacing / spacing;
+            if (ratio > 0.5 && ratio < 2.0)
+                supported = true;
+        }
+        if (crowded && !supported)
+            matched.erase(matched.begin() + static_cast<long>(i));
+        else
+            ++i;
+    }
+
+    std::sort(matched.begin(), matched.end(), [](const auto& a, const auto& b) {
+        return a.target.sourceSeconds < b.target.sourceSeconds;
+    });
+    const size_t transitions = matched.size();
+    const double span = transitions >= 2
+        ? matched.back().target.sourceSeconds - matched.front().target.sourceSeconds
+        : 0.0;
+    if (transitions < 2 || span < 0.18)
+        return reject(silent == windows.size() ? "no usable vocal energy in the overlap"
+            : failure != nullptr ? failure : "too few distinctive vocal transitions");
+
+    for (const auto& landmark : matched)
+        result.landmarks.push_back({landmark.target, landmark.referenceTimelineSeconds});
+    for (const auto& landmark : unmatched)
+        result.landmarks.push_back({landmark.target, std::nullopt});
     std::sort(result.landmarks.begin(), result.landmarks.end(),
         [](const auto& left, const auto& right) { return left.target.sourceSeconds < right.target.sourceSeconds; });
+
     return result;
 }
 

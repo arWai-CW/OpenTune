@@ -241,7 +241,10 @@ public:
         std::vector<NoteRangeSeconds> noteRanges,
         const NoteGeneratorParams& params,
         bool preserveManualOutsideEdits = false,
-        const std::vector<F0FrameRange>* manualReplacementRanges = nullptr);
+        const std::vector<F0FrameRange>* manualReplacementRanges = nullptr,
+        // 混合模式：音符 pitchOffset 变化时把区间内的手绘/线锚段随音符平移。
+        // 预览与提交共用同一 planner，两侧一致。
+        bool shiftManualWithPitchMoves = false);
 
     // 帧选区参数烘焙的完整操作：按选择顺序在同一个 scratch 上逐段重算，
     // 只烘焙 displayedCurve 上原有修正的段，无变化不提交，需要时一次性撤销提交。
@@ -263,7 +266,9 @@ public:
         const std::optional<std::vector<std::size_t>>& targets,
         const ScaleSnapConfig& scaleSnap,
         const NoteGeneratorParams& params,
-        bool preserveManualOutsideEdits = false) const = 0;
+        bool preserveManualOutsideEdits = false,
+        // 混合模式：吸附改 pitchOffset 时手绘/线锚段一并平移。
+        bool shiftManualWithPitchMoves = false) const = 0;
 
     static std::optional<ContentAutoTuneRangesPlan> planAutoTuneRanges(
         const EditableContentSnapshot& snapshot,

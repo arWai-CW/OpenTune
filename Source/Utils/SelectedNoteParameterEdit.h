@@ -47,6 +47,7 @@ std::optional<SelectedNoteParameterPatch> planSelectedNoteParameterEdit(
     float retuneSpeedDefault,
     float vibratoDepthDefault,
     float vibratoRateDefault,
-    bool preserveManualOutsideEdits = false);
+    bool preserveManualOutsideEdits = false,
+    bool shiftManualWithPitchMoves = false);
 
 } // namespace OpenTune

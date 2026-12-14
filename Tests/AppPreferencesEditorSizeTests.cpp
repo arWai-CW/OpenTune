@@ -1,7 +1,9 @@
 #include "Utils/AppPreferences.h"
 #include "Standalone/UI/ToolIds.h"
 
+#include <cmath>
 #include <cstdio>
+#include <optional>
 
 namespace {
 
@@ -10,44 +12,111 @@ bool hasSize(const OpenTune::PluginEditorSize& actual, int width, int height)
     return actual.width == width && actual.height == height;
 }
 
-bool testOpenDyneMixPreferenceAndTools()
+bool testMixModePreferenceMigrationAndTools()
 {
     using namespace OpenTune;
     using AudioEditingScheme::Scheme;
     using AudioEditingScheme::allowsTuneDrawingTools;
+    using AudioEditingScheme::usesNotesPrimaryScheme;
+    using AudioEditingScheme::followsManualSegmentsWithNotePitch;
     const auto directory = juce::File::getCurrentWorkingDirectory()
         .getChildFile("OpenTuneAppPreferences-" + juce::Uuid().toString());
     AppPreferences::StorageOptions options;
     options.settingsDirectory = directory;
-    bool passed;
+    bool passed = true;
+
+    // 1. Mix 作为平级模式读写往返。
     {
         AppPreferences preferences(options);
-        passed = !preferences.getState().shared.openDyneMixEnabled;
-        preferences.setOpenDyneMixEnabled(true);
-        preferences.setAudioEditingScheme(Scheme::CorrectedF0Primary);
+        passed = preferences.getState().shared.audioEditingScheme == Scheme::CorrectedF0Primary;
+        preferences.setAudioEditingScheme(Scheme::Mix);
     }
     {
         AppPreferences reopened(options);
-        passed = passed && reopened.getState().shared.openDyneMixEnabled
-            && reopened.getState().shared.audioEditingScheme == Scheme::CorrectedF0Primary;
-        reopened.setAudioEditingScheme(Scheme::NotesPrimary);
-        reopened.setOpenDyneMixEnabled(false);
+        passed = passed && reopened.getState().shared.audioEditingScheme == Scheme::Mix;
+    }
+
+    // 2. 纯 OpenDyne（无旧布尔键）保持 NotesPrimary，不误迁移。
+    {
+        AppPreferences preferences(options);
+        preferences.setAudioEditingScheme(Scheme::NotesPrimary);
     }
     {
         AppPreferences reopened(options);
-        passed = passed && !reopened.getState().shared.openDyneMixEnabled
-            && reopened.getState().shared.audioEditingScheme == Scheme::NotesPrimary;
+        passed = passed && reopened.getState().shared.audioEditingScheme == Scheme::NotesPrimary;
     }
     directory.deleteRecursively();
 
-    const auto mix = allowsTuneDrawingTools(Scheme::NotesPrimary, true);
-    const auto dyne = allowsTuneDrawingTools(Scheme::NotesPrimary, false);
-    return passed && mix && !dyne && allowsTuneDrawingTools(Scheme::CorrectedF0Primary, false)
-        && toolWithTuneDrawingAvailability(ToolId::DrawNote, mix) == ToolId::DrawNote
-        && toolWithTuneDrawingAvailability(ToolId::LineAnchor, mix) == ToolId::LineAnchor
-        && toolWithTuneDrawingAvailability(ToolId::DrawNote, dyne) == ToolId::Pitch
-        && toolWithTuneDrawingAvailability(ToolId::LineAnchor, dyne) == ToolId::Select
-        && toolWithTuneDrawingAvailability(ToolId::HandDraw, dyne) == ToolId::HandDraw;
+    // 3. 旧文件 notes-primary + openDyneMix=true → 迁移为 Mix。
+    const auto legacyDirectory = juce::File::getCurrentWorkingDirectory()
+        .getChildFile("OpenTuneAppPreferences-" + juce::Uuid().toString());
+    {
+        juce::PropertiesFile::Options legacyOptions;
+        legacyOptions.applicationName = "app-preferences";
+        legacyOptions.filenameSuffix = ".settings";
+        legacyOptions.folderName = legacyDirectory.getFullPathName();
+        legacyOptions.storageFormat = juce::PropertiesFile::storeAsXML;
+        juce::PropertiesFile legacy(legacyOptions);
+        legacy.setValue("shared.audioEditing.scheme", "notes-primary");
+        legacy.setValue("shared.audioEditing.openDyneMix", true);
+        legacy.saveIfNeeded();
+    }
+    AppPreferences::StorageOptions legacyStorage;
+    legacyStorage.settingsDirectory = legacyDirectory;
+    {
+        AppPreferences migrated(legacyStorage);
+        passed = passed && migrated.getState().shared.audioEditingScheme == Scheme::Mix;
+    }
+    // 迁移后再保存，重新加载仍是 Mix（token "mix" 持久化，不依赖布尔键）。
+    {
+        AppPreferences writer(legacyStorage);
+        writer.setAudioEditingScheme(Scheme::Mix);
+    }
+    {
+        AppPreferences reopened(legacyStorage);
+        passed = passed && reopened.getState().shared.audioEditingScheme == Scheme::Mix;
+    }
+    legacyDirectory.deleteRecursively();
+
+    // 4. 旧文件 notes-primary + openDyneMix=false → 纯 OpenDyne。
+    const auto plainDirectory = juce::File::getCurrentWorkingDirectory()
+        .getChildFile("OpenTuneAppPreferences-" + juce::Uuid().toString());
+    {
+        juce::PropertiesFile::Options plainOptions;
+        plainOptions.applicationName = "app-preferences";
+        plainOptions.filenameSuffix = ".settings";
+        plainOptions.folderName = plainDirectory.getFullPathName();
+        plainOptions.storageFormat = juce::PropertiesFile::storeAsXML;
+        juce::PropertiesFile plain(plainOptions);
+        plain.setValue("shared.audioEditing.scheme", "notes-primary");
+        plain.setValue("shared.audioEditing.openDyneMix", false);
+        plain.saveIfNeeded();
+    }
+    AppPreferences::StorageOptions plainStorage;
+    plainStorage.settingsDirectory = plainDirectory;
+    {
+        AppPreferences plain(plainStorage);
+        passed = passed && plain.getState().shared.audioEditingScheme == Scheme::NotesPrimary;
+    }
+    plainDirectory.deleteRecursively();
+
+    // 5. 工具可用性谓词：OpenTune 与 Mix 有画线工具，纯 OpenDyne 没有。
+    const bool mixTools = allowsTuneDrawingTools(Scheme::Mix);
+    const bool tuneTools = allowsTuneDrawingTools(Scheme::CorrectedF0Primary);
+    const bool dyneTools = allowsTuneDrawingTools(Scheme::NotesPrimary);
+    passed = passed && mixTools && tuneTools && !dyneTools
+        && usesNotesPrimaryScheme(Scheme::Mix)
+        && usesNotesPrimaryScheme(Scheme::NotesPrimary)
+        && !usesNotesPrimaryScheme(Scheme::CorrectedF0Primary)
+        && followsManualSegmentsWithNotePitch(Scheme::Mix)
+        && !followsManualSegmentsWithNotePitch(Scheme::NotesPrimary)
+        && !followsManualSegmentsWithNotePitch(Scheme::CorrectedF0Primary)
+        && toolWithTuneDrawingAvailability(ToolId::DrawNote, mixTools) == ToolId::DrawNote
+        && toolWithTuneDrawingAvailability(ToolId::LineAnchor, mixTools) == ToolId::LineAnchor
+        && toolWithTuneDrawingAvailability(ToolId::DrawNote, dyneTools) == ToolId::Pitch
+        && toolWithTuneDrawingAvailability(ToolId::LineAnchor, dyneTools) == ToolId::Select
+        && toolWithTuneDrawingAvailability(ToolId::HandDraw, dyneTools) == ToolId::HandDraw;
+    return passed;
 }
 
 bool testOutOfScaleDragPreference()
@@ -70,6 +139,68 @@ bool testOutOfScaleDragPreference()
     {
         OpenTune::AppPreferences preferences(options);
         passed = passed && !preferences.getOutOfScaleDragEnabled();
+    }
+    directory.deleteRecursively();
+    return passed;
+}
+
+bool nearlyEqualFloat(float a, float b)
+{
+    return std::abs(a - b) < 1.0e-4f;
+}
+
+bool testRememberedPianoRollZoom()
+{
+    const auto directory = juce::File::getCurrentWorkingDirectory()
+        .getChildFile("OpenTuneAppPreferences-" + juce::Uuid().toString());
+    OpenTune::AppPreferences::StorageOptions options;
+    options.settingsDirectory = directory;
+    bool passed = true;
+    {
+        // 初始無記憶值：兩軸皆 nullopt。
+        OpenTune::AppPreferences preferences(options);
+        std::optional<double> pps;
+        std::optional<float> pst;
+        preferences.getRememberedPianoRollZoom(pps, pst);
+        passed = !pps.has_value() && !pst.has_value();
+        preferences.setRememberedPianoRollZoom(120.0, 30.0f);
+    }
+    {
+        // 重開後應讀回記憶值。
+        OpenTune::AppPreferences preferences(options);
+        std::optional<double> pps;
+        std::optional<float> pst;
+        preferences.getRememberedPianoRollZoom(pps, pst);
+        passed = passed && pps.has_value() && nearlyEqualFloat(static_cast<float>(*pps), 120.0f)
+            && pst.has_value() && nearlyEqualFloat(*pst, 30.0f);
+    }
+    {
+        // clamp：低於下限抬至 10 / 5，高於上限壓至 1000 / 400。
+        OpenTune::AppPreferences preferences(options);
+        preferences.setRememberedPianoRollZoom(1.0, 1.0f);
+        std::optional<double> pps;
+        std::optional<float> pst;
+        preferences.getRememberedPianoRollZoom(pps, pst);
+        passed = passed && pps.has_value() && nearlyEqualFloat(static_cast<float>(*pps), 10.0f)
+            && pst.has_value() && nearlyEqualFloat(*pst, 5.0f);
+        preferences.setRememberedPianoRollZoom(5000.0, 9999.0f);
+        preferences.getRememberedPianoRollZoom(pps, pst);
+        passed = passed && pps.has_value() && nearlyEqualFloat(static_cast<float>(*pps), 1000.0f)
+            && pst.has_value() && nearlyEqualFloat(*pst, 400.0f);
+        // 無效輸入（非正數/非有限）不得覆蓋既有記憶值。
+        preferences.setRememberedPianoRollZoom(0.0, -5.0f);
+        preferences.getRememberedPianoRollZoom(pps, pst);
+        passed = passed && pps.has_value() && nearlyEqualFloat(static_cast<float>(*pps), 1000.0f)
+            && pst.has_value() && nearlyEqualFloat(*pst, 400.0f);
+    }
+    {
+        // clamp 後的值跨程序持久化也維持 clamp。
+        OpenTune::AppPreferences preferences(options);
+        std::optional<double> pps;
+        std::optional<float> pst;
+        preferences.getRememberedPianoRollZoom(pps, pst);
+        passed = passed && pps.has_value() && nearlyEqualFloat(static_cast<float>(*pps), 1000.0f)
+            && pst.has_value() && nearlyEqualFloat(*pst, 400.0f);
     }
     directory.deleteRecursively();
     return passed;
@@ -746,8 +877,8 @@ bool testAltShiftWheelZoomShortcut()
 
 int main()
 {
-    if (!testOpenDyneMixPreferenceAndTools()) {
-        std::fputs("FAIL: OpenDyne Mix preference and tool availability\n", stderr);
+    if (!testMixModePreferenceMigrationAndTools()) {
+        std::fputs("FAIL: Mix mode preference migration and tool availability\n", stderr);
         return 1;
     }
 
@@ -758,6 +889,11 @@ int main()
 
     if (!testSharedPluginEditorSize()) {
         std::fputs("FAIL: shared plugin editor size preferences\n", stderr);
+        return 1;
+    }
+
+    if (!testRememberedPianoRollZoom()) {
+        std::fputs("FAIL: remembered PianoRoll zoom persistence and clamp\n", stderr);
         return 1;
     }
 

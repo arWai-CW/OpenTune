@@ -15,7 +15,7 @@ namespace {
 constexpr int kFirRadius = 64;
 constexpr int kFirResolution = 256;
 constexpr int kFirSupportSamples = 67;
-constexpr int kCycleFadeDriftHeadroom = 8;
+constexpr int kCycleFadeDriftHeadroom = 16;
 constexpr int kLastKernelTableIndex = kFirRadius * kFirResolution;
 constexpr double kPi = 3.14159265358979323846;
 
@@ -71,9 +71,11 @@ float lookupSincKernel(double distance) {
     return first + (second - first) * fraction;
 }
 
-float mixCycleJumpFade(float source, float destination, int position) {
-    const float destinationWeight =
-        kCycleJumpFadeWeights[static_cast<size_t>(position)];
+float mixCycleJumpFade(float source, float destination, int position, int length) {
+    // 余弦等權 fade，與 kCycleJumpFadeWeights 相同形狀但長度可變。
+    const double phase = static_cast<double>(position)
+        / static_cast<double>(std::max(1, length - 1));
+    const float destinationWeight = static_cast<float>(0.5 - 0.5 * std::cos(kPi * phase));
     return source * (1.0f - destinationWeight)
         + destination * destinationWeight;
 }
@@ -195,6 +197,14 @@ float AutoTunePitchShifter::processSample(double cyclePeriod,
     if (cycleJumped) {
         cycleJumpFadeSourceOffset_ = jumpSourceAddr - outputAddr_;
         cycleJumpFadePosition_ = 1;
+        // 整週期 crossfade：新舊流相差恰好一個基音週期，泛音在整個 fade
+        // 長度內保持相位相容；固定 64 樣本的短 fade 只對齊基頻，高次泛音
+        // 互相抵銷/疊加形成可聞 pop（尤其在有聲母音中段）。fade 長度上限
+        // 避免超低音長 fade 造成可聞 echo。
+        if (cyclePeriod > 0.0)
+            cycleJumpFadeLength_ = std::clamp(
+                static_cast<int>(std::round(cyclePeriod)),
+                kCycleJumpFadeSamples, kMaxCycleJumpFadeSamples);
         const double sourceAddr = jumpSourceAddr - kLookaheadSamples;
         assert(isReadable(sourceAddr));
         return readInterpolated(sourceAddr);
@@ -205,10 +215,11 @@ float AutoTunePitchShifter::processSample(double cyclePeriod,
         const double sourceAddr = readAddr + cycleJumpFadeSourceOffset_;
         assert(isReadable(sourceAddr));
         sample = mixCycleJumpFade(
-            readInterpolated(sourceAddr), sample, cycleJumpFadePosition_);
+            readInterpolated(sourceAddr), sample, cycleJumpFadePosition_,
+            cycleJumpFadeLength_);
 
         ++cycleJumpFadePosition_;
-        if (cycleJumpFadePosition_ == kCycleJumpFadeSamples) {
+        if (cycleJumpFadePosition_ == cycleJumpFadeLength_) {
             cycleJumpFadePosition_ = -1;
             cycleJumpFadeSourceOffset_ = 0.0;
         }
@@ -340,6 +351,7 @@ std::vector<float> AutoTunePitchShifter::shiftChunkInternal(
     outputAddr_ = static_cast<double>(kLookaheadSamples - 1);
     resampleRate_ = 1.0;
     cycleJumpFadePosition_ = -1;
+    cycleJumpFadeLength_ = kCycleJumpFadeSamples;
     cycleJumpFadeSourceOffset_ = 0.0;
 
     for (int i = 0; i < numLookbehindSamples; ++i)

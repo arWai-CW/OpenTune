@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../Utils/SilentGapDetector.h"
+#include <juce_audio_basics/juce_audio_basics.h>
 #include <vector>
 #include <cstdint>
 
@@ -42,13 +43,24 @@ public:
      * @param hopSize 渲染 hop size（用于对齐边界）
      * @param protectedRanges active-EQ Note 保护范围；分割不得落入其内部。
      *        默认空：调用方无 Note 保护语义。
+     * @param rmsEnvelope 可选：以 hop 为单位的 mono RMS 包络（索引 = sample / hopSize）。
+     *        提供时，被迫在最大长度处切分的 chunk 会在上限前的搜寻窗内
+     *        优先选择 RMS 最低的 hop-aligned 位置（呼吸/低能量谷底），
+     *        避免把切点落在高能量持续母音上；空指针行为与之前完全一致。
      * @return 按升序排列的 chunk boundary 位置（sample index）
      */
     static std::vector<int64_t> buildChunkBoundariesFromSilentGaps(
         int64_t sampleCount,
         const std::vector<SilentGap>& silentGaps,
         int hopSize,
-        const std::vector<ProtectedRange>& protectedRanges = {});
+        const std::vector<ProtectedRange>& protectedRanges = {},
+        const std::vector<float>* rmsEnvelope = nullptr);
+
+    /** 由單聲道音訊計算以 hop 為單位的 RMS 包络（索引 = sample / hopSize）。
+     *  用於 buildChunkBoundariesFromSilentGaps 的谷底搜尋；呼叫端應對同一
+     *  內容重複使用結果以避免重複掃描。多聲道時取所有聲道混合能量。 */
+    static std::vector<float> computeHopRmsEnvelope(const juce::AudioBuffer<float>& audio,
+                                                    int hopSize);
 
     static std::vector<ChunkRange> selectChunksIntersectingRange(
         int64_t contentSampleCount,
@@ -56,7 +68,8 @@ public:
         const std::vector<ProtectedRange>& protectedRanges,
         int64_t requestStartSample,
         int64_t requestEndSampleExclusive,
-        int hopSize);
+        int hopSize,
+        const std::vector<float>* rmsEnvelope = nullptr);
 };
 
 } // namespace OpenTune

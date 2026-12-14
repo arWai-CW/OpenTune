@@ -17,7 +17,8 @@ std::optional<SelectedNoteParameterPatch> planSelectedNoteParameterEdit(
     float retuneSpeedDefault,
     float vibratoDepthDefault,
     float vibratoRateDefault,
-    bool preserveManualOutsideEdits)
+    bool preserveManualOutsideEdits,
+    bool shiftManualWithPitchMoves)
 {
     if (!contentKey.isValid() || snapshot.notesRevision != expectedNotesRevision
         || snapshot.pitchCurve == nullptr
@@ -83,7 +84,8 @@ std::optional<SelectedNoteParameterPatch> planSelectedNoteParameterEdit(
     params.vibratoDepth = vibratoDepthDefault;
     params.vibratoRate = vibratoRateDefault;
     const auto correction = ContentEditCommands::planNoteCorrectionInRanges(
-        snapshot, patch.afterNotes, ranges, patch.noteRanges, params, preserveManualOutsideEdits);
+        snapshot, patch.afterNotes, ranges, patch.noteRanges, params, preserveManualOutsideEdits,
+        nullptr, shiftManualWithPitchMoves);
     if (!correction)
         return patch;
 

@@ -14,6 +14,7 @@
 #include "../Utils/PitchCurve.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <utility>
 #include <vector>
@@ -102,6 +103,124 @@ inline F0FrameRange noteFrameBody(const Note& note, const F0Timeline& timeline)
     if (timeline.isEmpty())
         return {};
     return {timeline.exclusiveFrameAt(note.startTime), timeline.exclusiveFrameAt(note.endTime)};
+}
+
+// 单个音符 pitchOffset 变化造成的帧区半音平移量：帧区为该音符的帧体
+// （两端 exclusiveFrameAt），区间内手绘/线锚修正段的频率值乘 2^(delta/12)。
+struct ManualPitchShiftSpan
+{
+    int startFrame = 0;
+    int endFrameExclusive = 0;
+    double deltaSemitones = 0.0;
+
+    bool isEmpty() const noexcept
+    {
+        return endFrameExclusive <= startFrame || deltaSemitones == 0.0;
+    }
+};
+
+// 配对编辑前后的同名音符（同下标且时间边界一致：升降/移调不改拓扑），
+// 为每个 pitchOffset 实际变化的音符产出一个平移 span。时间边界变化的音符
+// （移动/缩放/拆分/合并）不产生 span——画线只跟随纯音高升降。
+// 供「混合模式手画线跟随音符升降」与未来「移动式参考轨修音」共用。
+inline std::vector<ManualPitchShiftSpan> collectNotePitchShiftSpans(
+    const std::vector<Note>& beforeNotes,
+    const std::vector<Note>& afterNotes,
+    const F0Timeline& timeline)
+{
+    std::vector<ManualPitchShiftSpan> spans;
+    if (timeline.isEmpty() || beforeNotes.size() != afterNotes.size())
+        return spans;
+    constexpr double kDeltaEpsilon = 1.0e-3;
+    for (std::size_t i = 0; i < beforeNotes.size(); ++i) {
+        const auto& before = beforeNotes[i];
+        const auto& after = afterNotes[i];
+        const double delta = static_cast<double>(after.pitchOffset) - static_cast<double>(before.pitchOffset);
+        if (std::abs(delta) <= kDeltaEpsilon)
+            continue;
+        if (before.startTime != after.startTime || before.endTime != after.endTime)
+            continue;
+        const auto body = noteFrameBody(after, timeline);
+        if (body.isEmpty())
+            continue;
+        spans.push_back({body.startFrame, body.endFrameExclusive, delta});
+    }
+    return spans;
+}
+
+// 把手绘/线锚修正段按帧区平移 span 逐帧缩放频率：f0Data 与 baseF0Data 同乘
+// 2^(delta/12)，跨界段在 span 边界切分，span 外的帧与无声帧（<=0）原样保留。
+// 非手工段（NoteBased）与无 span 命中帧的段原样通过。Undo 正确性由调用方保证：
+// 平移后的段必须整体进入提交写区（音符帧体本身在写区内，跨界段由写区扩展覆盖）。
+inline std::vector<PitchCorrectionSegment> shiftManualCorrectionSegments(
+    const std::vector<PitchCorrectionSegment>& segments,
+    const std::vector<ManualPitchShiftSpan>& spans)
+{
+    if (spans.empty())
+        return segments;
+
+    const auto deltaAtFrame = [&spans](int frame) -> double {
+        double delta = 0.0;
+        for (const auto& span : spans)
+            if (frame >= span.startFrame && frame < span.endFrameExclusive)
+                delta = span.deltaSemitones;
+        return delta;
+    };
+
+    std::vector<PitchCorrectionSegment> result;
+    result.reserve(segments.size());
+    for (const auto& segment : segments) {
+        if (!isManualCorrectionSource(segment.source) || segment.f0Data.empty()) {
+            result.push_back(segment);
+            continue;
+        }
+        const int spanLength = segment.endFrame - segment.startFrame;
+        bool anyHit = false;
+        for (int f = segment.startFrame; f < segment.endFrame && !anyHit; ++f)
+            anyHit = deltaAtFrame(f) != 0.0;
+        if (!anyHit) {
+            result.push_back(segment);
+            continue;
+        }
+
+        // 按 delta 值把段切成同值游程：span 边界处 delta 变化，游程即切分点。
+        int runStart = 0;
+        double runDelta = deltaAtFrame(segment.startFrame);
+        const auto emitRun = [&](int runEndExclusive) {
+            if (runEndExclusive <= runStart)
+                return;
+            PitchCorrectionSegment piece;
+            piece.startFrame = segment.startFrame + runStart;
+            piece.endFrame = segment.startFrame + runEndExclusive;
+            piece.parameterSnapshot = segment.parameterSnapshot;
+            piece.source = segment.source;
+            const double ratio = runDelta != 0.0 ? std::pow(2.0, runDelta / 12.0) : 1.0;
+            piece.f0Data.reserve(static_cast<std::size_t>(runEndExclusive - runStart));
+            for (int i = runStart; i < runEndExclusive; ++i) {
+                const float value = segment.f0Data[static_cast<std::size_t>(i)];
+                piece.f0Data.push_back(value > 0.0f ? static_cast<float>(value * ratio) : value);
+            }
+            if (segment.baseF0Data.size() >= static_cast<std::size_t>(spanLength)) {
+                piece.baseF0Data.reserve(static_cast<std::size_t>(runEndExclusive - runStart));
+                for (int i = runStart; i < runEndExclusive; ++i) {
+                    const float value = segment.baseF0Data[static_cast<std::size_t>(i)];
+                    piece.baseF0Data.push_back(value > 0.0f ? static_cast<float>(value * ratio) : value);
+                }
+            }
+            result.push_back(std::move(piece));
+        };
+
+        for (int i = 1; i < spanLength; ++i) {
+            const double delta = deltaAtFrame(segment.startFrame + i);
+            if (delta != runDelta) {
+                emitRun(i);
+                runStart = i;
+                runDelta = delta;
+            }
+        }
+        emitRun(spanLength);
+    }
+    return result;
 }
 
 // 受影响音符（旧记录 ∪ 新记录）在秒区窗口内的帧体并集，已按帧归并。

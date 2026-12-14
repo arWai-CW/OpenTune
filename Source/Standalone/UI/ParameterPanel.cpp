@@ -88,6 +88,78 @@ juce::String buildAutoButtonTooltip(const ParameterPanel::AutoButtonPresentation
     return tooltip;
 }
 
+/** 分组工具按钮的右下角箭头命中区边长。 */
+constexpr int kGroupArrowZoneSize = 14;
+/** 长按触发子工具 flyout 的毫秒数。 */
+constexpr int kGroupLongPressMs = 280;
+/** hover 停留多久后展开 flyout（防抖，避免鼠标快速扫过时闪烁）。 */
+constexpr int kGroupHoverOpenMs = 90;
+/** 鼠标离开按钮 / flyout 后的宽限关闭时间（跨间隙移动时不立即收起）。 */
+constexpr int kGroupHoverGraceMs = 160;
+/** flyout 关闭后禁止 hover 重开的冷却期（避免点击外部关闭时立刻又弹出）。 */
+constexpr int kGroupHoverCooldownMs = 350;
+/** flyout 内图标按钮边长。 */
+constexpr int kFlyoutItemSize = 34;
+constexpr int kFlyoutItemGap = 3;
+constexpr int kFlyoutPadding = 4;
+/** flyout 与按钮之间的纵向间隙。 */
+constexpr int kFlyoutVerticalGap = 2;
+/** hover / Escape 轮询间隔。 */
+constexpr int kFlyoutPollMs = 30;
+
+/** 同一时刻仅允许一个分组 flyout 打开（跨实例互斥，同一时刻只有一只鼠标）。
+ *  类型擦除为 juce::Component*：GroupToolButton / ToolGroupFlyout 均为私有嵌套类，
+ *  类外（即使同一翻译单元）不能按名引用；使用点以 static_cast 还原。 */
+juce::Component* currentlyOpenFlyout = nullptr;
+
+/** 子工具的图标 / 本地化名称 / tooltip 元数据。 */
+struct GroupToolMeta {
+    juce::String localizedName;
+    juce::String tooltip;
+    juce::Path icon;
+};
+
+GroupToolMeta getGroupToolMeta(ToolId tool)
+{
+    switch (tool)
+    {
+        case ToolId::Pitch:
+            return { LOC(kToolODPitch), LOC(kToolODPitch), ToolbarIcons::getPitchToolIcon() };
+        case ToolId::PitchModulation:
+            return { LOC(kToolODPitchModulation), LOC(kToolODPitchModulation), ToolbarIcons::getPitchModulationToolIcon() };
+        case ToolId::PitchDrift:
+            return { LOC(kToolODPitchDrift), LOC(kToolODPitchDrift), ToolbarIcons::getPitchDriftToolIcon() };
+        case ToolId::PitchTransition:
+            return { LOC_RAW("Pitch transition"), LOC_RAW("Pitch transition"), ToolbarIcons::getPitchTransitionToolIcon() };
+        case ToolId::DrawNote:
+            return { LOC(kTooltipDrawNote), LOC(kTooltipDrawNote), ToolbarIcons::getDrawNoteIcon() };
+        case ToolId::LineAnchor:
+            return { LOC(kTooltipLineAnchor), LOC(kTooltipLineAnchor), ToolbarIcons::getLineAnchorIcon() };
+        case ToolId::HandDraw:
+            return { LOC(kTooltipHandDraw), LOC(kTooltipHandDraw), ToolbarIcons::getHandDrawIcon() };
+        case ToolId::Eraser:
+            return { LOC(kEraser), LOC(kTooltipEraser), ToolbarIcons::getEraseIcon() };
+        default:
+            return {};
+    }
+}
+
+/** OpenDyne Pitch 组成员（固定）。 */
+std::vector<ToolId> pitchGroupMembers()
+{
+    return { ToolId::Pitch, ToolId::PitchModulation, ToolId::PitchDrift, ToolId::PitchTransition };
+}
+
+/** Draw 组成员随模式 / mix 开关变化。 */
+std::vector<ToolId> drawGroupMembers(bool openDyne, bool mixEnabled)
+{
+    if (!openDyne)
+        return { ToolId::DrawNote, ToolId::LineAnchor, ToolId::HandDraw, ToolId::Eraser };
+    if (mixEnabled)
+        return { ToolId::DrawNote, ToolId::LineAnchor, ToolId::HandDraw, ToolId::Eraser };
+    return { ToolId::HandDraw, ToolId::Eraser };
+}
+
 } // namespace
 
 ParameterPanel::ToolIconButton::ToolIconButton(int toolId, const juce::String& name, const juce::String& tooltip)
@@ -270,6 +342,434 @@ void ParameterPanel::ToolIconButton::paintButton(juce::Graphics& g, bool shouldD
             ToolbarIcons::drawToolButtonIcon(g, iconPath_, iconArea, iconColor);
     }
 
+}
+
+// ============================================================================
+// GroupToolButton / ToolGroupFlyout Implementation
+//（Melodyne 式 hover 展开的分组工具按钮 + 悬浮图标选单）
+//
+// 交互约定：
+// - hover 停留 ~90ms（桌面鼠标）即展开图标 flyout；右下角箭头区点击、
+//   右键点击、或长按 ~280ms（触摸）立即展开；
+// - flyout 挂载于 getTopLevelComponent()，不被 ToolStrip 高度裁剪；
+//   鼠标在按钮或 flyout 上即保持打开，离开两者超过 ~160ms 宽限期后关闭；
+//   点击外部 / Escape / 选中子工具也会干净关闭；
+// - flyout 内点击子工具：更新 remembered 子工具、图标 / tooltip / title /
+//   toggle 状态，经由 onSubToolSelected 通知上层调用 onToolClicked() 后关闭；
+// - 主区域点击且分组非当前活动工具：直接选中 remembered 子工具（1-click 快切）；
+// - 同一时刻只允许一个分组 flyout 打开（currentlyOpenFlyout 互斥）。
+// ============================================================================
+
+/** 悬浮图标选单：水平排列的子工具图标按钮，按 remembered 子工具高亮活动项。
+ *  常驻存活（隐藏即关闭），避免在自身事件回调中被销毁的生命周期隐患。 */
+// juce::Component 本身已公开继承 MouseListener，重复私有继承会造成 this→MouseListener
+// 的二义转换（add/removeGlobalMouseListener 处）；全局监听直接复用 Component 的基类。
+class ParameterPanel::GroupToolButton::ToolGroupFlyout : public juce::Component,
+                                                         private juce::Timer
+{
+public:
+    explicit ToolGroupFlyout(GroupToolButton& owner)
+        : owner_(owner)
+    {
+        setWantsKeyboardFocus(false);
+    }
+
+    ~ToolGroupFlyout() override
+    {
+        juce::Desktop::getInstance().removeGlobalMouseListener(this);
+        if (currentlyOpenFlyout == this)
+            currentlyOpenFlyout = nullptr;
+    }
+
+    /** 展开 flyout：重建子项、定位到按钮正下方（clamp 于顶层组件内）并开始轮询。 */
+    void open()
+    {
+        if (currentlyOpenFlyout != nullptr && currentlyOpenFlyout != this)
+            static_cast<ToolGroupFlyout*>(currentlyOpenFlyout)->close();
+
+        rebuildItems();
+
+        auto* topLevel = owner_.getTopLevelComponent();
+        if (topLevel == nullptr)
+            return;
+
+        if (getParentComponent() != topLevel)
+        {
+            if (getParentComponent() != nullptr)
+                getParentComponent()->removeChildComponent(this);
+            topLevel->addChildComponent(this);
+        }
+
+        setTitle(owner_.getTitle().isNotEmpty() ? owner_.getTitle() : owner_.getName());
+        updatePosition();
+        setVisible(true);
+        toFront(false);
+
+        lastInsideMs_ = juce::Time::getMillisecondCounterHiRes();
+        juce::Desktop::getInstance().removeGlobalMouseListener(this);
+        juce::Desktop::getInstance().addGlobalMouseListener(this);
+        currentlyOpenFlyout = this;
+        startTimer(kFlyoutPollMs);
+    }
+
+    /** 关闭 flyout（隐藏 + 停止轮询 + 摘除全局监听）。可重入。 */
+    void close()
+    {
+        if (currentlyOpenFlyout == this)
+            currentlyOpenFlyout = nullptr;
+        stopTimer();
+        juce::Desktop::getInstance().removeGlobalMouseListener(this);
+        if (isVisible())
+            setVisible(false);
+    }
+
+    void paint(juce::Graphics& g) override
+    {
+        auto bounds = getLocalBounds().toFloat().reduced(0.5f);
+        const auto radius = juce::jmin(UIColors::currentThemeStyle().controlRadius + 2.0f, 10.0f);
+
+        // 圆角背景 + 边框 + 轻微浮起阴影（颜色 token 已随主题切换）
+        juce::DropShadow shadow;
+        shadow.colour = juce::Colours::black.withAlpha(0.30f);
+        shadow.radius = 10;
+        shadow.offset = { 0, 3 };
+        juce::Path shape;
+        shape.addRoundedRectangle(bounds, radius);
+        shadow.drawForPath(g, shape);
+
+        g.setColour(UIColors::backgroundMedium);
+        g.fillRoundedRectangle(bounds, radius);
+        g.setColour(UIColors::panelBorder.withAlpha(0.85f));
+        g.drawRoundedRectangle(bounds, radius, 1.0f);
+    }
+
+    void resized() override
+    {
+        layoutItems();
+    }
+
+private:
+    /** flyout 专用图标按钮：抑制 tooltip。
+     *  TooltipWindow 挂载于编辑器 contentRoot_ 内（非 desktop 级窗口），
+     *  而 flyout 挂在顶层窗口、z-order 位于 contentRoot_ 之上，任何 tooltip
+     *  只会被 flyout 遮住、露出一条灰色残边 —— 直接禁用避免视觉杂讯。 */
+    struct FlyoutToolButton : public ToolIconButton
+    {
+        using ToolIconButton::ToolIconButton;
+        juce::String getTooltip() override { return {}; }
+    };
+
+    /** 水平排布子项：独立于 resized() 调用，绝不依赖 setBounds 恰好改变尺寸
+     *  才触发 resized() —— 重开 flyout / 切换成员数相同的分组时尺寸不变，
+     *  rebuilt 出来的全新子按钮若只等 resized() 会永远停留在零尺寸、完全画不出。 */
+    void layoutItems()
+    {
+        auto row = getLocalBounds().reduced(kFlyoutPadding);
+        for (auto* item : items_)
+        {
+            item->setBounds(row.removeFromLeft(kFlyoutItemSize));
+            row.removeFromLeft(kFlyoutItemGap);
+        }
+    }
+
+    void rebuildItems()
+    {
+        items_.clear();
+        const auto& members = owner_.getMembers();
+        for (const auto tool : members)
+        {
+            const auto meta = getGroupToolMeta(tool);
+            auto* item = items_.add(new FlyoutToolButton(static_cast<int>(tool), meta.localizedName, meta.tooltip));
+            item->setIcon(meta.icon);
+            item->setTitle(meta.localizedName);
+            // 活动高亮：remembered 即当前活动子工具（setActiveTool 会同步更新 remembered）
+            item->setToggleState(tool == owner_.getRememberedTool(), juce::dontSendNotification);
+            const auto selectedTool = tool;
+            item->onClick = [this, selectedTool]
+            {
+                if (owner_.onSubToolSelected)
+                    owner_.onSubToolSelected(selectedTool);
+                owner_.closeFlyout();
+            };
+            addAndMakeVisible(*item);
+        }
+
+        const int count = static_cast<int>(members.size());
+        const int width = count > 0 ? kFlyoutPadding * 2 + count * kFlyoutItemSize + (count - 1) * kFlyoutItemGap
+                                    : kFlyoutPadding * 2;
+        setSize(width, kFlyoutPadding * 2 + kFlyoutItemSize);
+        // 显式布局：尺寸未变化时 setSize() 不触发 resized()，
+        // 新建子项必须在此处立即拿到有效 bounds（幂等，重复调用无害）。
+        layoutItems();
+    }
+
+    /** 定位到按钮正下方；水平方向 clamp 在顶层组件范围内。 */
+    void updatePosition()
+    {
+        auto* parent = getParentComponent();
+        if (parent == nullptr)
+            return;
+
+        const auto ownerArea = parent->getLocalArea(&owner_, owner_.getLocalBounds());
+        const int maxX = juce::jmax(0, parent->getWidth() - getWidth());
+        const int x = juce::jlimit(0, maxX, ownerArea.getX());
+        const int y = ownerArea.getBottom() + kFlyoutVerticalGap;
+        setTopLeftPosition(x, y);
+    }
+
+    void timerCallback() override
+    {
+        // Escape 关闭（flyout 不抢键盘焦点，轮询按键状态最可靠）
+        if (juce::KeyPress::isKeyCurrentlyDown(juce::KeyPress::escapeKey))
+        {
+            owner_.closeFlyout();
+            return;
+        }
+
+        const bool overButton = owner_.isMouseOverOrDragging(false);
+        const bool overFlyout = isMouseOverOrDragging(true);
+        const auto now = juce::Time::getMillisecondCounterHiRes();
+
+        if (overButton || overFlyout)
+        {
+            lastInsideMs_ = now;
+        }
+        else if (now - lastInsideMs_ > static_cast<double>(kGroupHoverGraceMs))
+        {
+            owner_.closeFlyout();
+            return;
+        }
+
+        // 按钮可能随布局 / 滚动移动，打开期间跟随重定位
+        updatePosition();
+    }
+
+    /** 全局点击：落在 flyout 与按钮之外时关闭。 */
+    void mouseDown(const juce::MouseEvent& e) override
+    {
+        if (!isVisible())
+            return;
+        if (e.eventComponent == this || isParentOf(e.eventComponent)
+            || e.eventComponent == &owner_ || owner_.isParentOf(e.eventComponent))
+            return;
+        owner_.closeFlyout();
+    }
+
+    void mouseDrag(const juce::MouseEvent&) override {}
+
+    GroupToolButton& owner_;
+    juce::OwnedArray<ToolIconButton> items_;
+    double lastInsideMs_ = 0.0;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(ToolGroupFlyout)
+};
+
+ParameterPanel::GroupToolButton::GroupToolButton(const juce::String& name, const juce::String& tooltip)
+    : ToolIconButton(0, name, tooltip)
+{
+    flyout_ = std::make_unique<ToolGroupFlyout>(*this);
+}
+
+ParameterPanel::GroupToolButton::~GroupToolButton()
+{
+    stopTimer();
+    // flyout_ 析构会自动摘除全局监听并清除互斥指针（成员析构顺序保证其随按钮销毁）
+}
+
+void ParameterPanel::GroupToolButton::setMembers(std::vector<ToolId> members, ToolId fallback)
+{
+    // 成员列表更换时强制收起 flyout：其内容在 open() 时按旧成员快照重建，
+    // 不收起就会继续显示已过期的成员列表；getTooltip() 在 flyout 可见期间
+    // 也恒返回空串，会连带影响逻辑判断与测试断言。
+    closeFlyout(false);
+
+    members_ = std::move(members);
+    fallback_ = fallback;
+
+    // 当前记住的子工具已不在成员列表时回退到该模式默认工具
+    if (std::find(members_.begin(), members_.end(), remembered_) == members_.end())
+        remembered_ = fallback_;
+
+    refreshSubToolState();
+}
+
+void ParameterPanel::GroupToolButton::setRememberedTool(ToolId tool)
+{
+    remembered_ = tool;
+    refreshSubToolState();
+}
+
+bool ParameterPanel::GroupToolButton::containsTool(int toolId) const
+{
+    return std::find(members_.begin(), members_.end(), static_cast<ToolId>(toolId)) != members_.end();
+}
+
+void ParameterPanel::GroupToolButton::refreshSubToolState()
+{
+    const auto meta = getGroupToolMeta(remembered_);
+    if (!meta.icon.isEmpty())
+        setIcon(meta.icon);
+    setTooltip(meta.tooltip);
+    setTitle(meta.localizedName);
+    repaint();
+}
+
+juce::String ParameterPanel::GroupToolButton::getTooltip()
+{
+    // flyout 打开期间不报告 tooltip：TooltipWindow 轮询读到空串会立即 hideTip()，
+    // 已弹出的提示随之消失，且不会在 flyout 背后重复弹出。
+    if (flyout_ != nullptr && flyout_->isVisible())
+        return {};
+    return ToolIconButton::getTooltip();
+}
+
+void ParameterPanel::GroupToolButton::openFlyout()
+{
+    if (flyout_ == nullptr || members_.empty() || !isShowing())
+        return;
+    flyout_->open();
+}
+
+void ParameterPanel::GroupToolButton::closeFlyout(bool startHoverCooldown)
+{
+    if (flyout_ != nullptr)
+        flyout_->close();
+    if (startHoverCooldown)
+        hoverCooldownUntilMs_ = juce::Time::getMillisecondCounterHiRes() + kGroupHoverCooldownMs;
+}
+
+void ParameterPanel::GroupToolButton::paintButton(juce::Graphics& g, bool shouldDrawButtonAsHighlighted, bool shouldDrawButtonAsDown)
+{
+    ToolIconButton::paintButton(g, shouldDrawButtonAsHighlighted, shouldDrawButtonAsDown);
+
+    // 右下角小三角箭头标记：指示可展开子工具
+    const float zone = static_cast<float>(kGroupArrowZoneSize);
+    const float right = static_cast<float>(getWidth()) - 3.0f;
+    const float bottom = static_cast<float>(getHeight()) - 3.0f;
+
+    juce::Path triangle;
+    triangle.addTriangle(right - zone * 0.55f, bottom,
+                         right, bottom,
+                         right, bottom - zone * 0.55f);
+
+    const bool isOverdose = (UIColors::currentThemeId() == ThemeId::Overdose);
+    const auto arrowColour = getToggleState()
+        ? juce::Colours::white.withAlpha(0.90f)
+        : (isOverdose ? juce::Colour(Overdose::Colors::PrimaryPink).withAlpha(0.85f)
+                      : UIColors::textPrimary.withAlpha(0.75f));
+    g.setColour(arrowColour);
+    g.fillPath(triangle);
+}
+
+void ParameterPanel::GroupToolButton::mouseEnter(const juce::MouseEvent& e)
+{
+    // 触摸没有 hover 概念：按压已由长按手势覆盖，不启动 hover 防抖
+    if (!e.source.isTouch())
+    {
+        hoverEnteredAtMs_ = juce::Time::getMillisecondCounterHiRes();
+        startTimer(kFlyoutPollMs);
+    }
+    ToolIconButton::mouseEnter(e);
+}
+
+void ParameterPanel::GroupToolButton::mouseExit(const juce::MouseEvent& e)
+{
+    hoverEnteredAtMs_ = -1.0;
+    ToolIconButton::mouseExit(e);
+}
+
+void ParameterPanel::GroupToolButton::mouseDown(const juce::MouseEvent& e)
+{
+    // 右键点击：立即展开 flyout，不改变 toggle / 活动工具。
+    // 跳过基类 mouseDown/mouseUp，按钮 internal down-state 不进不出，保持稳定。
+    if (e.mods.isPopupMenu())
+    {
+        skipClickActions_ = true;
+        longPressDeadlineMs_ = -1.0;
+        openFlyout();
+        return;
+    }
+
+    skipClickActions_ = false;
+
+    // 右下角箭头命中区：立即展开 flyout（同样跳过基类点击逻辑）
+    const auto arrowZone = juce::Rectangle<int>(getWidth() - kGroupArrowZoneSize,
+                                                getHeight() - kGroupArrowZoneSize,
+                                                kGroupArrowZoneSize, kGroupArrowZoneSize);
+    if (arrowZone.contains(e.getPosition()))
+    {
+        skipClickActions_ = true;
+        longPressDeadlineMs_ = -1.0;
+        openFlyout();
+        return;
+    }
+
+    // 正常按下：走基类逻辑（radio auto-toggle 由上层点击回调统一同步），并启动长按计时
+    longPressDeadlineMs_ = juce::Time::getMillisecondCounterHiRes() + kGroupLongPressMs;
+    startTimer(kFlyoutPollMs);
+    ToolIconButton::mouseDown(e);
+}
+
+void ParameterPanel::GroupToolButton::mouseDrag(const juce::MouseEvent& e)
+{
+    longPressDeadlineMs_ = -1.0;
+    if (!skipClickActions_)
+        ToolIconButton::mouseDrag(e);
+}
+
+void ParameterPanel::GroupToolButton::mouseUp(const juce::MouseEvent& e)
+{
+    longPressDeadlineMs_ = -1.0;
+    if (skipClickActions_)
+    {
+        skipClickActions_ = false;
+        return;
+    }
+    ToolIconButton::mouseUp(e);
+}
+
+void ParameterPanel::GroupToolButton::visibilityChanged()
+{
+    ToolIconButton::visibilityChanged();
+    // 按钮隐藏 / 模式切换时干净收起 flyout
+    if (!isShowing())
+        closeFlyout(false);
+}
+
+void ParameterPanel::GroupToolButton::timerCallback()
+{
+    const auto now = juce::Time::getMillisecondCounterHiRes();
+
+    // 长按展开 flyout：标记 suppress 后续 onClick（mouseUp 时 JUCE 仍会触发 clicked），
+    // 由上层消费该标记以避免误切换工具，并统一重同步 toggle 状态。
+    if (longPressDeadlineMs_ > 0.0 && now >= longPressDeadlineMs_)
+    {
+        longPressDeadlineMs_ = -1.0;
+        if (!isCurrentlyBlockedByAnotherModalComponent() && isShowing())
+        {
+            suppressNextClick_ = true;
+            openFlyout();
+        }
+    }
+
+    // hover 防抖：停留超过 kGroupHoverOpenMs 且过了冷却期才自动展开，
+    // 鼠标快速扫过按钮时不闪烁。
+    // 触摸输入没有 hover 概念（isTouchMode 不存在于本版 JUCE，改用主输入源类型判断）。
+    if (hoverEnteredAtMs_ > 0.0 && !juce::Desktop::getInstance().getMainMouseSource().isTouch())
+    {
+        const bool coolingDown = now < hoverCooldownUntilMs_;
+        const bool open = flyout_ != nullptr && flyout_->isVisible();
+        if (!coolingDown && !open && now - hoverEnteredAtMs_ >= static_cast<double>(kGroupHoverOpenMs)
+            && isMouseOverOrDragging(false) && isShowing())
+        {
+            openFlyout();
+        }
+    }
+
+    // 无需继续计时：flyout 打开后由其自身轮询负责关闭逻辑
+    const bool open = flyout_ != nullptr && flyout_->isVisible();
+    if (longPressDeadlineMs_ <= 0.0 && hoverEnteredAtMs_ <= 0.0 && !open)
+        stopTimer();
 }
 
 // ============================================================================
@@ -501,29 +1001,33 @@ ParameterPanel::ParameterPanel()
     selectToolButton_->onClick = [this] { onToolClicked(1); };
     toolStrip_.addAndMakeVisible(*selectToolButton_);
 
-    drawNoteToolButton_ = std::make_unique<ToolIconButton>(2, "DrawNote", LOC(kTooltipDrawNote));
-    drawNoteToolButton_->setRadioGroupId(1001);
-    drawNoteToolButton_->setIcon(ToolbarIcons::getDrawNoteIcon());
-    drawNoteToolButton_->onClick = [this] { onToolClicked(2); };
-    toolStrip_.addAndMakeVisible(*drawNoteToolButton_);
+    // ── 分组工具按钮（Photoshop/Melodyne 式）：Draw 组两种模式皆有，Pitch 组仅 OpenDyne ──
+    // Draw 组成员随模式变化（见 drawGroupMembers），初始按 OpenTune 布局（默认 DrawNote）。
+    drawGroupButton_ = std::make_unique<GroupToolButton>("DrawGroup", LOC(kTooltipDrawNote));
+    drawGroupButton_->setRadioGroupId(1001);
+    drawGroupButton_->setMembers(drawGroupMembers(false, false), ToolId::DrawNote);
+    drawGroupButton_->onSubToolSelected = [this](ToolId tool) {
+        // 选单选择：更新 remembered 子工具、图标 / tooltip / title / toggle 状态后再通知上层
+        drawGroupButton_->setRememberedTool(tool);
+        activeToolId_ = static_cast<int>(tool);
+        syncToolToggleStates();
+        onToolClicked(static_cast<int>(tool));
+    };
+    drawGroupButton_->onClick = [this] { handleGroupButtonClick(*drawGroupButton_); };
+    toolStrip_.addAndMakeVisible(*drawGroupButton_);
 
-    lineAnchorToolButton_ = std::make_unique<ToolIconButton>(3, "LineAnchor", LOC(kTooltipLineAnchor));
-    lineAnchorToolButton_->setRadioGroupId(1001);
-    lineAnchorToolButton_->setIcon(ToolbarIcons::getLineAnchorIcon());
-    lineAnchorToolButton_->onClick = [this] { onToolClicked(3); };
-    toolStrip_.addAndMakeVisible(*lineAnchorToolButton_);
-
-    handDrawToolButton_ = std::make_unique<ToolIconButton>(4, "HandDraw", LOC(kTooltipHandDraw));
-    handDrawToolButton_->setRadioGroupId(1001);
-    handDrawToolButton_->setIcon(ToolbarIcons::getHandDrawIcon());
-    handDrawToolButton_->onClick = [this] { onToolClicked(4); };
-    toolStrip_.addAndMakeVisible(*handDrawToolButton_);
-
-    eraserToolButton_ = std::make_unique<ToolIconButton>(12, "Eraser", LOC(kTooltipEraser));
-    eraserToolButton_->setRadioGroupId(1001);
-    eraserToolButton_->setIcon(ToolbarIcons::getEraseIcon());
-    eraserToolButton_->onClick = [this] { onToolClicked(12); };
-    toolStrip_.addAndMakeVisible(*eraserToolButton_);
+    // Pitch 组成员固定（默认 Pitch），仅 OpenDyne 可见
+    pitchGroupButton_ = std::make_unique<GroupToolButton>("PitchGroup", LOC(kToolODPitch));
+    pitchGroupButton_->setRadioGroupId(1001);
+    pitchGroupButton_->setMembers(pitchGroupMembers(), ToolId::Pitch);
+    pitchGroupButton_->onSubToolSelected = [this](ToolId tool) {
+        pitchGroupButton_->setRememberedTool(tool);
+        activeToolId_ = static_cast<int>(tool);
+        syncToolToggleStates();
+        onToolClicked(static_cast<int>(tool));
+    };
+    pitchGroupButton_->onClick = [this] { handleGroupButtonClick(*pitchGroupButton_); };
+    toolStrip_.addChildComponent(*pitchGroupButton_);
 
     // Pitch Shift action button
     pitchShiftButton_ = std::make_unique<juce::TextButton>(LOC(kPitchShift) + "...");
@@ -546,12 +1050,6 @@ ParameterPanel::ParameterPanel()
     toolStrip_.addChildComponent(*timeToolButton_);
 
     // ── OpenDyne 工具按钮（OpenDyne 专属，OpenTune 初态隐藏） ──
-    pitchToolButton_ = std::make_unique<ToolIconButton>(6, "Pitch", LOC(kToolODPitch));
-    pitchToolButton_->setRadioGroupId(1001);
-    pitchToolButton_->setIcon(ToolbarIcons::getPitchToolIcon());
-    pitchToolButton_->onClick = [this] { onToolClicked(6); };
-    toolStrip_.addChildComponent(*pitchToolButton_);
-
     volumeEnvelopeToolButton_ = std::make_unique<ToolIconButton>(7, "VolumeEnvelope", LOC(kToolODVolumeEnvelope));
     volumeEnvelopeToolButton_->setRadioGroupId(1001);
     volumeEnvelopeToolButton_->setIcon(ToolbarIcons::getVolumeEnvelopeToolIcon());
@@ -563,26 +1061,6 @@ ParameterPanel::ParameterPanel()
     scissorsToolButton_->setIcon(ToolbarIcons::getScissorsToolIcon());
     scissorsToolButton_->onClick = [this] { onToolClicked(8); };
     toolStrip_.addChildComponent(*scissorsToolButton_);
-
-    pitchModulationToolButton_ = std::make_unique<ToolIconButton>(9, "PitchModulation", LOC(kToolODPitchModulation));
-    pitchModulationToolButton_->setRadioGroupId(1001);
-    pitchModulationToolButton_->setIcon(ToolbarIcons::getPitchModulationToolIcon());
-    pitchModulationToolButton_->onClick = [this] { onToolClicked(9); };
-    toolStrip_.addChildComponent(*pitchModulationToolButton_);
-
-    pitchDriftToolButton_ = std::make_unique<ToolIconButton>(10, "PitchDrift", LOC(kToolODPitchDrift));
-    pitchDriftToolButton_->setRadioGroupId(1001);
-    pitchDriftToolButton_->setIcon(ToolbarIcons::getPitchDriftToolIcon());
-    pitchDriftToolButton_->onClick = [this] { onToolClicked(10); };
-    toolStrip_.addChildComponent(*pitchDriftToolButton_);
-
-    const int transitionId = static_cast<int>(ToolId::PitchTransition);
-    pitchTransitionToolButton_ = std::make_unique<ToolIconButton>(transitionId, "PitchTransition",
-                                                                 LOC_RAW("Pitch transition"));
-    pitchTransitionToolButton_->setRadioGroupId(1001);
-    pitchTransitionToolButton_->setIcon(ToolbarIcons::getPitchTransitionToolIcon());
-    pitchTransitionToolButton_->onClick = [this, transitionId] { onToolClicked(transitionId); };
-    toolStrip_.addChildComponent(*pitchTransitionToolButton_);
 
     // EQ tool button (visible in both OpenTune and OpenDyne modes)
     eqToolButton_ = std::make_unique<ToolIconButton>(11, "EQ", LOC_RAW("EQ frequency equalizer"));
@@ -644,17 +1122,12 @@ void ParameterPanel::applyAccessibilityTitles()
             button->setTitle(title);
     };
     titleButton(selectToolButton_, LOC(kToolODSelect));
-    titleButton(drawNoteToolButton_, LOC(kTooltipDrawNote));
-    titleButton(lineAnchorToolButton_, LOC(kTooltipLineAnchor));
-    titleButton(handDrawToolButton_, LOC(kTooltipHandDraw));
-    titleButton(eraserToolButton_, LOC(kEraser));
     titleButton(timeToolButton_, LOC_RAW("Time tool"));
-    titleButton(pitchToolButton_, LOC(kToolODPitch));
-    titleButton(pitchModulationToolButton_, LOC(kToolODPitchModulation));
-    titleButton(pitchDriftToolButton_, LOC(kToolODPitchDrift));
-    titleButton(pitchTransitionToolButton_, LOC_RAW("Pitch transition"));
     titleButton(volumeEnvelopeToolButton_, LOC(kToolODVolumeEnvelope));
     titleButton(scissorsToolButton_, LOC(kToolODScissors));
+    // 分组按钮的 title / tooltip / 图标随 remembered 子工具走，统一由 refreshSubToolState 刷新
+    if (drawGroupButton_)  drawGroupButton_->refreshSubToolState();
+    if (pitchGroupButton_) pitchGroupButton_->refreshSubToolState();
 
     pitchGridSelector_.setTitle(LOC_RAW("Pitch snap"));
 #if JUCE_IOS
@@ -914,22 +1387,16 @@ int ParameterPanel::layoutContent(int width)
 
 void ParameterPanel::ToolStrip::resized()
 {
-    const std::array buttons {
+    // 分组布局（Phase 2A）：
+    // OpenDyne: Select, Scissors, PitchGroup, DrawGroup, VolumeEnvelope, [TimeTool], AUTO/SNAP, EQ
+    // OpenTune: Select, DrawGroup, [TimeTool], AUTO, EQ
+    const std::array<juce::Button*, 8> buttons {
         owner_.selectToolButton_.get(),
-        owner_.openDyneMode_ ? nullptr : owner_.drawNoteToolButton_.get(),
-        owner_.openDyneMode_ ? nullptr : owner_.lineAnchorToolButton_.get(),
-        owner_.pitchToolButton_.get(),
-        owner_.pitchModulationToolButton_.get(),
-        owner_.pitchDriftToolButton_.get(),
-        owner_.pitchTransitionToolButton_.get(),
-        owner_.volumeEnvelopeToolButton_.get(),
-        owner_.openDyneMode_ ? owner_.timeToolButton_.get() : nullptr,
         owner_.scissorsToolButton_.get(),
-        owner_.openDyneMode_ ? owner_.drawNoteToolButton_.get() : nullptr,
-        owner_.openDyneMode_ ? owner_.lineAnchorToolButton_.get() : nullptr,
-        owner_.handDrawToolButton_.get(),
-        owner_.eraserToolButton_.get(),
-        owner_.openDyneMode_ ? nullptr : owner_.timeToolButton_.get(),
+        static_cast<juce::Button*>(owner_.pitchGroupButton_.get()),
+        static_cast<juce::Button*>(owner_.drawGroupButton_.get()),
+        owner_.volumeEnvelopeToolButton_.get(),
+        owner_.timeToolButton_.get(),
         owner_.autoTuneToolButton_.get(),
         owner_.eqToolButton_.get(),
     };
@@ -1008,28 +1475,15 @@ void ParameterPanel::refreshLocalizedText()
     setAutoButtonPresentation(autoButtonPresentation_);
     if (selectToolButton_)
         selectToolButton_->setTooltip(LOC(kTooltipSelect));
-    if (drawNoteToolButton_)
-        drawNoteToolButton_->setTooltip(LOC(kTooltipDrawNote));
-    if (lineAnchorToolButton_)
-        lineAnchorToolButton_->setTooltip(LOC(kTooltipLineAnchor));
-    if (handDrawToolButton_)
-        handDrawToolButton_->setTooltip(LOC(kTooltipHandDraw));
-    if (eraserToolButton_)
-        eraserToolButton_->setTooltip(LOC(kTooltipEraser));
     if (timeToolButton_)
         timeToolButton_->setTooltip(LOC(kTooltipTimeTool));
-    if (pitchToolButton_)
-        pitchToolButton_->setTooltip(LOC(kToolODPitch));
     if (volumeEnvelopeToolButton_)
         volumeEnvelopeToolButton_->setTooltip(LOC(kToolODVolumeEnvelope));
     if (scissorsToolButton_)
         scissorsToolButton_->setTooltip(LOC(kToolODScissors));
-    if (pitchModulationToolButton_)
-        pitchModulationToolButton_->setTooltip(LOC(kToolODPitchModulation));
-    if (pitchDriftToolButton_)
-        pitchDriftToolButton_->setTooltip(LOC(kToolODPitchDrift));
-    if (pitchTransitionToolButton_)
-        pitchTransitionToolButton_->setTooltip(LOC_RAW("Pitch transition"));
+    // 分组按钮的本地化文本随 remembered 子工具刷新（applyAccessibilityTitles 亦调用）
+    if (drawGroupButton_)  drawGroupButton_->refreshSubToolState();
+    if (pitchGroupButton_) pitchGroupButton_->refreshSubToolState();
 
 #if JUCE_IOS
     refreshTouchToolTexts();
@@ -1054,22 +1508,34 @@ void ParameterPanel::refreshTouchToolTexts()
                 "Tap a note to select it, drag a note to correct its pitch. Drag empty space to scroll.\n"
                 "After editing notes, switch back to this cursor tool so you can scroll and edit normally.");
 
-    setText(drawNoteToolButton_.get(), LOC(kTooltipDrawNote), "Drag sideways to draw a new note.");
-    setText(lineAnchorToolButton_.get(), LOC(kTooltipLineAnchor),
-            "Tap to place anchors; the pitch follows straight lines between them.");
-    setText(handDrawToolButton_.get(), LOC(kTooltipHandDraw), "Drag to draw the pitch curve freehand.");
-    setText(eraserToolButton_.get(), LOC(kEraser), "Drag over notes or pitch to erase them.");
     setText(timeToolButton_.get(), LOC(kTooltipTimeTool), nullptr);
-    setText(pitchToolButton_.get(), LOC(kToolODPitch), "Drag a note up or down to change its pitch.");
-    setText(pitchModulationToolButton_.get(), LOC(kToolODPitchModulation),
-            "Drag a note up or down to scale its vibrato.");
-    setText(pitchDriftToolButton_.get(), LOC(kToolODPitchDrift),
-            "Drag a note up or down to scale its slow pitch drift.");
-    setText(pitchTransitionToolButton_.get(), LOC_RAW("Pitch transition"),
-            "Drag a note boundary up to lengthen or down to shorten the pitch transition. Double-click for Auto.");
     setText(volumeEnvelopeToolButton_.get(), LOC(kToolODVolumeEnvelope),
             "Drag a note up or down to change its volume.");
     setText(scissorsToolButton_.get(), LOC(kToolODScissors), "Tap inside a note to split it there.");
+
+    // 分组按钮：触摸提示随 remembered 子工具显示对应使用说明
+    const auto usageForTool = [](ToolId tool) -> const char* {
+        switch (tool) {
+            case ToolId::DrawNote: return "Drag sideways to draw a new note.";
+            case ToolId::LineAnchor: return "Tap to place anchors; the pitch follows straight lines between them.";
+            case ToolId::HandDraw: return "Drag to draw the pitch curve freehand.";
+            case ToolId::Eraser: return "Drag over notes or pitch to erase them.";
+            case ToolId::Pitch: return "Drag a note up or down to change its pitch.";
+            case ToolId::PitchModulation: return "Drag a note up or down to scale its vibrato.";
+            case ToolId::PitchDrift: return "Drag a note up or down to scale its slow pitch drift.";
+            case ToolId::PitchTransition:
+                return "Drag a note boundary up to lengthen or down to shorten the pitch transition. Double-click for Auto.";
+            default: return nullptr;
+        }
+    };
+    const auto setGroupText = [&](GroupToolButton* group) {
+        if (group == nullptr)
+            return;
+        const auto meta = getGroupToolMeta(group->getRememberedTool());
+        setText(group, meta.localizedName, usageForTool(group->getRememberedTool()));
+    };
+    setGroupText(drawGroupButton_.get());
+    setGroupText(pitchGroupButton_.get());
 }
 #endif
 
@@ -1131,22 +1597,55 @@ void ParameterPanel::removeListener(Listener* listener)
 
 void ParameterPanel::setActiveTool(int toolId)
 {
+    activeToolId_ = toolId;
+
+    // 活动工具属于某分组时：更新该组 remembered 子工具（图标 / tooltip / title 随之刷新）
+    const auto asTool = static_cast<ToolId>(toolId);
+    if (pitchGroupButton_ && pitchGroupButton_->containsTool(toolId))
+        pitchGroupButton_->setRememberedTool(asTool);
+    if (drawGroupButton_ && drawGroupButton_->containsTool(toolId))
+        drawGroupButton_->setRememberedTool(asTool);
+
+    syncToolToggleStates();
+}
+
+void ParameterPanel::syncToolToggleStates()
+{
+    const int toolId = activeToolId_;
     if (selectToolButton_) selectToolButton_->setToggleState(toolId == 1, juce::dontSendNotification);
-    if (drawNoteToolButton_) drawNoteToolButton_->setToggleState(toolId == 2, juce::dontSendNotification);
-    if (lineAnchorToolButton_) lineAnchorToolButton_->setToggleState(toolId == 3, juce::dontSendNotification);
-    if (handDrawToolButton_) handDrawToolButton_->setToggleState(toolId == 4, juce::dontSendNotification);
-    if (eraserToolButton_) eraserToolButton_->setToggleState(toolId == 12, juce::dontSendNotification);
     if (timeToolButton_) timeToolButton_->setToggleState(toolId == 5 && experimentalFeaturesEnabled_, juce::dontSendNotification);
     // OpenDyne 工具
-    if (pitchToolButton_) pitchToolButton_->setToggleState(toolId == 6, juce::dontSendNotification);
     if (volumeEnvelopeToolButton_) volumeEnvelopeToolButton_->setToggleState(toolId == 7, juce::dontSendNotification);
     if (scissorsToolButton_) scissorsToolButton_->setToggleState(toolId == 8, juce::dontSendNotification);
-    if (pitchModulationToolButton_) pitchModulationToolButton_->setToggleState(toolId == 9, juce::dontSendNotification);
-    if (pitchDriftToolButton_) pitchDriftToolButton_->setToggleState(toolId == 10, juce::dontSendNotification);
-    if (pitchTransitionToolButton_)
-        pitchTransitionToolButton_->setToggleState(toolId == static_cast<int>(ToolId::PitchTransition),
-                                                  juce::dontSendNotification);
     if (eqToolButton_) eqToolButton_->setToggleState(toolId == 11, juce::dontSendNotification);
+    // 分组按钮：任一成员为活动工具时该组为 toggle 状态
+    if (pitchGroupButton_) pitchGroupButton_->setToggleState(pitchGroupButton_->containsTool(toolId), juce::dontSendNotification);
+    if (drawGroupButton_)  drawGroupButton_->setToggleState(drawGroupButton_->containsTool(toolId), juce::dontSendNotification);
+}
+
+void ParameterPanel::handleGroupButtonClick(GroupToolButton& group)
+{
+    // 长按 / 特殊手势消费：JUCE 在 mouseUp 时仍会触发 clicked，此处吞掉该次点击
+    const bool suppressed = group.consumeSuppressedClick();
+
+    // radio auto-toggle 在本次点击中可能已改变状态，先统一重同步回正确状态
+    syncToolToggleStates();
+
+    if (suppressed)
+        return;
+
+    // 分组已是当前活动工具：确保 flyout 展开（hover 冷却期可能阻止了自动展开），不做其他切换
+    if (group.containsTool(activeToolId_))
+    {
+        group.openFlyout();
+        return;
+    }
+
+    // 1-click 快切：直接选中该组 remembered 子工具。
+    // radio auto-toggle 已先行切到正确视觉状态，这里同步面板状态并通知上层。
+    activeToolId_ = static_cast<int>(group.getRememberedTool());
+    syncToolToggleStates();
+    onToolClicked(static_cast<int>(group.getRememberedTool()));
 }
 
 void ParameterPanel::setExperimentalFeaturesEnabled(bool enabled)
@@ -1176,17 +1675,19 @@ void ParameterPanel::setOpenDyneMode(bool enabled, bool mixEnabled)
     openDyneMode_ = enabled;
     openDyneMixEnabled_ = mixEnabled;
 
-    // Select 与 AUTO 在两种布局均保留，恒可见
-    if (drawNoteToolButton_)    drawNoteToolButton_->setVisible(!enabled || mixEnabled);
-    if (lineAnchorToolButton_)  lineAnchorToolButton_->setVisible(!enabled || mixEnabled);
+    // Draw 组成员随模式 / mix 变化：remembered 工具不在新成员列表时回退该模式默认
+    // （OpenTune 默认 DrawNote，OpenDyne 默认 HandDraw）
+    if (drawGroupButton_)
+        drawGroupButton_->setMembers(drawGroupMembers(enabled, mixEnabled),
+                                     enabled ? ToolId::HandDraw : ToolId::DrawNote);
 
-    // OpenDyne 专属工具：Pitch/PitchModulation/PitchDrift/VolumeEnvelope/Scissors 只在 OpenDyne 布局显示
-    if (pitchToolButton_)                pitchToolButton_->setVisible(enabled);
-    if (pitchModulationToolButton_)      pitchModulationToolButton_->setVisible(enabled);
-    if (pitchDriftToolButton_)           pitchDriftToolButton_->setVisible(enabled);
-    if (pitchTransitionToolButton_)      pitchTransitionToolButton_->setVisible(enabled);
-    if (volumeEnvelopeToolButton_)       volumeEnvelopeToolButton_->setVisible(enabled);
-    if (scissorsToolButton_)             scissorsToolButton_->setVisible(enabled);
+    // Select 与 AUTO 在两种布局均保留，恒可见；Draw 组两种模式均可见
+    if (drawGroupButton_)    drawGroupButton_->setVisible(true);
+
+    // Pitch 组仅 OpenDyne 可见；VolumeEnvelope/Scissors 保持独立按钮
+    if (pitchGroupButton_)             pitchGroupButton_->setVisible(enabled);
+    if (volumeEnvelopeToolButton_)     volumeEnvelopeToolButton_->setVisible(enabled);
+    if (scissorsToolButton_)           scissorsToolButton_->setVisible(enabled);
     pitchGridSelector_.setVisible(enabled);
 
     // Time 在两种模式均仅受 experimental 开关控制
@@ -1195,6 +1696,7 @@ void ParameterPanel::setOpenDyneMode(bool enabled, bool mixEnabled)
 
     // Select tooltip 的快捷键随 scheme 切换（OpenDyne F1 / OpenTune 3）
     refreshLocalizedText();
+    syncToolToggleStates();
     toolStrip_.resized();
 }
 
@@ -1277,17 +1779,18 @@ juce::Component* ParameterPanel::getToolComponent(ToolId tool)
     {
         case ToolId::AutoTune: return autoTuneToolButton_.get();
         case ToolId::Select: return selectToolButton_.get();
-        case ToolId::DrawNote: return drawNoteToolButton_.get();
-        case ToolId::LineAnchor: return lineAnchorToolButton_.get();
-        case ToolId::HandDraw: return handDrawToolButton_.get();
-        case ToolId::Eraser: return eraserToolButton_.get();
+        // 分组成员映射到所属分组按钮（demo tour / 测试依然拿到有效可见组件）
+        case ToolId::DrawNote:
+        case ToolId::LineAnchor:
+        case ToolId::HandDraw:
+        case ToolId::Eraser: return drawGroupButton_.get();
+        case ToolId::Pitch:
+        case ToolId::PitchModulation:
+        case ToolId::PitchDrift:
+        case ToolId::PitchTransition: return pitchGroupButton_.get();
         case ToolId::TimeTool: return timeToolButton_.get();
-        case ToolId::Pitch: return pitchToolButton_.get();
         case ToolId::VolumeEnvelope: return volumeEnvelopeToolButton_.get();
         case ToolId::Scissors: return scissorsToolButton_.get();
-        case ToolId::PitchModulation: return pitchModulationToolButton_.get();
-        case ToolId::PitchDrift: return pitchDriftToolButton_.get();
-        case ToolId::PitchTransition: return pitchTransitionToolButton_.get();
         case ToolId::Eq: return eqToolButton_.get();
     }
     return nullptr;

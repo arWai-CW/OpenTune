@@ -253,15 +253,36 @@ public:
         repaint();
     }
     void setScale(int rootNote, int scaleType);
-    void setAudioEditingScheme(AudioEditingScheme::Scheme scheme, bool mixEnabled = false);
+    void setAudioEditingScheme(AudioEditingScheme::Scheme scheme);
     bool isOpenDyne() const noexcept { return AudioEditingScheme::usesNotesPrimaryScheme(audioEditingScheme_); }
+    // 混合模式（旧「OpenDyne + mix 开关」的平级继承者）：画线工具与音符工具同时可用，
+    // 且音符升降时手画线跟随平移。
+    bool isMixMode() const noexcept { return audioEditingScheme_ == AudioEditingScheme::Scheme::Mix; }
 
     /** 轨道主题色注入：OpenDyne waveform blob 的填充/描边色。 */
     void setTrackDisplayColour(juce::Colour colour);
     void setZoomSensitivity(const ZoomSensitivityConfig::ZoomSensitivitySettings& settings) { zoomSensitivity_ = settings; }
     void setShortcutSettings(const KeyShortcutConfig::KeyShortcutSettings& settings) { shortcutSettings_ = settings; }
 
-    void resetUserZoomFlag() { userHasManuallyZoomed_ = false; }
+    // 有記憶縮放倍率時拒絕重置：記憶縮放等同使用者已明確縮放，
+    // 匯入/切換內容不得重新武装 fitToScreen() 覆蓋它。
+    void resetUserZoomFlag() { if (!zoomMemoryActive_) userHasManuallyZoomed_ = false; }
+
+    /** 記憶的 PianoRoll 縮放倍率（水平 px/sec、垂直 px/semitone）。 */
+    struct ZoomMemory {
+        double pixelsPerSecond = 0.0;
+        float pixelsPerSemitone = 0.0f;
+    };
+    /** 使用者調整縮放後的通知（已防抖，trailing edge）。Editor 應據此寫入 AppPreferences。 */
+    std::function<void(const ZoomMemory&)> onZoomMemoryChanged;
+
+    /** 套用記憶的縮放倍率：設標記阻止後續 fitToScreen()/初始 F0 定位覆蓋縮放，
+     *  自身不發通知。任一軸無記憶值則該軸維持現狀（未有值的軸仍允許自動定位）。 */
+    void applyRememberedZoomMemory(std::optional<double> pixelsPerSecond,
+                                   std::optional<float> pixelsPerSemitone);
+    /** 立即吐出尚未防抖到期的縮放記憶通知（Editor 析构前呼叫，避免尾值遺失）。 */
+    void flushZoomMemoryNotification();
+    bool hasRememberedZoomActive() const noexcept { return zoomMemoryActive_; }
 
     void setRetuneSpeed(float speed) { currentRetuneSpeed_ = speed; }
     float getCurrentRetuneSpeed() const { return currentRetuneSpeed_; }
@@ -345,6 +366,7 @@ public:
 
     AutoTuneApplyResult applyAutoTuneToSelection();
     AutoTuneApplyResult tuneToPitchReference();
+    AutoTuneApplyResult moveTuneToPitchReference();
     bool canRestoreSelectedNotes() const;
     void restoreSelectedNotes();
     bool canResetClipTiming() const;
@@ -588,7 +610,7 @@ private:
     void initializeRenderer();
     bool allowsTuneDrawingTools() const noexcept
     {
-        return AudioEditingScheme::allowsTuneDrawingTools(audioEditingScheme_, openDyneMixEnabled_);
+        return AudioEditingScheme::allowsTuneDrawingTools(audioEditingScheme_);
     }
     void stopNotePitchAudition();
     PianoRollToolHandler::Context buildToolHandlerContext();
@@ -662,15 +684,22 @@ private:
     bool userScrollHold_{false};
 
     bool userHasManuallyZoomed_ = false;
+    // 記憶縮放狀態：active 時 fitToScreen()/初始 F0 定位不得覆蓋縮放倍率。
+    bool zoomMemoryActive_ = false;
+    // 縮放記憶通知防抖（心跳計數，trailing edge）：zoom 變更打點，onHeartbeatTick 到期才發送。
+    bool zoomMemoryNotifyPending_ = false;
+    int zoomMemoryCooldownTicks_ = 0;
+    void notifyZoomMemoryChanged();
+    void dispatchZoomMemoryIfDue();
     ZoomSensitivityConfig::ZoomSensitivitySettings zoomSensitivity_ = ZoomSensitivityConfig::ZoomSensitivitySettings::getDefault();
     AudioEditingScheme::Scheme audioEditingScheme_ = AudioEditingScheme::Scheme::CorrectedF0Primary;
-    bool openDyneMixEnabled_ = false;
+
     KeyShortcutConfig::KeyShortcutSettings shortcutSettings_ = KeyShortcutConfig::KeyShortcutSettings::getDefault();
     const KeyShortcutConfig::KeyBinding* pointerShortcutBinding_ = nullptr;
     juce::Colour trackDisplayColour_{0xFF4A90D9};
 
     int scaleRootNote_ = 0;
-    int scaleType_ = 1;
+    int scaleType_ = 3; // 預設半音階（Chromatic）：僅手動選擇調式時才啟用調式 SNAP
 
     static constexpr float minMidi_ = 24.0f;
     static constexpr float maxMidi_ = 108.0f;
@@ -685,7 +714,7 @@ private:
         juce::String name;
         KeyShortcutConfig::ShortcutId shortcut;
     };
-    enum class NoteReset { Pitch, Modulation, Drift, Transition, Timing, All };
+    enum class NoteReset { Pitch, DrawnPitch, Modulation, Drift, Transition, Timing, All };
     struct NoteResetEntry {
         NoteReset action;
         juce::String label;
@@ -698,7 +727,13 @@ private:
     static std::vector<NoteResetEntry> noteResetEntries();
     NoteResetTarget noteResetTarget(std::optional<juce::Point<int>> position = std::nullopt) const;
     void resetNotes(const NoteResetTarget& target, const NoteResetEntry& entry);
+    void addNoteResetItems(juce::PopupMenu& menu, const NoteResetTarget& target);
     std::unique_ptr<ToolSelectionBar> toolSelectionBar_;
+    // 子工具記憶：Pitch 組與 Draw 組分別記住最近使用的子工具，
+    // 供工具列與右鍵工具條的 group button 決定代表圖示與點擊行為。
+    // Draw 組預設值依模式而定（OpenDyne: HandDraw / OpenTune: DrawNote），故用 optional 區分「尚未記憶」。
+    ToolId rememberedPitchGroupTool_ = ToolId::Pitch;
+    std::optional<ToolId> rememberedDrawGroupTool_;
     std::optional<int> toolSelectionDragSource_;
     std::vector<ToolMenuEntry> toolMenuEntries() const;
     juce::String toolMenuShortcut(const ToolMenuEntry& entry) const;
@@ -825,6 +860,7 @@ private:
     };
     CleanupLane cleanupLane(const EditableContentSnapshot&) const;
     void drawCleanupLane(juce::Graphics&);
+    void drawCleanupBackground(juce::Graphics&);
     bool cleanupMouseDown(const juce::MouseEvent&);
     void scanVocalCleanup(std::shared_ptr<const EditableContentSnapshot>);
     std::unique_ptr<juce::ThreadPool> cleanupWorker_;
