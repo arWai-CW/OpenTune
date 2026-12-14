@@ -2395,8 +2395,12 @@ if(OPENTUNE_BUILD_TESTS)
 
     add_executable(OpenTuneProjectPersistenceTests
         Tests/ProjectPersistenceTests.cpp
+        Source/Utils/ProjectPersistence.cpp
     )
-    target_include_directories(OpenTuneProjectPersistenceTests PRIVATE Source)
+    target_include_directories(OpenTuneProjectPersistenceTests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/Source
+        ${ara_sdk_overlay}
+        ${ARA_SDK_PATH})
     target_link_libraries(OpenTuneProjectPersistenceTests PRIVATE
         OpenTune juce::juce_data_structures juce::juce_graphics)
     if(MSVC)
