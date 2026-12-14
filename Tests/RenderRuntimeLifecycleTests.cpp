@@ -1117,6 +1117,37 @@ bool runBoundaryCrossfadeContract()
             return false;
     }
 
+    // 3a) 單側鄰居未渲染（Σw < 1）：fade-out 區必須與 dry 形成凸組合
+    //     （輸出介於 chunk 值與 dry 值之間），不得先除以 Σw 再疊加 dry 造成增益爆升。
+    {
+        RenderCache cache;
+        if (!setupCache(cache))
+            return false;
+        const auto jobs = cache.getPendingJobs();
+        OpenTune::RenderCache::PendingJob ja;
+        for (const auto& job : jobs)
+            if (job.startSample == 0) ja = job;
+        if (!cache.claimPendingJob(ja))
+            return checkRenderContract(false, "xfade_single_sided_claim_failed");
+        const std::vector<float> audioA(static_cast<size_t>(b + pad), 1.0f);
+        auto tx = cache.prepareChunkCompletion(ja.startSample, ja.endSampleExclusive,
+                                               ja.targetRevision, audioA, 1, 0, pad);
+        tx.commit();
+        if (tx.finish() != RenderCache::ChunkRenderResult::Published)
+            return checkRenderContract(false, "xfade_single_sided_publish_failed");
+
+        juce::AudioBuffer<float> dest(1, static_cast<int>(n));
+        for (int i = 0; i < static_cast<int>(n); ++i)
+            dest.setSample(0, i, 1.0f);  // dry = 1.0，與 chunk A 同值
+        cache.overlayCanonicalAudio(dest, 0, static_cast<int>(n), 0);
+        const float* out = dest.getReadPointer(0);
+        bool convexOk = true;
+        for (int64_t pos = b - hw - 4; pos < b + hw + 4; ++pos)
+            convexOk = convexOk && std::fabs(out[pos] - 1.0f) < 1e-5f;
+        if (!checkRenderContract(convexOk, "xfade_single_sided_dry_blend_boosted"))
+            return false;
+    }
+
     // 3b) Planner 谷底搜尋：合成音訊在強制切點前有明顯低能量谷底時，
     //     planner 必須選谷底而非上限硬切點。
     {

@@ -176,21 +176,20 @@ struct UIColors
         const float alpha = fg.getFloatAlpha();
         const float baseBrightness = fg.getBrightness();
 
-        // 背景暗 → 提亮；背景亮 → 壓暗。
+        // 背景暗 → 提亮（趨向 1.0）；背景亮 → 壓暗（趨向 0.0）。
         const bool lighten = relativeLuminance(bg) < 0.5f;
-        float lo = lighten ? 1.0f : 0.0f;   // 已知不足的一端
-        float hi = lighten ? 2.0f : 1.0f;   // 往最強調整的一端
-        float bestMultiplier = hi;
-        // 上限放大到 2x 仍可能不足（深色波形在深色背景上亮度到頂只有 1.0），
-        // 此時二分會收斂到可達的最大對比。
+        const float extremeBrightness = lighten ? 1.0f : 0.0f;
+        float lo = 0.0f; // 0 = baseBrightness（已知對比不足）
+        float hi = 1.0f; // 1 = extremeBrightness（往最強調整的一端）
+        float bestT = hi;
         for (int iter = 0; iter < 40; ++iter)
         {
             const float mid = (lo + hi) * 0.5f;
-            const float brightness = juce::jlimit(0.0f, 1.0f, baseBrightness * mid);
+            const float brightness = baseBrightness + (extremeBrightness - baseBrightness) * mid;
             const auto candidate = juce::Colour::fromHSV(hue, saturation, brightness, alpha);
             if (contrastRatio(candidate, bg) >= targetRatio)
             {
-                bestMultiplier = mid;
+                bestT = mid;
                 hi = mid; // 可行：往「調整最少」的方向收斂
             }
             else
@@ -198,7 +197,7 @@ struct UIColors
                 lo = mid; // 不足：往「調整更多」的方向收斂
             }
         }
-        const float brightness = juce::jlimit(0.0f, 1.0f, baseBrightness * bestMultiplier);
+        const float brightness = baseBrightness + (extremeBrightness - baseBrightness) * bestT;
         auto adjusted = juce::Colour::fromHSV(hue, saturation, brightness, alpha);
         if (contrastRatio(adjusted, bg) < targetRatio)
         {

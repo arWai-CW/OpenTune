@@ -35,9 +35,10 @@ class AutoTunePitchShifter {
 public:
     explicit AutoTunePitchShifter(double sampleRate);
 
-    static constexpr int kLookaheadSamples = 75; // 67 FIR support + 8 drift headroom.
-    // At the ±75-cent rate limit, 64 samples drift by less than three samples.
+    static constexpr int kLookaheadSamples = 83; // 67 FIR support + 16 drift headroom.
+    // At the ±75-cent rate limit, a 256-sample fade drifts by ~11.3 samples.
     static constexpr int kCycleJumpFadeSamples = 64;
+    static constexpr int kMaxCycleJumpFadeSamples = 4 * kCycleJumpFadeSamples;
     /// Smoothed-rate decay per detector tracking update when not in snap mode.
     static constexpr double kDecayPerTrackingUpdate = 0.995;
 

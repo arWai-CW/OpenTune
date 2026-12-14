@@ -15,7 +15,7 @@ namespace {
 constexpr int kFirRadius = 64;
 constexpr int kFirResolution = 256;
 constexpr int kFirSupportSamples = 67;
-constexpr int kCycleFadeDriftHeadroom = 8;
+constexpr int kCycleFadeDriftHeadroom = 16;
 constexpr int kLastKernelTableIndex = kFirRadius * kFirResolution;
 constexpr double kPi = 3.14159265358979323846;
 
@@ -204,7 +204,7 @@ float AutoTunePitchShifter::processSample(double cyclePeriod,
         if (cyclePeriod > 0.0)
             cycleJumpFadeLength_ = std::clamp(
                 static_cast<int>(std::round(cyclePeriod)),
-                kCycleJumpFadeSamples, 4 * kCycleJumpFadeSamples);
+                kCycleJumpFadeSamples, kMaxCycleJumpFadeSamples);
         const double sourceAddr = jumpSourceAddr - kLookaheadSamples;
         assert(isReadable(sourceAddr));
         return readInterpolated(sourceAddr);

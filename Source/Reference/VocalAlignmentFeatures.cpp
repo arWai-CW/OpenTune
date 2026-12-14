@@ -377,7 +377,7 @@ TimingCorrespondences analyzeVocalAlignment(const VocalAlignmentInput& target,
     // 長重疊分段分析：每個視窗獨立跑 DTW，無聲或不可靠的片段直接跳過，
     // landmark 在視窗間的重疊帶會重複，縫合時以 30ms 容差去重。
     std::vector<std::pair<double, int>> windows;
-    for (double begin = result.overlap.begin; begin + minimumTimingOverlapSeconds < result.overlap.end;) {
+    for (double begin = result.overlap.begin; begin + minimumTimingOverlapSeconds <= result.overlap.end;) {
         double end = std::min(begin + analysisWindowSeconds, result.overlap.end);
         if (!windows.empty() && end - windows.back().first < analysisWindowSeconds + minimumTimingOverlapSeconds)
             windows.back().second = static_cast<int>((end - windows.back().first) / hop);
@@ -446,15 +446,14 @@ TimingCorrespondences analyzeVocalAlignment(const VocalAlignmentInput& target,
             ++i;
     }
 
-    size_t transitions = 0;
-    double first = 0.0, last = 0.0;
-    for (const auto& landmark : matched) {
-        if (transitions == 0)
-            first = landmark.target.sourceSeconds;
-        last = landmark.target.sourceSeconds;
-        ++transitions;
-    }
-    if (transitions < 2 || last - first < 0.18)
+    std::sort(matched.begin(), matched.end(), [](const auto& a, const auto& b) {
+        return a.target.sourceSeconds < b.target.sourceSeconds;
+    });
+    const size_t transitions = matched.size();
+    const double span = transitions >= 2
+        ? matched.back().target.sourceSeconds - matched.front().target.sourceSeconds
+        : 0.0;
+    if (transitions < 2 || span < 0.18)
         return reject(silent == windows.size() ? "no usable vocal energy in the overlap"
             : failure != nullptr ? failure : "too few distinctive vocal transitions");
 

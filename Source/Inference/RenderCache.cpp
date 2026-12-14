@@ -107,8 +107,9 @@ void mixChunksIntoDestination(const std::vector<ChunkT>& chunks, IncludeFn&& inc
                     continue;
                 if (extLo >= blockPosEnd)
                 {
-                    // chunks 按 startSample 排序；延展起点单调不减，之后不会再相交
-                    if (chunk.startSample - chunk.padLead >= blockPosEnd)
+                    // chunks 按 startSample 排序；即使後續 chunk 帶有最大
+                    // padLead=halfWindow，延展起點也不會小於 startSample - halfWindow。
+                    if (chunk.startSample - halfWindow >= blockPosEnd)
                         break;
                     continue;
                 }
@@ -165,14 +166,14 @@ void mixChunksIntoDestination(const std::vector<ChunkT>& chunks, IncludeFn&& inc
             }
             for (int i = 0; i < blockLen; ++i)
             {
-                // 歸一化：覆蓋區內除以 Σw，使 sin²+cos² 的浮點誤差與非對稱
-                // pad/截斷窗下仍精確回到 chunk 電平；Σw<1 的部分補 dry，
-                // 無任何覆蓋時已在上方提前恢復原樣。
-                float out = destWrite[i];
-                if (wsum[i] > 0.0f)
-                    out /= wsum[i];
-                const float dryW = std::max(0.0f, 1.0f - wsum[i]);
-                destWrite[i] = out + dry[i] * dryW;
+                // Σw >= 1（含 sin²+cos² 浮點誤差）時歸一化，確保重疊區精確回到
+                // chunk 電平；Σw < 1（單側鄰居缺失或未渲染）時保留原權重並以
+                // 1 - Σw 補 dry，構成凸組合而不產生增益抬升或硬跳變。
+                const float w = wsum[i];
+                if (w >= 1.0f - 1.0e-6f)
+                    destWrite[i] /= w;
+                else
+                    destWrite[i] += dry[i] * (1.0f - w);
             }
         }
     }
@@ -469,9 +470,9 @@ std::vector<float> RenderCache::resampleCanonicalRange(
     jassertquiet(context.size() == inputLength);
 
     // 与 read-time overlay 完全一致的确定性边界 mixing：
-    // 每位置累加 Σw·a 与 Σw，最后按 max(0, 1-Σw) 与 dry/canonical 底混合。
-    // 相邻 vocoder chunk 的延展 pad 在此已被 crossfade 成连续信号，
-    // prepared chunk 因而不再携带边界硬切换。
+    // 每位置累加 Σw·a 与 Σw，Σw >= 1 时归一化，Σw < 1 时以 1 - Σw 补 dry。
+    // 重采样输入因而与 44.1kHz canonical 输出完全连续一致；非 44.1kHz prepared
+    // chunk 自身 pad 置 0，不在 overlayPreparedAudio 中重复淡化。
     std::vector<float> mixedSum(inputLength, 0.0f);
     std::vector<float> weightSum(inputLength, 0.0f);
     for (const auto& edit : canonicalSnapshot.chunks) {
@@ -503,12 +504,14 @@ std::vector<float> RenderCache::resampleCanonicalRange(
     }
     for (size_t i = 0; i < inputLength; ++i)
     {
-        // 與 read-time mixer 相同的歸一化：覆蓋區除以 Σw，不足部分補底層。
-        float mixed = mixedSum[i];
-        if (weightSum[i] > 0.0f)
-            mixed /= weightSum[i];
-        const float dryW = std::max(0.0f, 1.0f - weightSum[i]);
-        context[i] = context[i] * dryW + mixed;
+        // 與 overlayCanonicalAudio 完全一致的凸組合歸一化：Σw >= 1 時除以 Σw，
+        // Σw < 1 時保留原權重並以 1 - Σw 補底層。重採樣輸出已包含完整邊界混合，
+        // 非 44.1kHz prepared chunk 以 pad=0 發布，避免重複淡化與接縫振鈴。
+        const float w = weightSum[i];
+        if (w >= 1.0f - 1.0e-6f)
+            context[i] = mixedSum[i] / w;
+        else
+            context[i] = context[i] * (1.0f - w) + mixedSum[i];
     }
 
     return preparedResampler_.resampleRange(
@@ -535,10 +538,10 @@ bool RenderCache::rebuildPrepared(double requestedSampleRate)
     const auto oldPrepared = preparedSnapshot_.latestOwner();
 
     const bool rateUnchanged = oldPrepared != nullptr && oldPrepared->sampleRate == targetSr;
-    std::map<int64_t, const PublishedPreparedChunk*> previous;
+    std::map<std::pair<int64_t, int64_t>, const PublishedPreparedChunk*> previous;
     if (rateUnchanged) {
         for (const auto& chunk : oldPrepared->chunks)
-            previous.emplace(chunk.startSample, &chunk);
+            previous.emplace(std::make_pair(chunk.startSample, chunk.endSampleExclusive), &chunk);
     }
 
     auto preparedSnapshot = std::make_shared<PublishedPreparedSnapshot>();
@@ -570,12 +573,13 @@ bool RenderCache::rebuildPrepared(double requestedSampleRate)
                 pc.padLead = chunk.padLead;
                 pc.padTrail = chunk.padTrail;
             } else {
-                pc.startSample = TimeCoordinate::sampleRateProject(globalBegin, kSampleRate, targetSr);
-                pc.endSampleExclusive = TimeCoordinate::sampleRateProject(globalEnd, kSampleRate, targetSr);
-                const int64_t extProjBegin = TimeCoordinate::sampleRateProject(globalExtBegin, kSampleRate, targetSr);
-                const int64_t extProjEnd = TimeCoordinate::sampleRateProject(globalExtEnd, kSampleRate, targetSr);
-                pc.padLead = std::max<int64_t>(0, pc.startSample - extProjBegin);
-                pc.padTrail = std::max<int64_t>(0, extProjEnd - pc.endSampleExclusive);
+                // resampleCanonicalRange 已在 canonical 域完成相鄰 chunk 與 dry 的
+                // 凸組合混合；prepared chunk 直接覆蓋投影後的延展區間且 pad=0，
+                // 避免 overlayPreparedAudio 重複淡化，同時保留單側 fade-out 尾巴。
+                pc.startSample = TimeCoordinate::sampleRateProject(globalExtBegin, kSampleRate, targetSr);
+                pc.endSampleExclusive = TimeCoordinate::sampleRateProject(globalExtEnd, kSampleRate, targetSr);
+                pc.padLead = 0;
+                pc.padTrail = 0;
             }
             if (pc.endSampleExclusive <= pc.startSample)
                 continue;
@@ -641,9 +645,8 @@ bool RenderCache::rebuildPrepared(double requestedSampleRate)
             // Reuse only when every value dependency of this target chunk is
             // unchanged: canonical input identity/origin, native halo
             // identity, and each intersecting edited chunk's PCM/range/version.
-            auto prevIt = previous.find(pc.startSample);
+            auto prevIt = previous.find(std::make_pair(pc.startSample, pc.endSampleExclusive));
             if (prevIt != previous.end()
-                && prevIt->second->endSampleExclusive == pc.endSampleExclusive
                 && prevIt->second->audio
                 && prevIt->second->dependencies == dependencies)
             {
@@ -687,6 +690,12 @@ bool RenderCache::rebuildPrepared(double requestedSampleRate)
             pc.dependencies = std::move(dependencies);
 
             preparedSnapshot->chunks.push_back(std::move(pc));
+        }
+        if (!aliasCanonical && preparedSnapshot->chunks.size() > 1) {
+            std::sort(preparedSnapshot->chunks.begin(), preparedSnapshot->chunks.end(),
+                [](const PublishedPreparedChunk& a, const PublishedPreparedChunk& b) {
+                    return a.startSample < b.startSample;
+                });
         }
     }
 

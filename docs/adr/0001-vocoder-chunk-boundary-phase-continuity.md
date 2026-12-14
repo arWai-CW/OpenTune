@@ -1,6 +1,6 @@
 # ADR 0001：Vocoder chunk 邊界相位連續性與 crossfade 拼接
 
-- 狀態：已採納（2025 年末實作並經使用者實測驗證）
+- 狀態：已採納（2026 年實作並經使用者實測驗證）
 - 範圍：`Source/Runtime/ProcessRenderRuntime.cpp`、`Source/Inference/RenderCache.{h,cpp}`、`Source/Render/RenderChunkPlanner.{h,cpp}`、`Source/Inference/LightRenderSplice.h`
 - 相關測試：`Tests/RenderRuntimeLifecycleTests.cpp`（新增 5 項合約測試）
 
@@ -37,7 +37,7 @@
 ### 決策二：發布 ±15ms pad + 讀取端 RT 安全歸一化 crossfade
 
 - 每個 vocoder chunk 發布時，在 core 區段前後各保留 **pad**，clamp 於 `RenderCache::kBoundaryCrossfadeHalfWindowSamples = 662`（15ms @44.1kHz，canonical 樣本數）；深延伸（decision 一的 lead/trail）**僅供推理、不進入 cache**。
-- `RenderCache` 讀取端（RT 執行緒）對重疊 pad 區域做**歸一化加權混合**：`out = Σ(wᵢ·aᵢ) / Σwᵢ`。
+- `RenderCache` 讀取端（RT 執行緒）對重疊 pad 區域做**凸組合歸一化混合**：`Σwᵢ ≥ 1` 時 `out = Σ(wᵢ·aᵢ) / Σwᵢ`，`Σwᵢ < 1`（單側鄰居未渲染或缺失）時保留原權重並以 `1 − Σwᵢ` 補 dry。
 - **選擇「讀取端混合」而非「寫入端混合」的理由**：
   1. chunk 完成順序不定（亂序寫入），寫入端混合會依寫入順序產生不同結果；
   2. 單一 chunk 重算重寫時，寫入端混合會在已有混合結果上再疊一層，能量/相位逐次淡化累積；讀取端每次從原始 chunk 資料即時合成，無狀態累積；
@@ -46,7 +46,7 @@
 
 ### 決策三：低能量谷底切點搜尋（輔助防線）
 
-`RenderChunkPlanner` 在被迫以 8 秒上限硬切時，於上限前 **1.5 秒**窗內（`kForcedSplitValleySearchSamples`）以 hop 級 RMS 包絡搜尋最低能量點作為切點（`findLowestEnergyBoundarySample`），找不到包絡資料時回退原固定切點。母音中段的高能量切點大多因此避開，chunk 邊界落在低能量處，決策一/二未覆蓋的殘差風險進一步降低。
+`RenderChunkPlanner` 在被迫以 8 秒上限硬切時，於上限前 **1.5 秒**窗內（`kForcedSplitValleySearchSamples`）以 hop 級 RMS 包絡搜尋最低能量點作為切點（`findLowestEnergyHopAlignedBoundary`），找不到包絡資料時回退原固定切點。母音中段的高能量切點大多因此避開，chunk 邊界落在低能量處，決策一/二未覆蓋的殘差風險進一步降低。
 
 ## 取捨與影響
 

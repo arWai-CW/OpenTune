@@ -601,8 +601,9 @@ void writeStateToProperties(juce::PropertiesFile& properties, const AppPreferenc
     properties.setValue(kSharedLanguageKey, toLanguageToken(state.shared.language));
     properties.setValue(kSharedThemeKey, toThemeToken(state.shared.theme));
     properties.setValue(kSharedAudioEditingSchemeKey, toAudioEditingSchemeToken(state.shared.audioEditingScheme));
-    // 混合模式已独立为 scheme token；布尔键仅作旧文件迁移输入，不再写出，
-    // 避免新版写出的文件被旧版读取时误开混合模式。
+    // 混合模式已独立为 scheme token；移除旧布尔键，避免迁移用户切回纯 OpenDyne
+    // 后重启时再次被旧键强制迁回 Mix，也避免旧版读取时误开混合模式。
+    properties.removeValue(kSharedOpenDyneMixKey);
     properties.setValue(kSharedPianoRollNoteNameModeKey,
                         toNoteNameModeToken(state.shared.pianoRollVisualPreferences.noteNameMode));
     properties.setValue(kSharedPianoRollShowUnvoicedFramesKey,

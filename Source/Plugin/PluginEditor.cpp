@@ -992,22 +992,18 @@ OpenTuneAudioProcessorEditor::resolveContentScopeRegions() const
     };
 
     std::vector<juce::ARAPlaybackRegion*> scope;
-    const char* source = "none";
     if (!selectedRegions.empty()) {
         scope = aliveOnly(selectedRegions);
         stickyScopeRegions_ = scope;
-        source = "selection";
     } else if (!stickyScopeRegions_.empty()) {
         scope = aliveOnly(stickyScopeRegions_);
         if (scope.empty())
             stickyScopeRegions_.clear();
         else
             stickyScopeRegions_ = scope;
-        source = "sticky";
     }
     if (scope.empty() && !assigned.empty()) {
         scope = aliveOnly(assigned);
-        source = "assigned";
     }
 
     return scope;
@@ -1230,10 +1226,10 @@ OpenTuneAudioProcessorEditor::resolveCurrentContentSync()
             if (!region.contentKey.isValid() || !region.contentProjection.isValid())
                 continue;
             const auto* track = region.playbackRegion->getRegionSequence();
-            if (activeRegion == nullptr)
-                activeRegion = region.playbackRegion;
             if (track != sync.focusedAraTrack)
                 continue;
+            if (activeRegion == nullptr)
+                activeRegion = region.playbackRegion;
             placedRegions.push_back(region.playbackRegion);
             sync.placements.push_back(makePlacement(region.contentKey, region.contentProjection,
                 region.displayColour.value_or(UIColors::noteBlock)));

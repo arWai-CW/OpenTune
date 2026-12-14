@@ -748,21 +748,30 @@ PitchReferenceNoteCorrection planPitchReferenceNoteCorrection(
         // 由於 ref 已逐幀包回 ±6 半音，shift 通常已落在小範圍，此處僅作
         // 邊界情形的穩定化；最終平移 clamp 在 ±12 半音內防極端失真。
         double shift = offset;
+        double appliedOctave = 0.0;
         {
             const double anchor = hasPreviousShift ? previousShift : 0.0;
             double bestShift = shift;
+            double bestOctave = 0.0;
             double bestCost = std::abs(shift - anchor);
             for (const double octave : {-24.0, -12.0, 12.0, 24.0}) {
                 const double candidate = offset + octave;
+                if (candidate < -12.0 || candidate > 12.0)
+                    continue;
                 const double cost = std::abs(candidate - anchor);
                 if (cost < bestCost - 1.0e-9) {
                     bestCost = cost;
                     bestShift = candidate;
+                    bestOctave = octave;
                 }
             }
-            shift = std::clamp(bestShift, -12.0, 12.0);
+            shift = bestShift;
+            appliedOctave = bestOctave;
         }
-        const double finalCost = moveTuneMeanSq(dev, drift, ref, shift, driftScale, retune);
+        // ref 已逐幀包回 ±6 半音，評估最終誤差時扣除八度連續性施加的整八度偏移，
+        // 避免 ±12 半音平移被誤判為誤差暴增而跳過整個音符。
+        const double finalCost = moveTuneMeanSq(
+            dev, drift, ref, shift - appliedOctave, driftScale, retune);
         const double baselineCost = moveTuneMeanSq(dev, drift, ref, 0.0,
             static_cast<double>(note.pitchDriftScale), baselineRetune);
         // 無實質改善或無變化：保持原音符不動。
