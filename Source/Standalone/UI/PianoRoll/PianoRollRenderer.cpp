@@ -1429,7 +1429,7 @@ void PianoRollRenderer::drawPitchReference(juce::Graphics& g, const RenderContex
         return;
 
     const auto& curve = *reference.curve;
-    const F0Timeline timeline(curve.getHopSize(), curve.getSampleRate(), static_cast<int>(curve.size()));
+    const auto timeline = F0Timeline::forCurve(curve);
     if (timeline.isEmpty())
         return;
 

@@ -76,8 +76,7 @@ PitchReferenceCorrection planPitchReferenceCorrection(
         if (canSample(reference) && halfOpenRangesOverlap(
                 placement.timelineStartSeconds, placement.timelineEndSeconds(),
                 refPlacement.timelineStartSeconds, refPlacement.timelineEndSeconds())) {
-            overlapping.push_back({reference, {reference.curve->getHopSize(),
-                reference.curve->getSampleRate(), static_cast<int>(reference.curve->size())}});
+            overlapping.push_back({reference, F0Timeline::forCurve(*reference.curve)});
         }
     }
     if (overlapping.empty())
@@ -90,7 +89,7 @@ PitchReferenceCorrection planPitchReferenceCorrection(
             if (time < p.timelineStartSeconds || time >= p.timelineEndSeconds())
                 continue;
             const double source = ref.timeGrid->tauInverse(p.projectTimelineTimeToContent(time));
-            if (!(source >= 0.0 && source < timeline.timeAtFrame(timeline.endFrameExclusive())))
+            if (!(source >= timeline.originSeconds() && source < timeline.timeAtFrame(timeline.endFrameExclusive())))
                 continue;
             const int frame = std::min(timeline.nearestFrameBoundary(source), timeline.endFrameExclusive() - 1);
             if (const float hz = effectivePitch(ref, frame); isVoiced(hz))

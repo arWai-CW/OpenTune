@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <exception>
+#include <set>
 #include <stdexcept>
 
 #include "ARA/OpenTuneDocumentController.h"
@@ -676,16 +677,18 @@ void ReferenceEditor::syncOverlay(const juce::ARARegionSequence* focusedTrack, C
     std::vector<PitchReferenceSnapshot> references;
     std::vector<ReferenceLeadIsolation::Input> unknown;
     std::vector<ReferenceLeadIsolation::Input> pendingIsolation;
+    std::set<ContentKey> currentContents;
+    std::set<ReferenceLeadIsolation::CacheKey> seen;
     bool waitingForOriginalPitch = false;
     harmonyInputs_.clear();
     if (dc != nullptr && pitchReferenceTrack_ != nullptr)
     {
-        std::map<ContentKey, bool> seen;
         for (const auto& region : dc->getPlaybackRegionProjectionsFor(pitchReferenceTrack_->getPlaybackRegions()))
         {
             if (!region.contentProjection.isValid())
                 continue;
             const auto content = dc->readContentSnapshot(region.contentKey);
+            currentContents.insert(region.contentKey);
             if (content != nullptr && (content->originalF0State == OriginalF0State::NotRequested
                                        || content->originalF0State == OriginalF0State::Extracting))
                 waitingForOriginalPitch = true;
@@ -694,17 +697,17 @@ void ReferenceEditor::syncOverlay(const juce::ARARegionSequence* focusedTrack, C
                 continue;
 
             auto curve = content->pitchCurve;
-            const auto input = ReferenceLeadIsolation::makeInput(region.contentKey, *content);
+            const auto input = ReferenceLeadIsolation::makeInput(region.contentKey, *content, region.contentProjection);
             if (input.buffer != nullptr && content->originalF0State == OriginalF0State::Ready)
             {
-                auto& entry = leadCache_[input.key];
+                const auto key = input.cacheKey();
+                auto& entry = leadCache_[key];
                 if (!entry.matches(input))
-                    entry = {input.buffer, input.audioRevision, input.start, input.length,
-                             input.sampleRate, input.pitchOriginSeconds, {}, {}};
-                const auto known = dc->readReferenceHarmony(input.key);
-                if (known.has_value())
-                    entry.harmony = known;
-                if (seen.emplace(input.key, true).second)
+                    entry = {input.buffer, input.audioRevision, input.sampleRate, input.range.pitchOriginSeconds, {}, {}};
+                if (input.range.coversOriginalAnalysis)
+                    if (const auto known = dc->readReferenceHarmony(input.key); known.has_value())
+                        entry.harmony = known;
+                if (seen.insert(key).second)
                 {
                     if (entry.harmony.value_or(false))
                     {
@@ -724,7 +727,8 @@ void ReferenceEditor::syncOverlay(const juce::ARARegionSequence* focusedTrack, C
         }
     }
     for (auto it = leadCache_.begin(); it != leadCache_.end();)
-        if (it->second.buffer.expired())
+        if (it->second.buffer.expired()
+            || (currentContents.count(std::get<0>(it->first)) != 0 && seen.count(it->first) == 0))
             it = leadCache_.erase(it);
         else
             ++it;
@@ -742,9 +746,8 @@ void ReferenceEditor::syncOverlay(const juce::ARARegionSequence* focusedTrack, C
 
 bool ReferenceEditor::LeadCacheEntry::matches(const ReferenceLeadIsolation::Input& input) const
 {
-    return buffer.lock() == input.buffer && revision == input.audioRevision && start == input.start
-        && length == input.length && rate == input.sampleRate
-        && pitchOriginSeconds == input.pitchOriginSeconds;
+    return buffer.lock() == input.buffer && revision == input.audioRevision
+        && rate == input.sampleRate && pitchOriginSeconds == input.range.pitchOriginSeconds;
 }
 
 bool ReferenceEditor::LeadCacheEntry::hasUsablePitch() const
@@ -755,7 +758,7 @@ bool ReferenceEditor::LeadCacheEntry::hasUsablePitch() const
 bool ReferenceEditor::hasUsableIsolatedLead() const
 {
     return std::any_of(harmonyInputs_.begin(), harmonyInputs_.end(), [this](const auto& input) {
-        return leadCache_.at(input.key).hasUsablePitch();
+        return leadCache_.at(input.cacheKey()).hasUsablePitch();
     });
 }
 
@@ -846,7 +849,7 @@ void ReferenceEditor::toggleLeadIsolation()
     std::vector<ReferenceLeadIsolation::Input> pending;
     if (!useIsolatedLead_)
         for (const auto& input : harmonyInputs_)
-            if (leadCache_.at(input.key).isolatedPitch == nullptr)
+            if (leadCache_.at(input.cacheKey()).isolatedPitch == nullptr)
                 pending.push_back(input);
     if (pending.empty())
     {
@@ -927,7 +930,7 @@ void ReferenceEditor::startLeadAnalysis(std::vector<ReferenceLeadIsolation::Inpu
             }
             for (size_t i = 0; i < inputs.size(); ++i)
             {
-                const auto it = safe->leadCache_.find(inputs[i].key);
+                const auto it = safe->leadCache_.find(inputs[i].cacheKey());
                 if (it == safe->leadCache_.end() || !it->second.matches(inputs[i]))
                     continue;
                 if (isolate && isolated[i] != nullptr)
