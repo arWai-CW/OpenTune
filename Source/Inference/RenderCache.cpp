@@ -469,10 +469,9 @@ std::vector<float> RenderCache::resampleCanonicalRange(
 
     jassertquiet(context.size() == inputLength);
 
-    // 与 read-time overlay 完全一致的确定性边界 mixing：
-    // 每位置累加 Σw·a 与 Σw，最后按 max(0, 1-Σw) 与 dry/canonical 底混合。
-    // 相邻 vocoder chunk 的延展 pad 在此已被 crossfade 成连续信号，
-    // prepared chunk 因而不再携带边界硬切换。
+    // 确定性边界 mixing：每位置累加 Σw·a 与 Σw，已覆盖位置按 Σw 归一化
+    // （相邻 vocoder chunk 的延展 pad 在此 crossfade 成连续信号）；
+    // 单侧 (1-Σw) dry 混入留待 overlayPreparedAudio 统一执行，避免二次淡化。
     std::vector<float> mixedSum(inputLength, 0.0f);
     std::vector<float> weightSum(inputLength, 0.0f);
     for (const auto& edit : canonicalSnapshot.chunks) {
@@ -504,13 +503,13 @@ std::vector<float> RenderCache::resampleCanonicalRange(
     }
     for (size_t i = 0; i < inputLength; ++i)
     {
-        // 與 read-time mixer 相同的凸組合歸一化：Σw >= 1 時除以 Σw，
-        // Σw < 1 時保留原權重並以 1 - Σw 補底層。
+        // 只在 canonical 域歸一化已覆蓋樣本，不在此處混入 dry：
+        // prepared chunk 仍保留 padLead/padTrail，由 overlayPreparedAudio 的
+        // mixChunksIntoDestination 統一執行單側 (1 - Σw) dry 混入，避免非 44.1kHz
+        // 播放時在 Vocoder/Blank 邊界被重複淡化（w²）。
         const float w = weightSum[i];
-        if (w >= 1.0f - 1.0e-6f)
+        if (w > 0.0f)
             context[i] = mixedSum[i] / w;
-        else
-            context[i] = context[i] * (1.0f - w) + mixedSum[i];
     }
 
     return preparedResampler_.resampleRange(
