@@ -711,7 +711,8 @@ void ReferenceEditor::syncOverlay(const juce::ARARegionSequence* focusedTrack, C
                     else if (!entry.harmony.has_value())
                         unknown.push_back(input);
                 }
-                if (useIsolatedLead_ && entry.harmony.value_or(false) && entry.isolatedPitch != nullptr)
+                if (useIsolatedLead_ && entry.harmony.value_or(false)
+                    && entry.isolatedPitch != nullptr && !entry.isolatedPitch->isEmpty())
                     curve = entry.isolatedPitch;
             }
             if (activeContent.isValid() && pitchReferenceTrack_ != focusedTrack && region.contentKey != activeContent)

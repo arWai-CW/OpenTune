@@ -81,7 +81,7 @@ private:
         int start{0}, length{0};
         double rate{0}, pitchOriginSeconds{0};
         std::optional<bool> harmony;
-        std::shared_ptr<const PitchCurveSnapshot> isolatedPitch;
+        std::shared_ptr<const PitchCurveSnapshot> isolatedPitch; // Empty curve: no voiced lead.
         bool matches(const ReferenceLeadIsolation::Input&) const;
     };
     std::map<ContentKey, LeadCacheEntry> leadCache_;

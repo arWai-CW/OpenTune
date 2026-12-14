@@ -310,7 +310,7 @@ std::shared_ptr<const PitchCurveSnapshot> analyzeLead(
     auto pitches = extract(samples.data(), static_cast<int>(samples.size()), rate, f0, run, f0Hop, f0Rate,
                            [&](float p) { progress(0.9f + p * 0.1f); }, nullptr);
     if (!std::any_of(pitches.begin(), pitches.end(), [](float hz) { return hz > 0.0f; }))
-        throw std::runtime_error("No voiced lead was found");
+        pitches.clear();
     return std::make_shared<const PitchCurveSnapshot>(std::move(pitches), std::vector<float>{},
             std::vector<PitchCorrectionSegment>{}, f0Hop, static_cast<double>(f0Rate), 0,
             std::vector<F0FrameRange>{}, input.pitchOriginSeconds);
