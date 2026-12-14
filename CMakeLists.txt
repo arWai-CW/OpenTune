@@ -2051,6 +2051,7 @@ if(OPENTUNE_BUILD_TESTS)
         Source/Utils/NoteGenerator.cpp
         Source/Utils/PianoRollEditAction.cpp
         Source/Utils/PitchCurve.cpp
+        Source/Utils/ScaleSnap.cpp
         Source/Utils/SimdAccelerator.cpp
         Source/Utils/TimeGrid.cpp
         Source/Utils/UndoManager.cpp
