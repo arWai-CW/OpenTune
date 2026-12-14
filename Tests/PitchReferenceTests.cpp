@@ -1410,6 +1410,24 @@ bool testMoveTuneRespectsSelectionRanges()
         && result.notes[1].pitchOffset == 0.0f && !result.notes[1].dirty;
 }
 
+bool testMoveTuneSkipsUnselectedNeighborInsideNoteMargin()
+{
+    const auto grid = TimeGridSnapshot::makeIdentity(10.0);
+    auto target = PitchReferenceSnapshot{{0.0, 10.0, 0.0, 10.0}, grid,
+        makeCurve(std::vector<float>(40, 200.0f))};
+    target.notes.push_back(makeMoveTuneNote(0.5, 1.5, 200.0f, 200.0f)); // [2, 6)
+    target.notes.push_back(makeMoveTuneNote(2.0, 4.75, 200.0f, 200.0f)); // starts at frame 8
+    const PitchReferenceSnapshot reference{{0.0, 10.0, 0.0, 10.0}, grid,
+        makeCurve(std::vector<float>(40, 220.0f))};
+
+    const auto selectedNote = planPitchReferenceNoteCorrection(target, {reference}, {}, 1.0f, {0});
+    const auto withExplicitFrames = planPitchReferenceNoteCorrection(target, {reference}, {{8, 12}}, 1.0f, {0});
+    return selectedNote.plans.size() == 1 && selectedNote.plans[0].noteIndex == 0
+        && selectedNote.notes[0].pitchOffset > 1.6f
+        && selectedNote.notes[1].pitchOffset == 0.0f && !selectedNote.notes[1].dirty
+        && withExplicitFrames.plans.size() == 2 && withExplicitFrames.plans[1].noteIndex == 1;
+}
+
 
 // 音色保留（反退化）：參考軌有同等幅度顫音時，retune 必須保持低值，
 // 不能把歌手的顫音壓平——這是移動式修音相對於強硬模式的核心承諾。
@@ -1641,6 +1659,10 @@ int main()
     }
     if (!testMoveTuneRespectsSelectionRanges()) {
         std::fputs("FAIL: Move-tune respects the selection ranges\n", stderr);
+        return 1;
+    }
+    if (!testMoveTuneSkipsUnselectedNeighborInsideNoteMargin()) {
+        std::fputs("FAIL: Move-tune leaves a neighboring note untouched unless explicitly selected\n", stderr);
         return 1;
     }
     if (!testMoveTuneOctaveContinuityAcrossNotes()) {

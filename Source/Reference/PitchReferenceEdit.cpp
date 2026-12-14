@@ -69,17 +69,15 @@ PianoRollComponent::AutoTuneApplyResult PianoRollComponent::moveTuneToPitchRefer
         return { AutoTuneApplyStatus::NoAnalyzedReferencePitch };
 
     std::vector<F0FrameRange> selectionRanges;
-    const auto selection = toolHandler_->collectSelectedFrameRanges(snapshot.get());
-    for (const auto& [start, end] : selection.ranges)
+    for (const auto& [start, end] : interactionState_.frameSelection.ranges)
         selectionRanges.push_back({start, end});
-    if (selectionRanges.empty())
-        selectionRanges.push_back({0, static_cast<int>(snapshot->pitchCurve->size())});
 
     const auto autoTuneParams = getCurrentAutoTuneParams();
     auto notePlan = planPitchReferenceNoteCorrection(
         {activeContentProjection(), snapshot->timeGrid, snapshot->pitchCurve,
          static_cast<float>(snapshot->pitchShiftSettings.getPitchRatio()), snapshot->notes},
-        pitchReferences_, selectionRanges, autoTuneParams.retuneSpeed);
+        pitchReferences_, selectionRanges, autoTuneParams.retuneSpeed,
+        interactionState_.noteSelection.selectedIndices);
     if (!notePlan.hasClipOverlap)
         return { AutoTuneApplyStatus::NoReferenceClipOverlap };
     if (!notePlan.hasVoicedOverlap)

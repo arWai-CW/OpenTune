@@ -504,7 +504,8 @@ PitchReferenceNoteCorrection planPitchReferenceNoteCorrection(
     const PitchReferenceSnapshot& target,
     const std::vector<PitchReferenceSnapshot>& references,
     const std::vector<F0FrameRange>& ranges,
-    float retuneSpeedDefault)
+    float retuneSpeedDefault,
+    const std::vector<int>& selectedNoteIndices)
 {
     PitchReferenceNoteCorrection result;
     result.notes = target.notes;
@@ -556,9 +557,8 @@ PitchReferenceNoteCorrection planPitchReferenceNoteCorrection(
         TimeCoordinate::stepsForSeconds(0.5,
             TimeCoordinate::framesPerSecondFor(target.curve->getHopSize(), target.curve->getSampleRate())))));
 
+    const bool noSelection = ranges.empty() && selectedNoteIndices.empty();
     const auto frameInRanges = [&](int frame) {
-        if (ranges.empty())
-            return true;
         for (const auto& range : ranges) {
             if (frame >= range.startFrame && frame < range.endFrameExclusive)
                 return true;
@@ -578,6 +578,10 @@ PitchReferenceNoteCorrection planPitchReferenceNoteCorrection(
     });
 
     for (const size_t noteIndex : order) {
+        const bool noteSelected = std::find(selectedNoteIndices.begin(), selectedNoteIndices.end(),
+                                            static_cast<int>(noteIndex)) != selectedNoteIndices.end();
+        if (!noSelection && !noteSelected && ranges.empty())
+            continue;
         const auto& note = target.notes[noteIndex];
         const float anchorPitch = note.originalPitch > 0.0f ? note.originalPitch : note.pitch;
         if (anchorPitch <= 0.0f || note.endTime <= note.startTime)
@@ -605,7 +609,8 @@ PitchReferenceNoteCorrection planPitchReferenceNoteCorrection(
             f0Base[static_cast<size_t>(local)] = f0;
             if (f0 > 0.0f)
                 devRaw[static_cast<size_t>(local)] = relativeMidi(f0) - anchorMidi;
-            if (f0 <= 0.0f || !frameInRanges(f))
+            if (f0 <= 0.0f || (!noSelection && !frameInRanges(f)
+                && !(noteSelected && effectivePitch(target, f) > 0.0f)))
                 continue;
             const double timelineTime = placement.projectContentTimeToTimeline(
                 target.timeGrid->tauForward(time));
