@@ -469,9 +469,10 @@ std::vector<float> RenderCache::resampleCanonicalRange(
 
     jassertquiet(context.size() == inputLength);
 
-    // 确定性边界 mixing：每位置累加 Σw·a 与 Σw，已覆盖位置按 Σw 归一化
-    // （相邻 vocoder chunk 的延展 pad 在此 crossfade 成连续信号）；
-    // 单侧 (1-Σw) dry 混入留待 overlayPreparedAudio 统一执行，避免二次淡化。
+    // 与 read-time overlay 完全一致的确定性边界 mixing：
+    // 每位置累加 Σw·a 与 Σw，Σw >= 1 时归一化，Σw < 1 时以 1 - Σw 补 dry。
+    // 重采样输入因而与 44.1kHz canonical 输出完全连续一致；非 44.1kHz prepared
+    // chunk 自身 pad 置 0，不在 overlayPreparedAudio 中重复淡化。
     std::vector<float> mixedSum(inputLength, 0.0f);
     std::vector<float> weightSum(inputLength, 0.0f);
     for (const auto& edit : canonicalSnapshot.chunks) {
@@ -503,13 +504,14 @@ std::vector<float> RenderCache::resampleCanonicalRange(
     }
     for (size_t i = 0; i < inputLength; ++i)
     {
-        // 只在 canonical 域歸一化已覆蓋樣本，不在此處混入 dry：
-        // prepared chunk 仍保留 padLead/padTrail，由 overlayPreparedAudio 的
-        // mixChunksIntoDestination 統一執行單側 (1 - Σw) dry 混入，避免非 44.1kHz
-        // 播放時在 Vocoder/Blank 邊界被重複淡化（w²）。
+        // 與 overlayCanonicalAudio 完全一致的凸組合歸一化：Σw >= 1 時除以 Σw，
+        // Σw < 1 時保留原權重並以 1 - Σw 補底層。重採樣輸出已包含完整邊界混合，
+        // 非 44.1kHz prepared chunk 以 pad=0 發布，避免重複淡化與接縫振鈴。
         const float w = weightSum[i];
-        if (w > 0.0f)
+        if (w >= 1.0f - 1.0e-6f)
             context[i] = mixedSum[i] / w;
+        else
+            context[i] = context[i] * (1.0f - w) + mixedSum[i];
     }
 
     return preparedResampler_.resampleRange(
@@ -536,10 +538,10 @@ bool RenderCache::rebuildPrepared(double requestedSampleRate)
     const auto oldPrepared = preparedSnapshot_.latestOwner();
 
     const bool rateUnchanged = oldPrepared != nullptr && oldPrepared->sampleRate == targetSr;
-    std::map<int64_t, const PublishedPreparedChunk*> previous;
+    std::map<std::pair<int64_t, int64_t>, const PublishedPreparedChunk*> previous;
     if (rateUnchanged) {
         for (const auto& chunk : oldPrepared->chunks)
-            previous.emplace(chunk.startSample, &chunk);
+            previous.emplace(std::make_pair(chunk.startSample, chunk.endSampleExclusive), &chunk);
     }
 
     auto preparedSnapshot = std::make_shared<PublishedPreparedSnapshot>();
@@ -571,12 +573,13 @@ bool RenderCache::rebuildPrepared(double requestedSampleRate)
                 pc.padLead = chunk.padLead;
                 pc.padTrail = chunk.padTrail;
             } else {
-                pc.startSample = TimeCoordinate::sampleRateProject(globalBegin, kSampleRate, targetSr);
-                pc.endSampleExclusive = TimeCoordinate::sampleRateProject(globalEnd, kSampleRate, targetSr);
-                const int64_t extProjBegin = TimeCoordinate::sampleRateProject(globalExtBegin, kSampleRate, targetSr);
-                const int64_t extProjEnd = TimeCoordinate::sampleRateProject(globalExtEnd, kSampleRate, targetSr);
-                pc.padLead = std::max<int64_t>(0, pc.startSample - extProjBegin);
-                pc.padTrail = std::max<int64_t>(0, extProjEnd - pc.endSampleExclusive);
+                // resampleCanonicalRange 已在 canonical 域完成相鄰 chunk 與 dry 的
+                // 凸組合混合；prepared chunk 直接覆蓋投影後的延展區間且 pad=0，
+                // 避免 overlayPreparedAudio 重複淡化，同時保留單側 fade-out 尾巴。
+                pc.startSample = TimeCoordinate::sampleRateProject(globalExtBegin, kSampleRate, targetSr);
+                pc.endSampleExclusive = TimeCoordinate::sampleRateProject(globalExtEnd, kSampleRate, targetSr);
+                pc.padLead = 0;
+                pc.padTrail = 0;
             }
             if (pc.endSampleExclusive <= pc.startSample)
                 continue;
@@ -642,9 +645,8 @@ bool RenderCache::rebuildPrepared(double requestedSampleRate)
             // Reuse only when every value dependency of this target chunk is
             // unchanged: canonical input identity/origin, native halo
             // identity, and each intersecting edited chunk's PCM/range/version.
-            auto prevIt = previous.find(pc.startSample);
+            auto prevIt = previous.find(std::make_pair(pc.startSample, pc.endSampleExclusive));
             if (prevIt != previous.end()
-                && prevIt->second->endSampleExclusive == pc.endSampleExclusive
                 && prevIt->second->audio
                 && prevIt->second->dependencies == dependencies)
             {
@@ -688,6 +690,12 @@ bool RenderCache::rebuildPrepared(double requestedSampleRate)
             pc.dependencies = std::move(dependencies);
 
             preparedSnapshot->chunks.push_back(std::move(pc));
+        }
+        if (!aliasCanonical && preparedSnapshot->chunks.size() > 1) {
+            std::sort(preparedSnapshot->chunks.begin(), preparedSnapshot->chunks.end(),
+                [](const PublishedPreparedChunk& a, const PublishedPreparedChunk& b) {
+                    return a.startSample < b.startSample;
+                });
         }
     }
 
