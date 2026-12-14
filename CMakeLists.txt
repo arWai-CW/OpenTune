@@ -2578,22 +2578,19 @@ if(OPENTUNE_BUILD_TESTS)
     # 这一条自定义命令产出，构建图里只有唯一生产者，并行构建下不会两条 POST_BUILD
     # 同时写同一个 DLL。
     if(WIN32)
-        set(OPENTUNE_TEST_RUNTIME_DIR "${CMAKE_CURRENT_BINARY_DIR}")
-        add_custom_command(
-            OUTPUT
-                "${OPENTUNE_TEST_RUNTIME_DIR}/${OPENTUNE_ORT_DLL_NAME}"
-                "${OPENTUNE_TEST_RUNTIME_DIR}/DirectML.dll"
+        if(CMAKE_CONFIGURATION_TYPES)
+            set(OPENTUNE_TEST_RUNTIME_DIR "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>")
+        else()
+            set(OPENTUNE_TEST_RUNTIME_DIR "${CMAKE_CURRENT_BINARY_DIR}")
+        endif()
+        add_custom_target(OpenTuneTestRuntimes ALL
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${OPENTUNE_TEST_RUNTIME_DIR}"
             COMMAND ${CMAKE_COMMAND} -E copy_if_different "${ONNXRUNTIME_DLL}"
                 "${OPENTUNE_TEST_RUNTIME_DIR}/${OPENTUNE_ORT_DLL_NAME}"
             COMMAND ${CMAKE_COMMAND} -E copy_if_different "${DIRECTML_DLL}"
                 "${OPENTUNE_TEST_RUNTIME_DIR}/DirectML.dll"
-            DEPENDS "${ONNXRUNTIME_DLL}" "${DIRECTML_DLL}"
             COMMENT "Copying Windows test inference runtimes (ORT / DirectML)"
             VERBATIM)
-        add_custom_target(OpenTuneTestRuntimes ALL
-            DEPENDS
-                "${OPENTUNE_TEST_RUNTIME_DIR}/${OPENTUNE_ORT_DLL_NAME}"
-                "${OPENTUNE_TEST_RUNTIME_DIR}/DirectML.dll")
     endif()
 
     # Render/ARA contract tests use the production objects and their real worker
