@@ -2402,7 +2402,7 @@ if(OPENTUNE_BUILD_TESTS)
         ${ara_sdk_overlay}
         ${ARA_SDK_PATH})
     target_link_libraries(OpenTuneProjectPersistenceTests PRIVATE
-        OpenTune juce::juce_data_structures juce::juce_graphics)
+        OpenTune OpenTuneResources juce::juce_data_structures juce::juce_graphics)
     if(MSVC)
         target_compile_options(OpenTuneProjectPersistenceTests PRIVATE /utf-8 /EHsc)
     endif()
