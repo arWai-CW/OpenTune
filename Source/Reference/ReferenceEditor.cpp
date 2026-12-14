@@ -675,6 +675,7 @@ void ReferenceEditor::syncOverlay(const juce::ARARegionSequence* focusedTrack, C
     const auto* dc = processorRef_.getDocumentController();
     std::vector<PitchReferenceSnapshot> references;
     std::vector<ReferenceLeadIsolation::Input> unknown;
+    std::vector<ReferenceLeadIsolation::Input> pendingIsolation;
     harmonyInputs_.clear();
     if (dc != nullptr && pitchReferenceTrack_ != nullptr)
     {
@@ -702,7 +703,11 @@ void ReferenceEditor::syncOverlay(const juce::ARARegionSequence* focusedTrack, C
                 if (seen.emplace(input.key, true).second)
                 {
                     if (entry.harmony.value_or(false))
+                    {
                         harmonyInputs_.push_back(input);
+                        if (useIsolatedLead_ && entry.isolatedPitch == nullptr)
+                            pendingIsolation.push_back(input);
+                    }
                     else if (!entry.harmony.has_value())
                         unknown.push_back(input);
                 }
@@ -724,6 +729,8 @@ void ReferenceEditor::syncOverlay(const juce::ARARegionSequence* focusedTrack, C
         cancelLeadAnalysis();
     if (!unknown.empty() && leadRun_ == nullptr)
         startLeadAnalysis(std::move(unknown), false);
+    else if (!pendingIsolation.empty() && leadRun_ == nullptr)
+        startLeadAnalysis(std::move(pendingIsolation), true);
     refreshControls();
 }
 
@@ -802,7 +809,8 @@ void ReferenceEditor::toggleLeadIsolation()
     if (isolatingLead_)
     {
         cancelLeadAnalysis();
-        refreshControls();
+        useIsolatedLead_ = false;
+        syncOverlay(lastFocusedTrack_, lastActiveContent_);
         return;
     }
     if (leadRun_ != nullptr)
@@ -908,8 +916,8 @@ void ReferenceEditor::startLeadAnalysis(std::vector<ReferenceLeadIsolation::Inpu
                 && model.file != readLeadModelPath()
                 && !rememberLeadModelPath(model.file))
                 AppLogger::warn("[ReferenceLead] Could not save model path");
-            if (isolate && !failed)
-                safe->useIsolatedLead_ = true;
+            if (isolate)
+                safe->useIsolatedLead_ = !failed;
             safe->syncOverlay(safe->lastFocusedTrack_, safe->lastActiveContent_);
             if (isolate && modelLoadFailed)
                 safe->promptForLeadModel(LOC(kLeadIsolationModelInvalid));
