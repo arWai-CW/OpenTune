@@ -19,9 +19,9 @@ class AnalysisStateHintComponent : public juce::Component
 public:
     AnalysisStateHintComponent()
     {
-        // allowClicksToChildren=true 让 Read 按钮可点；
-        // interceptsMouseClicks=false 使横幅背景不拦截点击，透传给下层 PianoRoll。
-        setInterceptsMouseClicks(true, false);
+        // allowClicksOnThisComponent=false 使横幅背景不拦截点击，透传给下层 PianoRoll；
+        // allowClicksOnChildComponents=true 让 Read 按钮可点。
+        setInterceptsMouseClicks(false, true);
         setWantsKeyboardFocus(false);
 
         readButton_ = std::make_unique<juce::TextButton>();

@@ -107,8 +107,9 @@ void mixChunksIntoDestination(const std::vector<ChunkT>& chunks, IncludeFn&& inc
                     continue;
                 if (extLo >= blockPosEnd)
                 {
-                    // chunks 按 startSample 排序；延展起点单调不减，之后不会再相交
-                    if (chunk.startSample - chunk.padLead >= blockPosEnd)
+                    // chunks 按 startSample 排序；即使後續 chunk 帶有最大
+                    // padLead=halfWindow，延展起點也不會小於 startSample - halfWindow。
+                    if (chunk.startSample - halfWindow >= blockPosEnd)
                         break;
                     continue;
                 }
@@ -165,14 +166,14 @@ void mixChunksIntoDestination(const std::vector<ChunkT>& chunks, IncludeFn&& inc
             }
             for (int i = 0; i < blockLen; ++i)
             {
-                // 歸一化：覆蓋區內除以 Σw，使 sin²+cos² 的浮點誤差與非對稱
-                // pad/截斷窗下仍精確回到 chunk 電平；Σw<1 的部分補 dry，
-                // 無任何覆蓋時已在上方提前恢復原樣。
-                float out = destWrite[i];
-                if (wsum[i] > 0.0f)
-                    out /= wsum[i];
-                const float dryW = std::max(0.0f, 1.0f - wsum[i]);
-                destWrite[i] = out + dry[i] * dryW;
+                // Σw >= 1（含 sin²+cos² 浮點誤差）時歸一化，確保重疊區精確回到
+                // chunk 電平；Σw < 1（單側鄰居缺失或未渲染）時保留原權重並以
+                // 1 - Σw 補 dry，構成凸組合而不產生增益抬升或硬跳變。
+                const float w = wsum[i];
+                if (w >= 1.0f - 1.0e-6f)
+                    destWrite[i] /= w;
+                else
+                    destWrite[i] += dry[i] * (1.0f - w);
             }
         }
     }
@@ -503,12 +504,13 @@ std::vector<float> RenderCache::resampleCanonicalRange(
     }
     for (size_t i = 0; i < inputLength; ++i)
     {
-        // 與 read-time mixer 相同的歸一化：覆蓋區除以 Σw，不足部分補底層。
-        float mixed = mixedSum[i];
-        if (weightSum[i] > 0.0f)
-            mixed /= weightSum[i];
-        const float dryW = std::max(0.0f, 1.0f - weightSum[i]);
-        context[i] = context[i] * dryW + mixed;
+        // 與 read-time mixer 相同的凸組合歸一化：Σw >= 1 時除以 Σw，
+        // Σw < 1 時保留原權重並以 1 - Σw 補底層。
+        const float w = weightSum[i];
+        if (w >= 1.0f - 1.0e-6f)
+            context[i] = mixedSum[i] / w;
+        else
+            context[i] = context[i] * (1.0f - w) + mixedSum[i];
     }
 
     return preparedResampler_.resampleRange(

@@ -113,11 +113,11 @@ static CleanupBatchControls cleanupBatchControls(const EditableContentSnapshot& 
     }
 
     const juce::String breathLabel = controls.breathEnabled
-        ? "Breath " + batchGainLabel(controls.breathGain)
-        : "Breath";
+        ? regionName(VocalCleanup::Kind::Breath) + " " + batchGainLabel(controls.breathGain)
+        : regionName(VocalCleanup::Kind::Breath);
     const juce::String sibilantLabel = controls.sibilantEnabled
-        ? "Sibilant " + batchGainLabel(controls.sibilantGain)
-        : "Sibilant";
+        ? regionName(VocalCleanup::Kind::Sibilant) + " " + batchGainLabel(controls.sibilantGain)
+        : regionName(VocalCleanup::Kind::Sibilant);
 
     placeButton(controls.breathButton, breathLabel);
     placeButton(controls.sibilantButton, sibilantLabel);
@@ -170,10 +170,14 @@ void PianoRollComponent::drawCleanupLane(juce::Graphics& g)
     };
 
     drawBatchButton(controls.breathButton,
-        controls.breathEnabled ? "Breath " + batchGainLabel(controls.breathGain) : "Breath",
+        controls.breathEnabled
+            ? regionName(VocalCleanup::Kind::Breath) + " " + batchGainLabel(controls.breathGain)
+            : regionName(VocalCleanup::Kind::Breath),
         controls.breathEnabled);
     drawBatchButton(controls.sibilantButton,
-        controls.sibilantEnabled ? "Sibilant " + batchGainLabel(controls.sibilantGain) : "Sibilant",
+        controls.sibilantEnabled
+            ? regionName(VocalCleanup::Kind::Sibilant) + " " + batchGainLabel(controls.sibilantGain)
+            : regionName(VocalCleanup::Kind::Sibilant),
         controls.sibilantEnabled);
 }
 

@@ -1751,10 +1751,16 @@ void ProcessRenderRuntime::processChunkRenderJob(std::shared_ptr<ContentRenderSe
         return;
     }
 
-    // 診斷：chunk 順序索引與起訖秒數，供本 chunk 後續所有診斷行共用。
-    const int chunkOrdinal = computeChunkOrdinalForLog(*contentSnap,
-        coreJob.audioBuffer->getNumSamples(), coreJob.startSample,
-        boundaries.trueStartSample);
+    // 診斷：僅在實際寫入 AutoTune 診斷日誌時才延遲計算 chunk 順序索引，
+    // 避免每個 Vocoder/Raw/Blank chunk 都重掃整段音訊計算 RMS 包絡。
+    int cachedChunkOrdinal = -2;
+    const auto chunkOrdinalForLog = [&]() -> int {
+        if (cachedChunkOrdinal == -2)
+            cachedChunkOrdinal = computeChunkOrdinalForLog(*contentSnap,
+                coreJob.audioBuffer->getNumSamples(), coreJob.startSample,
+                boundaries.trueStartSample);
+        return cachedChunkOrdinal;
+    };
 
     RenderRoute route = decision.route;
     std::vector<float> publishedAudio;
@@ -1907,7 +1913,7 @@ void ProcessRenderRuntime::processChunkRenderJob(std::shared_ptr<ContentRenderSe
             || shiftedAudioSamples != expectedSamples)
         {
             AppLogger::warn("RenderWorker: AutoTune pitch-shift contract not met, falling through to vocoder (chunkIndex="
-                + juce::String(chunkOrdinal)
+                + juce::String(chunkOrdinalForLog())
                 + ", startSample=" + juce::String(boundaries.trueStartSample)
                 + ", endSample=" + juce::String(boundaries.trueEndSample)
                 + ", startSec=" + juce::String(trueStartSeconds, 5)
@@ -2005,29 +2011,44 @@ void ProcessRenderRuntime::processChunkRenderJob(std::shared_ptr<ContentRenderSe
         constexpr int kVocoderLeadMinFrames = 16;
         constexpr int kVocoderLeadMaxFrames = 129; // ≈1.5s @ hop 512/44.1k
         constexpr int kVocoderTrailFrames = 32;
-        const double extHopSeconds = hopDuration;
-        const int boundaryFrame =
-            static_cast<int>(std::floor(decision.trueStartSeconds / extHopSeconds));
-        int onsetScanFrame = boundaryFrame;
+        const double maxLeadSeconds = static_cast<double>(kVocoderLeadMaxFrames) * hopDuration;
+        int leadFramesDesired = kVocoderLeadMaxFrames;
+        if (!preFillF0.empty() && decision.trueStartSeconds > melTimelineStart)
         {
-            // 預設為搜尋窗極限：整個 1.5s 窗內連續有聲（找不到 unvoiced）時
-            // 必須用滿上限 lead，否則長母音反而退回最小 lead。
-            int scan = boundaryFrame - 1;
-            int lastUnvoiced = boundaryFrame - kVocoderLeadMaxFrames;
-            while (scan >= 0 && boundaryFrame - scan < kVocoderLeadMaxFrames)
+            // 按時間軸在 F0 曲線（melTimeline）上回溯有聲段起點，再折算回
+            // vocoder hop 幀數，避免 F0 hop 與 vocoder hop 不一致造成偏移。
+            const double boundaryTime = std::min(decision.trueStartSeconds, melTimelineEnd);
+            const int boundaryF0Frame = std::clamp(
+                melTimeline.frameAtOrBefore(boundaryTime),
+                0,
+                static_cast<int>(preFillF0.size()));
+            const double searchFloorTime = std::max(
+                melTimelineStart, decision.trueStartSeconds - maxLeadSeconds);
+            const int searchFloorFrame = std::max(0, melTimeline.frameAtOrBefore(searchFloorTime));
+
+            int lastUnvoicedFrame = -1;
+            for (int scan = boundaryF0Frame - 1; scan >= searchFloorFrame; --scan)
             {
-                if (scan < static_cast<int>(preFillF0.size())
-                    && preFillF0[static_cast<size_t>(scan)] <= 0.0f)
+                if (preFillF0[static_cast<size_t>(scan)] <= 0.0f)
                 {
-                    lastUnvoiced = scan;
+                    lastUnvoicedFrame = scan;
                     break;
                 }
-                --scan;
             }
-            onsetScanFrame = std::max(0, lastUnvoiced);
+            if (lastUnvoicedFrame >= 0)
+            {
+                const double runSeconds = std::max(
+                    0.0, decision.trueStartSeconds - melTimeline.timeAtFrame(lastUnvoicedFrame));
+                const int runVocoderFrames = static_cast<int>(std::ceil(runSeconds / hopDuration));
+                leadFramesDesired = std::min(runVocoderFrames + 4, kVocoderLeadMaxFrames);
+            }
+            else if (searchFloorFrame == 0 && decision.trueStartSeconds - melTimelineStart < maxLeadSeconds)
+            {
+                const int runVocoderFrames = static_cast<int>(
+                    std::ceil((decision.trueStartSeconds - melTimelineStart) / hopDuration));
+                leadFramesDesired = std::min(runVocoderFrames + 4, kVocoderLeadMaxFrames);
+            }
         }
-        const int runFrames = std::max(0, boundaryFrame - onsetScanFrame);
-        const int leadFramesDesired = std::min(runFrames + 4, kVocoderLeadMaxFrames);
         const int leadFramesExt = std::max(kVocoderLeadMinFrames,
                                            std::min(kVocoderLeadMaxFrames, leadFramesDesired));
         const int64_t extInferStart = std::max<int64_t>(
@@ -2039,17 +2060,22 @@ void ProcessRenderRuntime::processChunkRenderJob(std::shared_ptr<ContentRenderSe
             + static_cast<int64_t>(extTotalFrames) * boundaries.hopSize;
         const double extInferStartSeconds =
             TimeCoordinate::samplesToSeconds(extInferStart, RenderCache::kSampleRate);
+        const int64_t clipNumSamples = static_cast<int64_t>(coreJob.audioBuffer->getNumSamples());
         std::vector<float> extVocoderMono(static_cast<size_t>(extInferEnd - extInferStart), 0.0f);
         {
             const float* ch0 = coreJob.audioBuffer->getReadPointer(0);
-            const int64_t copyEnd = std::min(extInferEnd, static_cast<int64_t>(coreJob.audioBuffer->getNumSamples()));
+            const int64_t copyEnd = std::min(extInferEnd, clipNumSamples);
             for (int64_t p = extInferStart; p < copyEnd; ++p)
                 extVocoderMono[static_cast<size_t>(p - extInferStart)] = ch0[static_cast<int>(p)];
         }
         const int64_t extInferTrailSamples =
             static_cast<int64_t>(kVocoderTrailFrames) * boundaries.hopSize;
+        // 最後一個 chunk 結尾無後續鄰居可 crossfade，不得對結尾施加 trail pad，
+        // 否則最後 15ms 會淡出到 dry 音訊。
+        const int64_t trailingClipSamples = std::max<int64_t>(0, clipNumSamples - boundaries.trueEndSample);
         pubPadTrail = std::min<int64_t>(
-            RenderCache::kBoundaryCrossfadeHalfWindowSamples, extInferTrailSamples);
+            RenderCache::kBoundaryCrossfadeHalfWindowSamples,
+            std::min(extInferTrailSamples, trailingClipSamples));
         std::vector<float> formantSourceF0;
         if (formantSemitones != 0)
         {
@@ -2291,7 +2317,7 @@ void ProcessRenderRuntime::processChunkRenderJob(std::shared_ptr<ContentRenderSe
 
     if (route == RenderRoute::AutoTune)
         AppLogger::debug("RenderWorker: AutoTune pitch-shift chunk chunkIndex="
-            + juce::String(chunkOrdinal)
+            + juce::String(chunkOrdinalForLog())
             + " objId=" + juce::String(static_cast<juce::int64>(coreJob.contentKey.objectId))
             + " startSample=" + juce::String(boundaries.trueStartSample)
             + " endSample=" + juce::String(boundaries.trueEndSample)
