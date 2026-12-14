@@ -711,8 +711,7 @@ void ReferenceEditor::syncOverlay(const juce::ARARegionSequence* focusedTrack, C
                     else if (!entry.harmony.has_value())
                         unknown.push_back(input);
                 }
-                if (useIsolatedLead_ && entry.harmony.value_or(false)
-                    && entry.isolatedPitch != nullptr && !entry.isolatedPitch->isEmpty())
+                if (useIsolatedLead_ && entry.harmony.value_or(false) && entry.hasUsablePitch())
                     curve = entry.isolatedPitch;
             }
             if (activeContent.isValid() && pitchReferenceTrack_ != focusedTrack && region.contentKey != activeContent)
@@ -732,6 +731,8 @@ void ReferenceEditor::syncOverlay(const juce::ARARegionSequence* focusedTrack, C
         startLeadAnalysis(std::move(unknown), false);
     else if (!pendingIsolation.empty() && leadRun_ == nullptr)
         startLeadAnalysis(std::move(pendingIsolation), true);
+    else if (leadRun_ == nullptr && useIsolatedLead_ && !hasUsableIsolatedLead())
+        useIsolatedLead_ = false;
     refreshControls();
 }
 
@@ -740,6 +741,18 @@ bool ReferenceEditor::LeadCacheEntry::matches(const ReferenceLeadIsolation::Inpu
     return buffer.lock() == input.buffer && revision == input.audioRevision && start == input.start
         && length == input.length && rate == input.sampleRate
         && pitchOriginSeconds == input.pitchOriginSeconds;
+}
+
+bool ReferenceEditor::LeadCacheEntry::hasUsablePitch() const
+{
+    return isolatedPitch != nullptr && !isolatedPitch->isEmpty();
+}
+
+bool ReferenceEditor::hasUsableIsolatedLead() const
+{
+    return std::any_of(harmonyInputs_.begin(), harmonyInputs_.end(), [this](const auto& input) {
+        return leadCache_.at(input.key).hasUsablePitch();
+    });
 }
 
 bool ReferenceEditor::refreshLeadModelVersion()
@@ -833,6 +846,11 @@ void ReferenceEditor::toggleLeadIsolation()
                 pending.push_back(input);
     if (pending.empty())
     {
+        if (!useIsolatedLead_ && !hasUsableIsolatedLead())
+        {
+            ConfirmDialogContent::showMessage(&contentRoot_, LOC(kIsolateLead), LOC(kLeadIsolationFailed));
+            return;
+        }
         useIsolatedLead_ = !useIsolatedLead_;
         syncOverlay(lastFocusedTrack_, lastActiveContent_);
         return;
@@ -918,11 +936,11 @@ void ReferenceEditor::startLeadAnalysis(std::vector<ReferenceLeadIsolation::Inpu
                 && !rememberLeadModelPath(model.file))
                 AppLogger::warn("[ReferenceLead] Could not save model path");
             if (isolate)
-                safe->useIsolatedLead_ = !failed;
+                safe->useIsolatedLead_ = !failed && safe->hasUsableIsolatedLead();
             safe->syncOverlay(safe->lastFocusedTrack_, safe->lastActiveContent_);
             if (isolate && modelLoadFailed)
                 safe->promptForLeadModel(LOC(kLeadIsolationModelInvalid));
-            else if (isolate && failed)
+            else if (isolate && !safe->useIsolatedLead_)
                 ConfirmDialogContent::showMessage(&safe->contentRoot_, LOC(kIsolateLead), LOC(kLeadIsolationFailed));
         });
     });

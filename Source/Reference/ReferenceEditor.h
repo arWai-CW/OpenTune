@@ -47,6 +47,7 @@ private:
     void alignTimingToPitchReference();
     void restoreOriginalClipTiming();
     void toggleLeadIsolation();
+    bool hasUsableIsolatedLead() const;
     void promptForLeadModel(const juce::String&);
     void chooseLeadModel();
     bool refreshLeadModelVersion();
@@ -83,6 +84,7 @@ private:
         std::optional<bool> harmony;
         std::shared_ptr<const PitchCurveSnapshot> isolatedPitch; // Empty curve: no voiced lead.
         bool matches(const ReferenceLeadIsolation::Input&) const;
+        bool hasUsablePitch() const;
     };
     std::map<ContentKey, LeadCacheEntry> leadCache_;
     std::vector<ReferenceLeadIsolation::Input> harmonyInputs_;
