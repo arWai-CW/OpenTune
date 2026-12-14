@@ -2398,7 +2398,12 @@ if(OPENTUNE_BUILD_TESTS)
         Source/Utils/ProjectPersistence.cpp
     )
     target_include_directories(OpenTuneProjectPersistenceTests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/Source/Standalone
         ${CMAKE_CURRENT_SOURCE_DIR}/Source
+        ${CMAKE_CURRENT_SOURCE_DIR}/ThirdParty/r8brain-free-src-master
+        ${CMAKE_CURRENT_SOURCE_DIR}/ThirdParty/soundtouch-2.3.2/include
+        ${ONNXRUNTIME_INCLUDE_DIR}
+        ${ONNXRUNTIME_DML_GENERATED_INCLUDE_DIR}
         ${ara_sdk_overlay}
         ${ARA_SDK_PATH})
     target_link_libraries(OpenTuneProjectPersistenceTests PRIVATE
