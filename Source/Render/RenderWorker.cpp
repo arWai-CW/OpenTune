@@ -235,9 +235,11 @@ bool RenderWorker::enqueue(RenderJob job)
         accepted = enqueueLocked(std::move(job));
     }
     if (accepted)
+    {
         cv_.notify_one();
-    if (accepted && job.kind == RenderJob::Kind::Stage2Rebuild)
-        notifyStateChanged();
+        if (job.kind == RenderJob::Kind::Stage2Rebuild)
+            notifyStateChanged();
+    }
     else if (job.kind == RenderJob::Kind::Stage1Render)
         job.renderCache->completeChunkRenderFailure(
             job.startSample, job.targetRevision, RenderCache::FailureMatch::RejectedBeforeClaim);
