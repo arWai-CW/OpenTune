@@ -456,6 +456,41 @@ bool verifyMovedPooledRegions(const std::shared_ptr<const EditableContentSnapsho
     return true;
 }
 
+bool verifyAraWideNoteHit(const std::shared_ptr<const EditableContentSnapshot>& snapshot)
+{
+    const ContentKey key{DomainKind::ARAAudioModification, 1};
+    const TimelineContentPlacement active{key, {3.0, 2.0, 24.0, 2.0}, juce::Colours::cyan, 1};
+    const TimelineContentPlacement inactive{key, {3.0, 2.0, 15.0, 2.0}, juce::Colours::cyan, 2};
+    PianoRollRenderer renderer;
+    PianoRollRenderer::RenderContext ctx;
+    ctx.width = 250;
+    ctx.height = 700;
+    ctx.coords.pixelsPerSecond = 25.0;
+    ctx.pixelsPerSemitone = ctx.coords.pixelsPerSemitone = 12.0f;
+    ctx.coords.maxMidi = 108.0f;
+
+    PianoRollRenderer::ContentRenderItem item;
+    item.committedSnapshot = item.ownerSnapshot = snapshot;
+    item.displayNotes = &snapshot->notes;
+    item.volumeEnvelope = &snapshot->volumeEnvelope;
+    item.f0Timeline = F0Timeline::forCurve(*snapshot->pitchCurve);
+    item.notesPrimaryScheme = true;
+
+    const auto noteY = ctx.coords.freqToY(220.0f);
+    const juce::Point<int> edge{ctx.coords.timeToX(4.0), juce::roundToInt(noteY + 12.0f)};
+    const juce::Point<int> outside{edge.x, juce::roundToInt(noteY + 24.0f)};
+    juce::Image canvas(juce::Image::ARGB, ctx.width, ctx.height, true);
+    juce::Graphics g(canvas);
+    renderer.drawNotes(g, ctx, {inactive, item});
+    const bool ok = canvas.getPixelAt(edge.x, edge.y).getAlpha() > 0
+        && !renderer.hitTestNoteBody(ctx, {active, item}, edge)
+        && renderer.hitTestNoteBody(ctx, {inactive, item}, edge)
+        && !renderer.hitTestNoteBody(ctx, {inactive, item}, outside);
+    if (!ok)
+        std::fputs("Overlapping ARA clip note hit did not match the visible OpenDyne body\n", stderr);
+    return ok;
+}
+
 bool verifyAraPlayheadClipFollow()
 {
     const ContentKey key{DomainKind::ARAAudioModification, 1};
@@ -2769,6 +2804,8 @@ int main()
     if (!verifyNotesWithoutAnalysis(snapshot))
         return 1;
     if (!verifyMovedPooledRegions(snapshot))
+        return 1;
+    if (!verifyAraWideNoteHit(snapshot))
         return 1;
     if (!verifyAraPlayheadClipFollow())
         return 1;

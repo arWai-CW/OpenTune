@@ -123,6 +123,7 @@ public:
 
     void drawPianoKeys(juce::Graphics& g, const RenderContext& ctx);
     void drawNotes(juce::Graphics& g, const RenderContext& ctx, PlacedContent item);
+    bool hitTestNoteBody(const RenderContext& ctx, PlacedContent item, juce::Point<int> position) const;
     void drawSelectedNoteHighlights(juce::Graphics& g,
                                     const RenderContext& ctx,
                                     PlacedContent item,

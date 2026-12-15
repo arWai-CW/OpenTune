@@ -5916,15 +5916,13 @@ void PianoRollComponent::dispatchMouseDown(const juce::MouseEvent& e) {
                 return playbackRegionPixels(placement.projection, mapper).contains(e.x);
             };
             const auto hitsNote = [&](const auto& placement) {
-                const auto snapshot = readSnapshotFor(placement.contentKey);
-                if (!snapshot || !snapshot->timeGrid)
+                const auto item = buildContentRenderItem(placement.contentKey);
+                if (!item || !item->committedSnapshot->timeGrid)
                     return false;
-                const PianoRollTimeMap map(placement.projection, *snapshot->timeGrid, mapper);
-                const auto midi = mapper.yToMidi(static_cast<float>(e.y - rulerHeight_));
-                return std::any_of(snapshot->notes.begin(), snapshot->notes.end(), [&](const auto& note) {
-                    return std::abs(midi - mapper.freqToMidi(note.getAdjustedPitch())) <= 0.5f
-                        && notePixels(map.sourceToX(note.startTime), map.sourceToX(note.endTime)).contains(e.x);
-                });
+                PianoRollRenderer::RenderContext ctx;
+                ctx.coords = mapper;
+                ctx.pixelsPerSemitone = pixelsPerSemitone_;
+                return renderer_->hitTestNoteBody(ctx, {placement, *item}, {e.x, e.y - rulerHeight_});
             };
             const bool inActive = coversClick(*active);
             if (!inActive || !hitsNote(*active)) {
