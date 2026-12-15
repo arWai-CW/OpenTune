@@ -670,6 +670,10 @@ PianoRollToolHandler::Context PianoRollComponent::buildToolHandlerContext() {
     toolCtx.stopNotePitchAudition = [this]() { stopNotePitchAudition(); };
     toolCtx.getPianoKeyWidth = [this]() { return getTimelineContentStartX(); };
     toolCtx.getContentProjection = [this]() { return activeContentProjection(); };
+    toolCtx.isEditingAraRegion = [this]() {
+        const auto* placement = findEditedPlacement();
+        return placement != nullptr && placement->contentKey.domainKind == DomainKind::ARAAudioModification;
+    };
     toolCtx.getHandDrawPreviewBounds = [this]() { return getHandDrawPreviewBounds(); };
     toolCtx.getLineAnchorPreviewBounds = [this]() { return getLineAnchorPreviewBounds(); };
 
@@ -2223,12 +2227,19 @@ bool PianoRollComponent::selectNotesOverlappingFrames(int startFrame, int endFra
     }
 
     const auto selectionRange = f0tl.rangeForFrames(startFrame, endFrameExclusive);
+    const auto* placement = findEditedPlacement();
+    const auto regionPixels = placement != nullptr && placement->contentKey.domainKind == DomainKind::ARAAudioModification
+        ? std::optional<juce::Range<int>>{playbackRegionPixels(placement->projection, makeViewMapper())}
+        : std::nullopt;
 
     bool anyOverlap = false;
     std::vector<int> selectedIndices;
     selectedIndices.reserve(notes.size());
     for (int noteIndex = 0; noteIndex < static_cast<int>(notes.size()); ++noteIndex) {
         const auto& note = notes[static_cast<size_t>(noteIndex)];
+        if (regionPixels && !regionPixels->intersects(notePixels(sourceTimeToX(note.startTime),
+                                                                 sourceTimeToX(note.endTime))))
+            continue;
         const auto noteRange = f0tl.nonEmptyRangeForTimes(note.startTime, note.endTime);
         const bool overlaps = std::min(selectionRange.endFrameExclusive, noteRange.endFrameExclusive)
             > std::max(selectionRange.startFrame, noteRange.startFrame);

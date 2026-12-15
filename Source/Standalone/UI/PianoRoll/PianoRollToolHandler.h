@@ -169,6 +169,7 @@ public:
 
         std::function<int()> getPianoKeyWidth;
         std::function<ContentTimelineProjection()> getContentProjection;
+        std::function<bool()> isEditingAraRegion;
         std::function<juce::Rectangle<int>()> getHandDrawPreviewBounds;
         std::function<juce::Rectangle<int>()> getLineAnchorPreviewBounds;
 
@@ -430,6 +431,10 @@ private:
     void beginPitchTransition(const juce::MouseEvent& e, bool reset);
     void updatePitchTransition(const juce::MouseEvent& e, bool commit, bool reset = false);
     SourceEditRange sourceEditRange(double minDurationSeconds = 0.0) const;
+    std::optional<juce::Range<int>> activePlaybackRegionPixels() const;
+    bool isInPlaybackRegion(int x) const;
+    bool isNoteVisible(const Note& note) const;
+    F0FrameRange clipFramesToPlaybackRegion(const F0Timeline& timeline, F0FrameRange range) const;
 
     Context ctx_;
     ToolId currentTool_ = ToolId::Select;

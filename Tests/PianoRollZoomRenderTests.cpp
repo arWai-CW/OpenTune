@@ -359,6 +359,82 @@ std::shared_ptr<const EditableContentSnapshot> makeSnapshot()
     return snapshot;
 }
 
+bool verifyMovedPooledRegions(const std::shared_ptr<const EditableContentSnapshot>& snapshot)
+{
+    const ContentKey key{DomainKind::ARAAudioModification, 1};
+    const TimelineContentPlacement first{key, {3.0, 2.0, 15.0, 2.0}, juce::Colours::cyan};
+    TimelineContentPlacement second{key, {19.0, 2.0, 31.0, 2.0}, juce::Colours::cyan};
+    PianoRollRenderer renderer;
+    PianoRollRenderer::RenderContext ctx;
+    ctx.width = 800;
+    ctx.height = 700;
+    ctx.contentStartX = 0;
+    ctx.rulerHeight = 0;
+    ctx.pixelsPerSecond = 25.0;
+    ctx.pixelsPerSemitone = 12.0f;
+    ctx.coords.pixelsPerSecond = ctx.pixelsPerSecond;
+    ctx.coords.pixelsPerSemitone = ctx.pixelsPerSemitone;
+    ctx.coords.maxMidi = 108.0f;
+    ctx.hasF0Selection = true;
+
+    PianoRollRenderer::ContentRenderItem item;
+    item.committedSnapshot = item.ownerSnapshot = snapshot;
+    item.displayNotes = &snapshot->notes;
+    item.volumeEnvelope = &snapshot->volumeEnvelope;
+    item.f0Timeline = F0Timeline::forCurve(*snapshot->pitchCurve);
+    ctx.f0SelectionRanges = {{0, static_cast<int>(snapshot->pitchCurve->size())}};
+    F0VisualCacheStore cache;
+
+    enum class Layer { Notes, Pitch, SelectedNotes, SelectedPitch };
+    for (const auto layer : {Layer::Notes, Layer::Pitch, Layer::SelectedNotes, Layer::SelectedPitch}) {
+        item.notesPrimaryScheme = layer != Layer::SelectedPitch;
+        second.projection.timelineStartSeconds = 19.0;
+        const auto render = [&] {
+            juce::Image canvas(juce::Image::ARGB, ctx.width, ctx.height, true);
+            juce::Graphics g(canvas);
+            const auto draw = [&](const TimelineContentPlacement& placement) {
+                switch (layer) {
+                    case Layer::Notes: renderer.drawNotes(g, ctx, {placement, item}); break;
+                    case Layer::Pitch: renderer.drawF0Curve(g, ctx, {placement, item}, cache); break;
+                    case Layer::SelectedNotes: renderer.drawSelectedNoteHighlights(g, ctx, {placement, item}, {0, 1}); break;
+                    case Layer::SelectedPitch: renderer.drawF0SelectionHighlight(g, ctx, {placement, item}); break;
+                }
+            };
+            draw(first);
+            draw(second);
+            cache.prune();
+            return canvas;
+        };
+        const auto hasInkAt = [&](const juce::Image& image, double time) {
+            const int x = ctx.coords.timeToX(time);
+            for (int y = 0; y < image.getHeight(); ++y)
+                if (image.getPixelAt(x, y).getAlpha() != 0)
+                    return true;
+            return false;
+        };
+
+        const auto original = render();
+        if (!hasInkAt(original, 4.0) || !hasInkAt(original, 20.0)) {
+            std::fprintf(stderr, "pooled region fixture did not render layer %d in both regions\n",
+                         static_cast<int>(layer));
+            return false;
+        }
+
+        for (double movedStart : {23.0, 11.0}) {
+            second.projection.timelineStartSeconds = movedStart;
+            const auto moved = render();
+            if (!hasInkAt(moved, 4.0) || !hasInkAt(moved, movedStart + 1.0)
+                || hasInkAt(moved, 20.0) || hasInkAt(moved, movedStart - 0.5)
+                || hasInkAt(moved, movedStart + 2.5)) {
+                std::fprintf(stderr, "moving a pooled region left pixels outside its region or hid valid content (layer %d)\n",
+                             static_cast<int>(layer));
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool verifyNotesWithoutAnalysis(const std::shared_ptr<const EditableContentSnapshot>& snapshot)
 {
     PlayHeadState playhead;
@@ -2517,6 +2593,52 @@ bool verifyParameterPanelToolStrip()
 
 } // namespace
 
+static bool verifyEraserAtMovedRegionEdge()
+{
+    using namespace OpenTune;
+    juce::Component eventTarget;
+    InteractionState state;
+    ViewMapper mapper;
+    mapper.pixelsPerSecond = 100.0;
+    mapper.pixelsPerSemitone = 4.0f;
+    const ContentTimelineProjection projection{20.0, 1.0, 1.0, 1.0};
+    const auto grid = TimeGridSnapshot::makeIdentity(3.0);
+    std::vector<Note> notes(2);
+    notes[0].startTime = 0.8;
+    notes[0].endTime = 0.99;
+    notes[1].startTime = 1.0;
+    notes[1].endTime = 1.2;
+    for (auto& note : notes)
+        note.pitch = note.originalPitch = 440.0f;
+
+    PianoRollToolHandler::Context ctx;
+    ctx.getState = [&]() -> InteractionState& { return state; };
+    ctx.getViewMapper = [&] { return mapper; };
+    ctx.getPianoKeyWidth = [] { return 0; };
+    ctx.contentOriginY = 0;
+    ctx.grabKeyboardFocus = [] {};
+    ctx.clearNoteDraft = [&] { state.noteDraft.clear(); };
+    ctx.getNotesRevision = [] { return uint64_t{1}; };
+    ctx.getContentProjection = [&] { return projection; };
+    ctx.getActiveContentTimeGrid = [&] { return grid; };
+    ctx.isEditingAraRegion = [] { return true; };
+    ctx.getF0Timeline = [] { return F0Timeline(1, 100.0, 300); };
+    ctx.getCommittedNotes = [&]() -> const std::vector<Note>& { return notes; };
+
+    PianoRollToolHandler handler(std::move(ctx));
+    handler.setTool(ToolId::Eraser);
+    const juce::Point<float> pos{static_cast<float>(mapper.timeToX(20.0) + 1), mapper.freqToY(440.0f)};
+    const auto now = juce::Time::getCurrentTime();
+    handler.mouseDown(juce::MouseEvent(juce::Desktop::getInstance().getMainMouseSource(), pos,
+        juce::ModifierKeys::leftButtonModifier, 0, 0, 0, 0, 0, &eventTarget, &eventTarget,
+        now, pos, now, 1, false));
+    if (state.eraser.noteIndices != std::vector<int>{1} || state.eraser.startFrame != 100) {
+        std::fputs("Eraser did not clip notes and F0 to the moved ARA region\n", stderr);
+        return false;
+    }
+    return true;
+}
+
 int main()
 {
     juce::ScopedJuceInitialiser_GUI gui;
@@ -2540,6 +2662,10 @@ int main()
     if (!verifyPitchTransitionGesture(snapshot))
         return 1;
     if (!verifyNotesWithoutAnalysis(snapshot))
+        return 1;
+    if (!verifyMovedPooledRegions(snapshot))
+        return 1;
+    if (!verifyEraserAtMovedRegionEdge())
         return 1;
     if (!verifyVerticalZoom(snapshot))
         return 1;

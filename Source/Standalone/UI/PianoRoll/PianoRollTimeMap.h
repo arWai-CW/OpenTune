@@ -6,6 +6,18 @@
 
 namespace OpenTune {
 
+inline juce::Range<int> playbackRegionPixels(const ContentTimelineProjection& projection,
+                                             const ViewMapper& coords)
+{
+    const int left = coords.timeToX(projection.timelineStartSeconds);
+    return { left, std::max(left, coords.timeToX(projection.timelineEndSeconds())) };
+}
+
+inline juce::Range<int> notePixels(int start, int end)
+{
+    return { start, std::max(start + 1, end) };
+}
+
 /**
  * PianoRollTimeMap - stateless single-content time conversion chain.
  *
