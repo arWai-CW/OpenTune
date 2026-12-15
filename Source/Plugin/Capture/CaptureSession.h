@@ -1,6 +1,5 @@
 #pragma once
 
-
 #include "CaptureSegment.h"
 #include "../../Content/ContentKey.h"
 #include "../../Content/EditableContentSnapshot.h"
@@ -13,10 +12,10 @@
 
 #include <atomic>
 #include <functional>
+#include <optional>
 #include <memory>
 #include <string>
 #include <mutex>
-#include <optional>
 #include <utility>
 #include <vector>
 
@@ -34,10 +33,8 @@ enum class SessionState : int
 /** Snapshot of one segment for GUI consumption (returned by listSegments). */
 struct SegmentInfo
 {
-    uint64_t id = 0;
     double T_start = 0.0;
     double durationSeconds = 0.0;
-    SegmentState state = SegmentState::Capturing;
     ContentKey contentKey;
 };
 
@@ -76,10 +73,8 @@ using RetireSegmentFn = std::function<void(ContentKey segmentContentKey)>;
 using RefreshSegmentFn = std::function<void(ContentKey segmentContentKey)>;
 
 /** Publish PlaybackReadSource to ContentRenderService with segment.id as ContentKey. */
-using PublishPlaybackSourceFn = std::function<void(const ContentKey& key,
-                                                     std::shared_ptr<const EditableContentSnapshot> snapshot,
-                                                     std::shared_ptr<const juce::AudioBuffer<float>> audio,
-                                                     double sampleRate)>;
+using PublishPlaybackSourceFn = std::function<void(
+    const ContentKey& key, std::shared_ptr<const EditableContentSnapshot> snapshot)>;
 
 /** Enqueue a full-content render to rebuild render cache from restored owner truth.
  *  Called by CapturePersistence::deserialize immediately after CRS publish;
@@ -191,7 +186,8 @@ public:
      *  Transitions segment from Processing to Edited and refreshes its frozen replacement
      *  source/geometry to the settled content revision. */
     void onRenderComplete(ContentKey segmentContentKey);
-    /** Called by the render pipeline when the current chunk fails. */
+    /** Called by the render pipeline when the current chunk fails. Transitions the
+     *  matching Processing segment to Failed; other segments are unaffected. */
     void onRenderFailed(ContentKey segmentContentKey, const juce::String& reason);
 
     /** Commit F0 extraction result to segment content. When state is Failed,
@@ -200,15 +196,18 @@ public:
                                std::shared_ptr<PitchCurve> pitchCurve,
                                OriginalF0State state,
                                std::string failureReason = {});
-    bool applyNotes(ContentKey segmentContentKey, std::vector<Note> notes);
+    // 一次编辑提交：音符/曲线同进同出。
+    bool applyContent(ContentKey segmentContentKey,
+                      std::optional<std::vector<Note>> notes,
+                      std::shared_ptr<PitchCurve> pitchCurve);
     // Volume envelope 编辑不触发神经渲染。
     bool applyVolumeEnvelope(ContentKey segmentContentKey, AutomationLane envelope);
     bool applyVocalCleanup(ContentKey segmentContentKey, VocalCleanup::Regions regions);
-    bool applyPitchCurve(ContentKey segmentContentKey, std::shared_ptr<PitchCurve> pitchCurve);
     bool applyTimeGrid(ContentKey segmentContentKey, std::shared_ptr<const TimeGridSnapshot> grid);
     // 内容/TimeGrid 发布后重建已发布替换条目（冻结来源 + 固定几何，消息线程）。
     void refreshPublishedReplacementGeometry();
     bool applyDetectedKey(ContentKey segmentContentKey, const DetectedKey& detectedKey);
+    bool applySilentGaps(ContentKey segmentContentKey, std::vector<SilentGap> silentGaps);
     bool applyPitchShiftState(ContentKey segmentContentKey, const PitchShiftEditState& state);
 
     /** Combined external-edit return commit (message thread). Applies notes, pitch
@@ -234,7 +233,6 @@ public:
     /** GUI snapshot (message thread). */
     std::vector<SegmentInfo> listSegments() const;
     std::vector<SegmentInfo> listEditedSegments() const;
-    bool resolveDisplaySegment(double hostTimeSeconds, SegmentInfo& out) const;
     /** 当前显示片段 id（与 listEditedSegments 同一快照缓存使用，消息线程）。 */
     uint64_t getActiveDisplaySegmentId() const;
 
@@ -293,7 +291,7 @@ private:
      *  must NOT be held; the method locks it internally while constructing it. */
     void publishSegmentsView();
 
-    /** Collect safe views and count actual view publications. */
+    /** True once all previous views have been reclaimed. */
     bool collectPublishedView();
 
     /** Finalize a Pending capture: merge spans, read the host window, publish segments. */
@@ -316,7 +314,6 @@ private:
 
     // Configured at prepareToPlay
     double currentSampleRate_ = 0.0;
-    int currentMaxBlockSize_ = 0;
 
     // Mutable owners (message thread).
     mutable std::mutex mutableMutex_;  // guards mutableSegments_, activeDisplaySegmentId_ + idCounter_
@@ -327,7 +324,7 @@ private:
     // Audio reads the raw immutable view through a bounded, lock-free snapshot.
     RealtimeSnapshot<SegmentsView> publishedSegments_;
 
-    // Retire candidates follow requested views, including a coalesced pending view.
+    // Removed keys wait for readers of earlier published views to exit.
     std::vector<ContentKey> pendingRetireKeys_;
     std::vector<ContentKey> requestedKeys_;
     uint64_t publishedViewCount_ = 0;

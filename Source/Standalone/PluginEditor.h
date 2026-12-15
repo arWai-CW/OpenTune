@@ -98,17 +98,13 @@ public:
     void fileDragExit(const juce::StringArray& files) override;
 
     // ParameterPanel::Listener
-    void retuneSpeedChanged(float speed) override;
-    void flexTuneChanged(float value) override;
-    void humanizeChanged(float value) override;
-    void vibratoDepthChanged(float value) override;
-    void vibratoRateChanged(float value) override;
+    void parameterChanged(AudioEditingScheme::ParameterId id, float value) override;
     void noteSplitChanged(float value) override;
     void toolSelected(int toolId) override;
     void pitchShiftRequested() override;
 
     // MenuBarComponent::Listener
-    void importAudioRequested() override;  // 新版本：不再需要trackId参数
+    void importAudioRequested() override;
     void exportAudioRequested(MenuBarComponent::ExportType exportType) override;  // 使用ExportType枚举
     void openProjectRequested() override;
     void saveProjectRequested() override;
@@ -172,10 +168,9 @@ public:
 
     void scrollModeChanged(bool isContinuous) override;
     void timelineDisplayModeChanged(TimelineDisplayMode mode) override;
-    // trackHeightChanged已在TrackPanelComponent::Listener中声明
 
     // PianoRollComponent::Listener
-    bool playheadPositionChangeRequested(double timeSeconds) override;
+    void playheadPositionChangeRequested(double timeSeconds) override;
     void playPauseToggleRequested() override;
     void stopPlaybackRequested() override;
     bool pointerShortcutRequested(KeyShortcutConfig::ShortcutId id) override;
@@ -204,7 +199,7 @@ private:
                                       const std::function<bool(UndoAction*)>& validateTop = {});
 
     // 调式状态辅助
-    DetectedKey resolveScaleForPlacementContent(int trackId, int placementIndex, juce::String* sourceOut = nullptr) const;
+    DetectedKey resolveScaleForPlacementContent(int trackId, int placementIndex) const;
     void applyScaleToUi(int rootNote, int scaleType);
     void applyResolvedScaleToUi(const DetectedKey& key);
     void applyResolvedScaleForPlacementContent(int trackId, int placementIndex);
@@ -233,7 +228,7 @@ private:
     void applyTransportPauseAtLastStart();
     void applyLoopEnabled(bool enabled);
     void applyBpm(double bpm);
-    void applyTimeSignature(int numerator, int denominator);
+    bool applyTimeSignature(int numerator, int denominator);
     bool dismissOnboarding();
 
     void timerCallback() override;
@@ -310,7 +305,6 @@ private:
     // Custom LookAndFeel
     OpenTuneLookAndFeel openTuneLookAndFeel_;
     AuroraLookAndFeel auroraLookAndFeel_;
-    juce::MouseCursor techCursor_;
 
     // 唯一 content root，承载全部主 UI；editor 本体绝不 transform（§7.3）。
     juce::Component contentRoot_;
@@ -382,7 +376,6 @@ private:
     PitchShiftSettings lastPitchShiftIndicatorSettings_;
     ContentKey pendingContentChangedKey_;
     TimelineDisplayMode timelineDisplayMode_ = TimelineDisplayMode::Time;
-    bool appliedExperimentalFeaturesEnabled_ = false;
     AudioEditingScheme::Scheme appliedAudioEditingScheme_ = AudioEditingScheme::Scheme::CorrectedF0Primary;
 #if JUCE_DEBUG
     int diagnosticHeartbeatCounter_ = 0;
@@ -396,8 +389,7 @@ private:
     int lastResolvedScaleType_ = 1;  // 1=Major
     double lastUndoRedoShortcutMs_ = 0.0;
     bool suppressScaleChangedCallback_ = false;
-    std::array<float, OpenTuneAudioProcessor::MAX_TRACKS> lastTrackVolumes_;
-    
+
     // Original F0 阻塞事务锁：提取开始后 latch，直到"提取成功且当前钢琴卷帘可见"才释放
     bool originalF0OverlayLatched_ = false;
     ContentKey originalF0OverlayTargetContentKey_;
@@ -416,7 +408,6 @@ private:
 
     // Layout constants
     static constexpr int MENU_BAR_HEIGHT = 25;
-    static constexpr int TOP_PANEL_HEIGHT = 45;  // Single row: Scale and transport controls
     static constexpr int TRANSPORT_BAR_HEIGHT = 64; // Increased for larger buttons (was 60)
     static constexpr int TRACK_PANEL_WIDTH = 180;      // 左侧 Track Inspector (Reduced from 220)
     static constexpr int PARAMETER_PANEL_WIDTH = 240;  // 右侧 Properties Panel

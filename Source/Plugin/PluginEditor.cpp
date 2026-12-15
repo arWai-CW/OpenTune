@@ -84,8 +84,8 @@ ContentKey chooseActiveCaptureContentKey(const std::vector<TimelineContentPlacem
                                       uint64_t activeDisplaySegmentId,
                                       double hostTimeSeconds)
 {
-    // 与 CaptureSession::resolveDisplaySegment 同语义：先按位置倒序取覆盖的片段，
-    // 再回退到当前显示片段。数据来自离散缓存，稳态不触碰会话锁。
+    // 活跃片段选择规则：先逆序遍历放置，取第一个覆盖 hostTimeSeconds 的放置（后加入者优先），
+    // 再回退到 objectId 等于当前显示片段 id 的放置。数据来自离散缓存，稳态不触碰会话锁。
     for (auto it = placements.rbegin(); it != placements.rend(); ++it) {
         const auto& projection = it->projection;
         if (hostTimeSeconds >= projection.timelineStartSeconds
@@ -394,6 +394,7 @@ OpenTuneAudioProcessorEditor::~OpenTuneAudioProcessorEditor()
 #if JucePlugin_Enable_ARA
     referenceEditor_.reset();
     if (auto* dc = processorRef_.getDocumentController(); araPresentationAttached_ && dc != nullptr) {
+        processorRef_.setNotePitchAuditionTargetRegion(nullptr);
         dc->presentationChanges().removeChangeListener(this);
         if (auto* view = getARAEditorView())
             view->removeListener(this);
@@ -437,7 +438,7 @@ void OpenTuneAudioProcessorEditor::rememberPresentedPianoRollViewport()
 }
 
 // =========================================================================
-// paint / resized / mouseDown
+// paint / resized
 // =========================================================================
 
 void OpenTuneAudioProcessorEditor::paint(juce::Graphics& g)
@@ -533,11 +534,6 @@ void OpenTuneAudioProcessorEditor::visibilityChanged()
         lastSavedEditorSize_ = { getWidth(), getHeight() };
         editorSizePersistenceEnabled_ = true;
     }
-}
-
-void OpenTuneAudioProcessorEditor::mouseDown(const juce::MouseEvent& e)
-{
-    juce::ignoreUnused(e);
 }
 
 // =========================================================================
@@ -687,7 +683,6 @@ void OpenTuneAudioProcessorEditor::timerCallback()
 #endif
     applyUiZoomIfNeeded();
 
-#if !JucePlugin_Build_Standalone
     // Host transport metadata (BPM/time signature): one acquire load.
     // The audio thread bumps the generation counter on change (RT-safe, no
     // message posting); UI refresh happens only when it moved. Acquire pairs
@@ -697,7 +692,6 @@ void OpenTuneAudioProcessorEditor::timerCallback()
         lastHostMetadataGeneration_ = generation;
         syncHostTransportMetadata();
     }
-#endif
 
     // Cheap predicate re-check: host may close modals without any editor-side
     // hook (visibility/resized), so keep this as a fallback trigger. 宿主模态
@@ -1358,47 +1352,13 @@ bool OpenTuneAudioProcessorEditor::handleEditorShortcut(const juce::KeyPress& ke
     return false;
 }
 
-void OpenTuneAudioProcessorEditor::retuneSpeedChanged(float speed)
+void OpenTuneAudioProcessorEditor::parameterChanged(AudioEditingScheme::ParameterId id, float value)
 {
-    const float normalized = speed / 100.0f;
-    auto result = pianoRoll_.editParameter(AudioEditingScheme::ParameterId::RetuneSpeed, normalized);
-    if (result.status == AudioEditingScheme::ParameterEditStatus::NoTarget) {
-        pianoRoll_.setCreationDefault(AudioEditingScheme::ParameterId::RetuneSpeed, normalized);
-    }
+    const auto result = pianoRoll_.editParameter(id, value);
+    if (result.status == AudioEditingScheme::ParameterEditStatus::NoTarget)
+        pianoRoll_.setCreationDefault(id, value);
     syncParameterPanelFromSelection(result.status == AudioEditingScheme::ParameterEditStatus::Failed);
-    announceParameterEdit(AudioEditingScheme::ParameterId::RetuneSpeed, result);
-}
-
-void OpenTuneAudioProcessorEditor::flexTuneChanged(float value)
-{
-    pianoRoll_.editParameter(AudioEditingScheme::ParameterId::FlexTune, value);
-    syncParameterPanelFromSelection();
-}
-
-void OpenTuneAudioProcessorEditor::humanizeChanged(float value)
-{
-    pianoRoll_.editParameter(AudioEditingScheme::ParameterId::Humanize, value);
-    syncParameterPanelFromSelection();
-}
-
-void OpenTuneAudioProcessorEditor::vibratoDepthChanged(float value)
-{
-    auto result = pianoRoll_.editParameter(AudioEditingScheme::ParameterId::VibratoDepth, value);
-    if (result.status == AudioEditingScheme::ParameterEditStatus::NoTarget) {
-        pianoRoll_.setCreationDefault(AudioEditingScheme::ParameterId::VibratoDepth, value);
-    }
-    syncParameterPanelFromSelection(result.status == AudioEditingScheme::ParameterEditStatus::Failed);
-    announceParameterEdit(AudioEditingScheme::ParameterId::VibratoDepth, result);
-}
-
-void OpenTuneAudioProcessorEditor::vibratoRateChanged(float value)
-{
-    auto result = pianoRoll_.editParameter(AudioEditingScheme::ParameterId::VibratoRate, value);
-    if (result.status == AudioEditingScheme::ParameterEditStatus::NoTarget) {
-        pianoRoll_.setCreationDefault(AudioEditingScheme::ParameterId::VibratoRate, value);
-    }
-    syncParameterPanelFromSelection(result.status == AudioEditingScheme::ParameterEditStatus::Failed);
-    announceParameterEdit(AudioEditingScheme::ParameterId::VibratoRate, result);
+    announceParameterEdit(id, result);
 }
 
 void OpenTuneAudioProcessorEditor::noteSplitChanged(float value)
@@ -1870,35 +1830,14 @@ void OpenTuneAudioProcessorEditor::recordRequested()
 #endif
 }
 
-bool OpenTuneAudioProcessorEditor::playheadPositionChangeRequested(double timeSeconds)
+void OpenTuneAudioProcessorEditor::playheadPositionChangeRequested(double timeSeconds)
 {
 #if JucePlugin_Enable_ARA
     if (auto* docController = processorRef_.getDocumentController())
-        return docController->requestCommitPlaybackPosition(timeSeconds);
-#endif
-    // Hosts without a playback controller keep the in-plugin edit cursor.
-    // Do not call setPosition() and do not surface a status warning: the
-    // DAW playhead stays where the user left it.
+        docController->requestCommitPlaybackPosition(timeSeconds);
+#else
     juce::ignoreUnused(timeSeconds);
-    return false;
-}
-
-bool OpenTuneAudioProcessorEditor::playheadPositionPreviewRequested(double timeSeconds)
-{
-#if JucePlugin_Enable_ARA
-    if (auto* docController = processorRef_.getDocumentController())
-        return docController->requestSetPlaybackPosition(timeSeconds);
 #endif
-    juce::ignoreUnused(timeSeconds);
-    return false;
-}
-
-void OpenTuneAudioProcessorEditor::playPauseToggleRequested()
-{
-}
-
-void OpenTuneAudioProcessorEditor::stopPlaybackRequested()
-{
 }
 
 bool OpenTuneAudioProcessorEditor::pointerShortcutRequested(KeyShortcutConfig::ShortcutId id)
@@ -2060,11 +1999,6 @@ void OpenTuneAudioProcessorEditor::pitchCurveEdited(int startFrame, int endFrame
     AppLogger::log("AutoTune: pitchCurveEdited startFrame=" + juce::String(startFrame) + " endFrame=" + juce::String(endFrame));
 }
 
-void OpenTuneAudioProcessorEditor::escapeKeyPressed()
-{
-    // 插件版无工作区/钢琴卷帘视图切换，Esc 无操作——空实现是有意为之。
-}
-
 void OpenTuneAudioProcessorEditor::overviewNavigateRequested(double visibleStartSeconds,
                                                              double pixelsPerSecond)
 {
@@ -2099,6 +2033,10 @@ OpenTuneAudioProcessorEditor::syncContentProjectionToPianoRoll()
     // 活动内容切换（投影 identity 的 owner 修改点）：由返回值同拍并入心跳消费；
     // 事件路径（ARA/撤销/外部编辑）在调用点置 ActiveContent 位。
     sync.presentedIdentityChanged = identityChanged;
+#if JucePlugin_Enable_ARA
+    if (identityChanged && !sync.isRegularVst3Capture)
+        processorRef_.stopNotePitchAudition();
+#endif
     // Save old placement viewport before switch
     if (identityChanged)
         rememberPresentedPianoRollViewport();

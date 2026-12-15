@@ -264,6 +264,9 @@ std::shared_ptr<const TimeGridSnapshot> TimeGridSnapshot::sliceToLocalRange(doub
 
     if (auto sliced = makeFromHandles(std::move(handles)))
         return sliced;
+
+    AppLogger::error("[TimeGrid] sliceToLocalRange produced invalid handles");
+    jassertfalse;
     return makeIdentity(duration);
 }
 

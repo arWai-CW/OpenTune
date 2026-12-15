@@ -57,7 +57,7 @@ bool decodeArchiveFloats(const juce::String& encoded, std::vector<float>& values
 
 void serializeAudioModificationContent(const ContentState& content,
                                        bool analysisContinuationPending,
-                                       const std::optional<OriginalF0InputStamp>& originalF0InputStamp,
+                                       const std::optional<ArchivedF0InputStamp>& originalF0InputStamp,
                                        juce::XmlElement& el)
 {
     writeSourceWindowToArchive(content.sourceWindow, el);
@@ -133,12 +133,14 @@ void serializeAudioModificationContent(const ContentState& content,
             s->setAttribute("startFrame", seg.startFrame);
             s->setAttribute("endFrame", seg.endFrame);
             s->setAttribute("source", static_cast<int>(seg.source));
+            s->setAttribute("f0Base64", encodeArchiveFloats(seg.f0Data));
+            if (!seg.baseF0Data.empty())
+                s->setAttribute("baseF0Base64", encodeArchiveFloats(seg.baseF0Data));
             s->setAttribute("retuneSpeed", seg.parameterSnapshot.retuneSpeed);
-            s->setAttribute("pitchDriftScale", seg.parameterSnapshot.pitchDriftScale);
             s->setAttribute("vibratoDepth", seg.parameterSnapshot.vibratoDepth);
             s->setAttribute("vibratoRate", seg.parameterSnapshot.vibratoRate);
-            s->setAttribute("f0Base64", encodeArchiveFloats(seg.f0Data));
-            s->setAttribute("baseF0Base64", encodeArchiveFloats(seg.baseF0Data));
+            s->setAttribute("pitchDriftScale", seg.parameterSnapshot.pitchDriftScale);
+            s->setAttribute("parametersAuthored", seg.parameterSnapshot.parametersAuthored);
             editable->addChildElement(s);
         }
     }
@@ -201,46 +203,24 @@ void serializeAudioModificationContent(const ContentState& content,
         sg->setAttribute("minLevel_dB", gap.minLevel_dB);
         analysis->addChildElement(sg);
     }
-
-    // ReferenceFeatures
-    if (content.analysis.referenceFeatures.status != ReferenceFeatureStatus::NotRequested)
+    // ReferenceFeatures：只有 Ready/Failed 落盘，NotRequested 与在途态 Extracting 不写
+    const auto rfStatus = content.analysis.referenceFeatures.status;
+    if (rfStatus == ReferenceFeatureStatus::Ready || rfStatus == ReferenceFeatureStatus::Failed)
     {
         auto* rf = new juce::XmlElement("ReferenceFeatures");
-        rf->setAttribute("analysisRevision", content.analysis.referenceFeatures.analysisRevision);
-        rf->setAttribute("status", static_cast<int>(content.analysis.referenceFeatures.status));
-        rf->setAttribute("producer", static_cast<int>(content.analysis.referenceFeatures.producer));
+        rf->setAttribute("status", static_cast<int>(rfStatus));
+        rf->setAttribute("producer", static_cast<int>(ReferenceFeatureProducer::StandardAuto));
         rf->setAttribute("inputFingerprint", juce::String(static_cast<juce::int64>(content.analysis.referenceFeatures.inputFingerprint)));
-        rf->setAttribute("sourceDurationSeconds", archiveSeconds(content.analysis.referenceFeatures.sourceDurationSeconds));
-        if (content.analysis.referenceFeatures.errorMessage.isNotEmpty())
-            rf->setAttribute("errorMessage", content.analysis.referenceFeatures.errorMessage);
-
-        // Pitch notes
-        for (const auto& note : content.analysis.referenceFeatures.pitch.notes)
+        if (!content.analysis.referenceFeatures.onsetSeconds.empty())
         {
-            auto* n = new juce::XmlElement("PitchNote");
-            n->setAttribute("start", archiveSeconds(note.startTime));
-            n->setAttribute("end", archiveSeconds(note.endTime));
-            n->setAttribute("pitch", note.pitch);
-            n->setAttribute("originalPitch", note.originalPitch);
-            n->setAttribute("pitchOffset", note.pitchOffset);
-            n->setAttribute("retuneSpeed", note.retuneSpeed);
-            n->setAttribute("pitchDriftScale", note.pitchDriftScale);
-            n->setAttribute("vibratoDepth", note.vibratoDepth);
-            n->setAttribute("vibratoRate", note.vibratoRate);
-            n->setAttribute("outputGainDb", note.outputGainDb);
-            rf->addChildElement(n);
-        }
-
-        // Timing anchors
-        for (const auto& anchor : content.analysis.referenceFeatures.timing.anchors)
-        {
-            auto* a = new juce::XmlElement("TimingAnchor");
-            a->setAttribute("anchorId", juce::String(static_cast<juce::int64>(anchor.anchorId)));
-            a->setAttribute("sourceSeconds", archiveSeconds(anchor.sourceSeconds));
-            a->setAttribute("strength", anchor.strength);
-            a->setAttribute("kind", static_cast<int>(anchor.kind));
-            a->setAttribute("confidence", anchor.confidence);
-            rf->addChildElement(a);
+            auto* anchors = new juce::XmlElement("TimingAnchors");
+            for (const double onsetSeconds : content.analysis.referenceFeatures.onsetSeconds)
+            {
+                auto* a = new juce::XmlElement("TimingAnchor");
+                a->setAttribute("sourceSeconds", archiveSeconds(onsetSeconds));
+                anchors->addChildElement(a);
+            }
+            rf->addChildElement(anchors);
         }
 
         analysis->addChildElement(rf);
@@ -380,10 +360,16 @@ std::optional<RestoredModificationContent> restoreAudioModificationContent(
                                     fEl->getDoubleAttribute("gainDb", 0.0));
                                 f.q = static_cast<float>(
                                     fEl->getDoubleAttribute("q", 2.0));
-                                // v7: paletteSlot 属性；v6 旧数据按索引确定性补 slot
-                                f.paletteSlot = fEl->hasAttribute("slot")
-                                    ? fEl->getIntAttribute("slot", filterIndex)
-                                    : filterIndex;
+                                // v7 起 Filter 必须带 slot（缺失即损坏档）；v6 旧档无此属性，按索引确定性补
+                                if (archiveVersion >= 7) {
+                                    if (!fEl->hasAttribute("slot")) {
+                                        parsedEq = false;
+                                        break;
+                                    }
+                                    f.paletteSlot = fEl->getIntAttribute("slot");
+                                } else {
+                                    f.paletteSlot = filterIndex;
+                                }
                                 f.bypassed = fEl->getIntAttribute("bypassed", 0) != 0;
                                 eq.filters.push_back(f);
                             }
@@ -487,22 +473,22 @@ std::optional<RestoredModificationContent> restoreAudioModificationContent(
             if (seg.source < PitchCorrectionSegment::Source::None || seg.source > PitchCorrectionSegment::Source::LineAnchor)
                 return std::nullopt;
 
-            seg.parameterSnapshot.retuneSpeed = static_cast<float>(s->getDoubleAttribute("retuneSpeed"));
-            seg.parameterSnapshot.pitchDriftScale = static_cast<float>(s->getDoubleAttribute("pitchDriftScale", 1.0));
-            seg.parameterSnapshot.vibratoDepth = static_cast<float>(s->getDoubleAttribute("vibratoDepth"));
-            seg.parameterSnapshot.vibratoRate = static_cast<float>(s->getDoubleAttribute("vibratoRate"));
-
-            // 再次验证浮点值的有效性
-            if (!std::isfinite(seg.parameterSnapshot.retuneSpeed) || !std::isfinite(seg.parameterSnapshot.vibratoDepth) || !std::isfinite(seg.parameterSnapshot.vibratoRate) || !std::isfinite(seg.parameterSnapshot.pitchDriftScale))
-                return std::nullopt;
-
             const auto frameCount = static_cast<size_t>(seg.endFrame - seg.startFrame);
             if (!decodeArchiveFloats(s->getStringAttribute("f0Base64"), seg.f0Data)
                 || seg.f0Data.size() != frameCount)
                 return std::nullopt;
-            if (archiveVersion >= kVersionF0Continuation
-                && !decodeArchiveFloats(s->getStringAttribute("baseF0Base64"), seg.baseF0Data))
+
+            const auto baseText = s->getStringAttribute("baseF0Base64");
+            if (baseText.isNotEmpty()
+                && (!decodeArchiveFloats(baseText, seg.baseF0Data)
+                    || seg.baseF0Data.size() != frameCount))
                 return std::nullopt;
+            seg.parameterSnapshot.retuneSpeed = static_cast<float>(s->getDoubleAttribute("retuneSpeed", 0.5));
+            seg.parameterSnapshot.vibratoDepth = static_cast<float>(s->getDoubleAttribute("vibratoDepth", 0.0));
+            seg.parameterSnapshot.vibratoRate = static_cast<float>(s->getDoubleAttribute("vibratoRate", 5.5));
+            seg.parameterSnapshot.pitchDriftScale = static_cast<float>(s->getDoubleAttribute("pitchDriftScale", 1.0));
+            // 缺属性的旧档读回 false：段参数由音符派生，音频域读音符。
+            seg.parameterSnapshot.parametersAuthored = s->getBoolAttribute("parametersAuthored", false);
 
             restoredCorrectionSegments.push_back(std::move(seg));
         }
@@ -600,7 +586,7 @@ std::optional<RestoredModificationContent> restoreAudioModificationContent(
             && !analysisContinuationPending
             && analysis->hasAttribute("sourcePersistentId"))
         {
-            OriginalF0InputStamp stamp;
+            ArchivedF0InputStamp stamp;
             stamp.sourcePersistentId = analysis->getStringAttribute("sourcePersistentId");
             stamp.sourceSampleGeneration = static_cast<uint64_t>(
                 analysis->getStringAttribute("sourceSampleGeneration").getLargeIntValue());
@@ -654,84 +640,37 @@ std::optional<RestoredModificationContent> restoreAudioModificationContent(
             content.analysis.silentGaps.push_back(gap);
         }
 
-        // ReferenceFeatures: 可选，absence 保持默认
+        // ReferenceFeatures: 可选；未知/退役 producer 整块丢弃并保持默认
         if (auto* rf = analysis->getChildByName("ReferenceFeatures"))
         {
-            // 字段读写
-            content.analysis.referenceFeatures.analysisRevision = rf->getIntAttribute("analysisRevision");
-
-            const int rfStatus = rf->getIntAttribute("status");
             const int rfProducer = rf->getIntAttribute("producer");
-            if (rfStatus < static_cast<int>(ReferenceFeatureStatus::NotRequested) ||
-                rfStatus > static_cast<int>(ReferenceFeatureStatus::Failed))
-                return std::nullopt;
-            if (rfProducer != static_cast<int>(ReferenceFeatureProducer::Unknown) &&
-                rfProducer != static_cast<int>(ReferenceFeatureProducer::StandardAuto) &&
-                rfProducer != 2 /* legacy GAME producer: tolerated on read */)
-                return std::nullopt;
-            content.analysis.referenceFeatures.status = static_cast<ReferenceFeatureStatus>(rfStatus);
-            content.analysis.referenceFeatures.producer = static_cast<ReferenceFeatureProducer>(rfProducer);
-            content.analysis.referenceFeatures.inputFingerprint = rf->getStringAttribute("inputFingerprint").getLargeIntValue();
-
-            const double sourceDurationSeconds = rf->getDoubleAttribute("sourceDurationSeconds");
-
-            // 有效性检查
-            if (!std::isfinite(sourceDurationSeconds) || sourceDurationSeconds <= 0)
-                return std::nullopt;
-
-            content.analysis.referenceFeatures.sourceDurationSeconds = sourceDurationSeconds;
-            content.analysis.referenceFeatures.errorMessage = rf->getStringAttribute("errorMessage");
-
-            // Pitch notes
-            for (auto* n : rf->getChildWithTagNameIterator("PitchNote"))
+            if (isKnownReferenceFeatureProducer(rfProducer))
             {
-                Note note;
-                note.startTime = n->getDoubleAttribute("start");
-                note.endTime = n->getDoubleAttribute("end");
-                note.pitch = static_cast<float>(n->getDoubleAttribute("pitch"));
-                note.originalPitch = static_cast<float>(n->getDoubleAttribute("originalPitch"));
-                note.pitchOffset = static_cast<float>(n->getDoubleAttribute("pitchOffset"));
-                note.retuneSpeed = static_cast<float>(n->getDoubleAttribute("retuneSpeed"));
-                note.pitchDriftScale = static_cast<float>(n->getDoubleAttribute("pitchDriftScale", 1.0));
-                note.vibratoDepth = static_cast<float>(n->getDoubleAttribute(
-                    "vibratoDepth", PitchControlConfig::kDefaultVibratoDepth));
-                note.vibratoRate = static_cast<float>(n->getDoubleAttribute(
-                    "vibratoRate", PitchControlConfig::kDefaultVibratoRateHz));
-                note.outputGainDb = static_cast<float>(n->getDoubleAttribute("outputGainDb"));
-
-                if (!std::isfinite(note.startTime) || !std::isfinite(note.endTime) ||
-                    !std::isfinite(note.pitch) || !std::isfinite(note.originalPitch) ||
-                    !std::isfinite(note.pitchOffset) || !std::isfinite(note.retuneSpeed) ||
-                    !std::isfinite(note.vibratoDepth) || !std::isfinite(note.vibratoRate) ||
-                    !std::isfinite(note.pitchDriftScale) || !std::isfinite(note.outputGainDb) ||
-                    note.endTime <= note.startTime)
+                const int rfStatus = rf->getIntAttribute("status");
+                if (rfStatus < static_cast<int>(ReferenceFeatureStatus::NotRequested) ||
+                    rfStatus > static_cast<int>(ReferenceFeatureStatus::Failed))
                     return std::nullopt;
 
-                content.analysis.referenceFeatures.pitch.notes.push_back(note);
-            }
+                // 旧归档可能落盘了在途态；恢复后没有作业会推进它，一律归一为 NotRequested。
+                content.analysis.referenceFeatures.status =
+                    rfStatus == static_cast<int>(ReferenceFeatureStatus::Extracting)
+                        ? ReferenceFeatureStatus::NotRequested
+                        : static_cast<ReferenceFeatureStatus>(rfStatus);
+                content.analysis.referenceFeatures.inputFingerprint =
+                    rf->getStringAttribute("inputFingerprint").getLargeIntValue();
 
-            // Timing anchors
-            for (auto* a : rf->getChildWithTagNameIterator("TimingAnchor"))
-            {
-                const int anchorKind = a->getIntAttribute("kind");
-                ReferenceTimingAnchor anchor;
-                anchor.anchorId = static_cast<uint64_t>(a->getStringAttribute("anchorId").getLargeIntValue());
-                anchor.sourceSeconds = a->getDoubleAttribute("sourceSeconds");
-                anchor.strength = static_cast<float>(a->getDoubleAttribute("strength"));
-                anchor.kind = static_cast<ReferenceTimingAnchorKind>(anchorKind);
-                anchor.confidence = static_cast<float>(a->getDoubleAttribute("confidence"));
-
-                // 有效性检查
-                if (anchor.anchorId == 0)
-                    return std::nullopt;
-                if (anchorKind < static_cast<int>(ReferenceTimingAnchorKind::Onset) ||
-                    anchorKind > static_cast<int>(ReferenceTimingAnchorKind::PitchTransition))
-                    return std::nullopt;
-                if (!std::isfinite(anchor.sourceSeconds) || !std::isfinite(anchor.strength) ||
-                    !std::isfinite(anchor.confidence) || anchor.sourceSeconds < 0.0
-                    || anchor.sourceSeconds > sourceDurationSeconds)
-                    return std::nullopt;
-                content.analysis.referenceFeatures.timing.anchors.push_back(anchor);
+                const double sourceDurationSeconds = content.sourceWindow.durationSeconds();
+                if (auto* anchors = rf->getChildByName("TimingAnchors"))
+                {
+                    for (auto* a : anchors->getChildWithTagNameIterator("TimingAnchor"))
+                    {
+                        const double onsetSeconds = a->getDoubleAttribute("sourceSeconds");
+                        if (!std::isfinite(onsetSeconds) || onsetSeconds < 0.0
+                            || onsetSeconds > sourceDurationSeconds)
+                            return std::nullopt;
+                        content.analysis.referenceFeatures.onsetSeconds.push_back(onsetSeconds);
+                    }
+                }
             }
         }
 
@@ -793,8 +732,7 @@ std::optional<RestoredModificationContent> restoreAudioModificationContent(
         }
 
         // ARA 严格校验已覆盖 startFrame >= 0、区间有序与 f0Data 长度（违规整
-        // 文档拒绝），baseF0Data 对齐未校验：与其他加载边界一致做一次归一，
-        // 错位 base 按前缀截断或置空。
+        // 文档拒绝），与其他加载边界一致做一次归一。
         normalizeLoadedCorrectionSegmentLengths(restoredCorrectionSegments);
         auto next = content.analysis.pitchCurve->deriveCopy();
         next->replaceCorrectionSegments(restoredCorrectionSegments);

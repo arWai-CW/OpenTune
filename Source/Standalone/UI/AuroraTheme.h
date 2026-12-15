@@ -23,13 +23,7 @@ namespace Aurora {
         static const juce::uint32 ButtonActive   = 0xE51A568E; // Pressed/active restrained blue button
 
         // Top tray semantics
-        static const juce::uint32 TrayTop         = 0xFF1B3350; // Subtle upper lift
-        static const juce::uint32 TrayMid         = 0xFF122840; // Stable core tone
-        static const juce::uint32 TrayBottom      = 0xFF0A1828; // Deep lower settle
         static const juce::uint32 TraySideGlow    = 0x2860B0E8; // Localized cool air, not full wash
-        static const juce::uint32 TrayTopHighlight = 0x60BEE8FF; // Thin cold top edge
-        static const juce::uint32 TrayInnerEdge   = 0x3AB0DCFF; // Inner glass lip
-        static const juce::uint32 TrayOuterEdge   = 0x6A6098CC; // Outer structural frame
 
         // Right sidebar shell semantics
         static const juce::uint32 SidebarShellTop      = 0xFF142C45; // Restrained upper lift for tall shell
@@ -58,18 +52,10 @@ namespace Aurora {
         static const juce::uint32 Cyan          = 0xFF3B82F6; // Blue (#3B82F6)
         static const juce::uint32 Violet        = 0xFF8B5CF6; // Violet
         static const juce::uint32 ElectricBlue  = 0xFF0070FF; // Electric Blue
-        static const juce::uint32 Magenta       = 0xFFEC4899; // Pink
-        static const juce::uint32 NeonGreen     = 0xFF22C55E; // Green (#22C55E)
-        static const juce::uint32 NeonOrange    = 0xFFF97316; // Orange (#F97316)
-        static const juce::uint32 NeonRed       = 0xFFEF4444; // Red (#EF4444)
-        static const juce::uint32 NeonYellow    = 0xFFEAB308; // Yellow
-        static const juce::uint32 OriginalF0    = 0xFFC91B1E; // Piano Roll reference red
         static const juce::uint32 CorrectedF0   = 0xFF1D6FC0; // Piano Roll reference blue
-        static const juce::uint32 ShadowTrack   = 0x30196FC4;
         static const juce::uint32 NoteBlock     = 0xFF235AA8; // Deep piano-roll note
         static const juce::uint32 NoteBlockEdge = 0xFF3A69A2; // Deep note edge
         static const juce::uint32 NoteBlockHot  = 0xFF2F6FC4; // Selected note accent
-        static const juce::uint32 NoteBlockHover = 0xFF2A63B8;
         
         // Text
         static const juce::uint32 TextPrimary   = 0xFFFFFFFF; // Pure White
@@ -77,12 +63,9 @@ namespace Aurora {
         static const juce::uint32 TextDim       = 0x66FFFFFF; // 40% White
         
         // Status
-        static const juce::uint32 Success       = 0xFF22C55E; // Neon Green
-        static const juce::uint32 Warning       = 0xFFEAB308; // Neon Yellow
         static const juce::uint32 Error         = 0xFFEF4444; // Neon Red
         
         // Controls
-        static const juce::uint32 KnobBody      = 0xFF1A2332; // Dark Body
         static const juce::uint32 KnobIndicator = 0xFF3B82F6; // Blue Indicator
     };
 

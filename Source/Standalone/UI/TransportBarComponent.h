@@ -261,7 +261,6 @@ public:
     void setWorkspaceView(bool workspaceView);
 
     void setTimelineDisplayMode(TimelineDisplayMode mode);
-    TimelineDisplayMode getTimelineDisplayMode() const { return timelineDisplayMode_; }
 
     juce::Component& getFileButton() { return fileButton_; }
     juce::Component& getEditButton() { return editButton_; }
@@ -269,7 +268,6 @@ public:
     juce::Rectangle<int> getPlaybackControlsBounds() const;
     juce::Rectangle<int> getScaleControlsBounds() const;
     juce::Component& getRecordButton() { return recordButton_; }
-    juce::Component& getPianoViewButton() { return pianoViewButton_; }
     juce::Component& getTrackViewButton() { return trackViewButton_; }
 
 private:

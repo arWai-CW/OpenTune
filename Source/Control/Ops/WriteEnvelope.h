@@ -13,11 +13,13 @@ namespace OpenTune {
 
 // ---- Checks before a write ------------------------------------------------------------------------
 
-/** Which busy conditions a write checks: every condition, or every one but modal_open for the method
-    whose purpose is closing dialogs (ui.dismiss). */
+/** Which busy conditions a write checks: every condition, every one but modal_open for the method
+    whose purpose is closing dialogs (ui.dismiss), or every condition except export/project flags held by
+    cancellable control jobs during app.quit (Quit). */
 enum class ControlBusyScope {
     Write,
-    DialogDismiss
+    DialogDismiss,
+    Quit
 };
 
 /**
@@ -37,10 +39,6 @@ std::optional<Error> controlCheckBusy(ControlOpContext& context, ControlBusyScop
 /** The project's unsaved-changes flag as the editor shows it (StandaloneUiControl::projectInfo()); false
     without an editor, which has no project session. */
 bool controlProjectDirty(ControlOpContext& context);
-
-/** True when the instance reports the capability: a revert recipe whose method needs an unreported
-    capability cannot restore anything. */
-bool controlReportsCapability(ControlOpContext& context, std::string_view capability);
 
 /** A revert recipe. params must not carry consent members; requiresConsent says that the client adds
     them after the end user agreed. */

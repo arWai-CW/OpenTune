@@ -20,7 +20,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cstdio>
 #include <filesystem>
 #include <map>
 #include <system_error>
@@ -202,7 +201,6 @@ struct ImportOperation::State {
         const auto sourceFilePath = file.getFullPathName();
         loader.loadAudioFile(
             file,
-            {},
             [this, current](AsyncAudioLoader::LoadResult result) {
                 current->completed = true;
                 if (!result.success
@@ -217,8 +215,7 @@ struct ImportOperation::State {
             },
             // prepareImport 是静态产品命令，故本 lambda 不引用 State：解码线程不触碰编排状态。
             [current, fileName, sourceFilePath](juce::AudioBuffer<float>&& buffer,
-                                                double sampleRate,
-                                                juce::String& errorMessage) {
+                                                double sampleRate) {
                 current->channelCount = buffer.getNumChannels();
                 current->sampleRateHz = sampleRate;
                 if (OpenTuneAudioProcessor::prepareImport(std::move(buffer), sampleRate, fileName,
@@ -230,7 +227,6 @@ struct ImportOperation::State {
                 const char* const detail = tooManyChannels
                                                ? "the file has more channels than an import accepts"
                                                : "the decoded audio could not be prepared";
-                errorMessage = detail;
                 current->loadError = makeImportError("UNSUPPORTED", reason, detail);
                 return false;
             });
@@ -313,8 +309,7 @@ struct ImportOperation::State {
         refresh.contentKey = item.contentKey;
         if (generateNotes) {
             refresh.generateNotesWholeContentOnReady = true;
-            if (request.noteParams.has_value())
-                refresh.noteGenerationParams = *request.noteParams;
+            refresh.noteGenerationParams = request.noteParams;
         }
         item.notesRequested = generateNotes;
         item.notesBy = request.generateNotes ? "request" : schemeNotes ? "focus" : nullptr;
@@ -331,6 +326,11 @@ ImportOperation::~ImportOperation() = default;
 
 void ImportOperation::start()
 {
+    start(planImport(state_->processor, state_->request));
+}
+
+void ImportOperation::start(ImportPlan plan)
+{
     auto& state = *state_;
     if (state.started)
         return;
@@ -340,18 +340,11 @@ void ImportOperation::start()
     for (std::size_t index = 0; index < state.items.size(); ++index)
         state.items[index].file = state.request.files[index];
 
-    state.plan = planImport(state.processor, state.request);
-    if (state.plan.rejection.has_value()) {
-        // The request itself names a target that does not exist: every file fails with that reason.
+    state.plan = std::move(plan);
+    const auto& error = state.plan.rejection ? state.plan.rejection : state.plan.itemRejection;
+    if (error) {
         for (auto& item : state.items)
-            item.error = state.plan.rejection;
-        state.finish();
-        return;
-    }
-    if (state.plan.itemRejection.has_value()) {
-        // R2：newTrack 已无空槽，每个文件以同一原因失败，不计 trimmed。
-        for (auto& item : state.items)
-            item.error = state.plan.itemRejection;
+            item.error = error;
         state.finish();
         return;
     }
@@ -436,15 +429,9 @@ int ImportOperation::failedCount() const
                                           }));
 }
 
-int ImportOperation::trimmedCount() const
-{
-    return static_cast<int>(std::count_if(state_->items.begin(), state_->items.end(),
-                                          [](const ImportItem& item) { return item.trimmed; }));
-}
+int ImportOperation::trimmedCount() const { return state_->plan.trimmedCount; }
 
 std::vector<int> ImportOperation::revealedTracks() const { return state_->revealed; }
-
-const std::optional<ImportError>& ImportOperation::rejection() const { return state_->plan.rejection; }
 
 void ImportOperation::setWakeCallback(std::function<void()> wake) { state_->wake = std::move(wake); }
 
@@ -453,18 +440,6 @@ namespace {
 constexpr int kExportNumChannels = 1;
 constexpr int kExportMasterNumChannels = 2;
 constexpr int kExportBitsPerSample = static_cast<int>(sizeof(float) * 8);
-
-bool hasPlaybackAudio(OpenTuneAudioProcessor& processor, const ContentKey& key,
-                      PlaybackReadSource* source = nullptr)
-{
-    const auto* service = processor.getContentRenderService();
-    PlaybackReadSource read;
-    if (service == nullptr || !service->getPlaybackReadSource(key, read) || !read.hasAudio())
-        return false;
-    if (source != nullptr)
-        *source = std::move(read);
-    return true;
-}
 
 ExportClip exportClipOf(const StandaloneArrangement::Placement& placement, int trackId, float trackVolume)
 {
@@ -498,22 +473,14 @@ std::vector<ExportClip> trackExportClips(const StandaloneArrangement& arrangemen
 
 void buildExportClips(OpenTuneAudioProcessor& processor, std::vector<ExportClip>& clips)
 {
-    clips.erase(
-        std::remove_if(clips.begin(), clips.end(), [&processor](ExportClip& clip) {
-            if (clip.playback.hasPlayableSource())
-                return false;
-            PlaybackReadSource source;
-            if (!hasPlaybackAudio(processor, clip.playback.contentKey, &source))
-                return true;
-            clip.playback.source = std::move(source);
-            return false;
-        }),
-        clips.end());
-
+    const auto* service = processor.getContentRenderService();
     std::vector<StandaloneArrangement::PlaybackPlacement> playback;
     playback.reserve(clips.size());
-    for (const auto& clip : clips)
-        playback.push_back(clip.playback);
+    for (auto& clip : clips) {
+        auto& placement = playback.emplace_back(std::move(clip.playback));
+        if (!placement.hasPlayableSource() && service != nullptr)
+            service->getPlaybackReadSource(placement.contentKey, placement.source);
+    }
     StandaloneArrangement::buildPlaybackGeometry(playback, TimeCoordinate::kRenderSampleRate);
     for (std::size_t i = 0; i < clips.size(); ++i)
         clips[i].playback = std::move(playback[i]);
@@ -532,14 +499,14 @@ void updateOutputEnd(ExportPlan& plan, const ExportClip& clip)
                                  clip.playback.timelineStartSeconds + clip.playback.durationSeconds);
 }
 
-ExportPlan::ContentInput contentInputOf(ContentKey key, const PlaybackReadSource& source)
+ExportPlan::ContentInput contentInputOf(const StandaloneArrangement::PlaybackPlacement& placement)
 {
     ExportPlan::ContentInput input;
-    input.key = key;
-    const auto& snapshot = source.contentSnapshot;
-    if (snapshot == nullptr)
+    input.key = placement.contentKey;
+    if (!placement.hasPlayableSource())
         return input;
 
+    const auto& snapshot = placement.source.contentSnapshot;
     input.contentRevision = snapshot->contentRevision;
     input.vocalCleanup = snapshot->vocalCleanup;
     input.notesRevision = snapshot->notesRevision;
@@ -547,7 +514,7 @@ ExportPlan::ContentInput contentInputOf(ContentKey key, const PlaybackReadSource
     input.timeGridRevision = snapshot->timeGridRevision;
     input.originalF0State = snapshot->originalF0State;
     input.hasUsableOriginalF0 = snapshot->hasUsableOriginalF0();
-    input.available = source.hasAudio();
+    input.available = true;
     return input;
 }
 
@@ -565,7 +532,7 @@ void captureExportInputs(ExportPlan& plan)
             plan.contentInputs.push_back(std::move(missing));
             continue;
         }
-        plan.contentInputs.push_back(contentInputOf(key, clip->playback.source));
+        plan.contentInputs.push_back(contentInputOf(clip->playback));
     }
 }
 
@@ -629,28 +596,25 @@ bool sameExportPlanMix(const ExportPlan& lhs, const ExportPlan& rhs)
     return true;
 }
 
-void renderExportPlacement(const StandaloneArrangement::PlaybackPlacement& placement,
+bool renderExportPlacement(const StandaloneArrangement::PlaybackPlacement& placement,
                            float trackGain,
                            double outputOriginSeconds,
                            juce::AudioBuffer<float>& output,
                            std::int64_t outputLength)
 {
     constexpr double sampleRate = TimeCoordinate::kRenderSampleRate;
-    if (!placement.contentKey.isValid() || placement.durationSeconds <= 0.0 || !placement.hasPlayableView())
-        return;
-
     const auto& geometry = placement.sampleGeometry;
     const std::int64_t outputOriginSample =
         TimeCoordinate::secondsToSamplesNearest(outputOriginSeconds, sampleRate);
     const std::int64_t destinationStart = geometry.playbackBeginSample - outputOriginSample;
-    if (destinationStart >= outputLength)
-        return;
+    if (destinationStart >= outputLength || geometry.playbackEndSample <= outputOriginSample)
+        return true;
 
     const std::int64_t placementLength = geometry.playbackEndSample - geometry.playbackBeginSample;
     const std::int64_t remaining = outputLength - destinationStart;
     const int samplesToRender = static_cast<int>(std::min(placementLength, remaining));
     if (samplesToRender <= 0)
-        return;
+        return true;
 
     juce::AudioBuffer<float> placementAudio(output.getNumChannels(), samplesToRender);
     placementAudio.clear();
@@ -660,7 +624,7 @@ void renderExportPlacement(const StandaloneArrangement::PlaybackPlacement& place
     request.cleanupEdgeFades = placement.cleanupEdgeFades;
     const int rendered = readExportPlaybackAudio(request, placementAudio, 0);
     if (rendered <= 0)
-        return;
+        return false;
 
     const float baseGain = trackGain * placement.gain;
     for (int sample = 0; sample < rendered; ++sample) {
@@ -673,6 +637,7 @@ void renderExportPlacement(const StandaloneArrangement::PlaybackPlacement& place
         for (int channel = 0; channel < output.getNumChannels(); ++channel)
             output.addSample(channel, static_cast<int>(destination), placementAudio.getSample(channel, sample) * gain);
     }
+    return true;
 }
 
 bool writeBufferToWav(const juce::AudioBuffer<float>& buffer,
@@ -797,8 +762,6 @@ bool readWavInfo(const juce::File& file, ExportWavInfo& info)
     return info.channelCount > 0 && info.sampleRateHz > 0.0 && info.frameCount >= 0;
 }
 
-} // namespace
-
 ExportPlan buildExportPlan(OpenTuneAudioProcessor& processor, const ExportTarget& target)
 {
     ExportPlan plan;
@@ -876,7 +839,12 @@ ExportPlan buildExportPlan(OpenTuneAudioProcessor& processor, const ExportTarget
     return plan;
 }
 
-namespace {
+enum class ExportPlanStatus {
+    Current,
+    Changed,
+    TargetGone,
+    ContentUnavailable
+};
 
 ExportPlanStatus validateExportPlanInputs(OpenTuneAudioProcessor& processor,
                                           const ExportPlan& plan,
@@ -922,35 +890,29 @@ ExportPlanStatus validateExportPlanInputs(OpenTuneAudioProcessor& processor,
     return ExportPlanStatus::Current;
 }
 
-} // namespace
-
 ExportPlanStatus validateExportPlan(OpenTuneAudioProcessor& processor, const ExportPlan& plan)
 {
     return validateExportPlanInputs(processor, plan, false, nullptr);
 }
-
-namespace {
 
 ExportPlanStatus refreshExportPlanForReadiness(OpenTuneAudioProcessor& processor, ExportPlan& plan)
 {
     return validateExportPlanInputs(processor, plan, true, &plan);
 }
 
-} // namespace
-
-bool writeExportWav(const ExportPlan& plan,
-                    const juce::File& file,
-                    Language language,
-                    juce::String& error)
+ExportFailure writeExportWav(const ExportPlan& plan,
+                             const juce::File& file,
+                             Language language,
+                             juce::String& error)
 {
     error.clear();
     if (plan.targetGone) {
         error = Loc::get(language, "Placement audio is unavailable");
-        return false;
+        return ExportFailure::ContentUnavailable;
     }
     if (plan.clips.empty()) {
         error = Loc::get(language, "No audio clips to export");
-        return false;
+        return ExportFailure::WriteFailed;
     }
 
     constexpr double sampleRate = TimeCoordinate::kRenderSampleRate;
@@ -962,17 +924,50 @@ bool writeExportWav(const ExportPlan& plan,
                                           : TimeCoordinate::secondsToSamplesCeil(plan.outputEndSec, sampleRate);
     if (outputLength <= 0) {
         error = Loc::get(language, "Total audio length is zero or invalid");
-        return false;
+        return ExportFailure::WriteFailed;
     }
 
     juce::AudioBuffer<float> output(master ? kExportMasterNumChannels : kExportNumChannels,
                                     static_cast<int>(outputLength));
     output.clear();
     const double outputOrigin = clip ? plan.clipStartSec : 0.0;
-    for (const auto& clipPlan : plan.clips)
-        renderExportPlacement(clipPlan.playback, clipPlan.trackVolume, outputOrigin, output, outputLength);
-    return writeBufferToWav(output, file, language, error);
+    for (const auto& clipPlan : plan.clips) {
+        if (!renderExportPlacement(clipPlan.playback, clipPlan.trackVolume, outputOrigin, output, outputLength)) {
+            error = Loc::get(language, "Placement audio is unavailable");
+            return ExportFailure::ContentUnavailable;
+        }
+    }
+    return writeBufferToWav(output, file, language, error) ? ExportFailure::None : ExportFailure::WriteFailed;
 }
+
+struct ExportReadiness {
+    enum class State {
+        Wait,
+        Ready,
+        Dry,
+        Fail
+    };
+    State state = State::Wait;
+    const char* dryReason = "";
+    ExportFailure failure = ExportFailure::None;
+};
+
+class ExportReadinessTracker {
+public:
+    explicit ExportReadinessTracker(bool allowDry);
+    ~ExportReadinessTracker();
+
+    ExportReadinessTracker(const ExportReadinessTracker&) = delete;
+    ExportReadinessTracker& operator=(const ExportReadinessTracker&) = delete;
+
+    ExportReadiness classify(OpenTuneAudioProcessor& processor, ContentKey key);
+
+private:
+    struct State;
+    std::unique_ptr<State> state_;
+};
+
+} // namespace
 
 struct ExportOperation::State {
     State(OpenTuneAudioProcessor& processorIn, ExportTarget targetIn, juce::File destinationIn,
@@ -1004,7 +999,7 @@ struct ExportOperation::State {
     juce::File temporary;
     std::thread worker;
     std::atomic<bool> workerDone{false};
-    bool workerSucceeded = false;
+    ExportFailure workerFailure = ExportFailure::None;
     bool admitted = false;
 
     void releaseAdmission()
@@ -1195,10 +1190,11 @@ ExportOperationProgress ExportOperation::advance(bool cancelRequested, std::func
             state.workerDone.store(false, std::memory_order_relaxed);
             state.worker = std::thread([&state, plan = std::move(planForWrite), temporary, language, wake] {
                 try {
-                    state.workerSucceeded = writeExportWav(plan, temporary, language, state.error)
-                                            && readWavInfo(temporary, state.wavInfo);
+                    state.workerFailure = writeExportWav(plan, temporary, language, state.error);
+                    if (state.workerFailure == ExportFailure::None && !readWavInfo(temporary, state.wavInfo))
+                        state.workerFailure = ExportFailure::WriteFailed;
                 } catch (...) {
-                    state.workerSucceeded = false;
+                    state.workerFailure = ExportFailure::WriteFailed;
                     state.error = Loc::get(language, "Audio export failed");
                 }
                 state.workerDone.store(true, std::memory_order_release);
@@ -1220,12 +1216,14 @@ ExportOperationProgress ExportOperation::advance(bool cancelRequested, std::func
         state.cancel();
         return state.progress;
     }
-    if (!state.workerSucceeded) {
-        state.fail(ExportFailure::WriteFailed);
+    if (state.workerFailure != ExportFailure::None) {
+        state.fail(state.workerFailure);
         return state.progress;
     }
-    if (validateExportPlan(state.processor, state.plan) != ExportPlanStatus::Current) {
-        state.fail(ExportFailure::Changed);
+    const auto status = validateExportPlan(state.processor, state.plan);
+    if (status != ExportPlanStatus::Current) {
+        state.fail(status == ExportPlanStatus::ContentUnavailable ? ExportFailure::ContentUnavailable
+                                                                  : ExportFailure::Changed);
         return state.progress;
     }
 
@@ -1305,8 +1303,6 @@ bool needsRender(const EditableContentSnapshot& snapshot)
     return std::any_of(snapshot.notes.begin(), snapshot.notes.end(),
                        [](const Note& note) { return note.eq.has_value() && note.eq->active; });
 }
-
-} // namespace
 
 struct ExportReadinessTracker::State {
     struct ContentProgress {
@@ -1489,5 +1485,7 @@ ExportReadiness ExportReadinessTracker::classify(OpenTuneAudioProcessor& process
 {
     return state_->classify(processor, key);
 }
+
+} // namespace
 
 } // namespace OpenTune::StandaloneMediaOperations

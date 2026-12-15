@@ -28,7 +28,8 @@ class ContentRenderService : public std::enable_shared_from_this<ContentRenderSe
 public:
     using ExecutionLease = RenderExecutionLease;
 
-    /** Canonical Stage1 完整物化后，把一次 Stage2 重建放入现有 RenderWorker 队列。 */
+    /** Canonical Stage1 完整物化后，把一次 Stage2 重建放入现有 RenderWorker 队列。
+        Stage2 只读 canonical PCM 做时值重建，不参与渲染路由。 */
     bool enqueueStage2RebuildWhenCanonicalSettled(
         ContentKey contentKey,
         std::shared_ptr<const EditableContentSnapshot> contentSnapshot,
@@ -49,13 +50,15 @@ public:
     bool getPlaybackReadSource(ContentKey key, PlaybackReadSource& out) const;
     /** 唯一 render 源解析：本地与 ARA owner 共用同一 canonical 判定。 */
     bool resolveRenderSource(ContentKey key, PlaybackReadSource& out) const;
-    /** 唯一 Stage1 请求组装：source 由 owner 保存到入队之后。 */
+    /** 唯一 Stage1 请求组装：source 由 owner 保存到入队之后。
+        lightPitchEnabled 是入队瞬间的渲染参数快照，worker 侧不回读偏好。 */
     // 返回 reconcile 是否真的改变了工作态（徽标入场事件只认这一处来源）。
     bool submitRenderRequest(
         ContentKey key,
         const PlaybackReadSource& source,
         std::shared_ptr<const EditableContentSnapshot> snapshot,
-        const std::vector<PlaybackSampleGeometry::SampleSpan>& ranges);
+        const std::vector<PlaybackSampleGeometry::SampleSpan>& ranges,
+        bool lightPitchEnabled);
     void removePlaybackSource(ContentKey key);
 
     std::shared_ptr<RenderCache> getOrCreateRenderCache(ContentKey key);
@@ -87,16 +90,15 @@ public:
     void removeStretcher(ContentKey key);
 
     TimeStretchCache& getTimeStretchCache() noexcept { return timeStretchCache_; }
-    const TimeStretchCache& getTimeStretchCache() const noexcept { return timeStretchCache_; }
 
     void clearAll();
     void preparePlaybackSampleRate(double targetSr);
-    void collectPlaybackSnapshots();
+    // True if a cache still has retired snapshots after collection.
+    bool collectPlaybackSnapshots();
 
 private:
     // notes/silentGaps 从 job.contentSnapshot 读取，不复制、不额外传参。
-    // 唯一入队原语；请求组装只在 submitRenderRequest。返回 reconcile 是否改变了
-    // 工作态（队列拒绝不算，拒绝已由失败信号置位）。
+    // 唯一入队原语；请求组装只在 submitRenderRequest。返回 reconcile 是否改变了工作态。
     bool enqueueRender(RenderJob job,
                        const std::vector<PlaybackSampleGeometry::SampleSpan>& requestRanges);
 

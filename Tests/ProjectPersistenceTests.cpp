@@ -24,11 +24,12 @@ int main()
 
     auto tree = persistence.toValueTree(snapshot);
     auto content = tree.getChildWithName("Contents").getChild(0);
+    content.removeProperty("pitchOriginSeconds", nullptr);
     content.removeProperty("f0OriginSeconds", nullptr);
     content.removeProperty("formantSemitones", nullptr);
     const auto oldProject = persistence.fromValueTree(tree);
     if (!oldProject || oldProject.value().contents.size() != 1
-        || oldProject.value().contents.front().f0OriginSeconds != 0.0)
+        || oldProject.value().contents.front().pitchOriginSeconds != 0.0)
     {
         std::fputs("FAIL: project without an F0 origin no longer loads\n", stderr);
         return 1;
@@ -36,7 +37,7 @@ int main()
 
     content.setProperty("f0OriginSeconds", std::numeric_limits<double>::infinity(), nullptr);
     const auto invalidOrigin = persistence.fromValueTree(tree);
-    if (!invalidOrigin || invalidOrigin.value().contents.front().f0OriginSeconds != 0.0)
+    if (!invalidOrigin || invalidOrigin.value().contents.front().pitchOriginSeconds != 0.0)
     {
         std::fputs("FAIL: a non-finite project F0 origin was not ignored\n", stderr);
         return 1;
@@ -91,9 +92,9 @@ int main()
         return 1;
     }
     std::puts("ProjectPersistence: explicit zero and implicit Auto transition round-trip.");
-    if (!savedContent.hasProperty("f0OriginSeconds")
-        || reopened.value().contents.front().f0OriginSeconds != origin
-        || static_cast<double>(savedContent.getProperty("f0OriginSeconds")) != origin
+    if (!savedContent.hasProperty("pitchOriginSeconds")
+        || reopened.value().contents.front().pitchOriginSeconds != origin
+        || static_cast<double>(savedContent.getProperty("pitchOriginSeconds")) != origin
         || corrections.size() != 1 || corrections.front().startFrame != 3
         || corrections.front().endFrame != 5 || corrections.front().f0Data != correction.f0Data)
     {

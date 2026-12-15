@@ -2,6 +2,7 @@
 #include "DomainContentOwner.h"
 #include "ContentState.h"
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace OpenTune {
@@ -16,11 +17,6 @@ public:
     ContentKey contentKey() const override;
     std::shared_ptr<const EditableContentSnapshot> snapshotContent() const override;
 
-    // 生命周期管理
-    void retireContent(ContentKey key) override;
-    void reviveContent(ContentKey key) override;
-    void releaseRetiredContent(ContentKey key) override;
-
     ContentState& content() { return content_; }
     const ContentState& content() const { return content_; }
 
@@ -34,6 +30,9 @@ public:
     void applyOriginalF0State(OriginalF0State state);
     void applyOriginalF0FailureReason(std::string reason);
     void applyDetectedKey(const DetectedKey& key);
+    void applySilentGaps(std::vector<SilentGap> silentGaps);
+    // 一次编辑提交：音符/曲线同进同出，contentRevision 只前进一次。
+    void applyContent(std::optional<std::vector<Note>> notes, std::shared_ptr<PitchCurve> curve);
     void applyNotes(std::vector<Note> notes);
     // 替换唯一音量包络，并同步 Note::outputGainDb 派生值。
     void applyVolumeEnvelope(AutomationLane envelope);
@@ -42,17 +41,10 @@ public:
     void applyOriginalF0(std::shared_ptr<PitchCurve> curve);
     void applyTimeGrid(std::shared_ptr<const TimeGridSnapshot> snapshot);
     bool applyPitchShiftState(const PitchShiftEditState& state);
-    void applyReferenceFeatures(const ReferenceFeatureSet& features);
-
-    struct CaptureRetiredRecord {
-        ContentKey key;
-        ContentState content;
-    };
 
 private:
     uint64_t id_;
     ContentState content_;
-    std::vector<CaptureRetiredRecord> captureRetired_;
 };
 
 } // namespace OpenTune

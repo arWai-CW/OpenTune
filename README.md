@@ -19,7 +19,7 @@ OpenTune 是一款基于神经声码器的开源修音工具。与传统 DSP 算
 
 **逐个音符 EQ 处理：让你获得其他 DAW 插件无法达到的便捷精细处理**
 
-**Hybrid移调：通过与DSP算法结合，它可在一个八度内实现更自然的移调，在保证小幅度修音拥有第一梯队音质的同时，在大幅度修音时获得业界领先的自然效果。**
+**轻量修音移调：通过与DSP算法结合，它可在一个八度内实现更自然的移调，在保证小幅度修音拥有第一梯队音质的同时，在大幅度修音时获得业界领先的自然效果。**
 
 共振峰不变：改变音高时尽量不影响音色，一耳朵差距
 
@@ -61,6 +61,32 @@ GPU 加速推理：Windows DirectML / macOS CoreML
 各平台详细安装步骤（Windows 解压运行、macOS DMG 安装脚本与 Gatekeeper 处理、VST3 安装位置）及运行时文件结构，见 [INSTALL.md](INSTALL.md)。
 
 通过 OpenCode、Claude Code 和 Codex CLI 操作本机 OpenTune，见 [MCP 服务安装与配置](Integrations/opentune-mcp/README.md)。
+
+
+## 💻 支持的 CPU 与 GPU
+
+**前提**：64 位 Windows 10 1903 及以上，或 macOS 12.0 及以上。程序与推理运行库都按基线指令集编译，不要求 AVX2。
+
+| 层级 | Intel | AMD | 内存 |
+|---|---|---|---|
+| 最低可用 | Core i5-2400 | FX-6300 | 8 GB |
+| 推荐 | Core i5-6400 | Ryzen 5 1600 | 16 GB |
+| 舒适 | Core i7-8700 及以上 | Ryzen 5 3600 及以上 | 16 GB 以上 |
+
+**GPU（Windows / DirectML）**
+
+| 层级 | NVIDIA | AMD | Intel | 显存 |
+|---|---|---|---|---|
+| 最低可用 | GeForce GTX 650 | Radeon HD 7750 | HD 4400 | 1 GB |
+| 推荐 | GeForce GTX 1060 | Radeon RX 580 | Iris Xe | 4 GB |
+| 舒适 | GeForce RTX 3060 及以上 | Radeon RX 6600 及以上 | Arc A750 及以上 | 6 GB 以上 |
+
+- 显卡需支持 DirectX 12，驱动支持 Shader Model 6.0 并保持更新：NVIDIA 387.92 及以上、AMD 2018 年后的 Adrenalin、Intel 2018 年后的驱动。Kepler 之前的显卡（GTX 500 及更早）与不合规的旧驱动自动走 CPU 推理。
+- DirectML 1.15.4 与 DirectX 12 Agility SDK 1.619.5（`DirectML.dll`、`D3D12\D3D12Core.dll`）随包提供，不依赖系统自带版本，系统侧只需装显卡驱动。
+- 多显卡机器按「独显优先、显存降序」自动选取；软件渲染器与 Microsoft Basic Render Driver 不参与选择；偏好设置 → 音频可手动切「CPU 优先」。
+- 模型合计约 100 MB，显存占用与歌曲长度无关。
+
+**macOS（CoreML）**：macOS 12 支持范围内的 Intel Mac（2015 年及以后机型）与全部 Apple 芯片原生运行，Universal2 包一份覆盖两种架构，Apple Silicon 上的 Intel 版宿主可通过 Rosetta 加载插件。Apple 芯片由 CoreML 调度 GPU 与神经网络引擎，Intel Mac 由 CoreML 调度 CPU 与显卡。
 
 
 ## 🔨 构建说明

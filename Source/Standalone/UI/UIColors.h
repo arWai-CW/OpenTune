@@ -10,7 +10,6 @@ struct UIColors
 {
     // 导航栏（TopBar/TransportBar）统一度量
     // 目标：所有控件同高，不同宽；字体统一，不再“一个大一个小”。
-    static constexpr int navControlHeight = 50; // Scaled by 1.25x (was 40)
     static constexpr float navFontHeight = 20.0f; // Scaled by 1.25x (was 16.0f)
     static constexpr float navMonoFontHeight = 20.0f; // Scaled by 1.25x (was 16.0f)
     static constexpr int scrollBarThickness = 20;
@@ -20,7 +19,6 @@ struct UIColors
     static inline juce::Colour primaryPurple { 0xFF6A9AB8 };
     static inline juce::Colour accent { 0xFF6A9AB8 };
     static inline juce::Colour lightPurple { 0xFF8AB8D0 };
-    static inline juce::Colour darkPurple { 0xFF4A7A98 };
 
     // Background Colors
     static inline juce::Colour backgroundDark { 0xFF222830 };
@@ -40,49 +38,32 @@ struct UIColors
     // 3D Effect Colors (for CyberNeon)
     static inline juce::Colour bevelLight { 0xFF4A4A60 };
     static inline juce::Colour bevelDark { 0xFF080810 };
-    static inline juce::Colour glowColor { 0xFF00F5FF };
 
     // Text Colors
     static inline juce::Colour textPrimary { 0xFFECF0F1 };
     static inline juce::Colour textSecondary { 0xFFBDC3C7 };
     static inline juce::Colour textDisabled { 0xFF7F8C8D };
-    static inline juce::Colour textHighlight { 0xFF7FB3D5 };
 
     // Piano Roll Colors
     static inline juce::Colour rollBackground { 0xFF1E2329 };
-    static inline juce::Colour laneC { 0xFF2F3640 };
-    static inline juce::Colour laneOther { 0xFF252B33 };
     static inline juce::Colour gridLine { 0xFF3E4652 };
 
     // Pitch Curve Colors
-    static inline juce::Colour originalF0 { 0xFFC91B1E };   // Piano Roll reference red
     static inline juce::Colour correctedF0 { 0xFF1D6FC0 };  // Piano Roll reference blue
-    static inline juce::Colour shadowTrack { 0x30196FC4 };
 
     // Note Block Colors
     static inline juce::Colour noteBlock { 0xFF235AA8 };
     static inline juce::Colour noteBlockBorder { 0xFF3A69A2 };
     static inline juce::Colour noteBlockSelected { 0xFF2F6FC4 };
-    static inline juce::Colour noteBlockHover { 0xFF2A63B8 };
 
     // Playhead & Timeline
     static inline juce::Colour playhead { 0xFFFFFFFF };
-    static inline juce::Colour timelineMarker { 0xFF7FB3D5 };
-    static inline juce::Colour beatMarker { 0xFF4E5865 };
-
-    // Tool Selection
-    static inline juce::Colour toolActive { 0xFF7FB3D5 };
-    static inline juce::Colour toolInactive { 0xFF4E5865 };
-    static inline juce::Colour buttonInactive { 0xFF4E5865 };
 
     // Status Indicators
-    static inline juce::Colour statusProcessing { 0xFFF39C12 };
-    static inline juce::Colour statusReady { 0xFF2ECC71 };
     static inline juce::Colour statusError { 0xFFE74C3C };
 
     // Waveform Colors - Dark Grey to match button style
     static inline juce::Colour waveformFill { 0x600C3C4A };
-    static inline juce::Colour waveformOutline { 0xFF0C3C4A };
 
     // Knob Colors
     static inline juce::Colour knobBody { 0xFF1B2026 };
@@ -132,12 +113,10 @@ struct UIColors
     // 阴影层级（用于现代 UI 的立体感表达）
     // L1: Ambient（面板贴底）
     // L2: Float（悬浮控件，例如顶部条/工具条）
-    // L3: Pop（弹窗/菜单）
     enum class ShadowLevel : int
     {
         Ambient = 0,
         Float = 1,
-        Pop = 2
     };
 
     // WCAG 2.2 relative luminance (sRGB, IEC/4WD 61966-2-1)。
@@ -228,7 +207,6 @@ struct UIColors
         primaryPurple = tokens.primaryPurple;
         accent = tokens.accent;
         lightPurple = tokens.lightPurple;
-        darkPurple = tokens.darkPurple;
 
         backgroundDark = tokens.backgroundDark;
         backgroundMedium = tokens.backgroundMedium;
@@ -244,41 +222,25 @@ struct UIColors
 
         bevelLight = tokens.bevelLight;
         bevelDark = tokens.bevelDark;
-        glowColor = tokens.glowColor;
 
         textPrimary = tokens.textPrimary;
         textSecondary = tokens.textSecondary;
         textDisabled = tokens.textDisabled;
-        textHighlight = tokens.textHighlight;
 
         rollBackground = tokens.rollBackground;
-        laneC = tokens.laneC;
-        laneOther = tokens.laneOther;
         gridLine = tokens.gridLine;
 
-        originalF0 = tokens.originalF0;
         correctedF0 = tokens.correctedF0;
-        shadowTrack = tokens.shadowTrack;
 
         noteBlock = tokens.noteBlock;
         noteBlockBorder = tokens.noteBlockBorder;
         noteBlockSelected = tokens.noteBlockSelected;
-        noteBlockHover = tokens.noteBlockHover;
 
         playhead = tokens.playhead;
-        timelineMarker = tokens.timelineMarker;
-        beatMarker = tokens.beatMarker;
 
-        toolActive = tokens.toolActive;
-        toolInactive = tokens.toolInactive;
-        buttonInactive = tokens.buttonInactive;
-
-        statusProcessing = tokens.statusProcessing;
-        statusReady = tokens.statusReady;
         statusError = tokens.statusError;
 
         waveformFill = ensureWaveformContrast(tokens.waveformFill, tokens.pianoRollBackground);
-        waveformOutline = ensureWaveformContrast(tokens.waveformOutline, tokens.pianoRollBackground);
 
         knobBody = tokens.knobBody;
         knobIndicator = tokens.knobIndicator;
@@ -331,11 +293,6 @@ struct UIColors
         return currentThemeId_;
     }
 
-    static const ThemeTokens& currentTokens()
-    {
-        return Theme::getTokens(currentThemeId_);
-    }
-
     static const ThemeStyle& currentThemeStyle()
     {
         return currentThemeStyle_;
@@ -349,20 +306,6 @@ struct UIColors
     static bool isOverdoseTheme()
     {
         return currentThemeId_ == ThemeId::Overdose;
-    }
-
-    static juce::Colour auroraTrackAccent(int trackIndex)
-    {
-        static constexpr juce::uint32 colours[] = {
-            Aurora::Colors::Cyan,
-            Aurora::Colors::Violet,
-            Aurora::Colors::NeonGreen,
-            Aurora::Colors::Magenta,
-            Aurora::Colors::ElectricBlue,
-            Aurora::Colors::Warning
-        };
-        static constexpr int colourCount = static_cast<int>(sizeof(colours) / sizeof(colours[0]));
-        return juce::Colour { colours[trackIndex % colourCount] };
     }
 
     static void drawAuroraGlow(juce::Graphics& g,
@@ -1372,9 +1315,9 @@ struct UIColors
         {
             const auto shadowBase = juce::Colour { Aurora::Colors::BgDeep }.darker(0.85f);
             const auto coolLift = juce::Colour { Aurora::Colors::TraySideGlow };
-            const auto glowAlpha = level == ShadowLevel::Ambient ? 0.15f : (level == ShadowLevel::Float ? 0.20f : 0.26f);
-            const auto radius = level == ShadowLevel::Ambient ? 14 : (level == ShadowLevel::Float ? 20 : 28);
-            const auto offsetY = level == ShadowLevel::Ambient ? 2 : (level == ShadowLevel::Float ? 4 : 7);
+            const auto glowAlpha = level == ShadowLevel::Ambient ? 0.15f : 0.20f;
+            const auto radius = level == ShadowLevel::Ambient ? 14 : 20;
+            const auto offsetY = level == ShadowLevel::Ambient ? 2 : 4;
             ds.colour = shadowBase.interpolatedWith(coolLift, 0.18f).withAlpha(glowAlpha);
             ds.radius = radius;
             ds.offset = { 0, offsetY };
@@ -1382,7 +1325,7 @@ struct UIColors
         else if (themeId == ThemeId::DarkBlueGrey)
         {
             // 深蓝灰主题：不要用纯黑阴影，使用带环境色偏移的“冷色空气感”
-            // 注意：这里故意不复用 style.shadowAlpha/radius，因为我们需要 L1/L2/L3 分层。
+            // 注意：这里故意不复用 style.shadowAlpha/radius，因为我们需要 L1/L2 分层。
             const auto shadowBase = juce::Colour { 0xFF050A12 }; // 冷色深阴影基色
             if (level == ShadowLevel::Ambient)
             {
@@ -1390,17 +1333,11 @@ struct UIColors
                 ds.radius = 14;
                 ds.offset = { 0, 3 };
             }
-            else if (level == ShadowLevel::Float)
+            else
             {
                 ds.colour = shadowBase.withAlpha(0.34f);
                 ds.radius = 20;
                 ds.offset = { 0, 6 };
-            }
-            else
-            {
-                ds.colour = shadowBase.withAlpha(0.45f);
-                ds.radius = 26;
-                ds.offset = { 0, 10 };
             }
         }
         else if (themeId == ThemeId::BlueBreeze)
@@ -1412,17 +1349,11 @@ struct UIColors
                 ds.radius = 18;
                 ds.offset = { 0, 4 };
             }
-            else if (level == ShadowLevel::Float)
+            else
             {
                 ds.colour = shadowBase.withAlpha(0.16f);
                 ds.radius = 26;
                 ds.offset = { 0, 7 };
-            }
-            else
-            {
-                ds.colour = shadowBase.withAlpha(0.22f);
-                ds.radius = 34;
-                ds.offset = { 0, 10 };
             }
         }
         else if (themeId == ThemeId::Overdose)
@@ -1434,17 +1365,11 @@ struct UIColors
                 ds.radius = 14;
                 ds.offset = { 0, 4 };
             }
-            else if (level == ShadowLevel::Float)
+            else
             {
                 ds.colour = shadowBase.withAlpha(0.18f);
                 ds.radius = 22;
                 ds.offset = { 0, 7 };
-            }
-            else
-            {
-                ds.colour = shadowBase.withAlpha(0.24f);
-                ds.radius = 30;
-                ds.offset = { 0, 10 };
             }
         }
         else
@@ -1458,39 +1383,6 @@ struct UIColors
         juce::Path p;
         p.addRoundedRectangle(bounds, style.panelRadius);
         ds.drawForPath(g, p);
-    }
-
-    static void fillSoothe2CanvasBackground(juce::Graphics& g, const juce::Rectangle<float>& bounds, float radius)
-    {
-        const auto themeId = currentThemeId();
-
-        auto top = juce::Colour { 0xFFF7F3EA };
-        auto bottom = juce::Colour { 0xFFD2E0E8 };
-
-        if (themeId == ThemeId::BlueBreeze)
-        {
-            top = UIColors::gradientTop;
-            bottom = UIColors::gradientBottom;
-        }
-        else if (themeId != ThemeId::DarkBlueGrey)
-        {
-            top = UIColors::gradientTop;
-            bottom = UIColors::gradientBottom;
-        }
-
-        juce::ColourGradient base(top, bounds.getX(), bounds.getY(),
-                                  bottom, bounds.getX(), bounds.getBottom(), false);
-        g.setGradientFill(base);
-        if (radius > 0.0f) g.fillRoundedRectangle(bounds, radius);
-        else g.fillRect(bounds);
-
-        auto c = bounds.getCentre();
-        auto edge = juce::Point<float>(bounds.getX(), bounds.getY());
-        juce::ColourGradient glow(top.withAlpha(0.55f), c.x, c.y,
-                                  top.withAlpha(0.0f), edge.x, edge.y, true);
-        g.setGradientFill(glow);
-        if (radius > 0.0f) g.fillRoundedRectangle(bounds, radius);
-        else g.fillRect(bounds);
     }
 
     static void fillSoothe2SpectrumBackground(juce::Graphics& g, const juce::Rectangle<float>& bounds, float radius)
@@ -2178,52 +2070,6 @@ struct UIColors
             juce::Font::getDefaultSansSerifFontName(), height, styleFlags));
     }
 
-    static juce::Colour withAlpha(const juce::Colour& baseColor, float alpha)
-    {
-        return baseColor.withAlpha(alpha);
-    }
-
-    static juce::Colour interpolate(const juce::Colour& colorA, const juce::Colour& colorB, float ratio)
-    {
-        return colorA.interpolatedWith(colorB, ratio);
-    }
-
-    static juce::Colour brighten(const juce::Colour& color, float amount)
-    {
-        return color.brighter(amount);
-    }
-
-    static juce::Colour darken(const juce::Colour& color, float amount)
-    {
-        return color.darker(amount);
-    }
-};
-
-// Small font text button
-class SmallFontTextButton : public juce::TextButton
-{
-public:
-    SmallFontTextButton(const juce::String& name = {}) : juce::TextButton(name) {}
-
-    void paintButton(juce::Graphics& g, bool shouldDrawButtonAsHighlighted, bool shouldDrawButtonAsDown) override
-    {
-        auto bounds = getLocalBounds().toFloat();
-
-        juce::Colour buttonColor;
-        if (shouldDrawButtonAsDown)
-            buttonColor = UIColors::buttonPressed;
-        else if (shouldDrawButtonAsHighlighted)
-            buttonColor = UIColors::buttonHover;
-        else
-            buttonColor = findColour(juce::TextButton::buttonColourId);
-
-        g.setColour(buttonColor);
-        g.fillRoundedRectangle(bounds, 4.0f);
-
-        g.setColour(findColour(juce::TextButton::textColourOffId));
-        g.setFont(UIColors::getUIFontExact(12.0f));
-        g.drawText(getButtonText(), bounds, juce::Justification::centred);
-    }
 };
 
 } // namespace OpenTune

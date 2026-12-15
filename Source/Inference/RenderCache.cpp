@@ -221,16 +221,6 @@ void releaseRenderCacheBytes(size_t bytes) noexcept
     RenderCache::renderCacheCurrentBytes().fetch_sub(bytes, std::memory_order_acq_rel);
 }
 
-void recordRenderCachePeak(size_t current) noexcept
-{
-    auto& peak = RenderCache::renderCachePeakBytes();
-    size_t observed = peak.load(std::memory_order_relaxed);
-    while (current > observed
-           && !peak.compare_exchange_weak(observed, current,
-                                          std::memory_order_relaxed,
-                                          std::memory_order_relaxed)) {}
-}
-
 std::shared_ptr<const std::vector<float>> makeTrackedPcm(
     std::vector<float>&& audio, size_t preReservedBytes = 0)
 {
@@ -269,7 +259,6 @@ std::shared_ptr<const std::vector<float>> makeTrackedPcm(
         throw;
     }
 
-    recordRenderCachePeak(RenderCache::renderCacheCurrentBytes().load(std::memory_order_relaxed));
     // shared_ptr invokes its deleter if allocating the control block fails.
     return std::shared_ptr<const std::vector<float>>(
         raw, [reservedBytes](const std::vector<float>* value) {
@@ -290,17 +279,7 @@ std::atomic<size_t>& RenderCache::globalCacheCurrentBytes() {
     return value;
 }
 
-std::atomic<size_t>& RenderCache::globalCachePeakBytes() {
-    static std::atomic<size_t> value{0};
-    return value;
-}
-
 std::atomic<size_t>& RenderCache::renderCacheCurrentBytes() {
-    static std::atomic<size_t> value{0};
-    return value;
-}
-
-std::atomic<size_t>& RenderCache::renderCachePeakBytes() {
     static std::atomic<size_t> value{0};
     return value;
 }
@@ -326,7 +305,7 @@ bool RenderCache::markFailureNotificationForContentRevision(uint64_t contentRevi
 }
 
 void RenderCache::publishLocked(CanonicalOwner snapshot) noexcept {
-    publishedSnapshot_.publish(std::move(snapshot));
+    publishedSnapshot_.publishNoReclaim(std::move(snapshot));
 }
 
 RenderCache::CanonicalOwner RenderCache::buildCanonicalSnapshotFor(const Chunk* projected) const {
@@ -427,6 +406,11 @@ bool RenderCache::appendCanonicalContextFromNative(std::vector<float>& context,
     return true;
 }
 
+#if defined(OPENTUNE_RENDER_COMMIT_TEST_HOOKS)
+void recordRenderCommitSrcHook() noexcept;
+void recordRenderCommitCandidatePcmHook(const float* pcm) noexcept;
+#endif
+
 // Builds one continuous canonical input context for the exact filter support of
 // a target chunk: canonical PCM base, native halo across canonical crop
 // boundaries, then every intersecting published edited chunk overlaid.
@@ -514,6 +498,9 @@ std::vector<float> RenderCache::resampleCanonicalRange(
             context[i] = context[i] * (1.0f - w) + mixedSum[i];
     }
 
+#if defined(OPENTUNE_RENDER_COMMIT_TEST_HOOKS)
+    recordRenderCommitSrcHook();
+#endif
     return preparedResampler_.resampleRange(
         context.data(), context.size(), kSampleRate, targetSampleRate,
         support.begin, targetBegin, outputLength);
@@ -576,8 +563,8 @@ bool RenderCache::rebuildPrepared(double requestedSampleRate)
                 // resampleCanonicalRange 已在 canonical 域完成相鄰 chunk 與 dry 的
                 // 凸組合混合；prepared chunk 直接覆蓋投影後的延展區間且 pad=0，
                 // 避免 overlayPreparedAudio 重複淡化，同時保留單側 fade-out 尾巴。
-                pc.startSample = TimeCoordinate::sampleRateProject(globalExtBegin, kSampleRate, targetSr);
-                pc.endSampleExclusive = TimeCoordinate::sampleRateProject(globalExtEnd, kSampleRate, targetSr);
+                pc.startSample = PlaybackSampleGeometry::projectRenderBoundary(globalExtBegin, kSampleRate, targetSr);
+                pc.endSampleExclusive = PlaybackSampleGeometry::projectRenderBoundary(globalExtEnd, kSampleRate, targetSr);
                 pc.padLead = 0;
                 pc.padTrail = 0;
             }
@@ -586,7 +573,6 @@ bool RenderCache::rebuildPrepared(double requestedSampleRate)
 
             if (aliasCanonical) {
                 pc.audio = chunk.audio;
-                pc.audioRevision = chunk.audioRevision;
                 pc.sourceRevision = chunk.contentRevision;
                 preparedSnapshot->chunks.push_back(std::move(pc));
                 continue;
@@ -651,7 +637,6 @@ bool RenderCache::rebuildPrepared(double requestedSampleRate)
                 && prevIt->second->dependencies == dependencies)
             {
                 pc.audio = prevIt->second->audio;
-                pc.audioRevision = chunk.audioRevision;
                 pc.sourceRevision = chunk.contentRevision;
                 pc.dependencies = std::move(dependencies);
                 preparedSnapshot->chunks.push_back(std::move(pc));
@@ -685,7 +670,6 @@ bool RenderCache::rebuildPrepared(double requestedSampleRate)
             pc.audio = makeTrackedPcm(std::move(resampled), reservedBytes);
             if (!pc.audio)
                 return false;
-            pc.audioRevision = chunk.audioRevision;
             pc.sourceRevision = chunk.contentRevision;
             pc.dependencies = std::move(dependencies);
 
@@ -814,45 +798,48 @@ void RenderCache::overlayCanonicalAudio(juce::AudioBuffer<float>& destination,
 }
 
 void RenderCache::clear() {
+    auto emptySnapshot = std::make_shared<PublishedRenderSnapshot>();
     std::map<int64_t, Chunk> chunksToRelease;
     {
         std::lock_guard<std::mutex> transactionGuard(snapshotTransactionMutex_);
         {
             const juce::SpinLock::ScopedLockType guard(lock_);
             chunksToRelease = std::move(chunks_);
-            publishLocked(std::make_shared<PublishedRenderSnapshot>());
-            publishedSnapshot_.collect();
+            publishedSnapshot_.publish(std::move(emptySnapshot));
         }
         {
             std::lock_guard<std::mutex> lg(preparedBuildMutex_);
             preparedSnapshot_.clear();
-            preparedSnapshot_.collect();
         }
     }
 }
 
-void RenderCache::collectPlaybackSnapshotsLocked_(bool waitForPrepared)
+bool RenderCache::collectPlaybackSnapshotsLocked_(bool waitForPrepared)
 {
+    bool pending;
     {
         const juce::SpinLock::ScopedLockType guard(lock_);
         publishedSnapshot_.collect();
+        pending = publishedSnapshot_.retiredCount() > 0;
     }
     std::unique_lock<std::mutex> preparedLock(preparedBuildMutex_, std::defer_lock);
     if (waitForPrepared)
         preparedLock.lock();
     else if (!preparedLock.try_lock())
-        return;
+        return true;
     preparedSnapshot_.collect();
+    pending |= preparedSnapshot_.retiredCount() > 0;
+    return pending;
 }
 
-void RenderCache::collectPlaybackSnapshots(bool waitForPrepared)
+bool RenderCache::collectPlaybackSnapshots(bool waitForPrepared)
 {
     std::unique_lock<std::mutex> transactionGuard(snapshotTransactionMutex_, std::defer_lock);
     if (waitForPrepared)
         transactionGuard.lock();
     else if (!transactionGuard.try_lock())
-        return;
-    collectPlaybackSnapshotsLocked_(waitForPrepared);
+        return true;
+    return collectPlaybackSnapshotsLocked_(waitForPrepared);
 }
 
 // ---------------------------------------------------------------------------
@@ -1065,17 +1052,6 @@ std::vector<RenderCache::PendingJob> RenderCache::getPendingJobs() const
     return jobs;
 }
 
-bool RenderCache::getRunningChunk(int64_t startSample, RunningChunkSnapshot& out) const
-{
-    const juce::SpinLock::ScopedLockType guard(lock_);
-    const auto it = chunks_.find(startSample);
-    if (it == chunks_.end() || it->second.status != Chunk::Status::Running)
-        return false;
-    out = {it->second.startSample, it->second.endSampleExclusive,
-           it->second.runningRevision, it->second.lastRequestedContentRevision};
-    return true;
-}
-
 ChunkCompletionTransaction RenderCache::prepareChunkCompletion(int64_t startSample,
                                                                int64_t endSampleExclusive,
                                                                uint64_t revision,
@@ -1161,6 +1137,9 @@ ChunkCompletionTransaction RenderCache::prepareChunkCompletion(int64_t startSamp
             tx.outcome_ = ChunkRenderResult::MemoryLimitExceeded;
             return tx;
         }
+#if defined(OPENTUNE_RENDER_COMMIT_TEST_HOOKS)
+        recordRenderCommitCandidatePcmHook(tx.newAudio_->data());
+#endif
     }
 
     // 投影视图判定 settled 并构建 canonical 候选；不写 chunk。
@@ -1183,8 +1162,10 @@ ChunkCompletionTransaction RenderCache::prepareChunkCompletion(int64_t startSamp
             projected.padTrail = 0;
         }
         tx.settled_ = isCanonicalSettledLocked_(&projected);
-        if (tx.settled_)
+        if (tx.settled_) {
             tx.canonicalCandidate_ = buildCanonicalSnapshotFor(&projected);
+            publishedSnapshot_.ensureFreeSlots(2); // commit and possible prepared rollback
+        }
     }
 
     tx.commitReady_ = true;
@@ -1237,8 +1218,7 @@ RenderCache::ChunkRenderResult ChunkCompletionTransaction::finish()
     if (!committed_)
         return outcome_;
 
-    // 发布后、SRC 前：canonical 收集（等价基线 publishLocked 的 publish+collect，
-    // 只有 settled 才发布；域锁内禁止 collect，故在域锁外恢复）。
+    // Reclaim the previous canonical generation outside the commit's domain lock.
     if (settled_) {
         const juce::SpinLock::ScopedLockType guard(cache_->lock_);
         cache_->publishedSnapshot_.collect();
@@ -1287,7 +1267,7 @@ void ChunkCompletionTransaction::rollbackPreparedFailure() noexcept
     chunk.padLead = projectedChunk_.padLead;
     chunk.padTrail = projectedChunk_.padTrail;
     chunk.publishedRevision = audioCompletion_ ? previousPublishedRevision_ : 0;
-    cache_->publishedSnapshot_.publish(replacedCanonical_);
+    cache_->publishedSnapshot_.publishNoReclaim(replacedCanonical_);
     cache_->publishedSnapshot_.collect();
 }
 
@@ -1367,11 +1347,8 @@ RenderCache::StateSnapshot RenderCache::getStateSnapshot() const {
         snapshot.canonicalSettled = isCanonicalSettledLocked_();
         for (const auto& [key, chunk] : chunks_) {
             juce::ignoreUnused(key);
-
             snapshot.hasPublishedAudio = snapshot.hasPublishedAudio
                 || (chunk.publishedRevision > 0 && chunk.audio != nullptr && !chunk.audio->empty());
-            snapshot.hasNonBlankChunks = snapshot.hasNonBlankChunks
-                || chunk.status != Chunk::Status::Blank;
 
             switch (chunk.status) {
                 case Chunk::Status::Idle: ++snapshot.chunkStats.idle; break;

@@ -29,13 +29,13 @@
 #include "../../StandaloneArrangement.h"
 #include "../Utils/ZoomSensitivityConfig.h"
 #include "../Utils/KeyShortcutConfig.h"
+#include "../../Utils/PlayHeadState.h"
 #include "../../Utils/TimelineDisplayMode.h"
 #include "../../Utils/TrackConstants.h"
 
 namespace OpenTune {
 
 class OpenTuneAudioProcessor;
-struct PlayHeadState;
 
 struct ArrangementViewComponentTestProbe;
 
@@ -94,7 +94,7 @@ public:
         virtual void arrangementViewportChanged() {}
         // View emits playhead position requests only (ruler seek / empty-space seek).
         // The editor owns transport decisions; the view never drives transport state.
-        virtual bool playheadPositionChangeRequested(double /*timeSeconds*/) { return false; }
+        virtual void playheadPositionChangeRequested(double /*timeSeconds*/) {}
         virtual bool pointerShortcutRequested(KeyShortcutConfig::ShortcutId /*id*/) { return false; }
         virtual void playPauseToggleRequested() {}
     };
@@ -105,7 +105,7 @@ public:
     void paint(juce::Graphics& g) override;
     void resized() override;
     void onHeartbeatTick();
-    // 命令提交当次把呈现秒写入播放头缓存并重绘：暂停 seek 的首个新帧提前一帧。
+    // 构造时建立初始呈现：一次一致快照写入播放头缓存并重绘。
     void commitPresentedPlayhead();
 
     void mouseDown(const juce::MouseEvent& e) override;
@@ -138,11 +138,7 @@ public:
     void setZoomSensitivity(const ZoomSensitivityConfig::ZoomSensitivitySettings& settings) { zoomSensitivity_ = settings; }
     void setShortcutSettings(const KeyShortcutConfig::KeyShortcutSettings& settings) { shortcutSettings_ = settings; }
     void setTimelineDisplayMode(TimelineDisplayMode mode);
-    TimelineDisplayMode getTimelineDisplayMode() const noexcept { return displayMode_; }
     void refreshLocalizedText();
-
-    // 缩放状态管理
-    void resetUserZoomFlag() { userHasManuallyZoomed_ = false; }
 
     void addListener(Listener* listener);
     void removeListener(Listener* listener);
@@ -212,12 +208,10 @@ private:
         double pps) const;
 
     void onScrollVBlankCallback(double timestampSec);
-    double readPlayheadSeconds() const;
-    // 应用「显示不回退」规则并记录本帧显示值；块内回退保持，真实回退跟随。
-    double resolveDisplayedPlayheadSeconds(double candidateSeconds);
-
-    // 播放头呈现提交：缓存、脏区账本与重绘的唯一写点。
-    void commitPlayheadPresentation(double seconds);
+    void followPlayback(double playheadTime, double timestampSec);
+    PlayheadPresentationHold playheadPresentation_;
+    bool playheadIsPlayingForPaint_ = false;
+    void commitPlayheadPresentation(bool playing);
 
 private:
     void updateScrollBars();
@@ -287,8 +281,6 @@ private:
 
     TimelineDisplayMode displayMode_ = TimelineDisplayMode::Time;
 
-    bool lastObservedPlayHeadPlaying_{false};
-
     juce::Colour playheadColour_{UIColors::playhead};
     int verticalScrollOffset_{0};
     int visibleTrackCount_{kDefaultVisibleTracks};  // synced from TrackPanel via PluginEditor
@@ -316,8 +308,6 @@ private:
     void prepareCoverageCompositeTiles();
 
     // Smooth scrolling
-    // 用户是否手动调整过缩放（用于避免自动缩放覆盖用户设置）
-    bool userHasManuallyZoomed_ = false;
     bool playbackCoveragePreparationActive_ = false;
     int64_t playbackPrepareNextTile_ = 0;
     int64_t playbackPrepareFirstTile_ = 0;
@@ -461,12 +451,8 @@ private:
     double fadeStartOutDuration_{0.0};
     uint64_t dragOperationPlacementId_{0};
 
-    // 滚动跟随独立 VBlank 附件（仅负责滚动，不影响 Overlay 的 VBlank）
+    // VBlank 统一推进播放头，播放中同时跟随视口。
     std::unique_ptr<juce::VBlankAttachment> scrollVBlankAttachment_;
-
-    // 播放头展示缓存（retained drawing），由 processor-owned PlayHeadState 驱动
-    double playheadTimeForPaint_ = 0.0;
-    double lastDisplayedPlayheadSeconds_ = -1.0;
 
     // Import drop preview state (transient, cleared on drop/cancel)
     ImportDropPreview importDropPreview_;

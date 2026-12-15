@@ -78,16 +78,6 @@ juce::Image makeAuroraSidebarSurfaceCurve(int width, int height)
     return surface;
 }
 
-juce::String buildAutoButtonTooltip(const ParameterPanel::AutoButtonPresentation& presentation)
-{
-    juce::String tooltip = presentation.tooltip;
-    if (tooltip.isEmpty()) {
-        tooltip = LOC_RAW("AUTO corrects pitch by snapping to nearby scale notes.");
-    }
-
-    return tooltip;
-}
-
 /** 分组工具按钮的右下角箭头命中区边长。 */
 constexpr int kGroupArrowZoneSize = 14;
 /** 长按触发子工具 flyout 的毫秒数。 */
@@ -159,11 +149,10 @@ std::vector<ToolId> drawGroupMembers(bool openDyne, bool mixEnabled)
         return { ToolId::DrawNote, ToolId::LineAnchor, ToolId::HandDraw, ToolId::Eraser };
     return { ToolId::HandDraw, ToolId::Eraser };
 }
-
 } // namespace
 
-ParameterPanel::ToolIconButton::ToolIconButton(int toolId, const juce::String& name, const juce::String& tooltip)
-    : juce::Button(name), toolId_(toolId)
+ParameterPanel::ToolIconButton::ToolIconButton(const juce::String& name, const juce::String& tooltip)
+    : juce::Button(name)
 {
     setTooltip(tooltip);
     setClickingTogglesState(true);
@@ -292,38 +281,15 @@ void ParameterPanel::ToolIconButton::paintButton(juce::Graphics& g, bool shouldD
 
     if (textIcon_.isNotEmpty())
     {
-        if (subTextIcon_.isNotEmpty())
-        {
-            auto textArea = getLocalBounds().toFloat();
-            const float mainFontSize = 16.0f;
-            const float subFontSize = 11.0f;
-
-            auto mainArea = textArea.removeFromTop(textArea.getHeight() * 0.55f);
-            g.setColour(active ? juce::Colours::white.withAlpha(0.96f)
-                               : (isOverdose ? juce::Colour(Overdose::Colors::PrimaryPink).withAlpha(0.90f)
-                                             : UIColors::textPrimary));
-            g.setFont(UIColors::getUIFont(mainFontSize));
-            g.drawText(textIcon_, mainArea, juce::Justification::centredBottom);
-
-            g.setColour(UIColors::textSecondary);
-            g.setFont(UIColors::getUIFont(subFontSize));
-            g.drawText(subTextIcon_, textArea, juce::Justification::centredTop);
-        }
-        else
-        {
-            g.setColour(active ? juce::Colours::white.withAlpha(0.96f)
-                               : (isOverdose ? juce::Colour(Overdose::Colors::PrimaryPink).withAlpha(0.90f)
-                                             : UIColors::textPrimary));
-            g.setFont(UIColors::getUIFont(16.0f));
-            g.drawText(textIcon_, getLocalBounds().toFloat(), juce::Justification::centred);
-        }
+        g.setColour(active ? juce::Colours::white.withAlpha(0.96f)
+                           : (isOverdose ? juce::Colour(Overdose::Colors::PrimaryPink).withAlpha(0.90f)
+                                         : UIColors::textPrimary));
+        g.setFont(UIColors::getUIFont(16.0f));
+        g.drawText(textIcon_, getLocalBounds().toFloat(), juce::Justification::centred);
     }
     else if (!iconPath_.isEmpty())
     {
-        const bool legacyIcon = toolId_ == static_cast<int>(ToolId::Eraser);
         auto iconArea = getLocalBounds().toFloat();
-        if (legacyIcon)
-            iconArea = iconArea.reduced(10.0f);
         auto iconColor = active ? juce::Colours::white.withAlpha(0.96f)
                                 : (isOverdose ? juce::Colour(Overdose::Colors::PrimaryPink).withAlpha(0.85f)
                                               : UIColors::textPrimary);
@@ -336,10 +302,7 @@ void ParameterPanel::ToolIconButton::paintButton(juce::Graphics& g, bool shouldD
             iconColor = active ? iconColor : iconColor.brighter(0.15f);
         }
 
-        if (legacyIcon)
-            ToolbarIcons::drawIcon(g, iconPath_, iconArea, iconColor);
-        else
-            ToolbarIcons::drawToolButtonIcon(g, iconPath_, iconArea, iconColor);
+        ToolbarIcons::drawToolButtonIcon(g, iconPath_, iconArea, iconColor);
     }
 
 }
@@ -479,7 +442,7 @@ private:
         for (const auto tool : members)
         {
             const auto meta = getGroupToolMeta(tool);
-            auto* item = items_.add(new FlyoutToolButton(static_cast<int>(tool), meta.localizedName, meta.tooltip));
+            auto* item = items_.add(new FlyoutToolButton(meta.localizedName, meta.tooltip));
             item->setIcon(meta.icon);
             item->setTitle(meta.localizedName);
             // 活动高亮：remembered 即当前活动子工具（setActiveTool 会同步更新 remembered）
@@ -565,7 +528,7 @@ private:
 };
 
 ParameterPanel::GroupToolButton::GroupToolButton(const juce::String& name, const juce::String& tooltip)
-    : ToolIconButton(0, name, tooltip)
+    : ToolIconButton(name, tooltip)
 {
     flyout_ = std::make_unique<ToolGroupFlyout>(*this);
 }
@@ -916,7 +879,9 @@ ParameterPanel::ParameterPanel()
     retuneSpeedSlider_.getProperties().set("minimalKnob", true);
     // Accessibility: key steps (normal, Alt, Page). onCommit waits until the keys stop.
     retuneSpeedSlider_.setKeySteps(1.0, 0.1, 10.0);
-    retuneSpeedSlider_.onCommit = [this] { onRetuneSpeedChanged(); };
+    retuneSpeedSlider_.onCommit = [this] {
+        notifyParameterChanged(AudioEditingScheme::ParameterId::RetuneSpeed, static_cast<float>(retuneSpeedSlider_.getValue()) / 100.0f);
+    };
     contentComponent_.addAndMakeVisible(retuneSpeedSlider_);
     retuneSpeedSlider_.setTooltip(LOC(kTooltipRetuneSpeed));
 
@@ -939,10 +904,16 @@ ParameterPanel::ParameterPanel()
     flexTuneSlider_.setTooltip(LOC_RAW("Selected notes: keep natural pitch outside this distance from the target. Zero is off."));
     humanizeSlider_.setTooltip(LOC_RAW("Selected notes: slow correction on long sustains without changing the attack."));
     flexTuneSlider_.onCommit = [this] {
-        listeners_.call([this](Listener& l) { l.flexTuneChanged(static_cast<float>(flexTuneSlider_.getValue())); });
+        listeners_.call([this](Listener& l) {
+            l.parameterChanged(AudioEditingScheme::ParameterId::FlexTune,
+                               static_cast<float>(flexTuneSlider_.getValue()));
+        });
     };
     humanizeSlider_.onCommit = [this] {
-        listeners_.call([this](Listener& l) { l.humanizeChanged(static_cast<float>(humanizeSlider_.getValue()) / 100.0f); });
+        listeners_.call([this](Listener& l) {
+            l.parameterChanged(AudioEditingScheme::ParameterId::Humanize,
+                               static_cast<float>(humanizeSlider_.getValue()) / 100.0f);
+        });
     };
 
     setupLabel(vibratoDepthLabel_, LOC(kVibratoDepth));
@@ -952,7 +923,9 @@ ParameterPanel::ParameterPanel()
     setupLargeKnob(vibratoDepthSlider_, 0.0, 100.0, PitchControlConfig::kDefaultVibratoDepth, "%");
     vibratoDepthSlider_.getProperties().set("minimalKnob", true);
     vibratoDepthSlider_.setKeySteps(1.0, 0.1, 10.0);
-    vibratoDepthSlider_.onCommit = [this] { onVibratoDepthChanged(); };
+    vibratoDepthSlider_.onCommit = [this] {
+        notifyParameterChanged(AudioEditingScheme::ParameterId::VibratoDepth, static_cast<float>(vibratoDepthSlider_.getValue()));
+    };
     contentComponent_.addAndMakeVisible(vibratoDepthSlider_);
     vibratoDepthSlider_.setTooltip(LOC(kTooltipVibratoDepth));
 
@@ -963,7 +936,9 @@ ParameterPanel::ParameterPanel()
     setupLargeKnob(vibratoRateSlider_, 3.0, 12.0, PitchControlConfig::kDefaultVibratoRateHz, " Hz");
     vibratoRateSlider_.getProperties().set("minimalKnob", true);
     vibratoRateSlider_.setKeySteps(0.1, 0.01, 1.0);
-    vibratoRateSlider_.onCommit = [this] { onVibratoRateChanged(); };
+    vibratoRateSlider_.onCommit = [this] {
+        notifyParameterChanged(AudioEditingScheme::ParameterId::VibratoRate, static_cast<float>(vibratoRateSlider_.getValue()));
+    };
     contentComponent_.addAndMakeVisible(vibratoRateSlider_);
     vibratoRateSlider_.setTooltip(LOC(kTooltipVibratoRate));
 
@@ -986,7 +961,7 @@ ParameterPanel::ParameterPanel()
     noteSplitSlider_.setTooltip(LOC(kTooltipNoteSplit));
 
     // ========== Tools Section ==========
-    autoTuneToolButton_ = std::make_unique<ToolIconButton>(0, "Auto", LOC(kTooltipAutoTune));
+    autoTuneToolButton_ = std::make_unique<ToolIconButton>("Auto", LOC(kTooltipAutoTune));
     autoTuneToolButton_->setClickingTogglesState(false);
     autoTuneToolButton_->setTextIcon("AUTO");
     autoTuneToolButton_->onClick = [this] {
@@ -994,7 +969,7 @@ ParameterPanel::ParameterPanel()
     };
     toolStrip_.addAndMakeVisible(*autoTuneToolButton_);
 
-    selectToolButton_ = std::make_unique<ToolIconButton>(1, "Select", LOC(kTooltipSelect));
+    selectToolButton_ = std::make_unique<ToolIconButton>("Select", LOC(kTooltipSelect));
     selectToolButton_->setRadioGroupId(1001);
     selectToolButton_->setToggleState(true, juce::dontSendNotification);
     selectToolButton_->setIcon(ToolbarIcons::getSelectIcon());
@@ -1042,7 +1017,7 @@ ParameterPanel::ParameterPanel()
     // ⚡️ vocal-time-stretch §8.4 — Time tool palette button.
     // toolId=5 matches ToolId::TimeTool; tooltip uses 'T' shortcut to align
     // with PianoRollToolHandler::keyPressed binding.
-    timeToolButton_ = std::make_unique<ToolIconButton>(5, "TimeTool", LOC(kTooltipTimeTool) + "\nT");
+    timeToolButton_ = std::make_unique<ToolIconButton>("TimeTool", LOC(kTooltipTimeTool) + "\nT");
     timeToolButton_->setRadioGroupId(1001);
     timeToolButton_->setIcon(ToolbarIcons::getTimeToolIcon());
     timeToolButton_->onClick = [this] { onToolClicked(5); };
@@ -1050,20 +1025,20 @@ ParameterPanel::ParameterPanel()
     toolStrip_.addChildComponent(*timeToolButton_);
 
     // ── OpenDyne 工具按钮（OpenDyne 专属，OpenTune 初态隐藏） ──
-    volumeEnvelopeToolButton_ = std::make_unique<ToolIconButton>(7, "VolumeEnvelope", LOC(kToolODVolumeEnvelope));
+    volumeEnvelopeToolButton_ = std::make_unique<ToolIconButton>("VolumeEnvelope", LOC(kToolODVolumeEnvelope));
     volumeEnvelopeToolButton_->setRadioGroupId(1001);
     volumeEnvelopeToolButton_->setIcon(ToolbarIcons::getVolumeEnvelopeToolIcon());
     volumeEnvelopeToolButton_->onClick = [this] { onToolClicked(7); };
     toolStrip_.addChildComponent(*volumeEnvelopeToolButton_);
 
-    scissorsToolButton_ = std::make_unique<ToolIconButton>(8, "Scissors", LOC(kToolODScissors));
+    scissorsToolButton_ = std::make_unique<ToolIconButton>("Scissors", LOC(kToolODScissors));
     scissorsToolButton_->setRadioGroupId(1001);
     scissorsToolButton_->setIcon(ToolbarIcons::getScissorsToolIcon());
     scissorsToolButton_->onClick = [this] { onToolClicked(8); };
     toolStrip_.addChildComponent(*scissorsToolButton_);
 
     // EQ tool button (visible in both OpenTune and OpenDyne modes)
-    eqToolButton_ = std::make_unique<ToolIconButton>(11, "EQ", LOC_RAW("EQ frequency equalizer"));
+    eqToolButton_ = std::make_unique<ToolIconButton>("EQ", LOC_RAW("EQ frequency equalizer"));
     eqToolButton_->setRadioGroupId(1001);
     eqToolButton_->setIcon(ToolbarIcons::getEqIcon());
     eqToolButton_->onClick = [this] { onToolClicked(11); };
@@ -1472,7 +1447,12 @@ void ParameterPanel::refreshLocalizedText()
     pitchGridSelector_.changeItemText(3, LOC(kKeyScale));
     
     // 更新工具按钮 tooltip
-    setAutoButtonPresentation(autoButtonPresentation_);
+    if (autoTuneToolButton_)
+    {
+        // OpenTune（CorrectedF0Primary）显示 AUTO；OpenDyne（NotesPrimary）显示 SNAP。
+        autoTuneToolButton_->setTextIcon(openDyneMode_ ? "SNAP" : "AUTO");
+        autoTuneToolButton_->setTooltip(LOC_RAW("AUTO corrects pitch by snapping to nearby scale notes."));
+    }
     if (selectToolButton_)
         selectToolButton_->setTooltip(LOC(kTooltipSelect));
     if (timeToolButton_)
@@ -1700,19 +1680,6 @@ void ParameterPanel::setOpenDyneMode(bool enabled, bool mixEnabled)
     toolStrip_.resized();
 }
 
-void ParameterPanel::setAutoButtonPresentation(const AutoButtonPresentation& presentation)
-{
-    autoButtonPresentation_ = presentation;
-    if (autoTuneToolButton_ == nullptr) {
-        return;
-    }
-
-    // OpenTune（CorrectedF0Primary）显示 AUTO；OpenDyne（NotesPrimary）显示 SNAP。
-    // setOpenDyneMode → refreshLocalizedText → setAutoButtonPresentation 自动同步。
-    autoTuneToolButton_->setTextIcon(openDyneMode_ ? "SNAP" : "AUTO");
-    autoTuneToolButton_->setTooltip(buildAutoButtonTooltip(autoButtonPresentation_));
-}
-
 // Getters and Setters
 
 void ParameterPanel::setRetuneSpeed(float speed)
@@ -1720,19 +1687,9 @@ void ParameterPanel::setRetuneSpeed(float speed)
     retuneSpeedSlider_.setValue(speed, juce::dontSendNotification);
 }
 
-float ParameterPanel::getRetuneSpeed() const
-{
-    return static_cast<float>(retuneSpeedSlider_.getValue());
-}
-
 void ParameterPanel::setVibratoDepth(float value)
 {
     vibratoDepthSlider_.setValue(value, juce::dontSendNotification);
-}
-
-float ParameterPanel::getVibratoDepth() const
-{
-    return static_cast<float>(vibratoDepthSlider_.getValue());
 }
 
 void ParameterPanel::setVibratoRate(float value)
@@ -1766,11 +1723,6 @@ void ParameterPanel::cancelPendingEdits()
     vibratoDepthSlider_.cancelPending();
     vibratoRateSlider_.cancelPending();
     noteSplitSlider_.cancelPending();
-}
-
-float ParameterPanel::getVibratoRate() const
-{
-    return static_cast<float>(vibratoRateSlider_.getValue());
 }
 
 juce::Component* ParameterPanel::getToolComponent(ToolId tool)
@@ -1837,19 +1789,9 @@ void ParameterPanel::setContentScrollY(int y)
     viewport_.setViewPosition(viewport_.getViewPositionX(), y);
 }
 
-void ParameterPanel::onRetuneSpeedChanged()
+void ParameterPanel::notifyParameterChanged(AudioEditingScheme::ParameterId id, float value)
 {
-    listeners_.call([this](Listener& l) { l.retuneSpeedChanged(static_cast<float>(retuneSpeedSlider_.getValue())); });
-}
-
-void ParameterPanel::onVibratoDepthChanged()
-{
-    listeners_.call([this](Listener& l) { l.vibratoDepthChanged(static_cast<float>(vibratoDepthSlider_.getValue())); });
-}
-
-void ParameterPanel::onVibratoRateChanged()
-{
-    listeners_.call([this](Listener& l) { l.vibratoRateChanged(static_cast<float>(vibratoRateSlider_.getValue())); });
+    listeners_.call([id, value](Listener& listener) { listener.parameterChanged(id, value); });
 }
 
 void ParameterPanel::onNoteSplitChanged()

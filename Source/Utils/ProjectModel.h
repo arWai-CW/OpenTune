@@ -17,6 +17,7 @@
 #include <juce_graphics/juce_graphics.h>
 
 #include <cstdint>
+#include <optional>
 #include <vector>
 #include "PitchControlConfig.h"
 
@@ -35,7 +36,6 @@ namespace OpenTune {
 // ============================================================================
 
 struct ProjectHeader {
-    int projectFormatVersion{4};
     juce::String appVersion;
     juce::String projectName{"Untitled"};
     juce::String projectId;
@@ -49,19 +49,11 @@ struct ProjectHeader {
 
 struct ProjectSettings {
     double bpm{120.0};
-    double sampleRate{0.0};
     int timeSignatureNumerator{4};
     int timeSignatureDenominator{4};
     int selectedTrackId{0};
-    uint64_t selectedPlacementId{0};
     // 0 = 旧工程未记录可见轨道头数量，加载时按占用轨道推断。
     int visibleTrackCount{0};
-    int activeTrackId{0};
-    double scrollX{0.0};
-    double scrollY{0.0};
-    double zoomLevel{1.0};
-    double verticalZoom{1.0};
-    double timelineOriginSeconds{0.0};
 };
 
 // ============================================================================
@@ -73,22 +65,22 @@ struct ProjectSourceEntry {
     juce::String displayName;
     juce::String originalImportPath;         // 用户导入时的原始路径
     juce::String relativeMediaPath;           // 工程目录下的相对媒体路径
-    double sampleRate{0.0};
-    int numChannels{0};
-    int64_t lengthSamples{0};
-    double lengthSeconds{0.0};
-    juce::String contentHash;                 // 文件内容哈希，用于去重
-    int64_t fileSizeBytes{0};
 };
 
 // ============================================================================
 // Content 持久化条目
 // ============================================================================
 
+struct PitchAnalysisSnapshot {
+    int hopSize{0};
+    double sampleRate{0.0};
+    std::vector<float> originalF0;
+    std::vector<float> originalEnergy;
+};
+
 struct ProjectContentEntry {
     ContentKey contentKey;
     uint64_t sourceId{0};
-    bool retired{false};
     ContentKey lineageParentContentKey;
 
     // Source window (provenance)
@@ -110,15 +102,20 @@ struct ProjectContentEntry {
         int startFrame{0};
         int endFrame{0};
         uint8_t source{0};              // PitchCorrectionSegment::Source 枚举值
-        float retuneSpeed{PitchControlConfig::kDefaultRetuneSpeedNormalized};
-        float pitchDriftScale = 1.0f;
-        float vibratoDepth{PitchControlConfig::kDefaultVibratoDepth};
-        float vibratoRate{PitchControlConfig::kDefaultVibratoRateHz};
         std::vector<float> f0Data;
+        std::vector<float> baseF0Data;
+        float retuneSpeed{0.5f};
+        float vibratoDepth{0.0f};
+        float vibratoRate{5.5f};
+        float pitchDriftScale{1.0f};
+        // 参数快照的授权源；缺省 false = 由音符派生（1.8.3 音符权威行为）。
+        bool parametersAuthored{false};
     };
     std::vector<SegmentEntry> correctionSegments;
     std::vector<F0FrameRange> erasedRanges;
-    double f0OriginSeconds = 0.0;
+    double pitchOriginSeconds = 0.0;    // F0 帧 0 的内容本地秒（切片子帧相位，v9）
+
+    std::optional<PitchAnalysisSnapshot> pitchAnalysis;
 
     // TimeGrid (v7 vocal-time-stretch)
     struct TimeGridEntry {
@@ -154,25 +151,9 @@ struct ProjectContentEntry {
 
     // Reference features (用于对齐参考)
     struct ReferenceFeatureEntry {
-        int analysisRevision{0};
         uint8_t status{0};              // ReferenceFeatureStatus 枚举值
-        uint8_t producer{0};            // ReferenceFeatureProducer 枚举值
         int64_t inputFingerprint{0};
-        double sourceDurationSeconds{0.0};
-        juce::String errorMessage;
-
-        // Pitch features (notes)
-        std::vector<Note> pitchNotes;
-
-        // Timing features (anchors)
-        struct TimingAnchorEntry {
-            uint64_t anchorId{0};
-            double sourceSeconds{0.0};
-            float strength{0.0f};
-            uint8_t kind{0};            // ReferenceTimingAnchorKind 枚举值
-            float confidence{0.0f};
-        };
-        std::vector<TimingAnchorEntry> timingAnchors;
+        std::vector<double> onsetSeconds;
     };
     ReferenceFeatureEntry referenceFeatures;
 
@@ -196,7 +177,6 @@ struct ProjectPlacementEntry {
 
 struct ProjectTrackEntry {
     int trackId{0};
-    juce::String name;
     float gain{1.0f};
     bool mute{false};
     bool solo{false};

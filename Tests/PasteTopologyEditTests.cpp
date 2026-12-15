@@ -1,17 +1,14 @@
-#include "ContentEditCommandsStub.h"
 #include "Content/EditableContentSnapshot.h"
 #include "Utils/PasteTopologyEdit.h"
-#include "Utils/PianoRollNotePatchAction.h"
+#include "NoteCompare.h"
 #include <algorithm>
 #include <iostream>
-#include <memory>
 #include <utility>
 #include <vector>
 
 namespace {
 
 using namespace OpenTune;
-using namespace OpenTune::TestSupport;
 
 Note makeNote(double start, double end, float pitch)
 {
@@ -29,38 +26,8 @@ Note makeNote(double start, double end, float pitch)
     return note;
 }
 
-bool sameNote(const Note& left, const Note& right)
-{
-    return left.startTime == right.startTime
-        && left.endTime == right.endTime
-        && left.pitch == right.pitch
-        && left.originalPitch == right.originalPitch
-        && left.retuneSpeed == right.retuneSpeed
-        && left.vibratoDepth == right.vibratoDepth
-        && left.vibratoRate == right.vibratoRate
-        && left.outputGainDb == right.outputGainDb
-        && left.pitchDriftScale == right.pitchDriftScale
-        && left.dirty == right.dirty
-        && left.eq == right.eq;
-}
-
-bool sameNotes(const std::vector<Note>& left, const std::vector<Note>& right)
-{
-    if (left.size() != right.size())
-        return false;
-    for (size_t i = 0; i < left.size(); ++i) {
-        if (!sameNote(left[i], right[i]))
-            return false;
-    }
-    return true;
-}
-
-bool samePatch(const ContentNoteRangePatch& left, const ContentNoteRangePatch& right)
-{
-    return left.affectedRange.startSeconds == right.affectedRange.startSeconds
-        && left.affectedRange.endSeconds == right.affectedRange.endSeconds
-        && sameNotes(left.afterNotesInRange, right.afterNotesInRange);
-}
+using OpenTune::TestSupport::sameNote;
+using OpenTune::TestSupport::sameNotes;
 
 EditableContentSnapshot makeSnapshot()
 {
@@ -125,7 +92,7 @@ bool checkTopologyOverlapTrim()
     if (plan.status != PasteNotesStatus::Ready)
         return false;
 
-    // before patch：原音符完整 [0,10]；after patch：原音符截短为 [0,5] + 粘贴 [5,8]
+    // 前像即入参快照：原音符完整 [0,10]；after patch：原音符截短为 [0,5] + 粘贴 [5,8]
     // （粘贴音符保持 dirty=true，原音符截短部分由归一化保持原 dirty）
     const std::vector<Note> beforeExpected = { makeNote(0.0, 10.0, 220.0f) };
     std::vector<Note> afterExpected = {
@@ -133,9 +100,7 @@ bool checkTopologyOverlapTrim()
         makeNote(5.0, 8.0, 261.63f),
     };
     afterExpected[1].dirty = true;
-    if (plan.beforePatch.affectedRange.startSeconds != 0.0
-        || plan.beforePatch.affectedRange.endSeconds != 10.0
-        || !sameNotes(plan.beforePatch.afterNotesInRange, beforeExpected)
+    if (!sameNotes(snapshot.notes, beforeExpected)
         || plan.afterPatch.affectedRange.startSeconds != 0.0
         || plan.afterPatch.affectedRange.endSeconds != 10.0
         || !sameNotes(plan.afterPatch.afterNotesInRange, afterExpected))
@@ -147,54 +112,6 @@ bool checkTopologyOverlapTrim()
     return merged.size() == 2
         && merged[0].startTime == 0.0 && merged[0].endTime == 5.0
         && merged[1].startTime == 5.0 && merged[1].endTime == 8.0;
-}
-
-class RecordingCommands final : public ContentEditCommandsStub
-{
-public:
-    ContentKey lastKey;
-    std::vector<ContentNoteRangePatch> notePatches;
-
-    bool replaceContentNotesForFullMutation(ContentKey, std::vector<Note>) override { return false; }
-    ContentCommitSnapshot commitNoteTopologyPatch(ContentKey key, ContentNoteRangePatch patch) override
-    {
-        lastKey = key;
-        notePatches.push_back(std::move(patch));
-        return {};
-    }
-    ContentCommitSnapshot commitNotesAndSegments(
-        ContentKey, std::vector<Note>, std::vector<PitchCorrectionSegment>,
-        ContentEditRangeFrames, std::vector<NoteRangeSeconds>, std::vector<int>) override { return {}; }
-    ContentCommitSnapshot commitNotesAndSegmentsWithOriginalF0(
-        ContentKey, std::vector<Note>, std::vector<PitchCorrectionSegment>, ContentEditRangeFrames,
-        std::vector<NoteRangeSeconds>, std::vector<float>, std::optional<std::vector<F0FrameRange>>,
-        std::vector<int>) override { return {}; }
-    TimeGridReplayResult replaceTimeGridIfCurrent(ContentKey,
-        const std::shared_ptr<const TimeGridSnapshot>&,
-        std::shared_ptr<const TimeGridSnapshot>) override { return TimeGridReplayResult::Missing; }
-    bool applyPitchShiftState(ContentKey, const PitchShiftEditState&) override { return false; }
-};
-
-bool checkUndoRedoUsesBoundKey()
-{
-    const ContentKey key{ DomainKind::StandaloneClip, 37, 1 };
-    const auto snapshot = makeSnapshot();
-    std::vector<Note> clipboard = { makeNote(5.0, 8.0, 261.63f) };
-    const auto plan = planPasteNotesEdit(snapshot, clipboard, 5.0, snapshot.notesRevision);
-    if (plan.status != PasteNotesStatus::Ready)
-        return false;
-
-    auto commands = std::make_shared<RecordingCommands>();
-    PianoRollNotePatchAction action(
-        commands, key, "Paste", plan.beforePatch, plan.afterPatch);
-
-    action.undo();
-    if (commands->lastKey != key || commands->notePatches.size() != 1
-        || !samePatch(commands->notePatches.back(), plan.beforePatch))
-        return false;
-    action.redo();
-    return commands->lastKey == key && commands->notePatches.size() == 2
-        && samePatch(commands->notePatches.back(), plan.afterPatch);
 }
 
 } // namespace
@@ -211,10 +128,6 @@ int main()
     }
     if (!checkTopologyOverlapTrim()) {
         std::cerr << "Paste topology overlap trim failed\n";
-        return 1;
-    }
-    if (!checkUndoRedoUsesBoundKey()) {
-        std::cerr << "Paste undo/redo bound key failed\n";
         return 1;
     }
     return 0;

@@ -2,7 +2,6 @@
 #include "Utils/TimeCoordinate.h"
 #include "ContentSnapshotProjection.h"
 #include "../Utils/PlaybackSampleGeometry.h"
-#include <algorithm>
 #include <cmath>
 #include <utility>
 
@@ -24,40 +23,6 @@ ContentKey CaptureSegmentContent::contentKey() const
 std::shared_ptr<const EditableContentSnapshot> CaptureSegmentContent::snapshotContent() const
 {
     return std::make_shared<const EditableContentSnapshot>(makeContentSnapshot(content_));
-}
-
-void CaptureSegmentContent::retireContent(ContentKey key)
-{
-    if (key != contentKey()) return;
-    CaptureRetiredRecord record;
-    record.key = key;
-    record.content = std::move(content_);
-    captureRetired_.push_back(std::move(record));
-
-    // 与 Standalone retire 对齐：active content 重置为默认 bootstrap identity/revision 1。
-    content_ = ContentState{};
-}
-
-void CaptureSegmentContent::reviveContent(ContentKey key)
-{
-    if (key != contentKey()) return;
-    for (auto it = captureRetired_.begin(); it != captureRetired_.end(); ++it) {
-        if (it->key == key) {
-            content_ = std::move(it->content);
-            // 与 Standalone revive 对齐：恢复后推进一次 contentRevision。
-            ++content_.contentRevision;
-            captureRetired_.erase(it);
-            return;
-        }
-    }
-}
-
-void CaptureSegmentContent::releaseRetiredContent(ContentKey key)
-{
-    if (key != contentKey()) return;
-    captureRetired_.erase(std::remove_if(captureRetired_.begin(), captureRetired_.end(),
-        [&key](const CaptureRetiredRecord& r) { return r.key == key; }),
-        captureRetired_.end());
 }
 
 void CaptureSegmentContent::applyContentState(ContentState state)
@@ -108,9 +73,6 @@ void CaptureSegmentContent::applyAudioBuffer(const juce::AudioBuffer<float>& buf
 void CaptureSegmentContent::applyAudioBuffer(std::shared_ptr<const juce::AudioBuffer<float>> buffer,
                                              double sampleRate)
 {
-    if (buffer == nullptr)
-        return;
-
     const double durationSeconds = TimeCoordinate::samplesToSeconds(buffer->getNumSamples(), sampleRate);
 
     content_.audioBuffer = std::move(buffer);
@@ -140,8 +102,7 @@ void CaptureSegmentContent::applyAudioBuffer(std::shared_ptr<const juce::AudioBu
 
 void CaptureSegmentContent::applyOriginalF0State(OriginalF0State state)
 {
-    if (!content_.analysis.setOriginalF0State(state))
-        return;
+    content_.analysis.setOriginalF0State(state);
 }
 
 void CaptureSegmentContent::applyOriginalF0FailureReason(std::string reason)
@@ -157,6 +118,33 @@ void CaptureSegmentContent::applyDetectedKey(const DetectedKey& key)
         && std::abs(content_.analysis.detectedKey.confidence - key.confidence) <= 1.0e-6f)
         return;
     content_.analysis.detectedKey = key;
+}
+
+void CaptureSegmentContent::applySilentGaps(std::vector<SilentGap> silentGaps)
+{
+    content_.analysis.silentGaps = std::move(silentGaps);
+    ++content_.analysis.analysisRevision;
+}
+
+void CaptureSegmentContent::applyContent(std::optional<std::vector<Note>> notes,
+                                         std::shared_ptr<PitchCurve> curve)
+{
+    bool changed = false;
+    if (notes.has_value()) {
+        content_.notes = std::move(*notes);
+        for (auto& note : content_.notes)
+            note.outputGainDb = content_.volumeEnvelope.evalAt(note.startTime);
+        content_.noteTopologyInitialized = true;
+        ++content_.notesRevision;
+        changed = true;
+    }
+    if (curve != nullptr) {
+        content_.analysis.pitchCurve = curve->deriveCopy();
+        ++content_.pitchRevision;
+        changed = true;
+    }
+    if (changed)
+        ++content_.contentRevision;
 }
 
 void CaptureSegmentContent::applyNotes(std::vector<Note> notes)
@@ -225,11 +213,6 @@ bool CaptureSegmentContent::applyPitchShiftState(const PitchShiftEditState& stat
     ++content_.pitchRevision;
     ++content_.contentRevision;
     return true;
-}
-
-void CaptureSegmentContent::applyReferenceFeatures(const ReferenceFeatureSet& features)
-{
-    content_.analysis.referenceFeatures = features;
 }
 
 } // namespace OpenTune

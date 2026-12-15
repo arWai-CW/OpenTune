@@ -178,12 +178,9 @@ void afterChange(ControlOpContext& context)
         bridge->onStructureChanged();
 }
 
-/** A revert recipe using one arrangement.edit op at the current arrangement revision. null
-    when the instance does not report arrangement.v1. */
+/** A revert recipe using one arrangement.edit op at the current arrangement revision. */
 JsonValue editRecipe(ControlOpContext& context, JsonValue op, bool requiresConsent)
 {
-    if (!controlReportsCapability(context, "arrangement.v1"))
-        return JsonValue();
     auto ops = JsonValue::array();
     ops.append(std::move(op));
     auto params = JsonValue::object();
@@ -667,9 +664,6 @@ Result<JsonValue> runDelete(ControlOpContext& context, const EditParams& params,
 Result<JsonValue> runInPlace(ControlOpContext& context, const EditParams& params, const std::vector<ResolvedOp>& ops)
 {
     auto& processor = context.processor();
-    auto* arrangement = processor.getStandaloneArrangement();
-    if (arrangement == nullptr && !params.dryRun)
-        return controlOpError("INTERNAL", "", "the arrangement is not available");
 
     ControlWriteEnvelope envelope(context);
     const auto before = controlLivePlacements(context);
@@ -899,7 +893,7 @@ Result<JsonValue> runCopy(ControlOpContext& context, const CopyParams& params)
     if (controlArrangementRevision(context) != params.expectedArrangementRevision)
         return revisionConflict();
     auto& processor = context.processor();
-    if (processor.getStandaloneArrangement() == nullptr || processor.getStandaloneContentRepository() == nullptr)
+    if (processor.getStandaloneContentRepository() == nullptr)
         return controlOpError("INTERNAL", "", "the arrangement is not available");
 
     ControlWriteEnvelope envelope(context);

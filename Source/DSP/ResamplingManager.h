@@ -22,8 +22,8 @@ namespace OpenTune {
  */
 class ResamplingManager {
 public:
-    ResamplingManager();
-    ~ResamplingManager();
+    ResamplingManager() = default;
+    ~ResamplingManager() = default;
 
     /**
      * 为推理下采样音频
@@ -37,26 +37,6 @@ public:
         const float* input, size_t inputLength,
         double inputSR, double targetSR
     );
-
-    /**
-     * 为宿主上采样音频
-     * @param input 输入音频数据
-     * @param inputLength 输入长度
-     * @param inputSR 输入采样率
-     * @param targetSR 目标采样率
-     * @return 重采样后的音频数据
-     */
-    std::vector<float> upsampleForHost(
-        const float* input, size_t inputLength,
-        double inputSR, double targetSR
-    );
-
-    /**
-     * 来源零点开始的整段转换。窗口准备使用 resampleRange 的全局网格。
-     */
-    std::vector<float> resampleExactLength(
-        const float* input, size_t inputLength,
-        double inputSR, double targetSR, int outputLength);
 
     /** Real input support and finite aligned startup for [outputBegin,outputEnd).
      * The returned addresses are on the original input sample grid. */

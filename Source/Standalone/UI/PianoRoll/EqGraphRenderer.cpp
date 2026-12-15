@@ -660,8 +660,8 @@ void EqGraphRenderer::drawSpectrumBackground(juce::Graphics& g,
     // ── 层 4：峰值轨迹（辉光 + 高亮 + 白芯） ──
     // 辉光宽度随质量等级变化（源自 SRC glowQuality 控制）
     {
-        const float glowWidth = glowQuality_ >= 3 ? 5.5f : glowQuality_ >= 2 ? 4.8f : 3.4f;
-        const float glowAlpha = glowQuality_ >= 3 ? 0.14f : glowQuality_ >= 2 ? 0.12f : 0.08f;
+        const float glowWidth = 4.8f;
+        const float glowAlpha = 0.12f;
         const auto glowColor = curColor.interpolatedWith(juce::Colours::white, 0.35f);
         g.setColour(glowColor.withAlpha(glowAlpha));
         g.strokePath(peakPath, juce::PathStrokeType(glowWidth,
@@ -680,7 +680,7 @@ void EqGraphRenderer::drawSpectrumBackground(juce::Graphics& g,
 
     // ── 层 5：主频谱线（辉光 + 白色高亮） ──
     {
-        const float glowWidth = glowQuality_ >= 3 ? 3.4f : glowQuality_ >= 2 ? 2.8f : 2.2f;
+        const float glowWidth = 2.8f;
         g.setColour(curColor.withAlpha(0.10f));
         g.strokePath(linePath, juce::PathStrokeType(glowWidth,
             juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
@@ -932,140 +932,6 @@ void EqGraphRenderer::drawCrosshairAndHud(juce::Graphics& g, juce::Point<float> 
         g.drawText(hudText, juce::Rectangle<float>(hudX + 4.0f, hudY, hudW - 8.0f, hudH),
                    juce::Justification::centred, false);
     }
-}
-
-// ============================================================================
-// 图例（动态数量，按 settings_.filters 构建）
-// ============================================================================
-
-float EqGraphRenderer::measureLegendItemWidth(const juce::String& label) const
-{
-    juce::GlyphArrangement ga;
-    ga.addLineOfText(UIColors::getUIFontExact(9.0f), label, 0.0f, 0.0f);
-    return ga.getNumGlyphs() > 0
-        ? ga.getBoundingBox(0, ga.getNumGlyphs(), false).getWidth()
-        : 0.0f;
-}
-
-std::vector<EqGraphRenderer::LegendItem> EqGraphRenderer::buildLegendItems() const
-{
-    std::vector<LegendItem> items;
-    items.reserve(settings_.filters.size() + 1);
-
-    {
-        LegendItem combined;
-        combined.isCombined = true;
-        combined.filterIndex = -1;
-        combined.label = "Combined";
-        combined.color = combinedCurveColor();
-        combined.enabled = true;
-        items.push_back(combined);
-    }
-
-    for (int i = 0; i < static_cast<int>(settings_.filters.size()); ++i)
-    {
-        const auto& f = settings_.filters[i];
-        juce::String label;
-        switch (f.type)
-        {
-        case EqFilterType::LowCut:    label = "LowCut";    break;
-        case EqFilterType::LowShelf:  label = "LowShelf";  break;
-        case EqFilterType::Peak:      label = "Peak";      break;
-        case EqFilterType::HighShelf: label = "HighShelf"; break;
-        case EqFilterType::HighCut:   label = "HighCut";   break;
-        }
-        LegendItem item;
-        item.isCombined = false;
-        item.filterIndex = i;
-        item.label = label;
-        item.color = bandColor(i);
-        item.enabled = isCurveVisible(i);
-        items.push_back(item);
-    }
-    return items;
-}
-
-juce::Rectangle<float> EqGraphRenderer::legendBounds(const std::vector<LegendItem>& items) const
-{
-    float totalWidth = 0.0f;
-    const float itemHeight = 12.0f;
-    const float gap = 8.0f;
-    const float swatchW = 14.0f;
-
-    for (const auto& item : items)
-        totalWidth += swatchW + measureLegendItemWidth(item.label) + gap;
-
-    return { graphBounds_.getRight() - totalWidth - 14.0f, graphBounds_.getY() + 12.0f, totalWidth, itemHeight };
-}
-
-void EqGraphRenderer::drawLegend(juce::Graphics& g, const std::vector<LegendItem>& items,
-                                 int hoveredLegendIndex) const
-{
-    g.setFont(UIColors::getUIFontExact(9.0f));
-    const float swatchW = 14.0f;
-    const float gap = 8.0f;
-    const float itemH = 12.0f;
-
-    float totalWidth = 0.0f;
-    for (const auto& item : items)
-        totalWidth += swatchW + measureLegendItemWidth(item.label) + gap;
-    float x = graphBounds_.getRight() - totalWidth - 14.0f;
-    const float y = graphBounds_.getY() + 12.0f;
-
-    const juce::Rectangle<float> box(x - 10.0f, y - 5.0f, totalWidth + 16.0f, itemH + 10.0f);
-    g.setColour(juce::Colour::fromRGBA(7, 12, 18, 126));
-    g.fillRoundedRectangle(box, 8.0f);
-    g.setColour(juce::Colour::fromRGBA(86, 111, 132, 86));
-    g.drawRoundedRectangle(box, 8.0f, 1.0f);
-
-    for (size_t i = 0; i < items.size(); ++i)
-    {
-        const auto& item = items[i];
-        const bool hovered = (static_cast<int>(i) == hoveredLegendIndex);
-        const float textW = measureLegendItemWidth(item.label);
-
-        auto color = item.color;
-        if (!item.enabled)
-            color = color.withAlpha(0.25f);
-        g.setColour(color);
-        g.fillRect(x, y + 2.0f, swatchW, itemH - 4.0f);
-
-        g.setColour(item.enabled ? axisLabelColor() : axisLabelColor().withAlpha(0.35f));
-        g.drawText(item.label, juce::Rectangle<float>(x + swatchW + 2.0f, y, textW, itemH),
-                   juce::Justification::centredLeft, false);
-
-        if (hovered)
-        {
-            g.setColour(juce::Colours::white.withAlpha(0.15f));
-            g.fillRect(x - 2.0f, y - 1.0f, swatchW + textW + 8.0f, itemH + 2.0f);
-        }
-
-        x += swatchW + textW + gap;
-    }
-}
-
-int EqGraphRenderer::hitTestLegend(juce::Point<float> pos,
-                                   const std::vector<LegendItem>& items) const
-{
-    const float swatchW = 14.0f;
-    const float gap = 8.0f;
-    const float itemH = 12.0f;
-
-    float totalWidth = 0.0f;
-    for (const auto& item : items)
-        totalWidth += swatchW + measureLegendItemWidth(item.label) + gap;
-    float x = graphBounds_.getRight() - totalWidth - 14.0f;
-    const float y = graphBounds_.getY() + 12.0f;
-
-    for (size_t i = 0; i < items.size(); ++i)
-    {
-        const float textW = measureLegendItemWidth(items[i].label);
-        const juce::Rectangle<float> itemRect(x - 2.0f, y - 1.0f, swatchW + textW + 8.0f, itemH + 2.0f);
-        if (itemRect.contains(pos))
-            return static_cast<int>(i);
-        x += swatchW + textW + gap;
-    }
-    return -1;
 }
 
 // ============================================================================

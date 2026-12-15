@@ -18,12 +18,8 @@ namespace {
 /** Positions closer than this are the same position: a position read twice during playback differs by the time
     between the reads, and the presented position is only as exact as the clock. */
 constexpr double kSamePositionSec = 1e-6;
-/** The tempo and time signature the schema expresses. The meter values are OpenTune's own domain (a numerator
-    from 1 to 64 and a denominator that is a power of two up to 64); which pairs the setter accepts is its decision,
-    and the result reports the pair it holds afterwards. */
 constexpr double kMinBpm = 1.0;
 constexpr double kMaxBpm = 999.0;
-constexpr int kMaxTimeSignatureValue = 64;
 
 JsonValue singletonRef(const char* name)
 {
@@ -32,20 +28,10 @@ JsonValue singletonRef(const char* name)
     return ref;
 }
 
-/** {before, after, unit} of one changed member. */
-JsonValue fieldChange(JsonValue before, JsonValue after, const char* unit)
-{
-    auto field = JsonValue::object();
-    field.appendMember("before", std::move(before));
-    field.appendMember("after", std::move(after));
-    field.appendMember("unit", unit != nullptr ? JsonValue::string(unit) : JsonValue());
-    return field;
-}
-
 /** The member bpm of a tempo change: {before, after, unit bpm}, at the three decimals the tempo is reported with. */
 JsonValue tempoBpmField(double before, double after)
 {
-    return fieldChange(controlJsonNumber(before, 3), controlJsonNumber(after, 3), "bpm");
+    return controlFieldJson(controlJsonNumber(before, 3), controlJsonNumber(after, 3), "bpm");
 }
 
 /** Records the change of the singleton tempo with the members in fields (bpm, timeSignature): the one builder of
@@ -191,12 +177,12 @@ Result<JsonValue> runControl(ControlOpContext& context, const ControlParams& par
     auto fields = JsonValue::object();
     if (before.playing != after.playing)
         fields.appendMember(
-            "playing", fieldChange(JsonValue::boolean(before.playing), JsonValue::boolean(after.playing), nullptr));
+            "playing", controlFieldJson(JsonValue::boolean(before.playing), JsonValue::boolean(after.playing), nullptr));
     if (!keepsPosition && std::abs(afterPosition - before.positionSec) > kSamePositionSec)
-        fields.appendMember("positionTimelineSec", fieldChange(controlJsonSeconds(before.positionSec),
+        fields.appendMember("positionTimelineSec", controlFieldJson(controlJsonSeconds(before.positionSec),
                                                                controlJsonSeconds(afterPosition), "sec"));
     if (std::abs(after.playStartSec - before.playStartSec) > kSamePositionSec)
-        fields.appendMember("playStartTimelineSec", fieldChange(controlJsonSeconds(before.playStartSec),
+        fields.appendMember("playStartTimelineSec", controlFieldJson(controlJsonSeconds(before.playStartSec),
                                                                 controlJsonSeconds(after.playStartSec), "sec"));
     if (fields.size() != 0) {
         envelope.addChange("transport", singletonRef("transport"), JsonValue::string("Transport"), std::move(fields));
@@ -242,16 +228,23 @@ bool parseTempo(const JsonValue& params, TempoParams& out, std::string& why)
         ControlParamReader signatureReader(*signature);
         std::optional<std::int64_t> numerator;
         std::optional<std::int64_t> denominator;
-        if (!signatureReader.onlyMembers({"numerator", "denominator"}) || signatureReader.member("numerator") == nullptr
-            || signatureReader.member("denominator") == nullptr
-            || !signatureReader.optionalInteger("numerator", 1, kMaxTimeSignatureValue, numerator)
-            || !signatureReader.optionalInteger("denominator", 1, kMaxTimeSignatureValue, denominator)) {
+        using IntLimits = std::numeric_limits<int>;
+        if (!signatureReader.onlyMembers({"numerator", "denominator"})
+            || !signatureReader.optionalInteger("numerator", IntLimits::min(), IntLimits::max(), numerator)
+            || !signatureReader.optionalInteger("denominator", IntLimits::min(), IntLimits::max(), denominator)
+            || !numerator || !denominator) {
             why = signatureReader.why().empty() ? "timeSignature needs a numerator and a denominator"
                                                 : signatureReader.why();
             return false;
         }
-        out.numerator = static_cast<int>(*numerator);
-        out.denominator = static_cast<int>(*denominator);
+        const int num = static_cast<int>(*numerator);
+        const int den = static_cast<int>(*denominator);
+        if (!OpenTuneAudioProcessor::isValidTimeSignature(num, den)) {
+            why = "timeSignature numerator must be 1..64 and denominator must be a power of two in 1..64";
+            return false;
+        }
+        out.numerator = num;
+        out.denominator = den;
     }
     return true;
 }
@@ -291,7 +284,7 @@ Result<JsonValue> runSetTempo(ControlOpContext& context, const TempoParams& para
     if (bpmChanged)
         fields.appendMember("bpm", tempoBpmField(bpmBefore, bpmAfter));
     if (numeratorAfter != numeratorBefore || denominatorAfter != denominatorBefore)
-        fields.appendMember("timeSignature", fieldChange(signatureJson(numeratorBefore, denominatorBefore),
+        fields.appendMember("timeSignature", controlFieldJson(signatureJson(numeratorBefore, denominatorBefore),
                                                          signatureJson(numeratorAfter, denominatorAfter), nullptr));
     if (fields.size() != 0) {
         addTempoChange(envelope, std::move(fields));
@@ -343,7 +336,7 @@ Result<JsonValue> runSetLoop(ControlOpContext& context, const LoopParams& params
     if (before != after) {
         auto fields = JsonValue::object();
         fields.appendMember("loopEnabled",
-                            fieldChange(JsonValue::boolean(before), JsonValue::boolean(after), nullptr));
+                            controlFieldJson(JsonValue::boolean(before), JsonValue::boolean(after), nullptr));
         envelope.addChange("transport", singletonRef("transport"), JsonValue::string("Transport"), std::move(fields));
         auto revert = JsonValue::object();
         revert.appendMember("enabled", JsonValue::boolean(before));
@@ -364,7 +357,7 @@ bool controlBpmDiffers(double a, double b)
     return a != b;
 }
 
-void controlReportTempoRounded(ControlOpContext& context, ControlWriteEnvelope& envelope, double fromBpm, double toBpm)
+void controlReportTempoRounded(ControlWriteEnvelope& envelope, double fromBpm, double toBpm)
 {
     auto fields = JsonValue::object();
     fields.appendMember("bpm", tempoBpmField(fromBpm, toBpm));
@@ -373,14 +366,10 @@ void controlReportTempoRounded(ControlOpContext& context, ControlWriteEnvelope& 
     auto effect = JsonValue::object();
     effect.appendMember("fromBpm", controlJsonNumber(fromBpm, 3));
     effect.appendMember("toBpm", controlJsonNumber(toBpm, 3));
-    // transport.setTempo back to the tempo from before; the instance that does not report transport.v1 has no such
-    // method, so there is nothing that could restore it.
-    JsonValue revert;
-    if (controlReportsCapability(context, "transport.v1")) {
-        auto params = JsonValue::object();
-        params.appendMember("bpm", controlJsonNumber(fromBpm, 3));
-        revert = controlRevertRecipe("transport.setTempo", std::move(params));
-    }
+    // transport.setTempo back to the tempo from before.
+    auto params = JsonValue::object();
+    params.appendMember("bpm", controlJsonNumber(fromBpm, 3));
+    JsonValue revert = controlRevertRecipe("transport.setTempo", std::move(params));
     effect.appendMember("revert", std::move(revert));
     envelope.addSideEffect("tempoRounded", std::move(effect));
 }

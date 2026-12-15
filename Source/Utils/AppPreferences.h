@@ -44,7 +44,7 @@ enum class WholeNoteMoveSnapMode {
 
 /// Snap-to-grid settings for arrangement clip editing.
 struct SnapSettings {
-    enum class Mode { Off = 0, Beat, Bar, Second, Count };
+    enum class Mode { Off = 0, Beat, Bar, Second };
     bool enabled{false};
     Mode mode{Mode::Off};
 
@@ -121,8 +121,6 @@ public:
     AppPreferencesState getState() const;
 
     void load();
-    void save();
-    void flush();
 
     void setLanguage(Language language);
     void setOnboardingShown(bool shown);
@@ -166,7 +164,6 @@ public:
     bool setCustomModelsDirectory(const juce::String& directory);
 
     void setGridStyle(PianoGridStyle gridStyle);
-    PianoGridStyle getGridStyle() const;
 
     void setTimelineDisplayMode(TimelineDisplayMode mode);
     TimelineDisplayMode getTimelineDisplayMode() const;
@@ -241,7 +238,7 @@ struct ProcessingPreferenceDelta
 {
     bool tuning = false;
     bool scheme = false;
-    bool hybrid = false;
+    bool lightPitch = false;
     bool experimental = false;
     bool priority = false;
     bool f0 = false;
@@ -276,6 +273,7 @@ struct ProcessingPreferenceRuntimeOperations
 {
     std::function<bool(F0ModelType, juce::String&)> setF0ModelType;
     std::function<bool(bool, ProcessingPreferenceRuntimeCallback)> resetInferenceBackend;
+    // 轻量修音开关：旧 PCM 立即作废并排队整段重算，重算完成后恢复湿声。
     std::function<void()> invalidateAllContentCaches;
 };
 

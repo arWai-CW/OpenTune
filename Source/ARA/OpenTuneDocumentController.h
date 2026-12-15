@@ -14,13 +14,14 @@
 #include <vector>
 #include <deque>
 #include <functional>
-#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <utility>
 
 #include "AudioModification.h"
 #include "AudioSource.h"
+#include "AraContentArchive.h"
+#include "../Audio/NotePitchAudition.h"
 #include "../Render/ContentRenderService.h"
 #include "../Runtime/ProcessRenderRuntime.h"
 #include "../Services/F0ExtractionService.h"
@@ -31,39 +32,32 @@
 #include "../Utils/Note.h"
 #include "../Utils/PlaybackSampleGeometry.h"
 #include "../Utils/PlayHeadState.h"
-#include "../Utils/HostTransportCoalescer.h"
 #include "PlaybackRegion.h"
 
 namespace OpenTune {
 
 class UndoManager;
-class OpenTunePlaybackRenderer;
-class OpenTuneAudioProcessor;
 class ResamplingManager;
-class NotePitchAudition;
+class OpenTuneEditorRenderer;
 class NoteAudition;
 struct RenderJob;
 struct NoteGeneratorParams;
 
-/**
- * Document-shared audition routing published for the audio callbacks.
- * The message thread publishes sources and the note-pitch mixer; processBlock
- * only loads atomics and claims the single keyboard mixer with a CAS.
- */
+// Only the keyboard source is shared. Its single mixer is claimed with a CAS.
 struct AuditionRoute
 {
-    std::atomic<NotePitchAudition*> notePitchAudition{nullptr};
     std::atomic<NoteAudition*> keyboardAudition{nullptr};
-    std::atomic<juce::ARAEditorRenderer*> notePitchMixer{nullptr};
     std::atomic<juce::ARAEditorRenderer*> keyboardMixer{nullptr};
 };
 
-class OpenTuneDocumentController : public juce::ARADocumentControllerSpecialisation
+class OpenTuneDocumentController : public juce::ARADocumentControllerSpecialisation,
+                                   private juce::AsyncUpdater
 {
 public:
     struct PlaybackRegionProjection
     {
         juce::ARAPlaybackRegion* playbackRegion{nullptr};
+        uint64_t regionId{0};
         std::optional<juce::Colour> displayColour;
         double startInPlaybackTime{0.0};
         double endInPlaybackTime{0.0};
@@ -82,9 +76,6 @@ public:
                                const ARA::ARADocumentControllerHostInstance* instance);
 
     ~OpenTuneDocumentController() override;
-
-    // Per ARA2 spec: ARA object persistence uses doStoreObjectsToStream/doRestoreObjectsFromStream,
-    // NOT VST3 processor state. Legacy getContentSnapshot/restoreContentPayloadInto removed.
 
     AppPreferences& getAppPreferences() noexcept { return appPreferences_; }
     void setBackupProject(ProjectBackup::ReaperProject project) noexcept
@@ -142,7 +133,6 @@ public:
     int requestReadAudioForPlaybackRegion(juce::ARAPlaybackRegion* playbackRegion);
     void collectPlaybackSnapshots();
 
-    void didUpdateMusicalContextProperties(juce::ARAMusicalContext* musicalContext) override;
     void didUpdateRegionSequenceProperties(juce::ARARegionSequence* regionSequence) override;
     void willBeginEditing(juce::ARADocument* document) override;
     void didEndEditing(juce::ARADocument* document) override;
@@ -175,17 +165,11 @@ public:
 
     void willDestroyAudioSource(juce::ARAAudioSource* audioSource) override;
 
-    // Preview seek. Returns whether the plan was accepted for emission: on
-    // non-mac hosts the host calls have really been issued when this returns
-    // true, on macOS it was only accepted into the deferred default-mode flush.
-    // false means rejected (no playback controller, missing seek interface, or
-    // no default-mode timer).
-    bool requestSetPlaybackPosition(double timeInSeconds);
     // Committed seek. On Logic, a seek issued while the host is playing is
     // flushed as stop, then position, then start. Other hosts get a position
-    // request only. Returns whether the plan was accepted for emission:
-    // non-mac hosts have really issued it when this returns true, macOS has only
-    // accepted it into the deferred default-mode flush. false means rejected.
+    // request only. A gesture only records the request and the host call is
+    // issued on the next message-loop turn, so true means queued, not executed.
+    // false means rejected.
     bool requestCommitPlaybackPosition(double timeInSeconds);
 
 protected:
@@ -199,9 +183,12 @@ protected:
         ARA::ARAAudioModificationHostRef hostRef,
         const juce::ARAAudioModification* optionalModificationToClone) override;
     juce::ARAPlaybackRenderer* doCreatePlaybackRenderer() override;
+    juce::ARAEditorRenderer* doCreateEditorRenderer() override;
     juce::ARAEditorView* doCreateEditorView() override;
 
 private:
+    void handleAsyncUpdate() override;
+
     // Single submission entry for every render-range request: clamps the spans
     // once against the resolved canonical buffer, republishes the source and
     // then submits. The request* entries only resolve the source and translate
@@ -218,6 +205,7 @@ private:
     std::vector<AudioSource> audioSources_;
     std::list<AudioModification> audioModifications_;
     std::vector<PlaybackRegion> playbackRegions_;
+    uint64_t nextPlaybackRegionId_{1};
     std::map<uint64_t, juce::String> araPersistentIdsByObjectId_;
     std::map<juce::String, uint64_t> araObjectIdsByPersistentId_;
 
@@ -233,24 +221,28 @@ private:
 
     struct HostTransportRelayState;
     std::shared_ptr<HostTransportRelayState> transportRelay_;
-    bool enqueueHostTransport(const std::function<void(HostTransportCoalescer&)>& mutate);
-    // Message thread. macOS defers to the default run-loop mode and reports
-    // whether the timer was accepted; every other host flushes inside this call
-    // and returns its result.
-    bool scheduleHostTransportFlush();
+    // Message thread only: only an accepted post coalesces subsequent seeks.
+    template <typename Post>
+    static bool scheduleHostTransportFlush(bool& flushScheduled, Post post)
+    {
+        if (!flushScheduled)
+            flushScheduled = post();
+        return flushScheduled;
+    }
+    bool postHostTransportFlush();
     bool flushHostTransport();
-    bool performHostTransportBatch(const HostTransportBatch& batch);
-    bool hostSeekAvailable();
+    auto resolveSeekablePlaybackController();
 
     AraF0DocumentFlights f0Flights_;
     std::deque<OriginalF0FailureEvent> pendingF0FailureEvents_;
-    // Render callbacks the runtime still holds resolve this token before they
-    // touch the controller; willDestroyDocument clears it once.
+    // Only the message thread dereferences the controller. Revoke it at
+    // document teardown, before a queued settlement can touch the controller.
     struct DocumentReception
     {
-        std::atomic<bool> alive{true};
+        explicit DocumentReception(OpenTuneDocumentController& owner) : controller(&owner) {}
+        std::atomic<OpenTuneDocumentController*> controller;
     };
-    std::shared_ptr<DocumentReception> documentReception_ = std::make_shared<DocumentReception>();
+    std::shared_ptr<DocumentReception> documentReception_ = std::make_shared<DocumentReception>(*this);
     uint64_t nextWrapperGeneration_{1};
 
     // Document-level shared PlayHeadState: all ARA roles within this document
@@ -260,13 +252,17 @@ private:
     PlayHeadState sharedPlayHeadState_;
 
     AudioSource* findAudioSource(juce::ARAAudioSource* audioSource);
+    const AudioSource* findAudioSource(juce::ARAAudioSource* audioSource) const;
     AudioSource& ensureAudioSource(juce::ARAAudioSource* audioSource);
     AudioModification* findAudioModification(const juce::String& persistentId);
-    const AudioModification* findAudioModification(const juce::String& persistentId) const;
     AudioModification* findAudioModification(juce::ARAAudioModification* audioModification);
-    ContentKey bindAudioModificationIdentity(AudioModification& modification);
+    const AudioModification* findAudioModification(juce::ARAAudioModification* audioModification) const;
+    // Mints the content identity once per wrapper and afterwards only moves the
+    // alias bookkeeping: a host may rewrite a live object's persistentId, and
+    // every keyed artifact stays with the object.
+    void bindAudioModificationIdentity(AudioModification& modification,
+                                       const juce::String& previousPersistentId);
     ContentKey makeAudioModificationContentKey(const juce::String& persistentId);
-    const juce::String* findPersistentIdForAudioModificationKey(ContentKey key) const;
 
 private:
     // Internal lookup — mutation API callers should use applyXxxToModification() instead
@@ -275,8 +271,9 @@ private:
 
 public:
     // 文档级音符移调试听：UI 实例投递请求，拥有当前编辑 region 的 editor renderer 混音。
-    NotePitchAudition& getNotePitchAudition() noexcept;
-    bool selectNotePitchAuditionRendererForRegion(juce::ARAPlaybackRegion* region) noexcept;
+    uint64_t requestNotePitchAudition(juce::ARAPlaybackRegion* region, PlaybackReadSource source,
+                                      double startSeconds, double endSeconds, float targetHz);
+    void stopNotePitchAudition(uint64_t sessionId);
 
     // Keyboard note audition. The editor view owns it, but as an item FX in REAPER that
     // instance is a playback renderer and gets no audio blocks while stopped, so the
@@ -288,7 +285,7 @@ public:
     // drive the post-edit audition.
     enum class RenderSignal : uint8_t
     {
-        WorkChanged, // render work state moved (submit, queue rejection, chunk settled)
+        WorkChanged, // render work state moved (submit, chunk settled)
         Completed,   // canonical render settled; deduped once per key+render generation
         Failed       // render failed
     };
@@ -307,19 +304,20 @@ public:
     PlayHeadState& getSharedPlayHeadStateForAudio() noexcept { return sharedPlayHeadState_; }
 
     // ARA mutation API — Processor delegates ARA writes here
-    bool applyNotesToModification(const ContentKey& key, std::vector<Note> notes);
+    // 音符/曲线一次提交：应用两侧、一次 notify、一次 publish。
+    bool applyContentToModification(const ContentKey& key,
+                                    std::optional<std::vector<Note>> notes,
+                                    std::shared_ptr<PitchCurve> curve);
     // Volume envelope 编辑不触发神经渲染。
     bool applyVolumeEnvelopeToModification(const ContentKey& key, AutomationLane envelope);
     // 无渲染 republish：从最新 owner snapshot 原子发布播放源。
     // 不 enqueue render、不失效 RenderCache。
     bool applyVocalCleanupToModification(ContentKey key, VocalCleanup::Regions regions);
     void republishPlaybackSourceForModification(ContentKey key);
-    bool applyPitchCurveToModification(const ContentKey& key, std::shared_ptr<PitchCurve> curve);
     bool applyOriginalF0ToModification(const ContentKey& key, std::shared_ptr<PitchCurve> curve);
     bool applyTimeGridToModification(const ContentKey& key, std::shared_ptr<const TimeGridSnapshot> grid);
     bool applyPitchShiftStateToModification(const ContentKey& key, const PitchShiftEditState& state);
     bool applyDetectedKeyToModification(const ContentKey& key, const DetectedKey& detectedKey);
-    bool applyReferenceFeaturesToModification(const ContentKey& key, const ReferenceFeatureSet& features);
     bool applyOriginalF0StateToModification(const ContentKey& key, const OriginalF0State& state);
     bool applyOriginalF0FailureReasonToModification(const ContentKey& key, std::string reason);
 
@@ -372,15 +370,11 @@ private:
     // passthrough 物化，絕不自動分析（sample-access 許可不是分析意圖）。
     void applyBackupAnalysisEvidenceIfPresent(AudioModification& modification, const AudioSource& source);
     void ensureBackupAnalysisEvidenceLoaded();
-    // Reuses a full native PCM already published for the same source identity and
+    // Reuses a full native PCM already published for the same source object and
     // sample content generation. Returns null when a fresh read is required.
     std::shared_ptr<const juce::AudioBuffer<float>> findReusableNativePcm(
         const AudioModification& modification,
-        const juce::String& sourcePersistentId,
-        double sourceSampleRate,
-        int sourceChannelCount,
-        uint64_t sampleGeneration,
-        int64_t sourceSampleCount) const;
+        const AudioSource& source) const;
     void abortSourceF0(const AudioSource& source, AraF0Abort reason);
     void revokeDocumentF0();
     void revokeF0Reception(AudioModification& modification);
@@ -389,6 +383,11 @@ private:
                                    const OriginalF0InputStamp& stamp);
     void commitF0Completion(const AraF0Target& target, const AraF0Result& result);
     static OriginalF0InputStamp makeF0InputStamp(const AudioSource& source, const AudioModification& modification);
+    // Projects a runtime input identity onto the archive-side form, adding the
+    // live alias. The archive keeps the string for the one restore-time decision;
+    // runtime checks never use it.
+    static AraContentArchive::ArchivedF0InputStamp makeArchiveComparableStamp(
+        const OriginalF0InputStamp& input, const AudioSource& source);
     std::shared_ptr<const EditableContentSnapshot> snapshotAudioModification(ContentKey key) const;
     void installDocumentRenderExecution();
     struct RenderTerminalRelay;
@@ -407,15 +406,19 @@ private:
     static void postApplicationRenderFailure(const std::weak_ptr<DocumentReception>& reception,
                                              ContentKey key,
                                              uint64_t contentRevision,
-                                             uint64_t targetRevision,
                                              const juce::String& reason,
                                              std::shared_ptr<RenderCache> renderCache);
     static void processDocumentRenderJob(std::shared_ptr<ContentRenderService> contentRenderService,
                                          RenderJob& job,
                                          std::weak_ptr<DocumentReception> reception,
                                          std::weak_ptr<RenderTerminalRelay> renderTerminalRelay);
-    bool removePlaybackRegion(juce::ARAPlaybackRegion* playbackRegion);
-    std::unique_ptr<NotePitchAudition> notePitchAudition_;
+    void removePlaybackRegion(juce::ARAPlaybackRegion* playbackRegion);
+
+    friend class OpenTuneEditorRenderer;
+    void verifyActiveAuditionOwnership();
+
+    NotePitchAudition notePitchAudition_;
+
     AuditionRoute auditionRoute_;
     std::vector<std::shared_ptr<NoteAudition>> keyboardAuditionSources_;
 
@@ -435,6 +438,9 @@ private:
         Subscription subscribe(RenderTerminalCallback next);
         void unsubscribe(Subscription subscription);
         void clear();
+        /// Drops the Completed claim for one content: its key is gone, so a later
+        /// content reusing the key must claim its own render generation.
+        void forgetContent(ContentKey key);
         // renderGeneration only feeds the Completed claim; it is not part of the
         // subscription payload.
         void invoke(ContentKey key, RenderSignal signal, uint64_t renderGeneration = 0);
@@ -443,6 +449,7 @@ private:
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(OpenTuneDocumentController)
     friend struct OpenTuneDocumentControllerTestAccess;
+    friend struct AuditionRealtimeTestAccess;
 };
 
 const ARA::ARAFactory* JUCE_CALLTYPE createARAFactory();

@@ -62,8 +62,6 @@ void ProjectSession::markDirty() { dirty_ = true; ++dirtyGeneration_; }
 
 void ProjectSession::clearDirty() { dirty_ = false; }
 
-uint64_t ProjectSession::getDirtyGeneration() const noexcept { return dirtyGeneration_; }
-
 // ============================================================================
 // 快照抓取
 // ============================================================================
@@ -73,7 +71,6 @@ ProjectSnapshot ProjectSession::captureSnapshot(SaveTask::Mode mode) const
     ProjectSnapshot snap;
 
     // Header
-    snap.header.projectFormatVersion = ProjectPersistence::kCurrentProjectFormatVersion;
     snap.header.appVersion = OPENTUNE_VERSION;
     snap.header.projectName = getProjectName();
 
@@ -126,7 +123,6 @@ ProjectSnapshot ProjectSession::captureSnapshot(SaveTask::Mode mode) const
         ProjectContentEntry entry;
         entry.contentKey = key;
         entry.sourceId = content.sourceWindow.sourceId;
-        entry.retired = false;
         entry.lineageParentContentKey = ContentKey{}; // Invalid key for no parent
         entry.sourceWindow = content.sourceWindow;
         entry.detectedKey = content.analysis.detectedKey;
@@ -138,22 +134,32 @@ ProjectSnapshot ProjectSession::captureSnapshot(SaveTask::Mode mode) const
         // Extract corrected segments from pitch curve
         if (content.analysis.pitchCurve) {
             auto pcSnap = content.analysis.pitchCurve->getSnapshot();
-            entry.f0OriginSeconds = pcSnap->getOriginSeconds();
+            entry.pitchOriginSeconds = pcSnap->getOriginSeconds();
+            if (content.analysis.originalF0State == OriginalF0State::Ready && pcSnap->hasOriginalF0Data()) {
+                auto& analysis = entry.pitchAnalysis.emplace();
+                analysis.hopSize = pcSnap->getHopSize();
+                analysis.sampleRate = pcSnap->getSampleRate();
+                analysis.originalF0 = pcSnap->getOriginalF0();
+                analysis.originalEnergy = pcSnap->getOriginalEnergy();
+            }
             const auto& segments = pcSnap->getCorrectionSegments();
             for (const auto& seg : segments) {
                 ProjectContentEntry::SegmentEntry segEntry;
                 segEntry.startFrame = seg.startFrame;
                 segEntry.endFrame = seg.endFrame;
                 segEntry.source = static_cast<uint8_t>(seg.source);
-                segEntry.retuneSpeed = seg.parameterSnapshot.retuneSpeed;
-                segEntry.pitchDriftScale = seg.parameterSnapshot.pitchDriftScale;
-                segEntry.vibratoDepth = seg.parameterSnapshot.vibratoDepth;
-                segEntry.vibratoRate = seg.parameterSnapshot.vibratoRate;
                 // Always serialize f0Data —HandDraw/LineAnchor segments rely on it
                 segEntry.f0Data = seg.f0Data;
-                entry.correctionSegments.push_back(segEntry);
+                segEntry.baseF0Data = seg.baseF0Data;
+                segEntry.retuneSpeed = seg.parameterSnapshot.retuneSpeed;
+                segEntry.vibratoDepth = seg.parameterSnapshot.vibratoDepth;
+                segEntry.vibratoRate = seg.parameterSnapshot.vibratoRate;
+                segEntry.pitchDriftScale = seg.parameterSnapshot.pitchDriftScale;
+                segEntry.parametersAuthored = seg.parameterSnapshot.parametersAuthored;
+                entry.correctionSegments.push_back(std::move(segEntry));
             }
             entry.erasedRanges = pcSnap->getErasedRanges();
+            entry.pitchOriginSeconds = pcSnap->getOriginSeconds();
         }
 
         // TimeGrid: owner invariant 保证 timeGrid 恒非空，无条件写出
@@ -185,24 +191,11 @@ ProjectSnapshot ProjectSession::captureSnapshot(SaveTask::Mode mode) const
         }
 
         // Reference features
-        entry.referenceFeatures.analysisRevision = content.analysis.referenceFeatures.analysisRevision;
         entry.referenceFeatures.status = static_cast<uint8_t>(content.analysis.referenceFeatures.status);
-        entry.referenceFeatures.producer = static_cast<uint8_t>(content.analysis.referenceFeatures.producer);
         entry.referenceFeatures.inputFingerprint = content.analysis.referenceFeatures.inputFingerprint;
-        entry.referenceFeatures.sourceDurationSeconds = content.analysis.referenceFeatures.sourceDurationSeconds;
-        entry.referenceFeatures.errorMessage = content.analysis.referenceFeatures.errorMessage;
-        entry.referenceFeatures.pitchNotes = content.analysis.referenceFeatures.pitch.notes;
-        for (const auto& anchor : content.analysis.referenceFeatures.timing.anchors) {
-            ProjectContentEntry::ReferenceFeatureEntry::TimingAnchorEntry anchorEntry;
-            anchorEntry.anchorId = anchor.anchorId;
-            anchorEntry.sourceSeconds = anchor.sourceSeconds;
-            anchorEntry.strength = anchor.strength;
-            anchorEntry.kind = static_cast<uint8_t>(anchor.kind);
-            anchorEntry.confidence = anchor.confidence;
-            entry.referenceFeatures.timingAnchors.push_back(anchorEntry);
-        }
+        entry.referenceFeatures.onsetSeconds = content.analysis.referenceFeatures.onsetSeconds;
 
-        snap.contents.push_back(entry);
+        snap.contents.push_back(std::move(entry));
     }
 
     // Sources (from SourceStore), limited to the SourceWindows in this snapshot's clips.
@@ -222,13 +215,6 @@ ProjectSnapshot ProjectSession::captureSnapshot(SaveTask::Mode mode) const
         entry.originalImportPath = srcSnap.sourceFilePath.isNotEmpty()
             ? srcSnap.sourceFilePath
             : srcSnap.displayName;
-        entry.sampleRate = srcSnap.sampleRate;
-        entry.numChannels = srcSnap.numChannels;
-        entry.lengthSamples = srcSnap.numSamples;
-        entry.lengthSeconds = (srcSnap.sampleRate > 0.0)
-            ? TimeCoordinate::samplesToSeconds(srcSnap.numSamples, srcSnap.sampleRate) : 0.0;
-        entry.contentHash = juce::String::toHexString(static_cast<juce::int64>(srcSnap.sourceId));
-        entry.fileSizeBytes = 0; // Unknown until file copy
 
         snap.sources.push_back(entry);
     }
@@ -272,7 +258,6 @@ ProjectSnapshot ProjectSession::captureSnapshot(SaveTask::Mode mode) const
     snap.settings.bpm = processorRef_.getBpm();
     snap.settings.timeSignatureNumerator = processorRef_.getTimeSigNumerator();
     snap.settings.timeSignatureDenominator = processorRef_.getTimeSigDenominator();
-    snap.settings.sampleRate = processorRef_.getSampleRate();
 
     return snap;
 }
@@ -390,7 +375,7 @@ ProjectSession::OpenCommitPolicy ProjectSession::captureOpenCommitPolicy(bool di
 Result<ProjectSession::OpenedProjectFacts> ProjectSession::commitPreparedOpen(PreparedOpen&& preparedOpen,
                                                                             const OpenCommitPolicy& policy)
 {
-    const auto& snapshot = preparedOpen.snapshot;
+    auto& snapshot = preparedOpen.snapshot;
 
     if (dirtyGeneration_ != policy.dirtyGeneration
         || (policy.wasDirty && !policy.discardUnsaved)
@@ -438,6 +423,7 @@ Result<ProjectSession::OpenedProjectFacts> ProjectSession::commitPreparedOpen(Pr
     // time stretch cache) to prevent cross-project key collisions.
     if (auto* crs = processorRef_.getContentRenderService())
         crs->clearAll();
+    processorRef_.clearContentTransientState();
 
     // 1. 重建 Sources（SourceStore 始终保存原率原始 PCM 与实际采样率）
     for (auto& preparedSource : preparedOpen.sources) {
@@ -459,7 +445,7 @@ Result<ProjectSession::OpenedProjectFacts> ProjectSession::commitPreparedOpen(Pr
     }
 
     // 2. 重建 Clips (from StandaloneContentRepository)
-    for (const auto& contentEntry : snapshot.contents) {
+    for (auto& contentEntry : snapshot.contents) {
         if (contentEntry.sourceId == 0 || !contentEntry.sourceWindow.isValid()) {
             AppLogger::log("ProjectSession: Invalid source window for clip "
                 + juce::String(static_cast<juce::int64>(contentEntry.contentKey.objectId)) + ", skipping");
@@ -534,24 +520,28 @@ Result<ProjectSession::OpenedProjectFacts> ProjectSession::commitPreparedOpen(Pr
         // 应用 detectedKey
         clip->applyDetectedKey(contentEntry.detectedKey);
 
-        // 恢复 pitch curve 和corrected segments
         auto pitchCurve = std::make_shared<PitchCurve>();
-        pitchCurve->setOriginSeconds(contentEntry.f0OriginSeconds);
-        for (const auto& seg : contentEntry.correctionSegments) {
-            if (!seg.f0Data.empty()) {
-                // 此时原始音高尚未重新提取。修音段先按保存的 f0 保留，
-                // 提取完成后再按新的有声帧切开。
-                PitchCorrectionSegment::ParameterSnapshot parameters;
-                parameters.retuneSpeed = seg.retuneSpeed;
-                parameters.pitchDriftScale = seg.pitchDriftScale;
-                parameters.vibratoDepth = seg.vibratoDepth;
-                parameters.vibratoRate = seg.vibratoRate;
-                pitchCurve->setManualCorrectionRange(
-                    seg.startFrame, seg.endFrame, seg.f0Data,
-                    static_cast<PitchCorrectionSegment::Source>(seg.source),
-                    parameters);
-            }
+        pitchCurve->setOriginSeconds(contentEntry.pitchOriginSeconds);
+        if (auto& analysis = contentEntry.pitchAnalysis) {
+            pitchCurve->replaceOriginalAnalysis(std::move(analysis->originalF0),
+                std::move(analysis->originalEnergy), analysis->hopSize, analysis->sampleRate);
         }
+
+        // 直接恢复保存的段；手绘编辑入口会按当前有声帧重新裁剪。
+        std::vector<PitchCorrectionSegment> segments;
+        segments.reserve(contentEntry.correctionSegments.size());
+        for (auto& seg : contentEntry.correctionSegments) {
+            auto& restored = segments.emplace_back();
+            restored.startFrame = seg.startFrame;
+            restored.endFrame = seg.endFrame;
+            restored.source = static_cast<PitchCorrectionSegment::Source>(seg.source);
+            restored.f0Data = std::move(seg.f0Data);
+            restored.baseF0Data = std::move(seg.baseF0Data);
+            restored.parameterSnapshot = {seg.retuneSpeed, seg.vibratoDepth, seg.vibratoRate,
+                                          seg.pitchDriftScale, seg.parametersAuthored};
+        }
+        normalizeLoadedCorrectionSegmentLengths(segments);
+        pitchCurve->replaceCorrectionSegments(segments);
         if (!contentEntry.erasedRanges.empty()) {
             const auto endFrame = std::max_element(
                 contentEntry.erasedRanges.begin(), contentEntry.erasedRanges.end(),
@@ -560,7 +550,15 @@ Result<ProjectSession::OpenedProjectFacts> ProjectSession::commitPreparedOpen(Pr
                 })->endFrameExclusive;
             pitchCurve->replaceErasedRangesInRange(0, endFrame, contentEntry.erasedRanges);
         }
-        clip->applyPitchCurve(pitchCurve);
+        if (contentEntry.pitchAnalysis) {
+            clip->applyOriginalF0(std::move(pitchCurve));
+        } else {
+            clip->applyPitchCurve(std::move(pitchCurve));
+            auto state = static_cast<OriginalF0State>(contentEntry.originalF0State);
+            if (state == OriginalF0State::Ready || state == OriginalF0State::Extracting)
+                state = OriginalF0State::NotRequested;
+            clip->applyOriginalF0State(state);
+        }
 
         // 恢复保存的 TimeGrid（原样恢复，不按窗口时长改写）；
         // handles 缺失时保留 applyAudioBuffer 按权威窗口时长建立的 identity。
@@ -585,14 +583,6 @@ Result<ProjectSession::OpenedProjectFacts> ProjectSession::commitPreparedOpen(Pr
             }
         }
 
-        // 恢复 Original F0 state — Ready 和 Extracting 都归一化为 NotRequested，
-        // 让 F0 提取流程重新分析。
-        auto restoredF0State = static_cast<OriginalF0State>(contentEntry.originalF0State);
-        if (restoredF0State == OriginalF0State::Ready
-            || restoredF0State == OriginalF0State::Extracting)
-            restoredF0State = OriginalF0State::NotRequested;
-        clip->applyOriginalF0State(restoredF0State);
-
         // 恢复 Pitch shift settings
         PitchShiftSettings pitchShift;
         pitchShift.semitone = contentEntry.pitchShiftSettings.semitone;
@@ -613,22 +603,9 @@ Result<ProjectSession::OpenedProjectFacts> ProjectSession::commitPreparedOpen(Pr
 
         // 恢复 Reference features
         ReferenceFeatureSet refFeatures;
-        refFeatures.analysisRevision = contentEntry.referenceFeatures.analysisRevision;
         refFeatures.status = static_cast<ReferenceFeatureStatus>(contentEntry.referenceFeatures.status);
-        refFeatures.producer = static_cast<ReferenceFeatureProducer>(contentEntry.referenceFeatures.producer);
         refFeatures.inputFingerprint = contentEntry.referenceFeatures.inputFingerprint;
-        refFeatures.sourceDurationSeconds = contentEntry.referenceFeatures.sourceDurationSeconds;
-        refFeatures.errorMessage = contentEntry.referenceFeatures.errorMessage;
-        refFeatures.pitch.notes = contentEntry.referenceFeatures.pitchNotes;
-        for (const auto& anchorEntry : contentEntry.referenceFeatures.timingAnchors) {
-            ReferenceTimingAnchor anchor;
-            anchor.anchorId = anchorEntry.anchorId;
-            anchor.sourceSeconds = anchorEntry.sourceSeconds;
-            anchor.strength = anchorEntry.strength;
-            anchor.kind = static_cast<ReferenceTimingAnchorKind>(anchorEntry.kind);
-            anchor.confidence = anchorEntry.confidence;
-            refFeatures.timing.anchors.push_back(anchor);
-        }
+        refFeatures.onsetSeconds = contentEntry.referenceFeatures.onsetSeconds;
         clip->applyReferenceFeatures(refFeatures);
     }
 
@@ -687,10 +664,7 @@ Result<ProjectSession::OpenedProjectFacts> ProjectSession::commitPreparedOpen(Pr
     processorRef_.setTimeSignature(snapshot.settings.timeSignatureNumerator,
                                    snapshot.settings.timeSignatureDenominator);
 
-    // Rehydrate CRS derived truth from restored owner state.
-    // Use requestContentRefresh (preserveCorrectionsOutsideChangedRange=true) to
-    // trigger F0 analysis for NotRequested content — cannot just NotRequested and
-    // never analyze.
+    // 每份内容只发布一次播放源。已恢复的分析直接参与渲染，无分析才请求提取。
     std::set<ContentKey> uniqueKeys;
     for (int trackId = 0; trackId < OpenTuneAudioProcessor::MAX_TRACKS; ++trackId)
     {
@@ -698,7 +672,7 @@ Result<ProjectSession::OpenedProjectFacts> ProjectSession::commitPreparedOpen(Pr
         for (int placementIdx = 0; placementIdx < placementCount; ++placementIdx)
         {
             ContentKey key = getStandaloneContentKey(processorRef_, trackId, placementIdx);
-            if (!key.isValid()) continue;
+            if (!key.isValid() || !uniqueKeys.insert(key).second) continue;
 
             if (auto snap = processorRef_.getContentSnapshot(key))
             {
@@ -711,15 +685,16 @@ Result<ProjectSession::OpenedProjectFacts> ProjectSession::commitPreparedOpen(Pr
                         crs->getOrCreateRenderCache(key), crs->getTimeStretchCache());
                     crs->publishPlaybackSource(key, std::move(readSource));
                 }
+                if (snap->originalF0State == OriginalF0State::Ready) {
+                    processorRef_.requestFullContentRender(key);
+                    continue;
+                }
             }
 
-            if (uniqueKeys.insert(key).second)
-            {
-                OpenTuneAudioProcessor::ContentRefreshRequest refreshRequest;
-                refreshRequest.contentKey = key;
-                refreshRequest.preserveCorrectionsOutsideChangedRange = true;
-                processorRef_.requestContentRefresh(refreshRequest);
-            }
+            OpenTuneAudioProcessor::ContentRefreshRequest refreshRequest;
+            refreshRequest.contentKey = key;
+            refreshRequest.preserveCorrectionsOutsideChangedRange = true;
+            processorRef_.requestContentRefresh(refreshRequest);
         }
     }
 
@@ -869,7 +844,6 @@ Result<void> ProjectSession::copyMediaToProjectDirectory(ProjectSnapshot& snapsh
         }
 
         srcEntry.relativeMediaPath = mediaDir.getFileName() + "/" + destFileName;
-        srcEntry.fileSizeBytes = destFile.getSize();
     }
 
     return Result<void>::success();

@@ -92,7 +92,7 @@ public:
 
     void invalidate(ContentKey key);
     void clear();
-    void collectPlaybackSnapshots();
+    bool collectPlaybackSnapshots();
 
 private:
     mutable std::mutex mutex_;

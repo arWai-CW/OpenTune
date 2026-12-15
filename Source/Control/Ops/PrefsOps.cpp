@@ -2,6 +2,7 @@
 #include "PrefsOps.h"
 
 #include "OpsSupport.h"
+#include "OpsJson.h"
 #include "PrefsModels.h"
 #include "WriteEnvelope.h"
 
@@ -37,7 +38,7 @@ struct PrefsRequest
     std::optional<float> tuningHz;
     /** editingScheme wire token: "openTune", "openDyne" or "mix". */
     std::optional<std::string> editingScheme;
-    std::optional<bool> hybridMode;
+    std::optional<bool> lightPitchMode;
     std::optional<bool> experimentalFeatures;
     /** renderingPriority: true for cpuFirst, false for gpuFirst. */
     std::optional<bool> cpuFirst;
@@ -95,7 +96,7 @@ bool parsePrefsSet(const JsonValue& params, PrefsRequest& out, std::string& why)
 {
     ControlParamReader reader(params);
     std::optional<double> tuning;
-    if (!reader.onlyMembers({"tuningHz", "editingScheme", "hybridMode", "experimentalFeatures",
+    if (!reader.onlyMembers({"tuningHz", "editingScheme", "lightPitchMode", "experimentalFeatures",
                              "renderingPriority", "f0Model", "accessibilityModeEnabled"})
         || !reader.optionalNumber("tuningHz", static_cast<double>(TuningConfig::kMinTuningHz),
                                   static_cast<double>(TuningConfig::kMaxTuningHz), tuning)) {
@@ -110,7 +111,7 @@ bool parsePrefsSet(const JsonValue& params, PrefsRequest& out, std::string& why)
         }
         out.editingScheme = scheme->text();
     }
-    if (!readBoolean(reader, "hybridMode", out.hybridMode)
+    if (!readBoolean(reader, "lightPitchMode", out.lightPitchMode)
         || !readBoolean(reader, "experimentalFeatures", out.experimentalFeatures)
         || !readEnumPair(reader, "renderingPriority", "gpuFirst", "cpuFirst", out.cpuFirst)
         || !readOptionName(reader, "f0Model", out.f0Model)
@@ -120,7 +121,7 @@ bool parsePrefsSet(const JsonValue& params, PrefsRequest& out, std::string& why)
     }
     if (tuning)
         out.tuningHz = roundedTuning(*tuning);
-    if (!out.tuningHz && !out.editingScheme && !out.hybridMode
+    if (!out.tuningHz && !out.editingScheme && !out.lightPitchMode
         && !out.experimentalFeatures && !out.cpuFirst && !out.f0Model && !out.accessibilityModeEnabled) {
         why = "params must have at least one member";
         return false;
@@ -142,7 +143,7 @@ ProcessingPreferencePatch preferencePatch(const PrefsRequest& request)
         else
             patch.audioEditingScheme = AudioEditingScheme::Scheme::CorrectedF0Primary;
     }
-    patch.lightPitchCorrectionEnabled = request.hybridMode;
+    patch.lightPitchCorrectionEnabled = request.lightPitchMode;
     patch.experimentalFeaturesEnabled = request.experimentalFeatures;
     if (request.cpuFirst)
         patch.renderingPriority = *request.cpuFirst ? RenderingPriority::CpuFirst : RenderingPriority::GpuFirst;
@@ -206,14 +207,10 @@ JsonValue preferenceRef(const char* name)
 
 /** One change of entity preference: {entity, ref {preference}, label, fields {name: {before, after, unit}}}. */
 void addPreferenceChange(ControlWriteEnvelope& envelope, const char* name, const char* label, JsonValue before,
-                         JsonValue after, JsonValue unit)
+                         JsonValue after, const char* unit)
 {
-    auto pair = JsonValue::object();
-    pair.appendMember("before", std::move(before));
-    pair.appendMember("after", std::move(after));
-    pair.appendMember("unit", std::move(unit));
     auto fields = JsonValue::object();
-    fields.appendMember(name, std::move(pair));
+    fields.appendMember(name, controlFieldJson(std::move(before), std::move(after), unit));
     envelope.addChange("preference", preferenceRef(name), JsonValue::string(label), std::move(fields));
 }
 
@@ -230,58 +227,51 @@ void recordDelta(ControlOpContext& context, ControlWriteEnvelope& envelope,
     auto revert = JsonValue::object();
     if (delta.tuning) {
         addPreferenceChange(envelope, "tuningHz", "Tuning (A4)", controlJsonNumber(before.tuningHz, 3),
-                            controlJsonNumber(after.tuningHz, 3), JsonValue::string("hz"));
+                            controlJsonNumber(after.tuningHz, 3), "hz");
         names.append(JsonValue::string("tuningHz"));
         revert.appendMember("tuningHz", controlJsonNumber(before.tuningHz, 3));
     }
     if (delta.scheme) {
-        const auto name = [](AudioEditingScheme::Scheme scheme) {
-            switch (scheme) {
-                case AudioEditingScheme::Scheme::NotesPrimary: return "openDyne";
-                case AudioEditingScheme::Scheme::Mix: return "mix";
-                default: return "openTune";
-            }
-        };
-        addPreferenceChange(envelope, "editingScheme", "Editing scheme", JsonValue::string(name(before.audioEditingScheme)),
-                            JsonValue::string(name(after.audioEditingScheme)), JsonValue());
+        addPreferenceChange(
+            envelope, "editingScheme", "Editing scheme",
+            JsonValue::string(controlEditingSchemeName(before.audioEditingScheme)),
+            JsonValue::string(controlEditingSchemeName(after.audioEditingScheme)), nullptr);
         names.append(JsonValue::string("editingScheme"));
-        revert.appendMember("editingScheme", JsonValue::string(name(before.audioEditingScheme)));
+        revert.appendMember("editingScheme", JsonValue::string(controlEditingSchemeName(before.audioEditingScheme)));
     }
-    if (delta.hybrid) {
-        addPreferenceChange(envelope, "hybridMode", "Hybrid mode",
+    if (delta.lightPitch) {
+        addPreferenceChange(envelope, "lightPitchMode", "Light pitch mode",
                             JsonValue::boolean(before.lightPitchCorrectionEnabled),
-                            JsonValue::boolean(after.lightPitchCorrectionEnabled), JsonValue());
-        names.append(JsonValue::string("hybridMode"));
-        revert.appendMember("hybridMode", JsonValue::boolean(before.lightPitchCorrectionEnabled));
+                            JsonValue::boolean(after.lightPitchCorrectionEnabled), nullptr);
+        names.append(JsonValue::string("lightPitchMode"));
+        revert.appendMember("lightPitchMode", JsonValue::boolean(before.lightPitchCorrectionEnabled));
     }
     if (delta.experimental) {
         addPreferenceChange(envelope, "experimentalFeatures", "Experimental features",
                             JsonValue::boolean(before.experimentalFeaturesEnabled),
-                            JsonValue::boolean(after.experimentalFeaturesEnabled), JsonValue());
+                            JsonValue::boolean(after.experimentalFeaturesEnabled), nullptr);
         names.append(JsonValue::string("experimentalFeatures"));
         revert.appendMember("experimentalFeatures", JsonValue::boolean(before.experimentalFeaturesEnabled));
     }
     if (delta.priority) {
-        const auto name = [](RenderingPriority priority) {
-            return priority == RenderingPriority::CpuFirst ? "cpuFirst" : "gpuFirst";
-        };
         addPreferenceChange(envelope, "renderingPriority", "Rendering priority",
-                            JsonValue::string(name(before.renderingPriority)),
-                            JsonValue::string(name(after.renderingPriority)), JsonValue());
+                            JsonValue::string(controlRenderingPriorityName(before.renderingPriority)),
+                            JsonValue::string(controlRenderingPriorityName(after.renderingPriority)), nullptr);
         names.append(JsonValue::string("renderingPriority"));
-        revert.appendMember("renderingPriority", JsonValue::string(name(before.renderingPriority)));
+        revert.appendMember("renderingPriority",
+                            JsonValue::string(controlRenderingPriorityName(before.renderingPriority)));
     }
     if (delta.f0) {
         const auto previous = controlF0ModelName(before.f0ModelType);
         addPreferenceChange(envelope, "f0Model", "Pitch model", JsonValue::string(previous),
-                            JsonValue::string(controlF0ModelName(after.f0ModelType)), JsonValue());
+                            JsonValue::string(controlF0ModelName(after.f0ModelType)), nullptr);
         names.append(JsonValue::string("f0Model"));
         revert.appendMember("f0Model", JsonValue::string(previous));
     }
     if (delta.accessibilityMode) {
         addPreferenceChange(envelope, "accessibilityModeEnabled", "Accessibility mode",
                             JsonValue::boolean(before.accessibilityModeEnabled),
-                            JsonValue::boolean(after.accessibilityModeEnabled), JsonValue());
+                            JsonValue::boolean(after.accessibilityModeEnabled), nullptr);
         names.append(JsonValue::string("accessibilityModeEnabled"));
         revert.appendMember("accessibilityModeEnabled", JsonValue::boolean(before.accessibilityModeEnabled));
     }
@@ -300,7 +290,7 @@ void recordDelta(ControlOpContext& context, ControlWriteEnvelope& envelope,
         fallback.appendMember("actual", JsonValue::string("cpu"));
         envelope.addWarning("BACKEND_FALLBACK", JsonValue(), std::move(fallback));
     }
-    if (delta.hybrid || runtimeCompletion.backendChanged) {
+    if (delta.lightPitch || runtimeCompletion.backendChanged) {
         auto ids = JsonValue::array();
         for (const auto& key : controlLiveContents(context))
             ids.append(JsonValue::string(controlContentId(context, key)));

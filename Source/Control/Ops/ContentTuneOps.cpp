@@ -14,6 +14,8 @@
 #include "Utils/F0Timeline.h"
 #include "Utils/LocalizationManager.h"
 #include "Utils/NoteGeneratorTypes.h"
+#include "Utils/PitchControlConfig.h"
+#include "Utils/ScaleSnap.h"
 #include "Utils/PianoRollEditAction.h"
 #include "Utils/PitchCurve.h"
 #include "Utils/ScaleUiMapping.h"
@@ -47,11 +49,7 @@ JsonValue keyInputJson(const DetectedKey& key)
 
 JsonValue field(JsonValue before, JsonValue after)
 {
-    auto json = JsonValue::object();
-    json.appendMember("before", std::move(before));
-    json.appendMember("after", std::move(after));
-    json.appendMember("unit", JsonValue());
-    return json;
+    return controlFieldJson(std::move(before), std::move(after), nullptr);
 }
 
 /** Whether the UI shows this content's key: the selected clip of the active track shows it, and the transport
@@ -134,7 +132,7 @@ Result<JsonValue> runSetKey(ControlOpContext& context, const SetKeyParams& param
         return *busy;
     if (auto notReady = controlCheckContentReady(context, ref))
         return *notReady;
-    if (auto conflict = controlCheckExpectedTokens(controlContentVersions(context, ref.contentId, *ref.snapshot),
+    if (auto conflict = controlCheckExpectedTokens(controlContentVersions(ref.contentId, *ref.snapshot),
                                                    std::nullopt, params.expectedKeyRevision))
         return *conflict;
 
@@ -170,12 +168,12 @@ Result<JsonValue> runSetKey(ControlOpContext& context, const SetKeyParams& param
     // content without a key before cannot get "no key" back; nor can an instance without edit.v1.
     JsonValue revert;
     const auto now = controlLiveSnapshot(context, ref.key);
-    if (previous.origin != Origin::Unset && now != nullptr && controlReportsCapability(context, "edit.v1")) {
+    if (previous.origin != Origin::Unset && now != nullptr) {
         auto revertParams = JsonValue::object();
         revertParams.appendMember("contentId", JsonValue::string(ref.contentId));
         revertParams.appendMember("key", keyInputJson(previous));
         revertParams.appendMember("expectedKeyRevision",
-                                  JsonValue::string(controlContentVersions(context, ref.contentId, *now).key));
+                                  JsonValue::string(controlContentVersions(ref.contentId, *now).key));
         revert = controlRevertRecipe("content.setKey", std::move(revertParams));
     }
     if (keyShownInUi(context, ref.key)) {
@@ -258,7 +256,8 @@ bool readGeneratorParams(ControlParamReader& reader, AutoTuneParams& out)
         || !inner.optionalNumber("retuneSpeed", 0.0, 1.0, out.retuneSpeed)
         || !inner.optionalNumber("vibratoDepth", 0.0, 100.0, out.vibratoDepth)
         || !inner.optionalNumber("vibratoRateHz", 3.0, 12.0, out.vibratoRateHz)
-        || !inner.optionalNumber("noteSplitCents", 0.0, 200.0, out.noteSplitCents))
+        || !inner.optionalNumber("noteSplitCents", PitchControlConfig::kMinNoteSplitCents,
+                                 PitchControlConfig::kMaxNoteSplitCents, out.noteSplitCents))
         return reader.fail("params." + inner.why());
     return true;
 }
@@ -507,7 +506,7 @@ Result<JsonValue> runRegenerate(ControlOpContext& context, const AutoTuneParams&
         // dryRun 只预测：planner 恰好一次，零 commit/undo/dirty。
         const auto plan = ContentEditCommands::planAutoTuneRanges(*ref.snapshot, ranges, generator, scaleSnap);
         if (plan) {
-            committed = plan->generatedRanges;
+            committed = plan->writes;
             afterNotes = plan->notes;
         }
     } else {
@@ -518,14 +517,14 @@ Result<JsonValue> runRegenerate(ControlOpContext& context, const AutoTuneParams&
             return controlOpError("INTERNAL", "", "OpenTune did not commit the generated notes");
         if (edit.status == ContentAutoTuneRangesCommitResult::Status::Committed) {
             // 同一次提交实际使用的规划范围。
-            committed = edit.plan->generatedRanges;
+            committed = edit.plan->writes;
             afterNotes = edit.commit.snapshot->notes;
             const auto undoId =
                 controlUndoId(context.instanceShort(), processor.getUndoManager().entryIdOf(edit.commit.undoAction));
             const std::vector<std::string> names{undoActionName(*edit.commit.undoAction)};
             envelope.setUndoable(undoId, description.toStdString(), names);
             if (const auto now = controlLiveSnapshot(context, ref.key))
-                revisionAfter = controlContentVersions(context, ref.contentId, *now).revision();
+                revisionAfter = controlContentVersions(ref.contentId, *now).revision();
         }
     }
 
@@ -694,15 +693,11 @@ Result<JsonValue> runSnapNotes(ControlOpContext& context, const AutoTuneParams& 
     std::vector<Note> afterNotes = plan.notes;
     std::string revisionAfter = versions.revision();
     if (!params.dryRun && changed) {
-        std::vector<ContentEditRangeFrames> snapWrites;
-        snapWrites.reserve(plan.correction.writes.size());
-        for (const auto& range : plan.correction.writes)
-            snapWrites.push_back({range.startFrame, range.endFrameExclusive});
         // The commit's entries are the API's, not the user's.
         UndoOriginScope originScope(processor.getUndoManager(), UndoOrigin::Control);
         auto edit = commands->commitNotesAndSegmentsUndoableInRanges(
-            ref.key, plan.notes, plan.correction.segments, snapWrites,
-            plan.correction.noteRanges, description, plan.correction.joinAt);
+            ref.key, plan.notes, plan.correction.segments, plan.correction.writes,
+            plan.correction.noteRanges, description);
         if (edit.snapshot == nullptr || edit.undoAction == nullptr)
             return controlOpError("INTERNAL", "", "OpenTune did not commit the snap");
         afterNotes = edit.snapshot->notes;
@@ -745,7 +740,7 @@ Result<JsonValue> runAutoTune(ControlOpContext& context, const AutoTuneParams& p
         if (auto notReady = controlCheckContentReady(context, ref))
             return *notReady;
     }
-    const auto versions = controlContentVersions(context, ref.contentId, *ref.snapshot);
+    const auto versions = controlContentVersions(ref.contentId, *ref.snapshot);
     if (auto conflict = controlCheckExpectedTokens(versions, params.expectedRevision, params.expectedKeyRevision))
         return *conflict;
     if (params.mode == TuneMode::NotesOnly)

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "F0Timeline.h"
 #include <algorithm>
 #include <vector>
 
@@ -12,17 +13,6 @@ enum class Scheme
     // 混合模式：OpenDyne 音符工具与画线类工具同时可用，音符升降时
     // 落在音符区间内的手绘/线锚修正段跟着一起升降。
     Mix = 2
-};
-
-struct FrameRange
-{
-    int startFrame = 0;
-    int endFrameExclusive = 0;
-
-    bool isValid() const noexcept
-    {
-        return endFrameExclusive > startFrame;
-    }
 };
 
 enum class ParameterTarget
@@ -46,28 +36,6 @@ struct ParameterTargetContext
 {
     bool hasSelectedNotes = false;
     bool hasFrameSelection = false;
-};
-
-enum class AutoTuneTarget
-{
-    None = 0,
-    SelectedNotes,
-    FrameSelection,
-    WholeClip
-};
-
-struct AutoTuneTargetContext
-{
-    int totalFrameCount = 0;
-    FrameRange selectedNotesRange;
-    FrameRange selectionAreaRange;
-    FrameRange f0SelectionRange;
-};
-
-struct AutoTuneDecision
-{
-    AutoTuneTarget target = AutoTuneTarget::None;
-    FrameRange range;
 };
 
 enum class ParameterEditStatus
@@ -109,13 +77,10 @@ inline bool isEditableVoicedFrame(float frequencyHz) noexcept
     return frequencyHz > 0.0f;
 }
 
-inline FrameRange clampFrameRange(FrameRange range, int totalFrameCount) noexcept
+inline F0FrameRange clampFrameRange(F0FrameRange range, int totalFrameCount) noexcept
 {
     range.startFrame = std::clamp(range.startFrame, 0, totalFrameCount);
-    range.endFrameExclusive = std::clamp(range.endFrameExclusive, 0, totalFrameCount);
-    if (range.endFrameExclusive < range.startFrame) {
-        range.endFrameExclusive = range.startFrame;
-    }
+    range.endFrameExclusive = std::clamp(range.endFrameExclusive, range.startFrame, totalFrameCount);
     return range;
 }
 
@@ -131,21 +96,21 @@ inline bool canEditFrame(Scheme scheme, const std::vector<float>& originalF0, in
     return isEditableVoicedFrame(originalF0[static_cast<std::size_t>(frameIndex)]);
 }
 
-inline FrameRange trimFrameRangeToEditableBounds(Scheme scheme,
-                                                 const std::vector<float>& originalF0,
-                                                 FrameRange requestedRange) noexcept
+inline F0FrameRange trimFrameRangeToEditableBounds(Scheme scheme,
+                                                   const std::vector<float>& originalF0,
+                                                   F0FrameRange requestedRange) noexcept
 {
     auto trimmedRange = clampFrameRange(requestedRange, static_cast<int>(originalF0.size()));
-    if (!trimmedRange.isValid() || !usesNotesPrimaryScheme(scheme)) {
+    if (!usesNotesPrimaryScheme(scheme)) {
         return trimmedRange;
     }
 
-    while (trimmedRange.startFrame < trimmedRange.endFrameExclusive
+    while (!trimmedRange.isEmpty()
            && !canEditFrame(scheme, originalF0, trimmedRange.startFrame)) {
         ++trimmedRange.startFrame;
     }
 
-    while (trimmedRange.endFrameExclusive > trimmedRange.startFrame
+    while (!trimmedRange.isEmpty()
            && !canEditFrame(scheme, originalF0, trimmedRange.endFrameExclusive - 1)) {
         --trimmedRange.endFrameExclusive;
     }
@@ -158,13 +123,15 @@ inline bool shouldSelectNotesForEditedFrameRange(Scheme scheme) noexcept
     return usesNotesPrimaryScheme(scheme);
 }
 
-inline bool allowsLineAnchorSegmentSelection(Scheme scheme) noexcept
+inline ParameterTarget resolveParameterTarget(
+    const ParameterTargetContext& context,
+    Scheme scheme = Scheme::NotesPrimary) noexcept
 {
-    return !usesNotesPrimaryScheme(scheme);
-}
+    // OpenTune 的显式 F0 帧选区是音高编辑目标；音符选区只是视觉标记。
+    if (scheme == Scheme::CorrectedF0Primary && context.hasFrameSelection) {
+        return ParameterTarget::FrameSelection;
+    }
 
-inline ParameterTarget resolveParameterTarget(const ParameterTargetContext& context) noexcept
-{
     if (context.hasSelectedNotes) {
         return ParameterTarget::SelectedNotes;
     }
@@ -175,27 +142,4 @@ inline ParameterTarget resolveParameterTarget(const ParameterTargetContext& cont
 
     return ParameterTarget::None;
 }
-
-inline AutoTuneDecision resolveAutoTuneRange(const AutoTuneTargetContext& context) noexcept
-{
-    auto tryResolve = [](AutoTuneTarget target, const FrameRange& range) -> AutoTuneDecision {
-        if (!range.isValid()) return AutoTuneDecision{};
-        return AutoTuneDecision{target, range};
-    };
-
-    if (auto d = tryResolve(AutoTuneTarget::FrameSelection, context.selectionAreaRange); d.target != AutoTuneTarget::None)
-        return d;
-
-    if (auto d = tryResolve(AutoTuneTarget::FrameSelection, context.f0SelectionRange); d.target != AutoTuneTarget::None)
-        return d;
-
-    if (auto d = tryResolve(AutoTuneTarget::SelectedNotes, context.selectedNotesRange); d.target != AutoTuneTarget::None)
-        return d;
-
-    if (context.totalFrameCount <= 0)
-        return AutoTuneDecision{};
-
-    return AutoTuneDecision{AutoTuneTarget::WholeClip, FrameRange{0, context.totalFrameCount}};
-}
-
 } // namespace OpenTune::AudioEditingScheme

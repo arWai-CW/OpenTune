@@ -19,6 +19,7 @@
 #include "ToolIds.h"
 #include "../../Utils/AccessibleComboBox.h"
 #include "../../Utils/AccessibleKnob.h"
+#include "../../Utils/AudioEditingScheme.h"
 #include "TouchTooltipPresenter.h"
 
 namespace OpenTune {
@@ -61,25 +62,12 @@ class ParameterPanel : public juce::Component,
                        private juce::FocusChangeListener
 {
 public:
-    struct AutoButtonPresentation {
-        enum class Mode : uint8_t {
-            StandardAuto = 0
-        };
-
-        Mode mode{Mode::StandardAuto};
-        juce::String tooltip;
-    };
-
     class Listener
     {
     public:
         virtual ~Listener() = default;
-        virtual void retuneSpeedChanged(float speed) = 0;
-        virtual void vibratoDepthChanged(float value) = 0;
-        virtual void vibratoRateChanged(float value) = 0;
+        virtual void parameterChanged(AudioEditingScheme::ParameterId id, float value) = 0;
         virtual void noteSplitChanged(float value) = 0;
-        virtual void flexTuneChanged(float value) = 0;
-        virtual void humanizeChanged(float value) = 0;
         virtual void toolSelected(int toolId) = 0;
         virtual void autoTuneRequested() {}
         virtual void pitchShiftRequested() {}
@@ -104,9 +92,6 @@ public:
     /** Pitch Grid 全局开关回调：切换 No Snap / Chromatic / Key Scale 吸附模式。 */
     std::function<void(PitchGridMode)> onPitchGridModeChanged;
 
-    /** 设置 AUTO 按钮的模式显示（OpenTune 主文本 "AUTO"，OpenDyne 主文本 "SNAP"）。 */
-    void setAutoButtonPresentation(const AutoButtonPresentation& presentation);
-    
     // Setters for UI state
     void setRetuneSpeed(float speed);
     void setVibratoDepth(float value);
@@ -120,10 +105,6 @@ public:
     void refreshLocalizedText();  // 刷新本地化文本
 
     // Getters
-    float getRetuneSpeed() const;
-    float getVibratoDepth() const;
-    float getVibratoRate() const;
-
     juce::Component& getToolStrip() { return toolStrip_; }
     juce::Component* getToolComponent(ToolId tool);
     juce::Component& getRetuneSpeedControl();
@@ -138,17 +119,14 @@ private:
     class ToolIconButton : public juce::Button
     {
     public:
-        ToolIconButton(int toolId, const juce::String& name, const juce::String& tooltip);
+        ToolIconButton(const juce::String& name, const juce::String& tooltip);
         void paintButton(juce::Graphics& g, bool shouldDrawButtonAsHighlighted, bool shouldDrawButtonAsDown) override;
         void setIcon(const juce::Path& path) { iconPath_ = path; }
         void setTextIcon(const juce::String& iconText) { textIcon_ = iconText; repaint(); }
-        void setSubTextIcon(const juce::String& subText) { subTextIcon_ = subText; repaint(); }
 
     private:
-        int toolId_ = 0;
         juce::Path iconPath_;
         juce::String textIcon_;
-        juce::String subTextIcon_;
 
         JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(ToolIconButton)
     };
@@ -250,9 +228,7 @@ private:
     /** 以内容组件本地坐标排布全部控件；返回由实际布局 bottom + 底部内边距得出的内容高度。 */
     int layoutContent(int width);
     
-    void onRetuneSpeedChanged();
-    void onVibratoDepthChanged();
-    void onVibratoRateChanged();
+    void notifyParameterChanged(AudioEditingScheme::ParameterId id, float value);
     void onNoteSplitChanged();
     void onToolClicked(int toolId);
     void rebuildAuroraSidebarSurface(juce::Graphics& g, juce::Rectangle<float> bounds);
@@ -305,7 +281,6 @@ private:
     std::unique_ptr<ToolIconButton> eqToolButton_;
     std::unique_ptr<ToolIconButton> volumeEnvelopeToolButton_;
     std::unique_ptr<ToolIconButton> scissorsToolButton_;
-    AutoButtonPresentation autoButtonPresentation_;
     std::unique_ptr<juce::TextButton> pitchShiftButton_;
     // OpenDyne Pitch Grid 全局开关（No Snap / Chromatic / Key Scale）
     a11y::AccessibleComboBox pitchGridSelector_;

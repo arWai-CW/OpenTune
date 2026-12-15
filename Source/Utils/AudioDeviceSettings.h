@@ -14,7 +14,6 @@ struct DeviceState
     bool running = false;
     juce::String deviceType;
     juce::String outputDevice;
-    juce::String configuredOutputDevice;
     double sampleRateHz = 0.0;
     int bufferSizeFrame = 0;
     std::optional<int> outputChannelPair;
@@ -92,6 +91,6 @@ DeviceState readDevice(juce::AudioDeviceManager& manager);
 int findSampleRateIndex(const juce::Array<double>& sampleRates, double sampleRateHz);
 bool sameSampleRate(double firstHz, double secondHz);
 ApplyResult apply(juce::AudioDeviceManager& manager, const Request& request,
-                  const AsioRateRestore& restoreAsioRate = {});
+                  const AsioRateRestore& restoreAsioRate);
 
 } // namespace OpenTune::AudioDeviceSettings

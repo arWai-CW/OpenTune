@@ -72,14 +72,9 @@ public:
     void paint(juce::Graphics& g) override;
     void resized() override;
     void visibilityChanged() override;
-    void mouseDown(const juce::MouseEvent& e) override;
     bool keyPressed(const juce::KeyPress& key) override;
 
-    void retuneSpeedChanged(float speed) override;
-    void flexTuneChanged(float value) override;
-    void humanizeChanged(float value) override;
-    void vibratoDepthChanged(float value) override;
-    void vibratoRateChanged(float value) override;
+    void parameterChanged(AudioEditingScheme::ParameterId id, float value) override;
     void noteSplitChanged(float value) override;
     // Accessibility: say what a knob change did, when it came from the keyboard.
     void announceParameterEdit(AudioEditingScheme::ParameterId id,
@@ -120,15 +115,11 @@ public:
     void externalEditRequested() override;
     void timelineDisplayModeChanged(TimelineDisplayMode mode) override;
 
-    bool playheadPositionChangeRequested(double timeSeconds) override;
-    bool playheadPositionPreviewRequested(double timeSeconds) override;
-    void playPauseToggleRequested() override;
-    void stopPlaybackRequested() override;
+    void playheadPositionChangeRequested(double timeSeconds) override;
     bool pointerShortcutRequested(KeyShortcutConfig::ShortcutId id) override;
     void autoTuneRequested() override;
     void pitchShiftRequested() override;
     void pitchCurveEdited(int startFrame, int endFrame) override;
-    void escapeKeyPressed() override;
     void currentToolChanged(ToolId tool) override;
     void parameterTargetWillChange(PianoRollComponent::Listener::ParameterTargetChangePolicy policy) override;
     void parameterTargetDidChange() override;
@@ -217,7 +208,6 @@ private:
 
     std::shared_ptr<ContentEditCommands> contentCommands_;
 
-    ContentEditCommands& getContentCommands() const { return *contentCommands_; }
     std::shared_ptr<ContentEditCommands> getContentCommandsShared() const { return contentCommands_; }
 
     AppPreferences& appPreferences_;

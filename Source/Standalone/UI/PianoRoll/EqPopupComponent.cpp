@@ -469,12 +469,6 @@ void EqPopupComponent::setEqSettings(const EqSettings& settings)
     repaint();
 }
 
-void EqPopupComponent::setNoteColor(juce::Colour color)
-{
-    noteColor_ = color;
-    repaint();
-}
-
 void EqPopupComponent::setPreviewMode(bool isPreview)
 {
     hideCardControls();
@@ -571,8 +565,8 @@ void EqPopupComponent::paint(juce::Graphics& g)
     const auto bounds = getLocalBounds().toFloat();
     const float cornerRadius = 8.0f;
 
-    const auto bgBase = noteColor_.withSaturation(noteColor_.getSaturation() * 0.3f);
-    const auto bgColor = bgBase.interpolatedWith(EqGraphRenderer::backgroundColor(), 0.7f);
+    // 弹窗底色：图表面板底色与自身按 0.7 混合（原 noteColor_ 从未被写入，取默认黑）。
+    const auto bgColor = juce::Colour{}.interpolatedWith(EqGraphRenderer::backgroundColor(), 0.7f);
     g.setColour(bgColor.withAlpha(0.85f));
     g.fillRoundedRectangle(bounds, cornerRadius);
 
@@ -1198,7 +1192,7 @@ void EqPopupComponent::mouseDrag(const juce::MouseEvent& event)
             return;
         if (!interaction_.hasDragThreshold(pendingDragStartPos_, event.position))
             return;
-        interaction_.startDrag(pendingDragBand_, pendingDragStartPos_, settings_);
+        interaction_.startDrag(pendingDragBand_, settings_);
         dragCommitted_ = false;
         wasDragging_ = true;
     }

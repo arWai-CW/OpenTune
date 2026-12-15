@@ -1,8 +1,9 @@
 #include "ContentEditCommandsStub.h"
+#include "Content/ContentPatchGeometry.h"
 #include "Content/EditableContentSnapshot.h"
 #include "Utils/PianoRollEditAction.h"
-#include "Utils/PianoRollNotePatchAction.h"
 #include "Utils/SelectedNoteDeleteEdit.h"
+#include "NoteCompare.h"
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -24,67 +25,9 @@ Note makeNote(const F0Timeline& timeline, int startFrame, int endFrameExclusive,
     return note;
 }
 
-bool sameNote(const Note& left, const Note& right)
-{
-    return left.startTime == right.startTime
-        && left.endTime == right.endTime
-        && left.pitch == right.pitch
-        && left.originalPitch == right.originalPitch
-        && left.dirty == right.dirty
-        && left.eq == right.eq;
-}
-
-bool sameNotes(const std::vector<Note>& left, const std::vector<Note>& right)
-{
-    if (left.size() != right.size())
-        return false;
-    for (size_t i = 0; i < left.size(); ++i) {
-        if (!sameNote(left[i], right[i]))
-            return false;
-    }
-    return true;
-}
-
-bool sameSegment(const PitchCorrectionSegment& left, const PitchCorrectionSegment& right)
-{
-    return left.startFrame == right.startFrame
-        && left.endFrame == right.endFrame
-        && left.f0Data == right.f0Data
-        && left.baseF0Data == right.baseF0Data
-        && left.source == right.source;
-}
-
-bool sameSegments(const std::vector<PitchCorrectionSegment>& left,
-                  const std::vector<PitchCorrectionSegment>& right)
-{
-    if (left.size() != right.size())
-        return false;
-    for (size_t i = 0; i < left.size(); ++i) {
-        if (!sameSegment(left[i], right[i]))
-            return false;
-    }
-    return true;
-}
-
-bool samePatch(const ContentNoteRangePatch& left, const ContentNoteRangePatch& right)
-{
-    return left.affectedRange.startSeconds == right.affectedRange.startSeconds
-        && left.affectedRange.endSeconds == right.affectedRange.endSeconds
-        && sameNotes(left.afterNotesInRange, right.afterNotesInRange);
-}
-
-bool sameNoteRanges(const std::vector<NoteRangeSeconds>& left,
-                    const std::vector<NoteRangeSeconds>& right)
-{
-    if (left.size() != right.size())
-        return false;
-    for (std::size_t i = 0; i < left.size(); ++i) {
-        if (left[i].startSeconds != right[i].startSeconds
-            || left[i].endSeconds != right[i].endSeconds)
-            return false;
-    }
-    return true;
-}
+using OpenTune::TestSupport::sameNote;
+using OpenTune::TestSupport::sameNotes;
+using OpenTune::TestSupport::sameNoteRanges;
 
 EditableContentSnapshot makeSnapshot(bool withCurve)
 {
@@ -104,14 +47,10 @@ EditableContentSnapshot makeSnapshot(bool withCurve)
         std::vector<float> originalF0(100, 220.0f);
         std::vector<float> originalEnergy(100, 1.0f);
         std::vector<float> correctedF0(70);
-        std::vector<float> baseF0(70);
-        for (size_t i = 0; i < correctedF0.size(); ++i) {
+        for (size_t i = 0; i < correctedF0.size(); ++i)
             correctedF0[i] = 300.0f + static_cast<float>(i);
-            baseF0[i] = 200.0f + static_cast<float>(i);
-        }
         PitchCorrectionSegment segment(
             0, 70, std::move(correctedF0), PitchCorrectionSegment::Source::HandDraw);
-        segment.baseF0Data = std::move(baseF0);
         snapshot.pitchCurve = std::make_shared<const PitchCurveSnapshot>(
             std::move(originalF0), std::move(originalEnergy),
             std::vector<PitchCorrectionSegment>{ std::move(segment) }, 10, 1000.0);
@@ -119,74 +58,138 @@ EditableContentSnapshot makeSnapshot(bool withCurve)
     return snapshot;
 }
 
+// 删除只改音符拓扑：计划里没有曲线写区/段补丁，F0 曲线保持原样。
 bool checkTopologyDelete()
-{
-    const auto snapshot = makeSnapshot(false);
-    const auto plan = planSelectedNoteDelete(snapshot, { 0, 2 }, snapshot.notesRevision);
-    const auto* edit = std::get_if<SelectedNoteTopologyDelete>(&plan.edit);
-    if (plan.status != SelectedNoteDeleteStatus::Ready || edit == nullptr
-        || edit->beforePatch.affectedRange.startSeconds != snapshot.notes[0].startTime
-        || edit->beforePatch.affectedRange.endSeconds != snapshot.notes[2].endTime
-        || edit->beforePatch.afterNotesInRange.size() != 3
-        || !sameNotes(edit->beforePatch.afterNotesInRange,
-                      { snapshot.notes[0], snapshot.notes[1], snapshot.notes[2] })
-        || edit->afterPatch.afterNotesInRange.size() != 1
-        || !sameNote(edit->afterPatch.afterNotesInRange[0], snapshot.notes[1]))
-        return false;
-
-    const auto finalNotes = mergeNotesRange(
-        snapshot.notes, edit->afterPatch.affectedRange, edit->afterPatch.afterNotesInRange);
-    return sameNotes(finalNotes, { snapshot.notes[1], snapshot.notes[3] });
-}
-
-bool checkPitchCurveDelete()
 {
     const auto snapshot = makeSnapshot(true);
     const auto plan = planSelectedNoteDelete(snapshot, { 0, 2 }, snapshot.notesRevision);
-    const auto* edit = std::get_if<SelectedNotePitchCurveDelete>(&plan.edit);
-    if (plan.status != SelectedNoteDeleteStatus::Ready || edit == nullptr
-        // 写区 = 每个被删音符各自的帧体，不取首尾包络。
-        || edit->writes.size() != 2
-        || edit->writes[0].startFrame != 10 || edit->writes[0].endFrameExclusive != 20
-        || edit->writes[1].startFrame != 40 || edit->writes[1].endFrameExclusive != 50
-        // before/after 音符按 N（被删音符秒区）取，N 之外的音符不进入撤销补丁。
-        || !sameNotes(edit->beforeNotes, { snapshot.notes[0], snapshot.notes[2] })
-        || !edit->afterNotes.empty()
-        || edit->noteRanges.size() != 2
-        || edit->noteRanges[0].startSeconds != snapshot.notes[0].startTime
-        || edit->noteRanges[1].startSeconds != snapshot.notes[2].startTime
-        || edit->beforeSegments.size() != 2
-        || edit->beforeSegments[0].startFrame != 10
-        || edit->beforeSegments[0].endFrame != 20
-        || edit->beforeSegments[0].f0Data.size() != 10
-        || edit->beforeSegments[0].f0Data.front() != 310.0f
-        || edit->beforeSegments[0].f0Data.back() != 319.0f
-        || edit->beforeSegments[1].startFrame != 40
-        || edit->beforeSegments[1].endFrame != 50
-        || edit->beforeSegments[1].f0Data.size() != 10
-        || edit->beforeSegments[1].f0Data.front() != 340.0f
-        || edit->beforeSegments[1].f0Data.back() != 349.0f
-        // 共享切片原语：baseF0Data 与 f0Data 同偏移对齐裁切。
-        || edit->beforeSegments[0].baseF0Data.size() != 10
-        || edit->beforeSegments[0].baseF0Data.front() != 210.0f
-        || edit->beforeSegments[1].baseF0Data.size() != 10
-        || edit->beforeSegments[1].baseF0Data.front() != 240.0f
-        // 两个写区内的段都被清除，after 段按写区各切一次后为空。
-        || !edit->afterSegments.empty())
+    const auto& edit = plan.edit;
+    const auto& affectedRange = edit.afterPatch.affectedRange;
+    // 前像由调用方持有的内容快照给出：受影响秒区内的音符就是删除前的区间内容。
+    const auto beforeNotesInRange = filterNotesToRange(
+        snapshot.notes, affectedRange.startSeconds, affectedRange.endSeconds);
+    if (plan.status != SelectedNoteDeleteStatus::Ready
+        || affectedRange.startSeconds != snapshot.notes[0].startTime
+        || affectedRange.endSeconds != snapshot.notes[2].endTime
+        || beforeNotesInRange.size() != 3
+        || !sameNotes(beforeNotesInRange,
+                      { snapshot.notes[0], snapshot.notes[1], snapshot.notes[2] })
+        || edit.afterPatch.afterNotesInRange.size() != 1
+        || !sameNote(edit.afterPatch.afterNotesInRange[0], snapshot.notes[1]))
         return false;
 
+    const auto finalNotes = mergeNotesRange(
+        snapshot.notes, edit.afterPatch.affectedRange, edit.afterPatch.afterNotesInRange);
+    return sameNotes(finalNotes, { snapshot.notes[1], snapshot.notes[3] });
+}
+
+bool checkOrphanedCorrectionIsPruned()
+{
+    EditableContentSnapshot snapshot;
+    snapshot.notesRevision = 3;
     const F0Timeline timeline(10, 1000.0, 100);
-    const auto adjacent = makeNote(timeline, 20, 22, 300.0f);
-    auto adjacentSnapshot = snapshot;
-    adjacentSnapshot.notes = { snapshot.notes[0], adjacent };
-    const auto adjacentPlan = planSelectedNoteDelete(
-        adjacentSnapshot, { 0, 1 }, adjacentSnapshot.notesRevision);
-    const auto* adjacentEdit = std::get_if<SelectedNotePitchCurveDelete>(&adjacentPlan.edit);
-    return adjacentPlan.status == SelectedNoteDeleteStatus::Ready
-        && adjacentEdit != nullptr
-        && adjacentEdit->writes.size() == 1
-        && adjacentEdit->writes[0].startFrame == 10
-        && adjacentEdit->writes[0].endFrameExclusive == 22;
+    auto keep = makeNote(timeline, 40, 50, 220.0f);
+    auto remove = makeNote(timeline, 10, 20, 246.94f);
+    snapshot.notes = { remove, keep };
+
+    std::vector<float> originalF0(100, 220.0f);
+    std::vector<float> originalEnergy(100, 1.0f);
+    PitchCorrectionSegment segment(
+        10, 20, std::vector<float>(10, 300.0f),
+        PitchCorrectionSegment::Source::NoteBased);
+    snapshot.pitchCurve = std::make_shared<const PitchCurveSnapshot>(
+        std::move(originalF0), std::move(originalEnergy),
+        std::vector<PitchCorrectionSegment>{segment}, 10, 1000.0);
+
+    const auto plan = planSelectedNoteDelete(snapshot, {0}, snapshot.notesRevision);
+    return plan.status == SelectedNoteDeleteStatus::Ready
+        && plan.pitchCurveEdited
+        && plan.writes.size() == 1
+        && plan.writes[0].startFrame == 0
+        && plan.writes[0].endFrameExclusive == 36
+        && plan.afterSegments.empty();
+}
+
+bool checkNotesPrimaryDeleteClearsCorrection()
+{
+    EditableContentSnapshot snapshot;
+    snapshot.notesRevision = 5;
+    const F0Timeline timeline(10, 1000.0, 100);
+    auto remove = makeNote(timeline, 10, 20, 220.0f);
+    auto keep = makeNote(timeline, 40, 50, 246.94f);
+    snapshot.notes = { remove, keep };
+
+    std::vector<float> originalF0(100, 220.0f);
+    std::vector<float> originalEnergy(100, 1.0f);
+    PitchCorrectionSegment segment(
+        10, 20, std::vector<float>(10, 300.0f),
+        PitchCorrectionSegment::Source::NoteBased);
+    snapshot.pitchCurve = std::make_shared<const PitchCurveSnapshot>(
+        std::move(originalF0), std::move(originalEnergy),
+        std::vector<PitchCorrectionSegment>{segment}, 10, 1000.0);
+
+    const auto plan = planSelectedNoteDelete(snapshot, {0}, snapshot.notesRevision, true);
+    return plan.status == SelectedNoteDeleteStatus::Ready
+        && plan.pitchCurveEdited
+        && plan.writes.size() == 1
+        && plan.afterSegments.empty();
+}
+
+bool checkNotesPrimaryKeepsNeighbourBlobF0()
+{
+    EditableContentSnapshot snapshot;
+    snapshot.notesRevision = 6;
+    const F0Timeline timeline(10, 1000.0, 100);
+    auto remove = makeNote(timeline, 10, 20, 220.0f);
+    auto neighbour = makeNote(timeline, 22, 30, 246.94f);
+    snapshot.notes = { remove, neighbour };
+
+    std::vector<float> originalF0(100, 220.0f);
+    std::vector<float> originalEnergy(100, 1.0f);
+    PitchCorrectionSegment removedSegment(
+        10, 20, std::vector<float>(10, 300.0f),
+        PitchCorrectionSegment::Source::NoteBased);
+    PitchCorrectionSegment neighbourSegment(
+        22, 30, std::vector<float>(8, 320.0f),
+        PitchCorrectionSegment::Source::NoteBased);
+    snapshot.pitchCurve = std::make_shared<const PitchCurveSnapshot>(
+        std::move(originalF0), std::move(originalEnergy),
+        std::vector<PitchCorrectionSegment>{removedSegment, neighbourSegment}, 10, 1000.0);
+
+    const auto plan = planSelectedNoteDelete(snapshot, {0}, snapshot.notesRevision, true);
+    return plan.status == SelectedNoteDeleteStatus::Ready
+        && plan.pitchCurveEdited
+        && plan.writes.size() == 1
+        && plan.writes[0].startFrame == 0
+        && plan.writes[0].endFrameExclusive == 36
+        && plan.afterSegments.size() == 1
+        && plan.afterSegments[0].startFrame == 22
+        && plan.afterSegments[0].endFrame == 30
+        && plan.afterSegments[0].source == PitchCorrectionSegment::Source::NoteBased;
+}
+
+bool checkNearbyRemainingNoteKeepsConnection()
+{
+    EditableContentSnapshot snapshot;
+    snapshot.notesRevision = 4;
+    const F0Timeline timeline(10, 1000.0, 100);
+    auto remove = makeNote(timeline, 10, 20, 220.0f);
+    auto near = makeNote(timeline, 22, 30, 246.94f);
+    snapshot.notes = { remove, near };
+
+    std::vector<float> originalF0(100, 220.0f);
+    std::vector<float> originalEnergy(100, 1.0f);
+    PitchCorrectionSegment segment(
+        10, 20, std::vector<float>(10, 300.0f),
+        PitchCorrectionSegment::Source::NoteBased);
+    snapshot.pitchCurve = std::make_shared<const PitchCurveSnapshot>(
+        std::move(originalF0), std::move(originalEnergy),
+        std::vector<PitchCorrectionSegment>{segment}, 10, 1000.0);
+
+    const auto plan = planSelectedNoteDelete(snapshot, {0}, snapshot.notesRevision);
+    return plan.status == SelectedNoteDeleteStatus::Ready
+        && !plan.pitchCurveEdited
+        && plan.writes.empty();
 }
 
 bool checkNoTargetAndInvalidInput()
@@ -202,123 +205,43 @@ bool checkNoTargetAndInvalidInput()
                == SelectedNoteDeleteStatus::InvalidSelection;
 }
 
-class RecordingCommands final : public ContentEditCommandsStub
-{
-public:
-    struct SegmentCommit
-    {
-        ContentKey key;
-        std::vector<Note> notes;
-        std::vector<PitchCorrectionSegment> segments;
-        ContentEditRangeFrames range;
-    };
-
-    ContentKey lastKey;
-    std::vector<ContentNoteRangePatch> notePatches;
-    std::vector<SegmentCommit> segmentCommits;
-    std::vector<NoteRangeSeconds> lastNoteRanges;
-
-    bool replaceContentNotesForFullMutation(ContentKey, std::vector<Note>) override { return false; }
-    ContentCommitSnapshot commitNoteTopologyPatch(ContentKey key, ContentNoteRangePatch patch) override
-    {
-        lastKey = key;
-        notePatches.push_back(std::move(patch));
-        return {};
-    }
-    ContentCommitSnapshot commitNotesAndSegments(
-        ContentKey key, std::vector<Note> notes,
-        std::vector<PitchCorrectionSegment> segments, ContentEditRangeFrames range,
-        std::vector<NoteRangeSeconds> noteRanges, std::vector<int> joinAt) override
-    {
-        lastKey = key;
-        lastNoteRanges = noteRanges;
-        segmentCommits.push_back({ key, std::move(notes), std::move(segments), range });
-        (void)joinAt;
-        return {};
-    }
-    ContentCommitSnapshot commitNotesAndSegmentsInRanges(
-        ContentKey key, std::vector<Note> notes,
-        std::vector<PitchCorrectionSegment> segments,
-        const std::vector<ContentEditRangeFrames>& ranges, std::vector<NoteRangeSeconds> noteRanges,
-        std::vector<int>) override
-    {
-        lastKey = key;
-        lastNoteRanges = noteRanges;
-        for (const auto& range : ranges)
-            segmentCommits.push_back({ key, notes, segments, range });
-        return {};
-    }
-    ContentCommitSnapshot commitNotesAndSegmentsWithOriginalF0(
-        ContentKey, std::vector<Note>, std::vector<PitchCorrectionSegment>, ContentEditRangeFrames,
-        std::vector<NoteRangeSeconds>, std::vector<float>, std::optional<std::vector<F0FrameRange>>,
-        std::vector<int>) override { return {}; }
-    TimeGridReplayResult replaceTimeGridIfCurrent(ContentKey,
-        const std::shared_ptr<const TimeGridSnapshot>&,
-        std::shared_ptr<const TimeGridSnapshot>) override { return TimeGridReplayResult::Missing; }
-    bool applyPitchShiftState(ContentKey, const PitchShiftEditState&) override { return false; }
-};
-
+// 删除的撤销补丁是纯音符重放：无曲线写区、无曲线段，撤销只恢复音符。
 bool checkUndoActionsUseBoundKey()
 {
     const ContentKey key{ DomainKind::StandaloneClip, 91, 4 };
     auto commands = std::make_shared<RecordingCommands>();
-    const auto topologySnapshot = makeSnapshot(false);
-    const auto topologyPlan = planSelectedNoteDelete(
-        topologySnapshot, { 0, 2 }, topologySnapshot.notesRevision);
-    const auto& topology = std::get<SelectedNoteTopologyDelete>(topologyPlan.edit);
-    PianoRollNotePatchAction noteAction(
-        commands, key, "Delete note", topology.beforePatch, topology.afterPatch);
+    const auto snapshot = makeSnapshot(true);
+    const auto plan = planSelectedNoteDelete(snapshot, { 0, 2 }, snapshot.notesRevision);
+    const auto& edit = plan.edit;
+    const std::vector<NoteRangeSeconds> noteRanges{ edit.afterPatch.affectedRange };
+    // 前像来自调用方快照：受影响秒区内的音符。
+    const auto beforeNotesInRange = filterNotesToRange(
+        snapshot.notes, edit.afterPatch.affectedRange.startSeconds,
+        edit.afterPatch.affectedRange.endSeconds);
+
+    PianoRollEditAction noteAction(
+        commands, key, "Delete note",
+        beforeNotesInRange, edit.afterPatch.afterNotesInRange,
+        std::vector<PitchCorrectionSegment>{}, std::vector<PitchCorrectionSegment>{},
+        std::vector<F0FrameRange>{}, noteRanges, noteRanges);
 
     noteAction.undo();
-    if (commands->lastKey != key || commands->notePatches.size() != 1
-        || !samePatch(commands->notePatches.back(), topology.beforePatch))
+    if (commands->lastKey != key || commands->noteCommits.size() != 1)
         return false;
+    const auto& undoCommit = commands->noteCommits.back();
+    if (!undoCommit.segments.empty() || !undoCommit.writes.empty()
+        || !sameNotes(undoCommit.notes, beforeNotesInRange)
+        || !sameNoteRanges(undoCommit.noteRanges, noteRanges))
+        return false;
+
     noteAction.redo();
-    if (commands->lastKey != key || commands->notePatches.size() != 2
-        || !samePatch(commands->notePatches.back(), topology.afterPatch))
+    if (commands->lastKey != key || commands->noteCommits.size() != 2)
         return false;
-
-    const auto curveSnapshot = makeSnapshot(true);
-    const auto curvePlan = planSelectedNoteDelete(curveSnapshot, { 0, 2 }, curveSnapshot.notesRevision);
-    const auto& curve = std::get<SelectedNotePitchCurveDelete>(curvePlan.edit);
-    std::vector<ContentEditRangeFrames> ranges;
-    for (const auto& write : curve.writes)
-        ranges.push_back({write.startFrame, write.endFrameExclusive});
-    PianoRollEditAction curveAction(
-        commands, key, "Delete note", curve.beforeNotes, curve.afterNotes,
-        curve.beforeSegments, curve.afterSegments, ranges,
-        curve.noteRanges, curve.noteRanges, std::vector<int>{}, std::vector<int>{});
-
-    // 撤销按每个写区各重放一次：段与音符补丁原样送入，范围取自写区列表。
-    commands->segmentCommits.clear();
-    curveAction.undo();
-    if (commands->segmentCommits.size() != curve.writes.size())
-        return false;
-    for (std::size_t i = 0; i < curve.writes.size(); ++i) {
-        const auto& commit = commands->segmentCommits[i];
-        if (commit.key != key
-            || commit.range.startFrame != curve.writes[i].startFrame
-            || commit.range.endFrameExclusive != curve.writes[i].endFrameExclusive
-            || !sameNotes(commit.notes, curve.beforeNotes)
-            || !sameSegments(commit.segments, curve.beforeSegments)
-            || !sameNoteRanges(commands->lastNoteRanges, curve.noteRanges))
-            return false;
-    }
-    commands->segmentCommits.clear();
-    curveAction.redo();
-    if (commands->segmentCommits.size() != curve.writes.size())
-        return false;
-    for (std::size_t i = 0; i < curve.writes.size(); ++i) {
-        const auto& commit = commands->segmentCommits[i];
-        if (commit.key != key
-            || commit.range.startFrame != curve.writes[i].startFrame
-            || commit.range.endFrameExclusive != curve.writes[i].endFrameExclusive
-            || !sameNotes(commit.notes, curve.afterNotes)
-            || !sameSegments(commit.segments, curve.afterSegments)
-            || !sameNoteRanges(commands->lastNoteRanges, curve.noteRanges))
-            return false;
-    }
-    return true;
+    const auto& redoCommit = commands->noteCommits.back();
+    return redoCommit.segments.empty()
+        && redoCommit.writes.empty()
+        && sameNotes(redoCommit.notes, edit.afterPatch.afterNotesInRange)
+        && sameNoteRanges(redoCommit.noteRanges, noteRanges);
 }
 
 } // namespace
@@ -329,8 +252,20 @@ int main()
         std::cerr << "Selected-note topology delete failed\n";
         return 1;
     }
-    if (!checkPitchCurveDelete()) {
-        std::cerr << "Selected-note pitch-curve delete failed\n";
+    if (!checkOrphanedCorrectionIsPruned()) {
+        std::cerr << "Selected-note delete orphaned correction pruning failed\n";
+        return 1;
+    }
+    if (!checkNotesPrimaryDeleteClearsCorrection()) {
+        std::cerr << "Selected-note delete notes-primary correction clearing failed\n";
+        return 1;
+    }
+    if (!checkNotesPrimaryKeepsNeighbourBlobF0()) {
+        std::cerr << "Selected-note delete notes-primary neighbour blob lost F0\n";
+        return 1;
+    }
+    if (!checkNearbyRemainingNoteKeepsConnection()) {
+        std::cerr << "Selected-note delete nearby-note support failed\n";
         return 1;
     }
     if (!checkNoTargetAndInvalidInput()) {

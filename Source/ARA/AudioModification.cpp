@@ -1,6 +1,5 @@
 #include "AudioModification.h"
 #include "../Content/ContentSnapshotProjection.h"
-#include <algorithm>
 #include <cmath>
 #include <optional>
 #include <utility>
@@ -15,29 +14,30 @@ void AudioModification::updateIdentity(juce::ARAAudioModification* modification)
         : juce::String();
 }
 
-bool AudioModification::attachSource(const AudioSource& source)
+void AudioModification::attachSource(const AudioSource& source)
 {
-    juce::ignoreUnused(source);
+    const auto& sourcePersistentId = source.getIdentity().persistentId;
+
     if (content.has_value())
     {
-        if (content->sourceWindow.sourcePersistentId != source.getIdentity().persistentId)
-            return false;
-
-        return true;
+        // 宿主可以合法改写 live source 的 persistentId。窗口里的源声明是存档
+        // 绑定，跟随对象而不是保留出生时的字符串。
+        content->sourceWindow.sourcePersistentId = sourcePersistentId;
+        return;
     }
 
     // 端点 0.0 / numSamples / sourceSampleRate 本身落在 source sample 网格上，
     // 无需再经 helper 对齐。
     const SourceWindow newWindow{
         0,
-        source.getIdentity().persistentId,
+        sourcePersistentId,
         0.0,
         source.getShape().durationSeconds()
     };
 
     const auto grid = TimeGridSnapshot::makeIdentity(newWindow.durationSeconds());
     if (grid == nullptr)
-        return false;
+        return;
 
     ContentState state;
     state.sourceWindow = newWindow;
@@ -45,7 +45,6 @@ bool AudioModification::attachSource(const AudioSource& source)
     state.timeGridRevision = 1;
     content.emplace(std::move(state));
     birthState = AudioModificationBirthState::WaitingForSource;
-    return true;
 }
 
 void AudioModification::revokeAnalysisReception() noexcept
@@ -89,7 +88,9 @@ bool AudioModification::isRenderable() const noexcept
         return false;
     if (birthState != AudioModificationBirthState::Ready)
         return false;
-    return content->sourceWindow.isValid();
+    // Only the span matters here; the source alias in the window is the archive
+    // declaration and stays out of runtime decisions.
+    return content->sourceWindow.durationSeconds() > 0.0;
 }
 
 ContentKey AudioModification::contentKey() const noexcept
@@ -105,15 +106,32 @@ std::shared_ptr<const EditableContentSnapshot> AudioModification::snapshotConten
     return std::make_shared<EditableContentSnapshot>(makeContentSnapshot(*content));
 }
 
-void AudioModification::applyNotes(const std::vector<Note>& notes)
+void AudioModification::applyContent(std::optional<std::vector<Note>> notes,
+                                     std::shared_ptr<PitchCurve> curve)
 {
-    content->notes = notes;
-    for (auto& note : content->notes)
-        note.outputGainDb = content->volumeEnvelope.evalAt(note.startTime);
-    content->noteTopologyInitialized = true;
-    noteTopologyInitPending = false;
-    ++content->notesRevision;
-    ++content->contentRevision;
+    if (!content.has_value())
+        return;
+
+    bool changed = false;
+    if (notes.has_value()) {
+        content->notes = std::move(*notes);
+        for (auto& note : content->notes)
+            note.outputGainDb = content->volumeEnvelope.evalAt(note.startTime);
+        content->noteTopologyInitialized = true;
+        noteTopologyInitPending = false;
+        ++content->notesRevision;
+        changed = true;
+    }
+
+    if (curve != nullptr) {
+        // 发布边界转交独立对象：提交后经调用方保留句柄改写不影响 owner 内容。
+        content->analysis.pitchCurve = curve->deriveCopy();
+        ++content->pitchRevision;
+        changed = true;
+    }
+
+    if (changed)
+        ++content->contentRevision;
 }
 
 void AudioModification::applyVolumeEnvelope(const AutomationLane& envelope)
@@ -124,17 +142,9 @@ void AudioModification::applyVolumeEnvelope(const AutomationLane& envelope)
     ++content->notesRevision;
 }
 
-void AudioModification::applyPitchCurve(std::shared_ptr<PitchCurve> curve)
-{
-    // 发布边界转交独立对象：提交后经调用方保留句柄改写不影响 owner 内容。
-    content->analysis.pitchCurve = curve ? curve->deriveCopy() : nullptr;
-    ++content->pitchRevision;
-    ++content->contentRevision;
-}
-
 bool AudioModification::supportsTimeGrid(const TimeGridSnapshot& grid, const SourceWindow& sourceWindow)
 {
-    if (sourceWindow.sourcePersistentId.isEmpty() || !sourceWindow.isValid() || grid.empty()
+    if (sourceWindow.durationSeconds() <= 0.0 || grid.empty()
         || std::abs(grid.totalDurationSeconds() - sourceWindow.durationSeconds()) > 1e-6)
         return false;
 
@@ -147,7 +157,6 @@ bool AudioModification::supportsTimeGrid(const TimeGridSnapshot& grid, const Sou
     }
     return true;
 }
-
 bool AudioModification::applyTimeGrid(std::shared_ptr<const TimeGridSnapshot> grid)
 {
     if (!content || !grid || !supportsTimeGrid(*grid, content->sourceWindow))
@@ -198,11 +207,6 @@ void AudioModification::submitSilentGaps(std::vector<SilentGap> gaps)
     content->analysis.silentGaps = std::move(gaps);
     ++content->analysis.analysisRevision;
     ++content->contentRevision;
-}
-
-void AudioModification::applyReferenceFeatures(const ReferenceFeatureSet& features)
-{
-    content->analysis.referenceFeatures = features;
 }
 
 void AudioModification::applyOriginalF0State(OriginalF0State state)

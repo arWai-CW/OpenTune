@@ -145,19 +145,15 @@ bool parseAudioSet(const JsonValue& params, AudioSetRequest& out, std::string& w
 // ---- audio.set: the result ------------------------------------------------------------------------------
 
 /** One member of the change of the audioDevice entity: {before, after, unit}; before is null when no device ran. */
-void addMemberChange(JsonValue& fields, const char* name, JsonValue before, JsonValue after, JsonValue unit)
+void addMemberChange(JsonValue& fields, const char* name, JsonValue before, JsonValue after, const char* unit)
 {
-    auto pair = JsonValue::object();
-    pair.appendMember("before", std::move(before));
-    pair.appendMember("after", std::move(after));
-    pair.appendMember("unit", std::move(unit));
-    fields.appendMember(name, std::move(pair));
+    fields.appendMember(name, controlFieldJson(std::move(before), std::move(after), unit));
 }
 
 /** Records the change from the device before the call to the device after it: the members that differ, the warning
     GLOBAL_PREFERENCE, and the undo descriptor (no undo entry; the revert recipe is the same call with the previous
     values, when a device ran before). */
-void recordChange(ControlOpContext& context, ControlWriteEnvelope& envelope,
+void recordChange(ControlWriteEnvelope& envelope,
                   const AudioDeviceSettings::DeviceState& before, const AudioDeviceSettings::DeviceState& after)
 {
     if (!before.running && !after.running)
@@ -170,7 +166,7 @@ void recordChange(ControlOpContext& context, ControlWriteEnvelope& envelope,
         if (before.running && after.running && was == now)
             return;
         addMemberChange(fields, name, before.running ? controlJsonText(was.toStdString(), max) : JsonValue(),
-                        after.running ? controlJsonText(now.toStdString(), max) : JsonValue(), JsonValue());
+                        after.running ? controlJsonText(now.toStdString(), max) : JsonValue(), nullptr);
         if (before.running && was.isNotEmpty())
             revert.appendMember(name, controlJsonText(was.toStdString(), max));
         else
@@ -182,7 +178,7 @@ void recordChange(ControlOpContext& context, ControlWriteEnvelope& envelope,
         || !AudioDeviceSettings::sameSampleRate(before.sampleRateHz, after.sampleRateHz)) {
         addMemberChange(
             fields, "sampleRateHz", before.running ? controlJsonNumber(before.sampleRateHz, 3) : JsonValue(),
-            after.running ? controlJsonNumber(after.sampleRateHz, 3) : JsonValue(), JsonValue::string("hz"));
+            after.running ? controlJsonNumber(after.sampleRateHz, 3) : JsonValue(), "hz");
         if (before.running && before.sampleRateHz > 0.0)
             revert.appendMember("sampleRateHz", controlJsonNumber(before.sampleRateHz, 3));
         else
@@ -191,7 +187,7 @@ void recordChange(ControlOpContext& context, ControlWriteEnvelope& envelope,
     if (!before.running || !after.running || before.bufferSizeFrame != after.bufferSizeFrame) {
         addMemberChange(
             fields, "bufferSizeFrame", before.running ? JsonValue::integer(before.bufferSizeFrame) : JsonValue(),
-            after.running ? JsonValue::integer(after.bufferSizeFrame) : JsonValue(), JsonValue::string("frame"));
+            after.running ? JsonValue::integer(after.bufferSizeFrame) : JsonValue(), "frame");
         if (before.running && before.bufferSizeFrame > 0)
             revert.appendMember("bufferSizeFrame", JsonValue::integer(before.bufferSizeFrame));
         else
@@ -201,7 +197,7 @@ void recordChange(ControlOpContext& context, ControlWriteEnvelope& envelope,
         addMemberChange(fields, "outputChannelPair",
                         before.outputChannelPair ? JsonValue::integer(*before.outputChannelPair) : JsonValue(),
                         after.outputChannelPair ? JsonValue::integer(*after.outputChannelPair) : JsonValue(),
-                        JsonValue());
+                        nullptr);
         if (before.outputChannelPair)
             revert.appendMember("outputChannelPair", JsonValue::integer(*before.outputChannelPair));
         else
@@ -217,9 +213,8 @@ void recordChange(ControlOpContext& context, ControlWriteEnvelope& envelope,
     auto data = JsonValue::object();
     data.appendMember("preferences", std::move(names));
     envelope.addWarning("GLOBAL_PREFERENCE", JsonValue(), std::move(data));
-    envelope.setNotUndoable("ui_parity", revertable && controlReportsCapability(context, "audio.device")
-                                             ? controlRevertRecipe("audio.set", std::move(revert))
-                                             : JsonValue());
+    envelope.setNotUndoable("ui_parity", revertable ? controlRevertRecipe("audio.set", std::move(revert))
+                                                    : JsonValue());
 }
 
 // ---- audio.set ------------------------------------------------------------------------------------------
@@ -337,7 +332,7 @@ Result<JsonValue> runAudioSet(ControlOpContext& context, const AudioSetRequest& 
             setAudioFailureData(context, *manager, request, outcome);
             return controlOpErrorAfterChange("IO_ERROR", "device_open_failed", applyFailureMessage(outcome));
     }
-    recordChange(context, envelope, outcome.before, outcome.after);
+    recordChange(envelope, outcome.before, outcome.after);
     // The sample rate of the ASIO device that was left stays where the device had put it; the switch itself went on.
     // The warning reports the device name and sample rate for audioDevice.
     if (outcome.asioRateRestoreFailed && asioRateNotRestored) {

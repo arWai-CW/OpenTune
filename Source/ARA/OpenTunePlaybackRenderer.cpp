@@ -1,7 +1,5 @@
 #include "OpenTunePlaybackRenderer.h"
 
-#include "OpenTuneDocumentController.h"
-#include "../Audio/NotePitchAudition.h"
 #include "../Render/ContentRenderService.h"
 #include "../Utils/PlaybackAudioReader.h"
 #include "../Utils/PlaybackSampleGeometry.h"
@@ -81,17 +79,15 @@ RegionAnchors makeRegionAnchors(const PlaybackReadSource& source,
 
 } // namespace
 
-OpenTunePlaybackRenderer::OpenTunePlaybackRenderer(ARA::PlugIn::DocumentController* araDc,
-                                                   OpenTuneDocumentController* docController)
+OpenTunePlaybackRenderer::OpenTunePlaybackRenderer(
+    ARA::PlugIn::DocumentController* araDc,
+    OpenTuneDocumentController* docController,
+    NotePitchAudition::SuppressionView auditionSuppression)
     : juce::ARAPlaybackRenderer(araDc)
     , documentController_(docController)
-    , contentRenderService_(docController != nullptr
-                                ? docController->getContentRenderServiceShared()
-                                : nullptr)
+    , contentRenderService_(docController->getContentRenderServiceShared())
+    , auditionSuppression_(auditionSuppression)
 {
-    if (docController != nullptr)
-        notePitchAudition_.store(&docController->getNotePitchAudition(),
-                                 std::memory_order_release);
 }
 
 OpenTunePlaybackRenderer::~OpenTunePlaybackRenderer()
@@ -99,7 +95,6 @@ OpenTunePlaybackRenderer::~OpenTunePlaybackRenderer()
     requireMessageThread();
     cancelPendingUpdate();
     pendingRenderPlanSampleRate_.store(0.0, std::memory_order_release);
-    notePitchAudition_.store(nullptr, std::memory_order_release);
     contentRenderService_.reset();
 }
 
@@ -146,7 +141,7 @@ void OpenTunePlaybackRenderer::refreshRenderPlanFromDocument()
                          hostSampleRate_.load(std::memory_order_acquire));
 }
 
-void OpenTunePlaybackRenderer::collectPlaybackSnapshots()
+void OpenTunePlaybackRenderer::applyPendingSampleRateUpdate()
 {
     requireMessageThread();
     const double requestedSampleRate =
@@ -161,11 +156,12 @@ void OpenTunePlaybackRenderer::collectPlaybackSnapshots()
         contentRenderService_->preparePlaybackSampleRate(requestedSampleRate);
 
     publishRenderPlanFor(getPlaybackRegions(), requestedSampleRate);
+    documentController_->collectPlaybackSnapshots();
 }
 
 void OpenTunePlaybackRenderer::handleAsyncUpdate()
 {
-    collectPlaybackSnapshots();
+    applyPendingSampleRateUpdate();
 }
 
 std::shared_ptr<OpenTunePlaybackRenderer::RenderPlan> OpenTunePlaybackRenderer::buildRenderPlan(
@@ -195,8 +191,7 @@ std::shared_ptr<OpenTunePlaybackRenderer::RenderPlan> OpenTunePlaybackRenderer::
             continue;
 
         PlaybackRegionRenderItem item;
-        item.playbackRegion = projection.playbackRegion;
-        item.contentKey = projection.contentKey;
+        item.regionId = projection.regionId;
         item.startInPlaybackTime = projection.startInPlaybackTime;
         item.endInPlaybackTime = projection.endInPlaybackTime;
         item.startInModificationTime = projection.startInModificationTime;
@@ -229,7 +224,6 @@ void OpenTunePlaybackRenderer::assignContinuityAndPlacements(
                   return lhs.startInModificationTime < rhs.startInModificationTime;
               });
 
-    uint32_t nextContinuityGroup = 1;
     for (size_t index = 0; index < items.size(); ++index)
     {
         auto& item = items[index];
@@ -249,13 +243,12 @@ void OpenTunePlaybackRenderer::assignContinuityAndPlacements(
             // Keep the native addressing of contiguous pooled splits even if
             // their predecessor now renders through the warped output grid.
             if (!inheritedNativePlacement && predecessor.source.nativeSource == item.source.nativeSource
-                && (predecessor.contentKey == item.contentKey || predecessor.readsNativeTiming)) {
+                && (predecessor.source.contentKey == item.source.contentKey || predecessor.readsNativeTiming)) {
                 item.nativePlacement = PlaybackSampleGeometry::makeContiguousSlice(
                     predecessor.nativePlacement, item.startInPlaybackTime, item.endInPlaybackTime);
                 inheritedNativePlacement = true;
             }
             if (!inheritedFromPredecessor && sameContinuityProvenance(predecessor.source, item.source)) {
-                item.continuityGroup = predecessor.continuityGroup;
                 item.placement = PlaybackSampleGeometry::makeContiguousSlice(
                     predecessor.placement, item.startInPlaybackTime, item.endInPlaybackTime);
                 inheritedFromPredecessor = true;
@@ -271,7 +264,6 @@ void OpenTunePlaybackRenderer::assignContinuityAndPlacements(
         if (inheritedFromPredecessor)
             continue;
 
-        item.continuityGroup = nextContinuityGroup++;
         item.placement = PlaybackSampleGeometry::makePlacement(
             targetSampleRate,
             item.startInPlaybackTime,
@@ -306,10 +298,8 @@ void OpenTunePlaybackRenderer::prepareToPlay(double sampleRate,
     juce::ignoreUnused(precision, alwaysNonRealtime);
 
     hostSampleRate_.store(sampleRate, std::memory_order_release);
-    numChannels_ = numChannels;
-    maximumSamplesPerBlock_ = maximumSamplesPerBlock;
-    playbackScratch_.setSize(juce::jmax(1, numChannels_),
-                              juce::jmax(1, maximumSamplesPerBlock_),
+    playbackScratch_.setSize(juce::jmax(1, numChannels),
+                              juce::jmax(1, maximumSamplesPerBlock),
                               false,
                               true,
                               true);
@@ -319,7 +309,7 @@ void OpenTunePlaybackRenderer::prepareToPlay(double sampleRate,
     renderThreadId_ = {};
 #endif
     if (juce::MessageManager::existsAndIsCurrentThread())
-        collectPlaybackSnapshots();
+        applyPendingSampleRateUpdate();
     else
         triggerAsyncUpdate();
 }
@@ -345,6 +335,8 @@ bool OpenTunePlaybackRenderer::processBlock(juce::AudioBuffer<float>& buffer,
     renderThreadId_ = blockThread;
 #endif
 
+    const uint64_t suppressedRegionId = (realtime == juce::AudioProcessor::Realtime::yes)
+        ? auditionSuppression_.suppressedRegion() : 0;
     const int numSamples = buffer.getNumSamples();
     buffer.clear();
 
@@ -370,20 +362,12 @@ bool OpenTunePlaybackRenderer::processBlock(juce::AudioBuffer<float>& buffer,
         blockStartSample,
         blockStartSample + static_cast<int64_t>(numSamples)};
 
-    const auto* audition = notePitchAudition_.load(std::memory_order_acquire);
-    const void* suppressedRegion =
-        (realtime == juce::AudioProcessor::Realtime::yes && audition != nullptr)
-            ? audition->activeTargetRegion() : nullptr;
-
     for (const auto& item : plan->items)
     {
-        if (static_cast<const void*>(item.playbackRegion) == suppressedRegion)
-            continue;
-
         const auto& placement = item.readsNativeTiming ? item.nativePlacement : item.placement;
         const auto overlap = PlaybackSampleGeometry::intersect(
             PlaybackSampleGeometry::hostPlaybackSpan(placement), blockSpan);
-        if (overlap.empty())
+        if (overlap.empty() || (suppressedRegionId != 0 && item.regionId == suppressedRegionId))
             continue;
 
         const int destinationStartSample =
@@ -392,17 +376,16 @@ bool OpenTunePlaybackRenderer::processBlock(juce::AudioBuffer<float>& buffer,
         if (samplesToCopy <= 0 || destinationStartSample < 0)
             continue;
 
-        const auto address = PlaybackSampleGeometry::mapHostSampleToPrepared(
+        const int64_t preparedGlobalIndex = PlaybackSampleGeometry::mapHostSampleToPrepared(
             placement,
-            overlap.begin,
-            item.source.preparedDry.firstPreparedSample);
+            overlap.begin);
 
         const double outputStartSeconds = item.semanticAnchorSeconds
             + TimeCoordinate::samplesToSeconds(overlap.begin - placement.playbackBeginSample,
                                                planSampleRate);
 
         const PlaybackReadRequest request{item.source,
-                                          address.preparedGlobalIndex,
+                                          preparedGlobalIndex,
                                           planSampleRate,
                                           samplesToCopy,
                                           outputStartSeconds,
@@ -415,7 +398,7 @@ bool OpenTunePlaybackRenderer::processBlock(juce::AudioBuffer<float>& buffer,
             const int64_t sourceOrigin = TimeCoordinate::secondsToSamplesNearest(
                 item.source.contentSnapshot->sourceWindow.sourceStartSeconds, planSampleRate);
             const auto readUnwarped = [&](int offset, int count) {
-                return readPlaybackAudio({item.source, address.preparedGlobalIndex + sourceOrigin + offset,
+                return readPlaybackAudio({item.source, preparedGlobalIndex + sourceOrigin + offset,
                     planSampleRate, count,
                     outputStartSeconds + TimeCoordinate::samplesToSeconds(offset, planSampleRate), true},
                     playbackScratch_, offset);
@@ -427,7 +410,7 @@ bool OpenTunePlaybackRenderer::processBlock(juce::AudioBuffer<float>& buffer,
                 copied = readUnwarped(0, samplesToCopy);
             else
             {
-                const int prefix = static_cast<int>(std::clamp<int64_t>(-address.preparedGlobalIndex, 0, copied));
+                const int prefix = static_cast<int>(std::clamp<int64_t>(-preparedGlobalIndex, 0, copied));
                 if (prefix > 0)
                     readUnwarped(0, prefix);
                 if (copied < samplesToCopy)

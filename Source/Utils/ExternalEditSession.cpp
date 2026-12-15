@@ -69,9 +69,37 @@ void writeNoteElement(juce::XmlElement& parent, const Note& note)
     }
 }
 
-std::vector<Note> readNotes(const juce::XmlElement& parent)
+// 严格解码一个 EqSettings。EQ 是整份文档的一部分：任一音符的 EQ 非法即整份失败。
+// 校验顺序不能省：EqFilterType 的底层类型是 uint8_t，必须先用原始 int 判定义域，
+// 否则越界值（如 260 → 4 = HighCut）会在 static_cast 处被截断成合法类型。
+// type 与 slot 都是本通道初版就写出的属性，缺失按非法处理。
+bool readNoteEq(const juce::XmlElement& eqElement, EqSettings& eq)
 {
-    std::vector<Note> notes;
+    eq.filters.clear();
+    eq.active = eqElement.getIntAttribute("active", 1) != 0;
+    for (auto* filterElement = eqElement.getChildByName("Filter");
+         filterElement != nullptr;
+         filterElement = filterElement->getNextElementWithTagName("Filter")) {
+        const int rawType = filterElement->getIntAttribute("type", -1);
+        if (rawType < 0 || rawType > static_cast<int>(EqFilterType::HighCut))
+            return false;
+
+        EqFilter filter;
+        filter.type = static_cast<EqFilterType>(rawType);
+        filter.frequencyHz = static_cast<float>(filterElement->getDoubleAttribute("frequencyHz"));
+        filter.gainDb = static_cast<float>(filterElement->getDoubleAttribute("gainDb"));
+        filter.q = static_cast<float>(filterElement->getDoubleAttribute("q", 2.0));
+        // slot 自本通道初版起就随每个 Filter 写出，缺失即文件被改坏：按非法处理，
+        // 不套用存档“按索引补 slot”的历史映射；取值范围与唯一性交给 isValid()。
+        filter.paletteSlot = filterElement->getIntAttribute("slot", -1);
+        filter.bypassed = filterElement->getIntAttribute("bypassed") != 0;
+        eq.filters.push_back(filter);
+    }
+    return eq.isValid();
+}
+
+bool readNotes(const juce::XmlElement& parent, std::vector<Note>& notes)
+{
     for (auto* element = parent.getChildByName("Note"); element != nullptr; element = element->getNextElementWithTagName("Note")) {
         Note note;
         note.startTime = element->getDoubleAttribute("start");
@@ -94,25 +122,13 @@ std::vector<Note> readNotes(const juce::XmlElement& parent)
             continue;
         if (auto* eqElement = element->getChildByName("EqSettings")) {
             EqSettings eq;
-            eq.filters.clear();
-            eq.active = eqElement->getIntAttribute("active", 1) != 0;
-            for (auto* filterElement = eqElement->getChildByName("Filter");
-                 filterElement != nullptr;
-                 filterElement = filterElement->getNextElementWithTagName("Filter")) {
-                EqFilter filter;
-                filter.type = static_cast<EqFilterType>(filterElement->getIntAttribute("type"));
-                filter.frequencyHz = static_cast<float>(filterElement->getDoubleAttribute("frequencyHz"));
-                filter.gainDb = static_cast<float>(filterElement->getDoubleAttribute("gainDb"));
-                filter.q = static_cast<float>(filterElement->getDoubleAttribute("q", 2.0));
-                filter.paletteSlot = filterElement->getIntAttribute("slot");
-                filter.bypassed = filterElement->getIntAttribute("bypassed") != 0;
-                eq.filters.push_back(filter);
-            }
+            if (!readNoteEq(*eqElement, eq))
+                return false;
             note.eq = std::move(eq);
         }
         notes.push_back(std::move(note));
     }
-    return notes;
+    return true;
 }
 
 bool writeFloats(juce::OutputStream& out, const std::vector<float>& values)
@@ -145,7 +161,7 @@ bool writeCurve(const juce::File& file, const PitchCurveSnapshot& snapshot)
         return false;
     stream.setPosition(0);
     stream.truncate();
-    if (!stream.write("OTC1", 4))
+    if (!stream.write("OTC2", 4))
         return false;
     if (!stream.writeInt(snapshot.getHopSize()))
         return false;
@@ -172,12 +188,14 @@ bool writeCurve(const juce::File& file, const PitchCurveSnapshot& snapshot)
             return false;
         if (!stream.writeInt(static_cast<int>(segment.source)))
             return false;
-        if (!stream.writeFloat(segment.parameterSnapshot.retuneSpeed)
-            || !stream.writeFloat(segment.parameterSnapshot.pitchDriftScale)
-            || !stream.writeFloat(segment.parameterSnapshot.vibratoDepth)
-            || !stream.writeFloat(segment.parameterSnapshot.vibratoRate))
+        if (!writeFloats(stream, segment.f0Data)
+            || !writeFloats(stream, segment.baseF0Data))
             return false;
-        if (!writeFloats(stream, segment.f0Data) || !writeFloats(stream, segment.baseF0Data))
+        if (!stream.writeFloat(segment.parameterSnapshot.retuneSpeed)
+            || !stream.writeFloat(segment.parameterSnapshot.vibratoDepth)
+            || !stream.writeFloat(segment.parameterSnapshot.vibratoRate)
+            || !stream.writeFloat(segment.parameterSnapshot.pitchDriftScale)
+            || !stream.writeBool(segment.parameterSnapshot.parametersAuthored))
             return false;
     }
     return stream.getStatus().wasOk();
@@ -189,7 +207,12 @@ std::shared_ptr<PitchCurve> readCurve(const juce::File& file)
     if (!stream.openedOk())
         return nullptr;
     char magic[4] = {};
-    if (stream.read(magic, 4) != 4 || std::memcmp(magic, "OTC1", 4) != 0)
+    if (stream.read(magic, 4) != 4)
+        return nullptr;
+    // OTC2 每段多写一位 parametersAuthored；OTC1 没有该位，读回 false（音符权威）。
+    // 外部编辑器可来自另一个安装版本（见 findStandaloneExecutable），两个魔数都要认。
+    const bool hasAuthoredFlag = std::memcmp(magic, "OTC2", 4) == 0;
+    if (!hasAuthoredFlag && std::memcmp(magic, "OTC1", 4) != 0)
         return nullptr;
 
     if (stream.getNumBytesRemaining() < 12)
@@ -220,22 +243,25 @@ std::shared_ptr<PitchCurve> readCurve(const juce::File& file)
         return nullptr;
     const int segmentCount = stream.readInt();
     if (segmentCount < 0
-        || static_cast<juce::int64>(segmentCount) * 36 > stream.getNumBytesRemaining())
+        || static_cast<juce::int64>(segmentCount) * 16 > stream.getNumBytesRemaining())
         return nullptr;
     std::vector<PitchCorrectionSegment> segments(static_cast<size_t>(segmentCount));
     for (int i = 0; i < segmentCount; ++i) {
         auto& segment = segments[static_cast<size_t>(i)];
-        if (stream.getNumBytesRemaining() < 28)
+        if (stream.getNumBytesRemaining() < 12)
             return nullptr;
         segment.startFrame = stream.readInt();
         segment.endFrame = stream.readInt();
         segment.source = static_cast<PitchCorrectionSegment::Source>(stream.readInt());
+        if (!readFloats(stream, segment.f0Data)
+            || !readFloats(stream, segment.baseF0Data))
+            return nullptr;
         segment.parameterSnapshot.retuneSpeed = stream.readFloat();
-        segment.parameterSnapshot.pitchDriftScale = stream.readFloat();
         segment.parameterSnapshot.vibratoDepth = stream.readFloat();
         segment.parameterSnapshot.vibratoRate = stream.readFloat();
-        if (!readFloats(stream, segment.f0Data) || !readFloats(stream, segment.baseF0Data))
-            return nullptr;
+        segment.parameterSnapshot.pitchDriftScale = stream.readFloat();
+        if (hasAuthoredFlag)
+            segment.parameterSnapshot.parametersAuthored = stream.readBool();
     }
     if (stream.getNumBytesRemaining() != 0 || originalF0.size() != energy.size())
         return nullptr;
@@ -318,17 +344,32 @@ bool writeEditFiles(const juce::File& directory,
     return xml != nullptr && xml->writeTo(editFile(directory));
 }
 
-std::optional<ExternalEditDocument> readDocumentFromXml(const juce::File& directory,
-                                                        const juce::XmlElement& xml)
+// 整份文档的失败原因：曲线与 EQ 是两条独立的错误通道（可分别修复后重试）。
+enum class ReadFailure
+{
+    None,
+    Curve,
+    Eq
+};
+
+struct DocumentReadResult
+{
+    std::optional<ExternalEditDocument> document;
+    ReadFailure failure = ReadFailure::None;
+};
+
+DocumentReadResult readDocumentFromXml(const juce::File& directory, const juce::XmlElement& xml)
 {
     if (!xml.hasTagName("ExternalEdit"))
-        return std::nullopt;
+        return {};
 
     ExternalEditDocument document;
     document.returned = xml.getStringAttribute("status") == "returned";
     document.sourceKey.domainKind = static_cast<DomainKind>(xml.getIntAttribute("domain"));
     document.sourceKey.objectId = static_cast<uint64_t>(xml.getStringAttribute("objectId").getLargeIntValue());
-    document.notes = readNotes(xml);
+    // EQ 在整份文档里不可局部丢弃：任一音符的 EQ 非法，本次外部编辑整份退回。
+    if (!readNotes(xml, document.notes))
+        return { std::nullopt, ReadFailure::Eq };
     document.pitchShift.semitone = xml.getIntAttribute("semitone");
     document.pitchShift.cents = xml.getIntAttribute("cents");
     document.pitchShift.formantSemitones = Formant::clampSemitones(xml.getIntAttribute("formantSemitones"));
@@ -345,9 +386,9 @@ std::optional<ExternalEditDocument> readDocumentFromXml(const juce::File& direct
     if (curveFile(directory).existsAsFile()) {
         document.pitchCurve = readCurve(curveFile(directory));
         if (document.pitchCurve == nullptr)
-            return std::nullopt;
+            return { std::nullopt, ReadFailure::Curve };
     }
-    return document;
+    return { std::move(document), ReadFailure::None };
 }
 
 } // namespace
@@ -389,7 +430,10 @@ bool ExternalEditSession::writeReturn(const juce::File& directory,
 std::optional<ExternalEditDocument> ExternalEditSession::readDocument(const juce::File& directory)
 {
     const auto xml = juce::XmlDocument::parse(editFile(directory));
-    return xml != nullptr ? readDocumentFromXml(directory, *xml) : std::nullopt;
+    if (xml == nullptr)
+        return std::nullopt;
+    auto read = readDocumentFromXml(directory, *xml);
+    return std::move(read.document);
 }
 
 ExternalEditCheckResult ExternalEditSession::checkReturned(const juce::File& directory)
@@ -399,13 +443,15 @@ ExternalEditCheckResult ExternalEditSession::checkReturned(const juce::File& dir
         || xml->getStringAttribute("status") != "returned")
         return { ExternalCurveCheckResult::Pending, {} };
 
-    auto document = readDocumentFromXml(directory, *xml);
-    if (!document.has_value()) {
-        if (curveFile(directory).existsAsFile())
-            return { ExternalCurveCheckResult::CorruptCurve, {} };
-        return { ExternalCurveCheckResult::Pending, {} };
-    }
-    return { ExternalCurveCheckResult::Ok, std::move(*document) };
+    auto read = readDocumentFromXml(directory, *xml);
+    if (read.document.has_value())
+        return { ExternalCurveCheckResult::Ok, std::move(*read.document) };
+
+    if (read.failure == ReadFailure::Eq)
+        return { ExternalCurveCheckResult::CorruptEq, {} };
+    if (read.failure == ReadFailure::Curve)
+        return { ExternalCurveCheckResult::CorruptCurve, {} };
+    return { ExternalCurveCheckResult::Pending, {} };
 }
 
 juce::File ExternalEditSession::findStandaloneExecutable()

@@ -9,7 +9,7 @@ namespace OpenTune {
 std::vector<ManualCorrectionOp> planManualCorrectionOps(
     AudioEditingScheme::Scheme scheme,
     const std::vector<float>& originalF0,
-    AudioEditingScheme::FrameRange requestedRange,
+    F0FrameRange requestedRange,
     const ManualCorrectionFrameQuery& valueForFrame,
     PitchCorrectionSegment::Source source,
     PitchCorrectionSegment::ParameterSnapshot parameterSnapshot)
@@ -17,7 +17,7 @@ std::vector<ManualCorrectionOp> planManualCorrectionOps(
     std::vector<ManualCorrectionOp> ops;
     const auto trimmedRange = AudioEditingScheme::trimFrameRangeToEditableBounds(
         scheme, originalF0, requestedRange);
-    if (!trimmedRange.isValid())
+    if (trimmedRange.isEmpty())
         return ops;
 
     int currentOpStart = -1;
@@ -61,6 +61,40 @@ std::vector<ManualCorrectionOp> planManualCorrectionOps(
 
     flushCurrentOp(trimmedRange.endFrameExclusive);
     return ops;
+}
+
+std::vector<ManualCorrectionOp> planLineAnchorOps(
+    AudioEditingScheme::Scheme scheme,
+    const std::vector<float>& originalF0,
+    const F0Timeline& timeline,
+    const LineAnchor& first,
+    const LineAnchor& second,
+    float retuneSpeed,
+    PitchCorrectionSegment::ParameterSnapshot parameterSnapshot)
+{
+    if (timeline.isEmpty())
+        return {};
+
+    const auto anchorRange = timeline.nonEmptyRangeForTimes(first.time, second.time);
+
+    const int startFrame = anchorRange.startFrame;
+    const int endFrameExclusive = anchorRange.endFrameExclusive;
+    const bool firstIsLeft = first.time <= second.time;
+    const float leftTargetF0 = firstIsLeft ? first.freq : second.freq;
+    const float rightTargetF0 = firstIsLeft ? second.freq : first.freq;
+    const auto sourceTrend = fitOriginalF0LogTrend(originalF0, startFrame, endFrameExclusive);
+    parameterSnapshot.retuneSpeed = retuneSpeed;
+
+    return planManualCorrectionOps(
+        scheme,
+        originalF0,
+        { startFrame, endFrameExclusive },
+        [&](int frame) {
+            return lineAnchorF0WithSourceShape(originalF0, frame, startFrame, endFrameExclusive,
+                                               leftTargetF0, rightTargetF0, retuneSpeed, sourceTrend);
+        },
+        PitchCorrectionSegment::Source::LineAnchor,
+        parameterSnapshot);
 }
 
 ManualCorrectionStrokePlan planManualCorrectionStroke(

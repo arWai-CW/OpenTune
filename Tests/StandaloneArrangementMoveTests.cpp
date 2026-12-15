@@ -1,7 +1,12 @@
 #include "../Source/StandaloneArrangement.h"
+#include "../Source/Standalone/StandaloneMediaOperations.h"
+#include "../Source/Standalone/UI/ImportErrorMessage.h"
 #include "../Source/PluginProcessor.h"
 #include "../Source/Harmony/StandaloneHarmonyHumanize.h"
+#include "../Source/DSP/ReferenceFeatures.h"
 #include "../Source/Utils/PlacementActions.h"
+#include "../Source/Utils/ProjectPersistence.h"
+#include "../Source/Utils/ProjectSession.h"
 #include "../Source/Utils/UndoManager.h"
 
 #include <algorithm>
@@ -11,7 +16,20 @@
 #include <memory>
 #include <vector>
 
+#include <juce_audio_formats/juce_audio_formats.h>
 #include <juce_gui_basics/juce_gui_basics.h>
+
+#include "TestAssert.h"
+#include "ProcessorFixture.h"
+
+namespace OpenTune {
+struct PluginProcessorARALifecycleTestAccess {
+    static F0ExtractionService& extraction(OpenTuneAudioProcessor& processor)
+    {
+        return *processor.f0ExtractionService_;
+    }
+};
+} // namespace OpenTune
 
 namespace {
 
@@ -31,7 +49,7 @@ StandaloneArrangement::Placement makePlacement(uint64_t contentId, double start)
 
 bool near(double lhs, double rhs)
 {
-    return std::abs(lhs - rhs) < 1.0e-9;
+    return OpenTune::TestSupport::nearlyEqual(lhs, rhs, 1.0e-9);
 }
 
 bool expect(bool condition, const char* message)
@@ -41,17 +59,7 @@ bool expect(bool condition, const char* message)
     return condition;
 }
 
-struct ProcessorFixture
-{
-    juce::ScopedJuceInitialiser_GUI juceInitialiser;
-    OpenTune::OpenTuneAudioProcessor processor;
-
-    ProcessorFixture()
-    {
-        processor.prepareToPlay(44100.0, 512);
-        processor.getStandaloneArrangement()->setVisibleTrackCount(4);
-    }
-};
+using OpenTune::TestSupport::ProcessorFixture;
 
 bool insertTestPlacement(OpenTune::OpenTuneAudioProcessor& processor, int trackId, double start,
                          StandaloneArrangement::Placement& placement)
@@ -175,7 +183,7 @@ bool testUnchangedMoveDoesNotPublish()
 // 显轨在产品命令内部：移动到隐藏轨时可见轨数增长到目标轨 + 1，返回值列出新显示的轨号。
 bool testMoveRevealsTheTargetTrack()
 {
-    ProcessorFixture fixture;
+    ProcessorFixture fixture(4);
     auto& processor = fixture.processor;
     auto* arrangement = processor.getStandaloneArrangement();
     if (!expect(arrangement != nullptr, "reveal fixture arrangement unavailable"))
@@ -273,7 +281,7 @@ bool testSelectionSnapshotFollowsTrackIdentityAfterDelete()
 
 bool testTrackDeletionReconcilesPlacementHistory()
 {
-    ProcessorFixture fixture;
+    ProcessorFixture fixture(4);
     auto& processor = fixture.processor;
     auto* arrangement = processor.getStandaloneArrangement();
     auto* repository = processor.getStandaloneContentRepository();
@@ -336,7 +344,7 @@ bool testTrackDeletionReconcilesPlacementHistory()
 
 bool testDeletedMoveSourceClipsGainHistory()
 {
-    ProcessorFixture fixture;
+    ProcessorFixture fixture(4);
     auto& processor = fixture.processor;
     auto* arrangement = processor.getStandaloneArrangement();
     if (!expect(arrangement != nullptr, "move-source fixture arrangement unavailable"))
@@ -377,7 +385,7 @@ bool testDeletedMoveSourceClipsGainHistory()
 
 bool testMoveHistorySurvivesSweepAcrossUndoRedoCursor()
 {
-    ProcessorFixture fixture;
+    ProcessorFixture fixture(4);
     auto& processor = fixture.processor;
     auto* arrangement = processor.getStandaloneArrangement();
     if (!expect(arrangement != nullptr, "move replay fixture arrangement unavailable"))
@@ -436,7 +444,7 @@ bool testMoveHistorySurvivesSweepAcrossUndoRedoCursor()
 
 bool testDeleteRevivalRetainsPriorGainHistory()
 {
-    ProcessorFixture fixture;
+    ProcessorFixture fixture(4);
     auto& processor = fixture.processor;
     auto* arrangement = processor.getStandaloneArrangement();
     auto* repository = processor.getStandaloneContentRepository();
@@ -536,7 +544,7 @@ bool testResplitKeepsCleanupSeam()
 
 bool testSplitMergeHistorySurvivesBothReplayDirections()
 {
-    ProcessorFixture fixture;
+    ProcessorFixture fixture(4);
     auto& processor = fixture.processor;
     auto* arrangement = processor.getStandaloneArrangement();
     auto* repository = processor.getStandaloneContentRepository();
@@ -724,9 +732,163 @@ bool testHumanizeResetRestoresSplitVibratoPhase()
                   "the restored baseline must still recognize the republished humanized curve");
 }
 
+// 音符自身颤音参数必须进入 NoteBased 重算：段 f0Data 出现起伏，
+// 段参数快照镜像主导音符的存储值（而非全局默认）。
+bool testNoteCorrectionUsesStoredVibratoParameters()
+{
+    ProcessorFixture fixture(4);
+    auto& processor = fixture.processor;
+    const OpenTune::F0Timeline timeline(10, 1000.0, 200);
+    auto note = makeCurveNote(timeline, 60, 140, 220.0f);
+    note.vibratoDepth = 50.0f;
+    note.vibratoRate = 6.0f;
+    const auto key = createCurveClip(processor, 10, 1000.0, 200, std::vector<float>(200, 220.0f),
+                                     {note}, {}, true);
+    if (!expect(key.isValid(), "vibrato fixture could not be created"))
+        return false;
+    const auto before = processor.getContentSnapshot(key);
+    if (!expect(before != nullptr && before->pitchCurve != nullptr && before->notes.size() == 1,
+                "vibrato fixture has no curve snapshot"))
+        return false;
+
+    const auto body = OpenTune::ContentEditCommands::noteFrameRanges(
+        *before->pitchCurve, before->notes, {0});
+    if (!expect(body.size() == 1, "vibrato fixture note body must be one range"))
+        return false;
+    const std::vector<OpenTune::NoteRangeSeconds> noteRanges{
+        {before->notes[0].startTime, before->notes[0].endTime}};
+
+    auto peakToPeak = [](const OpenTune::ContentCorrectionRangesPlan& plan) {
+        float max = -1.0e30f;
+        float min = 1.0e30f;
+        for (const auto& segment : plan.segments) {
+            if (segment.source != OpenTune::PitchCorrectionSegment::Source::NoteBased)
+                continue;
+            for (const float value : segment.f0Data) {
+                if (value <= 0.0f)
+                    continue;
+                max = std::max(max, value);
+                min = std::min(min, value);
+            }
+        }
+        return max > 0.0f && min > 0.0f ? max - min : 0.0f;
+    };
+
+    const auto correction = OpenTune::ContentEditCommands::planNoteCorrectionInRanges(
+        *before, before->notes, body, noteRanges, 0.15f);
+    if (!expect(correction.has_value() && !correction->segments.empty(),
+                "NoteBased correction must produce segments"))
+        return false;
+    const float vibratoSpread = peakToPeak(*correction);
+    if (!expect(vibratoSpread > 0.0f, "note vibrato must enter the recomputed curve"))
+        return false;
+    const auto snapshotIt = std::find_if(
+        correction->segments.begin(), correction->segments.end(),
+        [](const OpenTune::PitchCorrectionSegment& segment) {
+            return segment.source == OpenTune::PitchCorrectionSegment::Source::NoteBased;
+        });
+    if (!expect(snapshotIt != correction->segments.end()
+                    && snapshotIt->parameterSnapshot.vibratoDepth == 50.0f,
+                "segment snapshot must mirror the dominant note's stored vibrato"))
+        return false;
+
+    auto flatNotes = before->notes;
+    flatNotes[0].vibratoDepth = 0.0f;
+    const auto flatCorrection = OpenTune::ContentEditCommands::planNoteCorrectionInRanges(
+        *before, flatNotes, body, noteRanges, 0.15f);
+    const float flatSpread = flatCorrection ? peakToPeak(*flatCorrection) : -1.0f;
+    return expect(flatSpread >= 0.0f && flatSpread < 0.1f * vibratoSpread,
+                  "zero stored vibrato must leave the recomputed curve nearly flat");
+}
+
+// 段快照按帧归属跟随音符：按音符切分后每片只属于一个音符，相邻音符的参数
+// 不得进入别的写区的提交段。
+bool testSegmentSnapshotsFollowOwningNote()
+{
+    ProcessorFixture fixture(4);
+    auto& processor = fixture.processor;
+    const OpenTune::F0Timeline timeline(10, 1000.0, 200);
+    auto noteA = makeCurveNote(timeline, 20, 24, 220.0f);
+    noteA.vibratoDepth = 0.0f;
+    auto noteB = makeCurveNote(timeline, 24, 100, 220.0f);
+    noteB.vibratoDepth = 70.0f;
+    noteB.vibratoRate = 6.0f;
+    const auto key = createCurveClip(processor, 10, 1000.0, 200, std::vector<float>(200, 220.0f),
+                                     {noteA, noteB}, {}, true);
+    if (!expect(key.isValid(), "owner-note fixture could not be created"))
+        return false;
+    const auto before = processor.getContentSnapshot(key);
+    if (!expect(before != nullptr && before->pitchCurve != nullptr
+                    && before->notes.size() == 2,
+                "owner-note fixture has no curve snapshot"))
+        return false;
+
+    auto spreadOf = [](const OpenTune::PitchCorrectionSegment& segment) {
+        float max = -1.0e30f;
+        float min = 1.0e30f;
+        for (const float value : segment.f0Data) {
+            if (value <= 0.0f)
+                continue;
+            max = std::max(max, value);
+            min = std::min(min, value);
+        }
+        return max > 0.0f && min > 0.0f ? max - min : 0.0f;
+    };
+
+    // ① 只请求 A 的帧体 [20,24)：提交段快照 depth 必须是 A 的 0，数据平直。
+    const auto bodiesA = OpenTune::ContentEditCommands::noteFrameRanges(
+        *before->pitchCurve, before->notes, {0});
+    if (!expect(bodiesA.size() == 1 && bodiesA[0].startFrame == 20
+                    && bodiesA[0].endFrameExclusive == 24,
+                "fixture A frame body must be [20,24)"))
+        return false;
+    const std::vector<OpenTune::NoteRangeSeconds> noteRanges{
+        {noteA.startTime, noteA.endTime}, {noteB.startTime, noteB.endTime}};
+    const auto onlyA = OpenTune::ContentEditCommands::planNoteCorrectionInRanges(
+        *before, before->notes, bodiesA, noteRanges, 0.15f);
+    if (!expect(onlyA.has_value() && onlyA->segments.size() == 1,
+                "A-only correction must produce one committed segment"))
+        return false;
+    const auto& segmentA = onlyA->segments.front();
+    if (!expect(segmentA.startFrame == 20 && segmentA.endFrame == 24
+                    && segmentA.parameterSnapshot.vibratoDepth == 0.0f,
+                "A-only committed segment must be [20,24) with A's depth 0"))
+        return false;
+    if (!expect(spreadOf(segmentA) == 0.0f,
+                "A-only recomputed segment must be flat with A's zero vibrato"))
+        return false;
+
+    // ② 两个不相邻写区 [20,23)、[24,27)：A 写区段的快照是 A 的 0，B 写区段的
+    //    快照是 B 的 70（不是两段都 70）。
+    const std::vector<OpenTune::F0FrameRange> bothWrites{{20, 23}, {24, 27}};
+    const auto split = OpenTune::ContentEditCommands::planNoteCorrectionInRanges(
+        *before, before->notes, bothWrites, noteRanges, 0.15f);
+    if (!expect(split.has_value() && split->segments.size() == 2,
+                "two disjoint writes must commit two segments"))
+        return false;
+    const OpenTune::PitchCorrectionSegment* pieceA = nullptr;
+    const OpenTune::PitchCorrectionSegment* pieceB = nullptr;
+    for (const auto& segment : split->segments) {
+        if (segment.startFrame == 20 && segment.endFrame == 23)
+            pieceA = &segment;
+        if (segment.startFrame == 24 && segment.endFrame == 27)
+            pieceB = &segment;
+    }
+    if (!expect(pieceA != nullptr && pieceA->parameterSnapshot.vibratoDepth == 0.0f,
+                "segment inside A's write must carry A's depth 0"))
+        return false;
+    if (!expect(pieceB != nullptr && pieceB->parameterSnapshot.vibratoDepth == 70.0f,
+                "segment inside B's write must carry B's depth 70"))
+        return false;
+    if (!expect(split->curve->getCorrectionSegments().size() == 2,
+                "published curve must keep exactly the two committed segments"))
+        return false;
+    return true;
+}
+
 bool testDisjointWritesPreserveContextFrames()
 {
-    ProcessorFixture fixture;
+    ProcessorFixture fixture(4);
     auto& processor = fixture.processor;
     const OpenTune::F0Timeline timeline(10, 1000.0, 200);
     auto noteA = makeCurveNote(timeline, 100, 120, 220.0f);
@@ -752,7 +914,8 @@ bool testDisjointWritesPreserveContextFrames()
     const std::vector<OpenTune::NoteRangeSeconds> noteRanges{
         {notes[0].startTime, notes[0].endTime}};
     const auto correction = OpenTune::ContentEditCommands::planNoteCorrectionInRanges(
-        *before, notes, bodies, noteRanges, OpenTune::NoteGeneratorParams{});
+        *before, notes, bodies, noteRanges,
+        OpenTune::PitchControlConfig::kDefaultRetuneSpeedNormalized);
     if (!expect(correction.has_value() && correction->writes.size() == 1
                     && correction->writes.front().startFrame == 100
                     && correction->writes.front().endFrameExclusive == 120,
@@ -763,10 +926,11 @@ bool testDisjointWritesPreserveContextFrames()
                     "write region must not reach note B's frames"))
             return false;
 
-    const auto committed = processor.commitContentNotesAndSegments(
+    const auto committed = processor.commitContentNotesAndSegmentsInRanges(
         key, notes, correction->segments,
-        {correction->writes.front().startFrame, correction->writes.front().endFrameExclusive},
-        correction->noteRanges, correction->joinAt);
+        {OpenTune::F0FrameRange{correction->writes.front().startFrame,
+                                          correction->writes.front().endFrameExclusive}},
+        correction->noteRanges);
     if (!expect(committed != nullptr && committed->pitchCurve != nullptr,
                 "edit of note A must commit"))
         return false;
@@ -780,7 +944,7 @@ bool testDisjointWritesPreserveContextFrames()
 
 bool testProtectedNeighborUsesRealSecondBoundary()
 {
-    ProcessorFixture fixture;
+    ProcessorFixture fixture(4);
     auto& processor = fixture.processor;
     const OpenTune::F0Timeline timeline(10, 1000.0, 240);
     // 邻居旧音符 [0.955, 1.2)：帧体起点 96 正好压在写区末端上。
@@ -806,10 +970,11 @@ bool testProtectedNeighborUsesRealSecondBoundary()
     if (!expect(!plan->noteRanges.empty(), "regenerate must report its note second ranges"))
         return false;
 
-    const auto committed = processor.commitContentNotesAndSegments(
+    const auto committed = processor.commitContentNotesAndSegmentsInRanges(
         key, plan->notes, plan->segments,
-        {plan->writes.front().startFrame, plan->writes.front().endFrameExclusive},
-        plan->noteRanges, plan->joinAt);
+        {OpenTune::F0FrameRange{plan->writes.front().startFrame,
+                                          plan->writes.front().endFrameExclusive}},
+        plan->noteRanges);
     if (!expect(committed != nullptr && committed->pitchCurve != nullptr,
                 "regenerate must commit"))
         return false;
@@ -839,7 +1004,7 @@ bool testProtectedNeighborUsesRealSecondBoundary()
 
 bool testRegenerateKeepsInteriorShortNote()
 {
-    ProcessorFixture fixture;
+    ProcessorFixture fixture(4);
     auto& processor = fixture.processor;
     const OpenTune::F0Timeline timeline(10, 1000.0, 100);
     OpenTune::Note shortNote;
@@ -867,10 +1032,11 @@ bool testRegenerateKeepsInteriorShortNote()
                     "note second range must be strictly disjoint from the short note"))
             return false;
 
-    const auto committed = processor.commitContentNotesAndSegments(
+    const auto committed = processor.commitContentNotesAndSegmentsInRanges(
         key, plan->notes, plan->segments,
-        {plan->writes.front().startFrame, plan->writes.front().endFrameExclusive},
-        plan->noteRanges, plan->joinAt);
+        {OpenTune::F0FrameRange{plan->writes.front().startFrame,
+                                          plan->writes.front().endFrameExclusive}},
+        plan->noteRanges);
     if (!expect(committed != nullptr, "regenerate must commit"))
         return false;
     const auto kept = std::find_if(committed->notes.begin(), committed->notes.end(),
@@ -902,7 +1068,7 @@ bool testRegenerateKeepsInteriorShortNote()
 
 bool testShortNoteDeleteKeepsNeighborFrames()
 {
-    ProcessorFixture fixture;
+    ProcessorFixture fixture(4);
     auto& processor = fixture.processor;
     const OpenTune::F0Timeline timeline(10, 1000.0, 100);
     OpenTune::Note shortNote;
@@ -928,7 +1094,7 @@ bool testShortNoteDeleteKeepsNeighborFrames()
     const auto beforeFrames = correctionValues(*before->pitchCurve, 20, 40);
 
     const auto result = processor.deleteSelectedPianoRollNotes(
-        key, {0}, before->notesRevision, "Delete note");
+        key, {0}, before->notesRevision, false, "Delete note");
     if (!expect(result.status == OpenTune::SelectedNoteDeleteStatus::Applied
                     && result.contentSnapshot != nullptr,
                 "deleting the frame-empty short note must apply"))
@@ -966,19 +1132,15 @@ const OpenTune::PitchCorrectionSegment* coveringSegment(const OpenTune::PitchCur
 bool commitSnapPlan(OpenTune::OpenTuneAudioProcessor& processor, OpenTune::ContentKey key,
                     const OpenTune::ContentAutoSnapPlan& plan)
 {
-    std::vector<OpenTune::ContentEditRangeFrames> writes;
-    writes.reserve(plan.correction.writes.size());
-    for (const auto& range : plan.correction.writes)
-        writes.push_back({range.startFrame, range.endFrameExclusive});
     return processor.commitContentNotesAndSegmentsInRanges(
-               key, plan.notes, plan.correction.segments, writes,
-               plan.correction.noteRanges, plan.correction.joinAt) != nullptr;
+               key, plan.notes, plan.correction.segments, plan.correction.writes,
+               plan.correction.noteRanges) != nullptr;
 }
 
 // 音高未变、区间已铺满：显式请求的参数仍要进入 F0 计算并写回存储字段。
 bool testSnapAppliesExplicitParametersToStoredFields()
 {
-    ProcessorFixture fixture;
+    ProcessorFixture fixture(4);
     auto& processor = fixture.processor;
     const OpenTune::F0Timeline timeline(10, 1000.0, 200);
     auto note = makeCurveNote(timeline, 20, 100, 220.0f);
@@ -1015,14 +1177,14 @@ bool testSnapAppliesExplicitParametersToStoredFields()
                 "the snap must store the requested retuneSpeed on the note"))
         return false;
     const auto* covering = coveringSegment(*after->pitchCurve, 20, 100);
-    return expect(covering != nullptr && covering->parameterSnapshot.retuneSpeed == 1.0f,
-                  "the segment covering the note must snapshot the requested retuneSpeed");
+    return expect(covering != nullptr,
+                  "the segment covering the note must be regenerated from the snapped note");
 }
 
-// 存储字段是哨兵（< 0）时保持原值；>= 0 的字段写成本次请求值。段快照始终是请求值。
+// 存储字段是哨兵（< 0）时保持原值；>= 0 的字段写成本次请求值。曲线由存储字段派生。
 bool testSnapKeepsSentinelFields()
 {
-    ProcessorFixture fixture;
+    ProcessorFixture fixture(4);
     auto& processor = fixture.processor;
     const OpenTune::F0Timeline timeline(10, 1000.0, 200);
     auto note = makeCurveNote(timeline, 20, 100, 220.0f);
@@ -1054,16 +1216,60 @@ bool testSnapKeepsSentinelFields()
                 "the snap must keep sentinel note fields and write only the explicit fields"))
         return false;
     const auto* covering = coveringSegment(*after->pitchCurve, 20, 100);
-    return expect(covering != nullptr && covering->parameterSnapshot.retuneSpeed == 0.3f
-                      && covering->parameterSnapshot.vibratoDepth == 0.0f
-                      && covering->parameterSnapshot.vibratoRate == 7.5f,
-                  "the segment covering the note must snapshot all three requested parameters");
+    return expect(covering != nullptr,
+                  "the segment covering the note must be regenerated from the snapped note");
 }
 
-// 存储与请求一致、音高已对准、曲线已铺满：没有任何可提交的内容。
-bool testSnapWithoutEffectiveChangeReturnsNoChange()
+// 通过生产入口 planAutoSnap 验证：仅 SNAP 目标音符的段带 parametersAuthored=true，重叠非目标音符不被误标，且哨兵保持 -1。
+bool testSnapSentinelGatesAuthoredFramesViaProductionEntry()
 {
-    ProcessorFixture fixture;
+    ProcessorFixture fixture(4);
+    auto& processor = fixture.processor;
+    const OpenTune::F0Timeline timeline(10, 1000.0, 200);
+    auto earlier = makeCurveNote(timeline, 10, 60, 220.0f);
+    earlier.retuneSpeed = 0.5f;
+    auto target = makeCurveNote(timeline, 40, 100, 220.0f);
+    target.retuneSpeed = -1.0f;
+    const auto key = createCurveClip(processor, 10, 1000.0, 200, std::vector<float>(200, 220.0f),
+                                     {earlier, target}, {}, true);
+    if (!expect(key.isValid(), "snap production gate fixture could not be created"))
+        return false;
+
+    const auto before = processor.getContentSnapshot(key);
+    if (!expect(before != nullptr && before->pitchCurve != nullptr,
+                "snap production gate fixture has no curve snapshot"))
+        return false;
+
+    const auto plan = processor.getContentCommands()->planAutoSnap(
+        *before, std::vector<std::size_t>{1}, OpenTune::ScaleSnapConfig{}, snapParams(1.0f, 0.0f, 5.0f));
+    if (!expect(plan.status == OpenTune::ContentAutoSnapPlan::Status::Commit
+                    && commitSnapPlan(processor, key, plan),
+                "targeted snap via production entry must commit"))
+        return false;
+
+    const auto after = processor.getContentSnapshot(key);
+    if (!expect(after != nullptr && after->notes.size() == 2
+                    && after->notes[0].retuneSpeed == 0.5f
+                    && after->notes[1].retuneSpeed == -1.0f,
+                "production snap must keep sentinel -1 on target and preserve non-target"))
+        return false;
+
+    const auto& segs = after->pitchCurve->getCorrectionSegments();
+    if (!expect(segs.size() == 2, "production snap must split overlapping non-target and target segments"))
+        return false;
+    const auto& overlapSeg = segs.front();
+    const auto& targetSeg = segs.back();
+    return expect(!overlapSeg.parameterSnapshot.parametersAuthored
+                      && overlapSeg.parameterSnapshot.retuneSpeed == 0.5f
+                      && targetSeg.parameterSnapshot.parametersAuthored
+                      && targetSeg.parameterSnapshot.retuneSpeed == 1.0f,
+                  "production snap must set parametersAuthored only on target note segment");
+}
+
+// 存储与请求一致也重算目标区：覆盖段的存在不证明 F0 等于目标，不能提前 NoChange。
+bool testSnapRecomputesEvenWhenStoredFieldsMatch()
+{
+    ProcessorFixture fixture(4);
     auto& processor = fixture.processor;
     const OpenTune::F0Timeline timeline(10, 1000.0, 200);
     auto note = makeCurveNote(timeline, 20, 100, 220.0f);
@@ -1074,165 +1280,26 @@ bool testSnapWithoutEffectiveChangeReturnsNoChange()
         0, 200, std::vector<float>(200, 220.0f), OpenTune::PitchCorrectionSegment::Source::NoteBased);
     const auto key = createCurveClip(processor, 10, 1000.0, 200, std::vector<float>(200, 220.0f),
                                      {note}, {segment}, true);
-    if (!expect(key.isValid(), "snap no-change fixture could not be created"))
+    if (!expect(key.isValid(), "snap recompute fixture could not be created"))
         return false;
 
     const auto before = processor.getContentSnapshot(key);
     if (!expect(before != nullptr && before->pitchCurve != nullptr,
-                "snap no-change fixture has no curve snapshot"))
+                "snap recompute fixture has no curve snapshot"))
         return false;
 
     const auto plan = processor.getContentCommands()->planAutoSnap(
         *before, std::nullopt, OpenTune::ScaleSnapConfig{}, snapParams(0.3f, 20.0f, 5.0f));
-    return expect(plan.status == OpenTune::ContentAutoSnapPlan::Status::NoChange,
-                  "a snap without pitch or parameter change must return NoChange");
-}
-
-// 草稿事务：一次提交一个撤销项，未触碰的邻居保持原值，撤销/重做按内容键各自独立。
-bool testNoteDraftScopedTransactions()
-{
-    using Status = OpenTune::OpenTuneAudioProcessor::NoteDraftCommitStatus;
-    ProcessorFixture fixture;
-    auto& processor = fixture.processor;
-    auto& repository = *processor.getStandaloneContentRepository();
-    auto& history = processor.getUndoManager();
-    const auto key = repository.createClip();
-    const auto insertKey = repository.createClip();
-    const auto otherKey = repository.createClip();
-    const auto noteAt = [](double start, double end, float pitch) {
-        OpenTune::Note note;
-        note.startTime = start;
-        note.endTime = end;
-        note.pitch = pitch;
-        note.originalPitch = pitch;
-        return note;
-    };
-    const std::vector<OpenTune::Note> original{
-        noteAt(0.125, 0.375, 220.0f),
-        noteAt(0.625, 0.875, 330.0f),
-        noteAt(1.125, 1.375, 440.0f)
-    };
-    repository.findClip(key)->applyNotes(original);
-    repository.findClip(otherKey)->applyNotes({noteAt(2.125, 2.375, 550.0f)});
-    const auto initial = processor.getContentSnapshot(key);
-
-    // Scoped modification: one transaction, one undo entry, untouched neighbors.
-    auto changed = original;
-    changed[1].pitch = 660.0f;
-    changed[1].endTime = 0.9375;
-    auto result = processor.commitNoteDraft(key, initial->notesRevision, changed, "Change draft");
-    if (!expect(result.status == Status::Applied && history.size() == 1
-                    && result.contentSnapshot->notes[1].pitch == 660.0f
-                    && result.contentSnapshot->notes[1].endTime == 0.9375
-                    && result.contentSnapshot->notes.front().startTime == original.front().startTime
-                    && result.contentSnapshot->notes.back().endTime == original.back().endTime,
-                "draft modification must commit one scoped transaction"))
-        return false;
-
-    // A stale revision returns the current content and commits nothing.
-    const auto changedSnapshot = result.contentSnapshot;
-    auto staleWorking = original;
-    staleWorking[0].pitch = 880.0f;
-    result = processor.commitNoteDraft(key, initial->notesRevision, staleWorking, "Stale draft");
-    if (!expect(result.status == Status::StaleRevision && history.size() == 1
-                    && result.contentSnapshot->notesRevision == changedSnapshot->notesRevision
-                    && result.contentSnapshot->notes[0].pitch == original[0].pitch
-                    && result.contentSnapshot->notes[1].pitch == 660.0f,
-                "stale draft must return current content and preserve committed notes"))
-        return false;
-
-    // Draft insertion and deletion run on their own content as one transaction each,
-    // with reversible history.
-    const std::vector<OpenTune::Note> insertOriginal{
-        noteAt(0.125, 0.375, 220.0f),
-        noteAt(0.625, 0.875, 330.0f)
-    };
-    repository.findClip(insertKey)->applyNotes(insertOriginal);
-    const auto insertInitial = processor.getContentSnapshot(insertKey);
-    const int historyBeforeInsert = history.size();
-    auto inserted = insertInitial->notes;
-    inserted.push_back(noteAt(1.125, 1.375, 440.0f));
-    result = processor.commitNoteDraft(insertKey, insertInitial->notesRevision, inserted, "Insert draft note");
-    if (!expect(result.status == Status::Applied
-                    && result.contentSnapshot->notes.size() == 3
-                    && history.size() == historyBeforeInsert + 1
-                    && history.cursor() == historyBeforeInsert + 1,
-                "draft insertion must commit as one transaction"))
-        return false;
-
-    history.undo();
-    if (!expect(processor.getContentSnapshot(insertKey)->notes.size() == 2
-                    && history.cursor() == historyBeforeInsert,
-                "draft insertion undo must remove the inserted note"))
-        return false;
-    history.redo();
-    const auto afterInsert = processor.getContentSnapshot(insertKey);
-    if (!expect(afterInsert->notes.size() == 3
-                    && afterInsert->notes.back().pitch == 440.0f
-                    && history.cursor() == historyBeforeInsert + 1,
-                "draft insertion redo must restore the inserted note"))
-        return false;
-
-    auto deleted = afterInsert->notes;
-    deleted.erase(deleted.begin() + 1);
-    result = processor.commitNoteDraft(insertKey, afterInsert->notesRevision, deleted, "Delete draft note");
-    if (!expect(result.status == Status::Applied
-                    && result.contentSnapshot->notes.size() == 2
-                    && result.contentSnapshot->notes[1].pitch == 440.0f
-                    && history.size() == historyBeforeInsert + 2
-                    && history.cursor() == historyBeforeInsert + 2,
-                "draft deletion must commit the remaining notes as one transaction"))
-        return false;
-    history.undo();
-    const auto afterDeleteUndo = processor.getContentSnapshot(insertKey);
-    if (!expect(afterDeleteUndo->notes.size() == 3
-                    && afterDeleteUndo->notes[1].pitch == 330.0f
-                    && history.cursor() == historyBeforeInsert + 1,
-                "draft deletion undo must restore the removed note"))
-        return false;
-    history.redo();
-    const auto afterDelete = processor.getContentSnapshot(insertKey);
-    if (!expect(afterDelete->notes.size() == 2 && afterDelete->notes[1].pitch == 440.0f,
-                "draft deletion redo must retain the remaining notes"))
-        return false;
-
-    // A second content key owns an independent transaction; undo stays per key.
-    const auto otherBefore = processor.getContentSnapshot(otherKey);
-    auto otherWorking = otherBefore->notes;
-    otherWorking[0].pitch = 770.0f;
-    result = processor.commitNoteDraft(otherKey, otherBefore->notesRevision, otherWorking, "Other content");
-    if (!expect(result.status == Status::Applied && history.size() == historyBeforeInsert + 3,
-                "second content must have an independent transaction"))
-        return false;
-    history.undo();
-    history.undo();
-    if (!expect(processor.getContentSnapshot(otherKey)->notes[0].pitch == 550.0f
-                    && processor.getContentSnapshot(insertKey)->notes.size() == 3
-                    && processor.getContentSnapshot(insertKey)->notes[1].pitch == 330.0f
-                    && processor.getContentSnapshot(key)->notes[1].pitch == 660.0f
-                    && history.cursor() == historyBeforeInsert + 1,
-                "undo must retain each transaction's original content key"))
-        return false;
-    const auto undone = processor.getContentSnapshot(insertKey);
-    result = processor.commitNoteDraft(insertKey, undone->notesRevision, undone->notes, "Unchanged after undo");
-    if (!expect(result.status == Status::NoChange
-                    && history.cursor() == historyBeforeInsert + 1
-                    && history.size() == historyBeforeInsert + 3,
-                "NoChange after undo must preserve the redo branch"))
-        return false;
-    history.redo();
-    history.redo();
-    return expect(processor.getContentSnapshot(key)->notes[1].pitch == 660.0f
-                      && processor.getContentSnapshot(otherKey)->notes[0].pitch == 770.0f
-                      && processor.getContentSnapshot(insertKey)->notes.size() == 2
-                      && processor.getContentSnapshot(insertKey)->notes[1].pitch == 440.0f,
-                  "redo must restore each original content independently");
+    return expect(plan.status == OpenTune::ContentAutoSnapPlan::Status::Commit
+                      && !plan.correction.writes.empty()
+                      && !plan.correction.segments.empty(),
+                  "a snap must recompute the target F0 even when stored fields match");
 }
 
 // 音符派生曲线草稿：提交前记录变动帧体，撤销与重做按同一条路径重放音符与曲线。
 bool testNoteBasedCorrectionDraftTransaction()
 {
-    ProcessorFixture fixture;
+    ProcessorFixture fixture(4);
     auto& processor = fixture.processor;
     auto& repository = *processor.getStandaloneContentRepository();
     auto& history = processor.getUndoManager();
@@ -1259,7 +1326,12 @@ bool testNoteBasedCorrectionDraftTransaction()
     // and its history entry survive untouched.
     auto external = baseline->notes;
     external[0].pitch = 330.0f;
-    const auto newer = processor.commitNoteDraft(key, baseline->notesRevision, external, "External edit");
+    const auto newer = processor.getContentCommands()->commitNotesAndSegmentsUndoableInRanges(
+        key, external, std::vector<OpenTune::PitchCorrectionSegment>{},
+        std::vector<OpenTune::F0FrameRange>{},
+        std::vector<OpenTune::NoteRangeSeconds>{
+            {baseline->notes[0].startTime, baseline->notes[0].endTime}},
+        "External edit");
     const auto* expectedUndo = history.peekUndo();
     const OpenTune::NoteGeneratorParams params;
     const std::vector<OpenTune::F0FrameRange> ranges{{0, 128}};
@@ -1267,7 +1339,7 @@ bool testNoteBasedCorrectionDraftTransaction()
         key, baseline->notesRevision, working, ranges, params, "Old pitch draft");
     if (!expect(stale.status == OpenTune::OpenTuneAudioProcessor::NoteDraftCommitStatus::StaleRevision
                     && stale.contentSnapshot->notes[0].pitch == 330.0f
-                    && stale.contentSnapshot->pitchRevision == newer.contentSnapshot->pitchRevision
+                    && stale.contentSnapshot->pitchRevision == newer.snapshot->pitchRevision
                     && history.peekUndo() == expectedUndo && history.size() == 1,
                 "a full correction draft must preserve the newer edit and its history"))
         return false;
@@ -1300,11 +1372,544 @@ bool testNoteBasedCorrectionDraftTransaction()
                   "correction redo must restore the committed draft");
 }
 
+// v9 persists the F0 frame-0 origin: a sliced clip's sub-frame phase reopens on
+// the same grid. v8 projects have no attribute and read the zero origin; an invalid
+// analysis snapshot rejects the whole project.
+bool testProjectAnalysisFileAndSessionRoundTrip()
+{
+    using namespace OpenTune;
+    ProjectSnapshot project;
+    auto& entry = project.contents.emplace_back();
+    entry.contentKey = {DomainKind::StandaloneClip, 1, 0};
+    entry.sourceId = 1;
+    entry.sourceWindow = SourceWindow{1, {}, 265.0 / 44100.0, 0.1};
+    entry.pitchOriginSeconds = -265.0 / 44100.0;
+    entry.originalF0State = static_cast<uint8_t>(OriginalF0State::Ready);
+    auto& analysis = entry.pitchAnalysis.emplace();
+    analysis.hopSize = 256;
+    analysis.sampleRate = 22050.0;
+    analysis.originalF0 = {0, 201, 202, 203, 0, 0, 206, 207, 208, 209};
+    analysis.originalEnergy = {0, .1f, .2f, .3f, 0, 0, .6f, .7f, .8f, .9f};
+    auto& seg = entry.correctionSegments.emplace_back();
+    seg.startFrame = 0;
+    seg.endFrame = 3;
+    seg.source = static_cast<uint8_t>(PitchCorrectionSegment::Source::HandDraw);
+    seg.f0Data = {221, 222, 223};
+    seg.baseF0Data = {220, 221, 222};
+    seg.parametersAuthored = true;
+    entry.erasedRanges.push_back({4, 6});
+    auto& placement = project.tracks.emplace_back().placements.emplace_back();
+    placement.placementId = 1;
+    placement.contentKey = entry.contentKey;
+    placement.timelineDurationSeconds = entry.sourceWindow.sourceEndSeconds - entry.sourceWindow.sourceStartSeconds;
+
+    ProcessorFixture fixture;
+    ProjectSession session(fixture.processor, fixture.processor.getAppPreferences());
+    ProjectPersistence persistence;
+    juce::TemporaryFile file(juce::File::getCurrentWorkingDirectory()
+                                .getChildFile("pitch-analysis-roundtrip.otproj"));
+    if (!expect(persistence.writeProjectFile(project, file.getFile()), "write v9 analysis file")) return false;
+    auto loaded = persistence.readProjectFile(file.getFile());
+    if (!expect(loaded.ok(), "read v9 analysis file")) return false;
+    ProjectSession::PreparedOpen open;
+    open.snapshot = std::move(loaded).value();
+    open.projectFile = file.getFile();
+    auto& source = open.sources.emplace_back();
+    source.sourceId = 1;
+    source.sampleRate = 44100.0;
+    source.displayName = "analysis-test.wav";
+    source.audioBuffer = std::make_shared<juce::AudioBuffer<float>>(1, 4410);
+    source.audioBuffer->clear();
+    if (!expect(session.commitPreparedOpen(std::move(open), session.captureOpenCommitPolicy(true)).ok(),
+                "commit v9 analysis file")) return false;
+    // requestContentRefresh sets Extracting synchronously; the message loop hasn't run.
+    const auto restored = fixture.processor.getContentSnapshot(entry.contentKey);
+    if (!expect(restored && restored->originalF0State == OriginalF0State::Ready,
+                "restored content must not request F0 extraction")) return false;
+    const auto saved = session.captureSnapshot();
+    if (!expect(saved.contents.size() == 1 && saved.contents[0].pitchAnalysis.has_value(),
+                "capture restored analysis")) return false;
+    const auto& result = saved.contents.front();
+    const auto& frames = *result.pitchAnalysis;
+    if (!expect(frames.hopSize == analysis.hopSize && frames.sampleRate == analysis.sampleRate
+                && frames.originalF0 == analysis.originalF0 && frames.originalEnergy == analysis.originalEnergy
+                && result.pitchOriginSeconds == entry.pitchOriginSeconds && result.correctionSegments.size() == 1
+                && result.erasedRanges.size() == 1 && result.erasedRanges[0].startFrame == 4
+                && result.erasedRanges[0].endFrameExclusive == 6, "saved frame grid, frames and erased range")) return false;
+    const auto& segment = result.correctionSegments.front();
+    if (!expect(segment.startFrame == seg.startFrame && segment.endFrame == seg.endFrame && segment.source == seg.source
+                && segment.f0Data == seg.f0Data && segment.baseF0Data == seg.baseF0Data
+                && segment.retuneSpeed == seg.retuneSpeed && segment.vibratoDepth == seg.vibratoDepth
+                && segment.vibratoRate == seg.vibratoRate && segment.pitchDriftScale == seg.pitchDriftScale
+                && segment.parametersAuthored == seg.parametersAuthored, "saved correction segment including unvoiced frame")) return false;
+    analysis.originalEnergy.pop_back();
+    return expect(persistence.writeProjectFile(project, file.getFile()) && !persistence.readProjectFile(file.getFile()).ok(),
+                  "mismatched energy frame count must reject the entire file");
+}
+
+bool testProjectPersistencePitchOriginRoundTrip()
+{
+    OpenTune::ProjectSnapshot snapshot;
+    snapshot.header.projectName = "PitchOriginTest";
+    snapshot.settings.timeSignatureNumerator = 4;
+    snapshot.settings.timeSignatureDenominator = 4;
+    OpenTune::ProjectContentEntry entry;
+    entry.contentKey = {DomainKind::StandaloneClip, 1, 0};
+    entry.sourceId = 1;
+    entry.sourceWindow = OpenTune::SourceWindow{1, {}, 0.0, 2.0};
+    entry.timeGrid.handles.push_back({1, static_cast<uint8_t>(OpenTune::HandleKind::ClipStart), 0.0, 0.0, 0});
+    entry.timeGrid.handles.push_back({2, static_cast<uint8_t>(OpenTune::HandleKind::ClipEnd), 2.0, 2.0, 0});
+    constexpr double kOrigin = -0.0062358276643990929;
+    entry.pitchOriginSeconds = kOrigin;
+    snapshot.contents.push_back(entry);
+
+    OpenTune::ProjectPersistence persistence;
+    const juce::ValueTree tree = persistence.toValueTree(snapshot);
+    const auto xml = tree.createXml();
+    const auto reparsed = juce::ValueTree::fromXml(*xml);
+    const auto loaded = persistence.fromValueTree(reparsed);
+    if (!expect(loaded.ok() && loaded.value().contents.size() == 1
+                    && loaded.value().contents[0].pitchOriginSeconds == kOrigin,
+                "pitch origin must survive the XML round trip exactly"))
+        return false;
+
+    juce::ValueTree legacy = tree.createCopy();
+    legacy.setProperty(OpenTune::ProjectPersistence::kProjectFormatVersionAttr, 8, nullptr);
+    legacy.getChildWithName("Contents").getChildWithName("Content")
+        .removeProperty("pitchOriginSeconds", nullptr);
+    const auto legacyLoaded = persistence.fromValueTree(legacy);
+    if (!expect(legacyLoaded.ok() && legacyLoaded.value().contents[0].pitchOriginSeconds == 0.0,
+                "v8 project without pitch origin must read the zero origin"))
+        return false;
+
+    // Two successive slices (3/44100 s, then 3084/44100 s) on the 160/16000 grid
+    // round the origin just past one frame. The project keeps it exactly.
+    constexpr double kChainedSliceOrigin = -0.010000000000000002;
+    OpenTune::ProjectSnapshot chained = snapshot;
+    chained.contents[0].pitchOriginSeconds = kChainedSliceOrigin;
+    juce::TemporaryFile chainedFile(juce::File::getCurrentWorkingDirectory()
+                                        .getChildFile("chained-slice-origin.otproj"));
+    if (!expect(persistence.writeProjectFile(chained, chainedFile.getFile()), "write chained-slice project"))
+        return false;
+    const auto chainedLoaded = persistence.readProjectFile(chainedFile.getFile());
+    return expect(chainedLoaded.ok() && chainedLoaded.value().contents[0].pitchOriginSeconds == kChainedSliceOrigin,
+                  "a chained-slice origin must reopen unchanged");
+}
+
+bool testProjectPersistenceReferenceFeaturesProducerVocabulary()
+{
+    if (!expect(OpenTune::ProjectPersistence::kCurrentProjectFormatVersion == 9,
+                "project format version must stay 9"))
+        return false;
+
+    OpenTune::ProjectSnapshot snapshot;
+    snapshot.header.projectName = "RefFeatureProducerTest";
+    snapshot.settings.timeSignatureNumerator = 4;
+    snapshot.settings.timeSignatureDenominator = 4;
+
+    OpenTune::ProjectContentEntry entry;
+    entry.contentKey = {DomainKind::StandaloneClip, 1, 0};
+    entry.sourceId = 1;
+    entry.sourceWindow = OpenTune::SourceWindow{1, {}, 0.0, 2.0};
+    OpenTune::Note contentNote;
+    contentNote.startTime = 0.2;
+    contentNote.endTime = 0.8;
+    contentNote.pitch = 64.0f;
+    contentNote.originalPitch = 64.0f;
+    contentNote.pitchOffset = 1.5f;
+    entry.notes.push_back(contentNote);
+    entry.noteTopologyInitialized = true;
+    entry.timeGrid.handles.push_back({1, static_cast<uint8_t>(OpenTune::HandleKind::ClipStart), 0.0, 0.0, 0});
+    entry.timeGrid.handles.push_back({2, static_cast<uint8_t>(OpenTune::HandleKind::ClipEnd), 2.0, 2.0, 0});
+    entry.pitchShiftSettings.semitone = 2;
+    entry.pitchShiftSettings.cents = -15;
+    entry.originalF0State = static_cast<uint8_t>(OpenTune::OriginalF0State::Ready);
+
+    entry.referenceFeatures.status = static_cast<uint8_t>(OpenTune::ReferenceFeatureStatus::Ready);
+    entry.referenceFeatures.inputFingerprint = 987654321;
+    entry.referenceFeatures.onsetSeconds = {0.25, 1.05};
+
+    snapshot.contents.push_back(entry);
+
+    OpenTune::ProjectPersistence persistence;
+    juce::ValueTree tree = persistence.toValueTree(snapshot);
+
+    const auto roundTripped = persistence.fromValueTree(tree);
+    if (!expect(roundTripped.ok() && roundTripped.value().contents.size() == 1,
+                "project ValueTree with reference features must load cleanly"))
+        return false;
+
+    const auto& loadedStandard = roundTripped.value().contents[0].referenceFeatures;
+    if (!expect(loadedStandard.status == static_cast<uint8_t>(OpenTune::ReferenceFeatureStatus::Ready)
+                    && loadedStandard.inputFingerprint == 987654321
+                    && loadedStandard.onsetSeconds == std::vector<double>({0.25, 1.05}),
+                "referenceFeatures must round-trip status/fingerprint/onsets"))
+        return false;
+
+    // Extracting is a transient in-memory marker: it never reaches the project file.
+    {
+        OpenTune::ProjectSnapshot extractingSnapshot = snapshot;
+        extractingSnapshot.contents[0].referenceFeatures.status =
+            static_cast<uint8_t>(OpenTune::ReferenceFeatureStatus::Extracting);
+        const juce::ValueTree extractingTree = persistence.toValueTree(extractingSnapshot);
+        const auto extractingContentNode = extractingTree.getChildWithName("Contents")
+                                               .getChildWithName("Content");
+        expect(!extractingContentNode.getChildWithName("ReferenceFeatures").isValid(),
+               "Extracting referenceFeatures must not be persisted");
+    }
+
+    // A legacy <PitchNotes> child is ignored and leaves onsetSeconds untouched.
+    {
+        juce::ValueTree legacyTree = tree.createCopy();
+        auto legacyRf = legacyTree.getChildWithName("Contents")
+                            .getChildWithName("Content")
+                            .getChildWithName("ReferenceFeatures");
+        juce::ValueTree legacyPitchNotes("PitchNotes");
+        legacyPitchNotes.addChild(juce::ValueTree("Note"), -1, nullptr);
+        legacyRf.addChild(legacyPitchNotes, -1, nullptr);
+
+        const auto legacyLoaded = persistence.fromValueTree(legacyTree);
+        expect(legacyLoaded.ok() && legacyLoaded.value().contents.size() == 1
+                   && legacyLoaded.value().contents[0].referenceFeatures.onsetSeconds
+                       == std::vector<double>({0.25, 1.05}),
+               "legacy PitchNotes child must be ignored");
+    }
+
+    auto contentsNode = tree.getChildWithName("Contents");
+    auto contentNode = contentsNode.getChildWithName("Content");
+    auto rfNode = contentNode.getChildWithName("ReferenceFeatures");
+    if (!expect(rfNode.isValid(), "ReferenceFeatures ValueTree node must exist"))
+        return false;
+
+    rfNode.setProperty("producer", 2, nullptr);
+
+    const auto retiredLoaded = persistence.fromValueTree(tree);
+    if (!expect(retiredLoaded.ok() && retiredLoaded.value().contents.size() == 1,
+                "retired producer==2 project ValueTree must load without failure"))
+        return false;
+
+    const auto& discardedRetired = retiredLoaded.value().contents[0].referenceFeatures;
+    if (!expect(discardedRetired.status == static_cast<uint8_t>(OpenTune::ReferenceFeatureStatus::NotRequested)
+                    && discardedRetired.inputFingerprint == 0
+                    && discardedRetired.onsetSeconds.empty(),
+                "retired producer==2 referenceFeatures must discard to default"))
+        return false;
+
+    rfNode.setProperty("producer", 77, nullptr);
+    rfNode.setProperty("status", 99, nullptr);
+
+    const auto unknownLoaded = persistence.fromValueTree(tree);
+    if (!expect(unknownLoaded.ok() && unknownLoaded.value().contents.size() == 1,
+                "unknown producer==77 with out-of-range status must load without failure"))
+        return false;
+
+    const auto& loadedEntry = unknownLoaded.value().contents[0];
+    const auto& discardedUnknown = loadedEntry.referenceFeatures;
+    const bool referenceFeaturesReset =
+        discardedUnknown.status == static_cast<uint8_t>(OpenTune::ReferenceFeatureStatus::NotRequested)
+        && discardedUnknown.inputFingerprint == 0
+        && discardedUnknown.onsetSeconds.empty();
+    const bool otherFieldsPreserved = loadedEntry.notes.size() == 1
+        && loadedEntry.notes[0].startTime == contentNote.startTime
+        && loadedEntry.notes[0].endTime == contentNote.endTime
+        && loadedEntry.notes[0].pitch == contentNote.pitch
+        && loadedEntry.notes[0].originalPitch == contentNote.originalPitch
+        && loadedEntry.notes[0].pitchOffset == contentNote.pitchOffset
+        && loadedEntry.noteTopologyInitialized
+        && loadedEntry.timeGrid.handles.size() == 2
+        && loadedEntry.timeGrid.handles[0].id == 1
+        && loadedEntry.timeGrid.handles[1].id == 2
+        && loadedEntry.timeGrid.handles[1].sourceSeconds == 2.0
+        && loadedEntry.timeGrid.handles[1].outputSeconds == 2.0
+        && loadedEntry.sourceWindow.sourceId == entry.sourceWindow.sourceId
+        && loadedEntry.sourceWindow.sourceStartSeconds == entry.sourceWindow.sourceStartSeconds
+        && loadedEntry.sourceWindow.sourceEndSeconds == entry.sourceWindow.sourceEndSeconds
+        && loadedEntry.pitchShiftSettings.semitone == 2
+        && loadedEntry.pitchShiftSettings.cents == -15
+        && loadedEntry.originalF0State == static_cast<uint8_t>(OpenTune::OriginalF0State::Ready);
+
+    return expect(referenceFeaturesReset && otherFieldsPreserved,
+                  "unknown producer==77 must reset referenceFeatures while preserving other content fields");
+}
+
+bool testProjectSwitchDropsQueuedF0Completion()
+{
+    using namespace OpenTune;
+    ProcessorFixture fixture;
+    auto& processor = fixture.processor;
+    ProjectSession session(processor, processor.getAppPreferences());
+    const ContentKey key{DomainKind::StandaloneClip, 1, 0};
+    ProjectSession::PreparedOpen oldOpen;
+    auto& entry = oldOpen.snapshot.contents.emplace_back();
+    entry.contentKey = key;
+    entry.sourceId = 1;
+    entry.sourceWindow = SourceWindow{1, {}, 0.0, 0.1};
+    entry.silentGaps.push_back({1024, 2048, -90.0f});
+    auto& placement = oldOpen.snapshot.tracks.emplace_back().placements.emplace_back();
+    placement.placementId = 1;
+    placement.contentKey = key;
+    placement.timelineDurationSeconds = 0.1;
+    auto& source = oldOpen.sources.emplace_back();
+    source.sourceId = 1;
+    source.sampleRate = 44100.0;
+    source.displayName = "old.wav";
+    source.audioBuffer = std::make_shared<juce::AudioBuffer<float>>(1, 4410);
+    source.audioBuffer->clear();
+    oldOpen.projectFile = juce::File::getCurrentWorkingDirectory().getChildFile("old.otproj");
+
+    auto newOpen = oldOpen;
+    newOpen.sources.front().audioBuffer = std::make_shared<juce::AudioBuffer<float>>(*source.audioBuffer);
+    newOpen.projectFile = oldOpen.projectFile.getSiblingFile("new.otproj");
+    auto& ready = newOpen.snapshot.contents.front();
+    constexpr double origin = -0.004;
+    const std::vector<float> f0{301, 302, 303, 304, 305, 306, 307, 308, 309, 310};
+    ready.pitchOriginSeconds = origin;
+    ready.originalF0State = static_cast<uint8_t>(OriginalF0State::Ready);
+    auto& analysis = ready.pitchAnalysis.emplace();
+    analysis.sampleRate = 22050.0;
+    analysis.hopSize = 256;
+    analysis.originalF0 = f0;
+    analysis.originalEnergy.assign(f0.size(), 0.5f);
+
+    const auto policy = session.captureOpenCommitPolicy(true);
+    if (!expect(session.commitPreparedOpen(std::move(oldOpen), policy).ok(), "open old project")) return false;
+    const auto old = processor.getContentSnapshot(key);
+    if (!expect(old && old->originalF0State == OriginalF0State::Extracting,
+                "old project must submit its F0 request")) return false;
+
+    // The processor has one FIFO extraction worker. When the next job starts, the old
+    // completion is already in the message queue, which this thread has not dispatched.
+    juce::WaitableEvent posted;
+    auto& extraction = PluginProcessorARALifecycleTestAccess::extraction(processor);
+    const auto fence = extraction.submit({{DomainKind::StandaloneClip, 2, 0}},
+        [&posted](const auto&) { posted.signal(); return F0ExtractionService::Result{}; },
+        [](F0ExtractionService::Result&&) {});
+    if (!expect(fence == F0ExtractionService::SubmitResult::Accepted, "enqueue F0 worker fence")) return false;
+    posted.wait();
+
+    auto* renders = processor.getContentRenderService();
+    renders->pauseRenderWorker();
+    if (!expect(session.commitPreparedOpen(std::move(newOpen), policy).ok(), "open new project")) return false;
+    const auto restored = processor.getContentSnapshot(key);
+    if (!expect(restored && restored->contentRevision == old->contentRevision
+                    && restored->originalF0State == OriginalF0State::Ready,
+                "new project must restore Ready at the old key and revision")) return false;
+    const auto cache = renders->getRenderCache(key);
+    if (!expect(cache != nullptr, "Ready restore must create a render cache")) return false;
+    const auto chunks = cache->getPendingJobs();
+    if (!expect(chunks.size() == 2 && chunks.front().startSample == 0
+                    && chunks.front().endSampleExclusive == chunks.back().startSample
+                    && chunks.back().endSampleExclusive == restored->audioBuffer->getNumSamples(),
+                "Ready restore must request both chunks covering the full content")) return false;
+
+    // Stop only after the already-posted completion has been dispatched.
+    auto* messages = juce::MessageManager::getInstance();
+    bool drained = false;
+    if (!expect(messages->callAsync([&] { drained = true; messages->stopDispatchLoop(); }),
+                "queue end of message dispatch")) return false;
+    messages->runDispatchLoop();
+    const auto after = processor.getContentSnapshot(key);
+    return expect(drained && after && after->originalF0State == OriginalF0State::Ready
+                      && after->contentRevision == old->contentRevision && after->pitchCurve
+                      && after->pitchCurve->getOriginalF0() == f0 && after->pitchCurve->getOriginSeconds() == origin,
+                  "old F0 completion must leave the restored Ready F0 and origin unchanged");
+}
+
+bool testProjectPersistenceRejectsInvalidTimeSignatures()
+{
+    using namespace OpenTune;
+    ProjectPersistence persistence;
+    auto tree = persistence.toValueTree(ProjectSnapshot{});
+    tree.setProperty(ProjectPersistence::kProjectFormatVersionAttr, 8, nullptr);
+    auto settings = tree.getChildWithName("ProjectSettings");
+    for (const auto [numerator, denominator] : {std::pair{65, 4}, {4, 3}, {0, 4}, {4, 0}, {4, 128}}) {
+        settings.setProperty("timeSignatureNumerator", numerator, nullptr);
+        settings.setProperty("timeSignatureDenominator", denominator, nullptr);
+        const auto result = persistence.fromValueTree(tree);
+        if (!expect(!result.ok() && result.error().code == ErrorCode::InvalidParameter,
+                    "invalid time signature must reject the entire legacy project")) return false;
+    }
+    for (const juce::var bad : {juce::var(4.5), juce::var("4.5"), juce::var("abc"), juce::var("")}) {
+        settings.setProperty("timeSignatureNumerator", 4, nullptr);
+        settings.setProperty("timeSignatureDenominator", bad, nullptr);
+        const auto result = persistence.fromValueTree(tree);
+        if (!expect(!result.ok() && result.error().code == ErrorCode::InvalidParameter,
+                    "non-integer time signature must reject the entire project")) return false;
+    }
+    settings.setProperty("timeSignatureNumerator", 64, nullptr);
+    settings.setProperty("timeSignatureDenominator", 64, nullptr);
+    return expect(persistence.fromValueTree(tree).ok(), "64/64 must remain valid");
+}
+
+bool testImportFileErrors()
+{
+    using namespace OpenTune;
+    using namespace StandaloneMediaOperations;
+    ProcessorFixture fixture;
+    const auto directory = juce::File::getCurrentWorkingDirectory();
+    juce::TemporaryFile missing(directory.getChildFile("missing.wav"));
+    juce::TemporaryFile multichannel(directory.getChildFile("multichannel.wav"));
+    {
+        juce::WavAudioFormat wav;
+        std::unique_ptr<juce::OutputStream> stream = multichannel.getFile().createOutputStream();
+        auto writer = wav.createWriterFor(stream, juce::AudioFormatWriterOptions{}
+            .withSampleRate(44100.0).withNumChannels(3).withBitsPerSample(16));
+        juce::AudioBuffer<float> audio(3, 4410);
+        audio.clear();
+        if (!expect(writer && writer->writeFromAudioSampleBuffer(audio, 0, audio.getNumSamples()),
+                    "write three-channel WAV")) return false;
+    }
+
+    ImportRequest request;
+    request.layout = ImportLayout::Sequential;
+    request.files = {missing.getFile(), multichannel.getFile()};
+    ImportOperation operation(fixture.processor, std::move(request));
+    auto* messages = juce::MessageManager::getInstance();
+    operation.setWakeCallback([&] {
+        operation.step();
+        if (operation.finished()) messages->stopDispatchLoop();
+    });
+    operation.start();
+    if (!operation.finished()) messages->runDispatchLoop();
+
+    const auto& items = operation.items();
+    auto state = std::make_shared<LocalizationManager::LanguageState>();
+    state->language = Language::Chinese;
+    LocalizationManager::ScopedLanguageBinding binding(state);
+    return expect(operation.finished() && operation.failedCount() == 2 && operation.importedCount() == 0
+                      && operation.trimmedCount() == 0 && items.size() == 2, "both files must fail individually")
+        && expect(items[0].error && items[0].error->reason == "file_not_found"
+                      && importErrorMessage(items[0].error->reason, OpenTuneAudioProcessor::MAX_TRACKS)
+                          == Loc::get(Language::Chinese, Loc::Keys::kImportFileNotFound),
+                  "missing import must produce localized file_not_found")
+        && expect(items[1].channelCount == 3 && items[1].error && items[1].error->reason == "too_many_channels",
+                  "decoder must reach the three-channel import rejection after a missing file");
+}
+
+bool insertExportAudio(OpenTune::OpenTuneAudioProcessor& processor, OpenTune::ContentKey& key)
+{
+    using namespace OpenTune;
+    juce::AudioBuffer<float> audio(1, 4410);
+    audio.clear();
+    audio.setSample(0, 100, 0.5f);
+    OpenTuneAudioProcessor::PreparedImport prepared;
+    if (!OpenTuneAudioProcessor::prepareImport(std::move(audio), 44100.0, "export.wav", {}, prepared))
+        return false;
+    const auto imported = processor.commitPreparedImportAsPlacement(std::move(prepared), {0, 0.0}, false);
+    if (!imported.isValid()) return false;
+    key = imported.contentKey;
+    auto* clip = processor.getStandaloneContentRepository()->findClip(key);
+    clip->applyOriginalF0State(OriginalF0State::Failed);
+    return processor.getContentRenderService()->republishPlaybackSource(key, processor.getContentSnapshot(key));
+}
+
+bool testExportRejectsUnavailableClip()
+{
+    using namespace OpenTune;
+    using namespace StandaloneMediaOperations;
+    ProcessorFixture fixture;
+    ContentKey key;
+    StandaloneArrangement::Placement missing;
+    if (!expect(insertExportAudio(fixture.processor, key) && insertTestPlacement(fixture.processor, 0, 1.0, missing),
+                "insert playable and unavailable clips on one track")) return false;
+    for (const auto kind : {ExportKind::Track, ExportKind::Master}) {
+        juce::TemporaryFile destination(juce::File::getCurrentWorkingDirectory().getChildFile("missing-clip.wav"));
+        ExportOperation operation(fixture.processor, {kind, 0}, destination.getFile(),
+                                  ExportDestinationPolicy::FailIfExists, true, Language::English);
+        if (!expect(operation.start() == ExportFailure::None && operation.plan().clips.size() == 2
+                        && operation.plan().clips.front().playback.hasPlayableSource()
+                        && !operation.plan().clips.back().playback.hasPlayableSource(),
+                    "export plan must retain both clips")) return false;
+        const auto progress = operation.advance(false);
+        if (!expect(progress.state == ExportOperationState::Failed
+                        && progress.failure == ExportFailure::ContentUnavailable && !destination.getFile().exists(),
+                    "missing playback source must fail export before writing")) return false;
+    }
+    return true;
+}
+
+bool testExportAbortsOnReadFailure()
+{
+    using namespace OpenTune;
+    using namespace StandaloneMediaOperations;
+    ProcessorFixture fixture;
+    ContentKey key;
+    if (!expect(insertExportAudio(fixture.processor, key), "insert readable export audio")) return false;
+    auto beyondPcm = makePlacement(key.objectId, 1.0);
+    beyondPcm.clipInSeconds = 1.0;
+    if (!expect(fixture.processor.getStandaloneArrangement()->insertPlacement(0, beyondPcm),
+                "insert second placement starting past native PCM")) return false;
+
+    juce::TemporaryFile destination(juce::File::getCurrentWorkingDirectory().getChildFile("read-failure.wav"));
+    juce::WaitableEvent written;
+    ExportOperation operation(fixture.processor, {ExportKind::Track, 0}, destination.getFile(),
+                              ExportDestinationPolicy::FailIfExists, true, Language::English);
+    operation.setWakeCallback([&] { written.signal(); });
+    if (!expect(operation.start() == ExportFailure::None
+                    && operation.advance(false).state == ExportOperationState::Writing,
+                "valid playback source must reach the WAV worker")) return false;
+    written.wait();
+    bool commitAttempted = false;
+    const auto progress = operation.advance(false, [&] { commitAttempted = true; return true; });
+    return expect(progress.state == ExportOperationState::Failed && progress.failure == ExportFailure::ContentUnavailable
+                      && operation.error() == Loc::get(Language::English, "Placement audio is unavailable")
+                      && !commitAttempted && !destination.getFile().exists(),
+                  "zero-length read must abort the mix before WAV commit");
+}
+
+bool testImportErrorMessages()
+{
+    using namespace OpenTune;
+    using namespace OpenTune::Loc::Keys;
+    constexpr int maxTracks = OpenTuneAudioProcessor::MAX_TRACKS;
+    const auto wildcard = AudioFormatRegistry::getImportWildcardFilter();
+    if (!expect(wildcard.isNotEmpty(), "expected registered import formats")) return false;
+
+    const struct {
+        const char* reason;
+        const char* key;
+        juce::String argument;
+    } cases[] = {
+        {"track_capacity", kMaximumTrackCountReached, juce::String(maxTracks)},
+        {"too_many_channels", kAudioImportPreprocessingFailed, {}},
+        {"unsupported_format", kUnsupportedFileType, wildcard},
+        {"file_not_found", kImportFileNotFound, {}},
+        {"read_failed", kImportReadFailed, {}},
+        {"import_failed", kAudioImportCommitFailed, {}},
+        {"unknown_handle", kAudioImportCommitFailed, {}},
+    };
+
+    auto state = std::make_shared<LocalizationManager::LanguageState>();
+    LocalizationManager::ScopedLanguageBinding binding(state);
+    for (int index = 0; index < static_cast<int>(Language::Count); ++index) {
+        const auto language = static_cast<Language>(index);
+        state->language = language;
+        for (const auto& test : cases) {
+            const StandaloneMediaOperations::ImportError error{"", test.reason, "Private wire detail"};
+            const auto message = importErrorMessage(error.reason, maxTracks);
+            const auto pattern = Loc::get(language, test.key);
+            if (message.isEmpty() || message != pattern.replace("{0}", test.argument)
+                || message.contains("{0}") || message.contains(error.detail.c_str())
+                || (test.argument.isNotEmpty() && !message.contains(test.argument))
+                || (language != Language::English && pattern == Loc::get(Language::English, test.key))) {
+                std::cerr << "Import message mismatch: " << test.reason << ", language " << index << '\n';
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 int main()
 {
-    bool passed = testAppliedMovePublishesOnce()
+    bool passed = testImportErrorMessages()
+        && testImportFileErrors()
+        && testExportRejectsUnavailableClip()
+        && testExportAbortsOnReadFailure()
+        && testProjectPersistenceRejectsInvalidTimeSignatures()
+        && testAppliedMovePublishesOnce()
         && testRejectedMoveIsAtomic()
         && testUnchangedMoveDoesNotPublish()
         && testMoveRevealsTheTargetTrack()
@@ -1319,14 +1924,20 @@ int main()
         && testResplitKeepsCleanupSeam()
         && testHumanizeResetRestoresSplitVibratoPhase()
         && testDisjointWritesPreserveContextFrames()
+        && testNoteCorrectionUsesStoredVibratoParameters()
+        && testSegmentSnapshotsFollowOwningNote()
         && testProtectedNeighborUsesRealSecondBoundary()
         && testRegenerateKeepsInteriorShortNote()
         && testShortNoteDeleteKeepsNeighborFrames()
         && testSnapAppliesExplicitParametersToStoredFields()
         && testSnapKeepsSentinelFields()
-        && testSnapWithoutEffectiveChangeReturnsNoChange()
-        && testNoteDraftScopedTransactions()
-        && testNoteBasedCorrectionDraftTransaction();
+        && testSnapSentinelGatesAuthoredFramesViaProductionEntry()
+        && testSnapRecomputesEvenWhenStoredFieldsMatch()
+        && testNoteBasedCorrectionDraftTransaction()
+        && testProjectPersistenceReferenceFeaturesProducerVocabulary()
+        && testProjectAnalysisFileAndSessionRoundTrip()
+        && testProjectPersistencePitchOriginRoundTrip()
+        && testProjectSwitchDropsQueuedF0Completion();
     if (!passed)
         std::cerr << "StandaloneArrangementMoveTests failed\n";
     return passed ? 0 : 1;

@@ -81,18 +81,22 @@ const char* controlEditingSchemeName(AudioEditingScheme::Scheme scheme)
     }
 }
 
+const char* controlRenderingPriorityName(RenderingPriority priority)
+{
+    return priority == RenderingPriority::CpuFirst ? "cpuFirst" : "gpuFirst";
+}
+
 JsonValue controlProcessingJson(const SharedPreferencesState& preferences, const ControlProcessingRuntime* runtime)
 {
     auto json = JsonValue::object();
     // TuningConfig::currentTuningHz(): the A4 frequency every *Midi value of this API refers to.
     json.appendMember("tuningHz", controlJsonNumber(TuningConfig::currentTuningHz(), 3));
     json.appendMember("editingScheme", JsonValue::string(controlEditingSchemeName(preferences.audioEditingScheme)));
-    // The "hybrid" (light pitch correction) switch of the processing preferences.
-    json.appendMember("hybridMode", JsonValue::boolean(preferences.lightPitchCorrectionEnabled));
+    // The light pitch correction switch of the processing preferences.
+    json.appendMember("lightPitchMode", JsonValue::boolean(preferences.lightPitchCorrectionEnabled));
     json.appendMember("f0Model", JsonValue::string("fcpe")); // F0ModelType has FCPE only
-    json.appendMember(
-        "renderingPriority",
-        JsonValue::string(preferences.renderingPriority == RenderingPriority::CpuFirst ? "cpuFirst" : "gpuFirst"));
+    json.appendMember("renderingPriority",
+                      JsonValue::string(controlRenderingPriorityName(preferences.renderingPriority)));
     if (runtime != nullptr) {
         json.appendMember("backend", JsonValue::string(runtime->backend));
         json.appendMember("vocoderReady", JsonValue::boolean(runtime->vocoderReady));

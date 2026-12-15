@@ -5,8 +5,6 @@
 #include <memory>
 #include <string>
 #include <vector>
-#include <functional>
-#include <mutex>
 #include <atomic>
 #include "IF0Extractor.h"
 #include "F0AnalysisProgress.h"
@@ -16,6 +14,11 @@
 namespace Ort { struct Env; }
 
 namespace OpenTune {
+
+// FCPE 提取参数默认值：无运行期写入点，service 与配置快照共用同一来源。
+inline constexpr float kF0ConfidenceThreshold = 0.006f;
+inline constexpr float kF0MinHz = 32.7f;
+inline constexpr float kF0MaxHz = 1975.5f;
 
 // Processor services own one state. Each ARA origin owns its own state;
 // closing it also rejects a late admission after cold initialization.
@@ -40,9 +43,9 @@ struct F0ExtractionConfigSnapshot
 {
     F0ModelType modelType{F0ModelType::FCPE};
     std::string modelDirectory;
-    float confidence{0.006f};
-    float f0Min{32.7f};
-    float f0Max{1975.5f};
+    float confidence{kF0ConfidenceThreshold};
+    float f0Min{kF0MinHz};
+    float f0Max{kF0MaxHz};
     AccelerationDetector::BackendSelection backend;
     uint64_t selectionRevision{0};
 };
@@ -51,9 +54,9 @@ struct F0ExtractionConfigSnapshot
  * F0InferenceService - F0 extraction service (process-level shared service)
  *
  * Responsibilities:
- * - Configure F0 extraction: store model directory, selected model type, and
- *   extraction parameters (confidence, f0Min, f0Max) without loading an ONNX
- *   session.
+ * - Configure F0 extraction: store model directory and selected model type
+ *   without loading an ONNX session; FCPE extraction parameters (confidence,
+ *   f0Min, f0Max) are fixed defaults applied to each extractor.
  * - On-demand session lifecycle: each extractF0() call creates a local
  *   Ort::Session via ModelFactory, runs inference, and destroys the session
  *   before returning. No session persists across calls.
@@ -93,17 +96,13 @@ public:
      * @param length Number of samples
      * @param sampleRate Sample rate
      * @param ownerState Owner identity for run termination
-     * @param progressCallback Optional progress callback (0.0 to 1.0)
-     * @param partialCallback Optional partial result callback
      * @return Result containing F0 vector
      */
     Result<std::vector<float>> extractF0(
         const float* audio,
         size_t length,
         int sampleRate,
-        std::shared_ptr<F0RunOwnerState> ownerState,
-        std::function<void(float)> progressCallback = nullptr,
-        std::function<void(const std::vector<float>&, int)> partialCallback = nullptr);
+        std::shared_ptr<F0RunOwnerState> ownerState);
 
     F0ExtractionConfigSnapshot snapshotExtractionConfig() const;
     Result<std::vector<float>> extractF0ForAnalysis(

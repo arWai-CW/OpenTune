@@ -292,7 +292,7 @@ Result<JsonValue> runEditNotes(ControlOpContext& context, const EditNotesParams&
         return *busy;
     if (auto notReady = controlCheckContentReady(context, ref))
         return *notReady;
-    const auto versions = controlContentVersions(context, ref.contentId, *ref.snapshot);
+    const auto versions = controlContentVersions(ref.contentId, *ref.snapshot);
     if (auto conflict = controlCheckExpectedTokens(versions, params.expectedRevision, params.expectedKeyRevision))
         return *conflict;
     const auto& snapshot = *ref.snapshot;
@@ -328,7 +328,6 @@ Result<JsonValue> runEditNotes(ControlOpContext& context, const EditNotesParams&
     std::size_t plannedOps = 0;
     std::vector<F0FrameRange> correctionRanges;
     std::vector<NoteRangeSeconds> noteRanges;
-    std::vector<int> joinAt;
     for (std::size_t i = 0; i < params.ops.size(); ++i) {
         const auto& op = params.ops[i];
         const auto previous = working;
@@ -392,7 +391,7 @@ Result<JsonValue> runEditNotes(ControlOpContext& context, const EditNotesParams&
         } else {
             const auto correction = ContentEditCommands::planNoteCorrectionInRanges(
                 planning, working, ranges, std::move(opNoteRanges),
-                productNoteGenerationDefaults(context), false, nullptr, shiftManualWithPitchMoves);
+                productNoteGenerationDefaults(context).retuneSpeed, {}, false, nullptr, shiftManualWithPitchMoves);
             if (!correction) {
                 working = previous;
                 continue;
@@ -402,7 +401,6 @@ Result<JsonValue> runEditNotes(ControlOpContext& context, const EditNotesParams&
             affected = correction->writes;
             noteRanges.insert(noteRanges.end(),
                               correction->noteRanges.begin(), correction->noteRanges.end());
-            joinAt.insert(joinAt.end(), correction->joinAt.begin(), correction->joinAt.end());
         }
         if (plannedOps == 0)
             description = descriptionOf(op);
@@ -412,11 +410,7 @@ Result<JsonValue> runEditNotes(ControlOpContext& context, const EditNotesParams&
     }
 
     std::vector<Note> after = planning.notes;
-    std::vector<ContentEditRangeFrames> affectedRanges;
-    const auto mergedCorrectionRanges = mergeFrameRanges(std::move(correctionRanges));
-    affectedRanges.reserve(mergedCorrectionRanges.size());
-    for (const auto& range : mergedCorrectionRanges)
-        affectedRanges.push_back({range.startFrame, range.endFrameExclusive});
+    auto affectedRanges = mergeFrameRanges(std::move(correctionRanges));
 
     std::vector<PitchCorrectionSegment> segments;
     if (plannedOps != 0 && planning.pitchCurve != nullptr) {
@@ -432,7 +426,7 @@ Result<JsonValue> runEditNotes(ControlOpContext& context, const EditNotesParams&
             // The commit's entries are the API's, not the user's.
             UndoOriginScope originScope(processor.getUndoManager(), UndoOrigin::Control);
             auto edit = commands->commitNotesAndSegmentsUndoableInRanges(
-                ref.key, after, segments, affectedRanges, noteRanges, description, joinAt);
+                ref.key, after, segments, affectedRanges, noteRanges, description);
             if (edit.snapshot == nullptr || edit.undoAction == nullptr)
                 return controlOpError("INTERNAL", "", "OpenTune did not commit the note edit");
 

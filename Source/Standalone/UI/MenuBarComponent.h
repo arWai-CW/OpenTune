@@ -75,7 +75,6 @@ public:
     explicit MenuBarComponent(OpenTuneAudioProcessor& processor, Profile profile = Profile::Standalone);
     ~MenuBarComponent() override;
 
-    void paint(juce::Graphics& g) override;
     void resized() override;
 
     void addListener(Listener* listener);
@@ -145,10 +144,7 @@ private:
         NoteNameModeCOnly,
         NoteNameModeHide,
         ShowUnvoicedFrames,
-        ThemeBlueBreeze,
-        ThemeDarkBlueGrey,
         ThemeAurora,
-        // ThemeOverdose,  // "升天" 主题暂时隐藏，代码保留
 
         MouseTrailNone = 150,
         MouseTrailClassic,

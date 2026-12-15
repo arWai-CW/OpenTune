@@ -208,11 +208,16 @@ std::array<EditableContentSnapshot, kVoiceCount> makeVoices(
         }
         auto curve = PitchCurve::fromSnapshot(source.pitchCurve);
         curve->replaceCorrectionSegments({});
+        NoteCorrectionParams params;
+        params.sourcePitchRatio = static_cast<float>(source.pitchShiftSettings.getPitchRatio());
+        params.followGlobalRetuneSpeed = PitchControlConfig::kDefaultRetuneSpeedNormalized;
+        PitchCorrectionSegment::ParameterSnapshot explicitParams;
+        explicitParams.retuneSpeed = PitchControlConfig::kDefaultRetuneSpeedNormalized;
+        explicitParams.vibratoDepth = PitchControlConfig::kDefaultVibratoDepth;
+        explicitParams.vibratoRate = PitchControlConfig::kDefaultVibratoRateHz;
+        params.explicitParameters = explicitParams;
         voice.pitchCurve = curve->applyCorrectionToRanges(
-            voice.notes, {{0, static_cast<int>(source.pitchCurve->size())}},
-            static_cast<float>(source.pitchShiftSettings.getPitchRatio()),
-            PitchControlConfig::kDefaultRetuneSpeedNormalized,
-            PitchControlConfig::kDefaultVibratoDepth, PitchControlConfig::kDefaultVibratoRateHz);
+            voice.notes, {{0, static_cast<int>(source.pitchCurve->size())}}, params);
     }
     return voices;
 }

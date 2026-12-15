@@ -61,7 +61,7 @@ void StandaloneClipContent::reviveContent(ContentKey key)
         if (it->key == key) {
             content_ = std::move(it->content);
             lifecycle_ = ContentLifecycle::Ready;
-            bumpContentRevision();
+            ++content_.contentRevision;
             bumpSnapshotToken();
             retired_.erase(it);
             return;
@@ -107,6 +107,29 @@ void StandaloneClipContent::initializeContent(ContentState payload)
     bumpSnapshotToken();
 }
 
+void StandaloneClipContent::applyContent(std::optional<std::vector<Note>> notes,
+                                          std::shared_ptr<PitchCurve> curve)
+{
+    bool changed = false;
+    if (notes.has_value()) {
+        content_.notes = std::move(*notes);
+        for (auto& note : content_.notes)
+            note.outputGainDb = content_.volumeEnvelope.evalAt(note.startTime);
+        content_.noteTopologyInitialized = true;
+        ++content_.notesRevision;
+        changed = true;
+    }
+    if (curve != nullptr) {
+        content_.analysis.pitchCurve = curve->deriveCopy();
+        ++content_.pitchRevision;
+        changed = true;
+    }
+    if (changed) {
+        ++content_.contentRevision;
+        bumpSnapshotToken();
+    }
+}
+
 void StandaloneClipContent::applyNotes(std::vector<Note> notes, bool topologyInitialized)
 {
     content_.notes = std::move(notes);
@@ -114,7 +137,7 @@ void StandaloneClipContent::applyNotes(std::vector<Note> notes, bool topologyIni
         note.outputGainDb = content_.volumeEnvelope.evalAt(note.startTime);
     content_.noteTopologyInitialized = topologyInitialized;
     ++content_.notesRevision;
-    bumpContentRevision();
+    ++content_.contentRevision;
     bumpSnapshotToken();
 }
 
@@ -148,7 +171,7 @@ void StandaloneClipContent::applyPitchCurve(std::shared_ptr<PitchCurve> curve)
     // PitchCurve 对象（共享同一不可变快照），提交后经旧句柄改写不影响 owner。
     content_.analysis.pitchCurve = curve ? curve->deriveCopy() : nullptr;
     ++content_.pitchRevision;
-    bumpContentRevision();
+    ++content_.contentRevision;
     bumpSnapshotToken();
 }
 
@@ -161,7 +184,7 @@ void StandaloneClipContent::applyOriginalF0(std::shared_ptr<PitchCurve> curve)
     content_.analysis.setOriginalF0State(OriginalF0State::Ready);
     ++content_.analysis.analysisRevision;
     ++content_.pitchRevision;
-    bumpContentRevision();
+    ++content_.contentRevision;
     bumpSnapshotToken();
 }
 
@@ -188,7 +211,7 @@ bool StandaloneClipContent::applyPitchShiftState(const PitchShiftEditState& stat
     content_.pitchShiftSettings = state.settings;
     ++content_.notesRevision;
     ++content_.pitchRevision;
-    bumpContentRevision();
+    ++content_.contentRevision;
     bumpSnapshotToken();
     return true;
 }
@@ -248,15 +271,8 @@ void StandaloneClipContent::applyAudioBuffer(std::shared_ptr<const juce::AudioBu
         content_.timeGrid = std::move(realGrid);
         ++content_.timeGridRevision;
     }
-    bumpContentRevision();
-    bumpSnapshotToken();
-}
-
-// ── Private helpers ─────────────────────────────────────────
-
-void StandaloneClipContent::bumpContentRevision()
-{
     ++content_.contentRevision;
+    bumpSnapshotToken();
 }
 
 } // namespace OpenTune

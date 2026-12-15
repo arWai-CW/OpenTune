@@ -433,7 +433,6 @@ uint64_t hashCombine(uint64_t seed, uint64_t value) noexcept
 
 constexpr double kArrangementDefaultSpanSeconds = 60.0 * 5.0;
 constexpr double kArrangementTrailingPaddingSeconds = 10.0;
-constexpr double kArrangementRenderBandOverscanScreens = 1.0;
 
 ArrangementViewComponent::ArrangementViewComponent(OpenTuneAudioProcessor& processor)
     : processor_(processor)
@@ -1663,12 +1662,13 @@ void ArrangementViewComponent::drawPlayhead(juce::Graphics& g)
 {
     const auto viewportBounds = getContentViewportBounds();
 
-    const int timeDerivedX = makeViewMapper().timeToX(playheadTimeForPaint_);
+    const int timeDerivedX = makeViewMapper().timeToX(playheadPresentation_.displayedSeconds());
     const int viewportCentreX = viewportBounds.getCentreX();
     const int viewportRight = viewportBounds.getRight();
     const int viewLeftGuardX = viewportBounds.getX();
 
-    const bool playing = playHeadState_.isPlaying.load(std::memory_order_relaxed);
+    // 播放态与呈现位置必须来自同一次提交，不能在 paint 里另读实时播放态。
+    const bool playing = playheadIsPlayingForPaint_;
     const bool continuousMode = scrollMode_ == ScrollMode::Continuous;
 
     const auto pres = TimelineViewportPolicy::computePlayheadPresentation(
@@ -1702,13 +1702,13 @@ void ArrangementViewComponent::drawPlayhead(juce::Graphics& g)
 juce::Rectangle<int> ArrangementViewComponent::playheadDirtyRect() const
 {
     const auto viewportBounds = getContentViewportBounds();
-    const int timeDerivedX = makeViewMapper().timeToX(playheadTimeForPaint_);
+    const int timeDerivedX = makeViewMapper().timeToX(playheadPresentation_.displayedSeconds());
     const auto presentation = TimelineViewportPolicy::computePlayheadPresentation(
         timeDerivedX,
         viewportBounds.getCentreX(),
         viewportBounds.getRight(),
         viewportBounds.getX(),
-        playHeadState_.isPlaying.load(std::memory_order_relaxed),
+        playheadIsPlayingForPaint_,
         scrollMode_ == ScrollMode::Continuous);
     if (!presentation.visible)
         return {};
@@ -1718,12 +1718,13 @@ juce::Rectangle<int> ArrangementViewComponent::playheadDirtyRect() const
         .getIntersection(getLocalBounds());
 }
 
-void ArrangementViewComponent::commitPlayheadPresentation(double seconds)
+void ArrangementViewComponent::commitPlayheadPresentation(bool playing)
 {
     // 呈现位置与相机都可能单独变化（相机亚像素移动同样改变播放头像素），
     // 因此总是重算矩形；重绘判据是矩形是否变化，而不是秒是否变化。
+    // 播放态与位置一起提交，paint/dirty 几何只使用这里缓存的同帧值。
     const auto oldRect = lastPlayheadRect_;
-    playheadTimeForPaint_ = seconds;
+    playheadIsPlayingForPaint_ = playing;
     const auto newRect = playheadDirtyRect();
     lastPlayheadRect_ = newRect;
     if (newRect == oldRect)
@@ -1735,9 +1736,11 @@ void ArrangementViewComponent::commitPlayheadPresentation(double seconds)
 
 void ArrangementViewComponent::commitPresentedPlayhead()
 {
-    // 显式命令提交（seek/起停边沿）直接采用目标位置并刷新显示基准。
-    lastDisplayedPlayheadSeconds_ = readPlayheadSeconds();
-    commitPlayheadPresentation(lastDisplayedPlayheadSeconds_);
+    // 初始呈现：一次取一致快照，位置与投影块起点成对提交。
+    const auto presented = playHeadState_.getPresentedSnapshot(
+        OpenTune::TimeCoordinate::monotonicSeconds());
+    playheadPresentation_.reset(presented.positionSeconds, presented.blockStartSeconds);
+    commitPlayheadPresentation(presented.transport.isPlaying);
 }
 
 void ArrangementViewComponent::paint(juce::Graphics& g)
@@ -1830,27 +1833,11 @@ void ArrangementViewComponent::onHeartbeatTick()
     if (!isShowing())
         return;
 
-    const bool playingNow = playHeadState_.isPlaying.load(std::memory_order_relaxed);
+    const auto presented = playHeadState_.getPresentedSnapshot(
+        OpenTune::TimeCoordinate::monotonicSeconds());
+    const bool playingNow = presented.transport.isPlaying;
 
-    if (playingNow != lastObservedPlayHeadPlaying_) {
-        if (playingNow) {
-            if (!playbackCoveragePreparationActive_)
-                preparePlaybackCoverage();
-            // Stop→play edge: arm a one-shot transition so the viewport eases
-            // from the current visible origin to the playhead-anchored target
-            // instead of snapping. Normal playback afterwards never re-arms it.
-            requestTransition_ = true;
-        }
-
-        lastObservedPlayHeadPlaying_ = playingNow;
-        commitPlayheadPresentation(resolveDisplayedPlayheadSeconds(readPlayheadSeconds()));
-        repaint();
-    }
-
-    if (!playingNow)
-        commitPlayheadPresentation(resolveDisplayedPlayheadSeconds(readPlayheadSeconds()));
-
-    // 非播放期 waveform 构建限频：低频小预算
+    // 播放中降低波形构建频率和预算。
     bool progressed = false;
     if (playingNow)
     {
@@ -1888,7 +1875,7 @@ void ArrangementViewComponent::onHeartbeatTick()
             const double p = camera_.pixelsPerSecond;
             const double tileDur = static_cast<double>(TimelineCompositeCache::kTileWidthPx) / p;
             const double viewportDur = static_cast<double>(w) / p;
-            const double playhead = readPlayheadSeconds();
+            const double playhead = presented.positionSeconds;
             constexpr int kMaxAheadTiles = 16;
             constexpr int kMaxBehindTiles = 4;
             const double ahead = std::min(6.0 * viewportDur, kMaxAheadTiles * tileDur);
@@ -1937,10 +1924,32 @@ void ArrangementViewComponent::onHeartbeatTick()
 
 void ArrangementViewComponent::onScrollVBlankCallback(double timestampSec)
 {
-    if (!isShowing() || !playHeadState_.isPlaying.load(std::memory_order_relaxed))
+    if (!isShowing())
         return;
 
-    const double playheadTime = resolveDisplayedPlayheadSeconds(readPlayheadSeconds());
+    // VBlank 的播放门与呈现值来自同一次一致快照，不再裸读实时播放态。
+    const auto presented = playHeadState_.getPresentedSnapshot(
+        OpenTune::TimeCoordinate::monotonicSeconds());
+    const bool playingNow = presented.transport.isPlaying;
+    const bool playStateChanged = playingNow != playheadIsPlayingForPaint_;
+    if (playStateChanged && playingNow) {
+        if (!playbackCoveragePreparationActive_)
+            preparePlaybackCoverage();
+        requestTransition_ = true;
+    }
+
+    const double playheadTime = playheadPresentation_.step(presented, playStateChanged);
+    if (playingNow)
+        followPlayback(playheadTime, timestampSec);
+
+    // 用当帧最终相机结算脏区；即使矩形未变，播放态切换也要重绘。
+    commitPlayheadPresentation(playingNow);
+    if (playStateChanged)
+        repaint();
+}
+
+void ArrangementViewComponent::followPlayback(double playheadTime, double timestampSec)
+{
     const int64_t oldOriginPx = surfaceOriginPx_;
     const double oldPps = surfacePps_;
 
@@ -1987,7 +1996,6 @@ void ArrangementViewComponent::onScrollVBlankCallback(double timestampSec)
     requestTransition_ = false;
 
     camera_ = resolvedCamera;
-    commitPlayheadPresentation(playheadTime);
     const int64_t newOriginPx = static_cast<int64_t>(
         std::llround(resolvedCamera.visibleStartSeconds * resolvedCamera.pixelsPerSecond));
     const bool ppsChanged = static_cast<int64_t>(std::llround(oldPps * 1000.0))
@@ -2031,30 +2039,9 @@ void ArrangementViewComponent::onScrollVBlankCallback(double timestampSec)
     }
 }
 
-double ArrangementViewComponent::readPlayheadSeconds() const
-{
-    // Presented position: projection when playing, canonical when paused.
-    return playHeadState_.getPresentedPositionSeconds();
-}
-
-double ArrangementViewComponent::resolveDisplayedPlayheadSeconds(double candidateSeconds)
-{
-    lastDisplayedPlayheadSeconds_ = resolvePlayheadDisplaySeconds(
-        candidateSeconds, lastDisplayedPlayheadSeconds_,
-        playHeadState_.blockDurationSeconds.load(std::memory_order_relaxed));
-    return lastDisplayedPlayheadSeconds_;
-}
-
 void ArrangementViewComponent::mouseMove(const juce::MouseEvent& e)
 {
     auto hit = hitTestPlacement(e.getPosition());
-
-    // Ctrl+drag cursor preview 鈥?only on empty area, consistent with mouseDown
-    if (e.mods.isCtrlDown() && hit.trackId < 0)
-    {
-        setMouseCursor(juce::MouseCursor::DraggingHandCursor);
-        return;
-    }
 
     if (e.y <= rulerHeight_)
     {
@@ -2280,7 +2267,6 @@ void ArrangementViewComponent::updateFingerPinch()
         const auto ratio = static_cast<double>(std::max(1.0f, std::abs(a.x - b.x)) / g.pinchStartSpan.x);
         pps = TimelineViewportPolicy::normalisePixelsPerSecond(
             g.pinchStartPps * ratio, TimelineViewportRequest::ViewKind::Arrangement);
-        userHasManuallyZoomed_ = true;
     }
     commitViewportRequest(makeViewportRequest(
         TimelineViewportRequest::Kind::Manual,
@@ -2353,6 +2339,8 @@ void ArrangementViewComponent::dispatchMouseDown(const juce::MouseEvent& e)
         // Clicked on ruler — emit seek request; the editor decides whether to
         // drive processor.setPosition (Standalone) or ARA requestSetPlaybackPosition.
         const double newPosSeconds = juce::jmax(0.0, viewportXToAbsoluteTime(e.x));
+        if (playHeadState_.allowStartupPreRollHold && playHeadState_.isPlaying.load(std::memory_order_acquire))
+            playheadPresentation_.cancelPreRollHold();
         listeners_.call([newPosSeconds](Listener& l) { l.playheadPositionChangeRequested(newPosSeconds); });
         requestTransition_ = true;
         repaint();
@@ -2364,6 +2352,8 @@ void ArrangementViewComponent::dispatchMouseDown(const juce::MouseEvent& e)
     {
         // Clicked on empty area — emit seek request and clear selection
         const double newPosSeconds = juce::jmax(0.0, viewportXToAbsoluteTime(e.x));
+        if (playHeadState_.allowStartupPreRollHold && playHeadState_.isPlaying.load(std::memory_order_acquire))
+            playheadPresentation_.cancelPreRollHold();
         listeners_.call([newPosSeconds](Listener& l) { l.playheadPositionChangeRequested(newPosSeconds); });
         requestTransition_ = true;
         repaint();
@@ -2536,9 +2526,11 @@ void ArrangementViewComponent::dispatchMouseDrag(const juce::MouseEvent& e)
     if (isDraggingPlayhead_)
     {
         const double newPosSeconds = juce::jmax(0.0, viewportXToAbsoluteTime(e.x));
+        if (playHeadState_.allowStartupPreRollHold && playHeadState_.isPlaying.load(std::memory_order_acquire))
+            playheadPresentation_.cancelPreRollHold();
         listeners_.call([newPosSeconds](Listener& l) { l.playheadPositionChangeRequested(newPosSeconds); });
         requestTransition_ = true;
-        repaint();
+        // 定位生效后由 VBlank 提交新位置，按播放头新旧矩形增量重绘。
         return;
     }
 
@@ -2715,6 +2707,9 @@ void ArrangementViewComponent::mouseWheelMove(const juce::MouseEvent& e, const j
             handleHorizontalZoomWheel((zoomIn ? 1.0f : -1.0f) * magnitude,
                                       anchorTime,
                                       anchorViewportX);
+            // wheel 不会触发 mouseMove：缩放后立即恢复当前命中的 cursor，
+            // 避免 Ctrl 缩放后拖拽手形一直挂到下一次指针移动。
+            mouseMove(e);
             return;
         }
 
@@ -2757,6 +2752,7 @@ void ArrangementViewComponent::mouseMagnify(const juce::MouseEvent& e, float sca
     const double anchorX = static_cast<double>(e.x - kArrangementContentStartX);
     const double anchorTime = camera_.visibleStartSeconds + anchorX / camera_.pixelsPerSecond;
     applyHorizontalZoom(zoom.factor, anchorTime, anchorX);
+    mouseMove(e);
 }
 
 void ArrangementViewComponent::handleVerticalZoomWheel(float deltaY, bool keepViewportCentre)
@@ -2806,7 +2802,6 @@ void ArrangementViewComponent::applyHorizontalZoom(double zoomFactor,
 
     if (std::abs(newPps - oldPps) > 0.001)
     {
-        userHasManuallyZoomed_ = true;
         commitViewportRequest(makeViewportRequest(
             TimelineViewportRequest::Kind::Zoom,
             anchorTime,
@@ -2935,7 +2930,6 @@ bool ArrangementViewComponent::keyPressed(const juce::KeyPress& key)
                 if (getStandalonePlacementById(processor_, sel.trackId, sel.placementId, placement))
                 {
                     PlacementClipEntry entry;
-                    entry.sourceTrackId = sel.trackId;
                     entry.sourceContentKey = placement.contentKey;
                     entry.clipInSeconds = placement.clipInSeconds;
                     entry.durationSeconds = placement.durationSeconds;

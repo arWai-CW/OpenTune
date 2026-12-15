@@ -28,6 +28,7 @@
 #include <optional>
 #include <unordered_map>
 #include <utility>
+#include "Plugin/StandaloneProcessorStateCodec.h"
 #if JucePlugin_Build_Standalone
 #include "SourceStore.h"
 #include "StandaloneArrangement.h"
@@ -87,7 +88,6 @@ namespace OpenTune {
 
 struct SplitOutcome {
     int      trackId{0};
-    uint64_t sourceId{0};
     uint64_t originalPlacementId{0};
     ContentKey originalContentKey;
     uint64_t leadingPlacementId{0};
@@ -102,7 +102,6 @@ struct SplitOutcome {
 
 struct MergeOutcome {
     int      trackId{0};
-    uint64_t sourceId{0};
     uint64_t leadingPlacementId{0};
     uint64_t trailingPlacementId{0};
     ContentKey leadingContentKey;
@@ -117,7 +116,6 @@ struct MergeOutcome {
 
 struct DeleteOutcome {
     int      trackId{0};
-    uint64_t sourceId{0};
     uint64_t placementId{0};
     ContentKey contentKey;
 };
@@ -174,8 +172,6 @@ struct PluginPianoRollSessionState
 {
     std::vector<std::pair<PianoRollPlacementIdentity, PianoRollViewportPrimitive>> remembered;
 };
-
-struct PluginProcessorTransportTestAccessor;  // forward decl for test access to transport fields
 
 #if JucePlugin_Build_Standalone
 class StandaloneProcessorControl;
@@ -265,7 +261,7 @@ public:
     void handleAsyncUpdate() override;
 #endif
 #if !JucePlugin_Build_Standalone
-    // Host-plugin Capture session tick.
+    // Host-plugin Capture and external edit tick.
     void timerCallback() override;
 #endif
 
@@ -362,8 +358,6 @@ public:
         // 仅生成音符（不写修正曲线、不吸附），不请求 render。
         bool generateNotesWholeContentOnReady{false};
         NoteGeneratorParams noteGenerationParams;
-        // 音符生成成功后的 message-thread completion event.
-        std::function<void()> onNotesGenerated;
     };
 
     bool requestContentRefresh(const ContentRefreshRequest& request);
@@ -374,18 +368,12 @@ private:
     std::atomic<double> currentSampleRate_{0.0};
     int currentBlockSize_ = 512;
 
-    friend struct PluginProcessorTransportTestAccessor;
     friend struct PluginProcessorARALifecycleTestAccess;
-    static bool releaseOwnedNotePitchMixer(
-        std::atomic<juce::ARAEditorRenderer*>& mixer,
-        std::atomic<NotePitchAudition*>& audition,
-        juce::ARAEditorRenderer* owner) noexcept;
 
     juce::AudioBuffer<float> doublePrecisionScratch_;
     juce::AudioBuffer<float> trackMixScratch_;
     juce::AudioBuffer<float> clipReadScratch_;
 
-    juce::AudioParameterInt* editVersionParam_{nullptr};
 #if JucePlugin_Build_Standalone
     std::atomic<juce::int64> lastControlTimestamp_{0};
     std::atomic<int> lastControlType_{static_cast<int>(DiagnosticControlCall::None)};
@@ -426,7 +414,6 @@ public:
 
 #if JucePlugin_Build_Standalone
     struct DiagnosticInfo {
-        int editVersion{0};
         ContentKey contentKey;
         uint64_t placementId{0};
         uint64_t publishedRevision{0};
@@ -480,10 +467,11 @@ private:
 
     // External edit session state (message thread only). Lives on the processor
     // so the check-and-apply flow survives editor destruction (host closing the
-    // plugin window) and continues on the processor's existing 30Hz timer.
+    // plugin window) and keeps the processor timer active until the session ends.
     juce::File externalEditSessionDir_;
     ContentKey externalEditContentKey_;
     bool externalEditCorruptCurveShown_ = false;
+    bool externalEditEqCorruptShown_ = false;
     int externalEditAppliedCount_ = 0;
 #endif
 
@@ -593,6 +581,7 @@ private:
 
     std::shared_ptr<ResamplingManager> resamplingManager_;
 
+    uint64_t contentTransientEpoch_{0}; // message-thread only
     std::unordered_set<ContentKey> pendingTimeToolSeedKeys_; // message-thread only
     std::deque<OriginalF0FailureEvent> pendingF0FailureEvents_; // message-thread only
 
@@ -638,11 +627,14 @@ private:
     ContentRenderService* resolveMutableLocalContentRenderService(ContentKey key) const noexcept;
     const ContentRenderService* resolveReadableContentRenderService(ContentKey key) const noexcept;
 
-    void analysisFinished(ContentKey key,
+    void analysisFinished(const ReferenceAnalysisService::AnalysisJobKey& jobKey,
                           const ReferenceFeatureSet& result);
 
-    /** 混音全部试听源：pianoKeyAudition 无条件混入；notePitchAudition 仅实时处理时混入。 */
-    void mixAuditions(juce::AudioBuffer<float>& buffer, int numSamples, double sampleRate);
+    /** 始终混入 pianoKeyAudition_。ARA 模式另混入文档键盘试听，移调试听由
+        OpenTuneEditorRenderer 负责。非 ARA 模式混入本地 noteAudition_，
+        移调试听仅使用当前实时块已领取的租约。 */
+    void mixAuditions(juce::AudioBuffer<float>& buffer, int numSamples, double sampleRate,
+                      NotePitchAudition::LocalBlock* localAudition = nullptr);
 
 public:
     // Track State Management
@@ -724,7 +716,7 @@ public:
 
     // ── External edit session ownership (message thread only) ──────────────────
     // 会话状态唯一真相在 Processor：Editor 销毁（宿主关窗）不清会话，返回检查与
-    // 应用继续在 Processor 的 30Hz timerCallback 内进行；Processor 析构时清理。
+    // 应用由会话驱动的 30Hz tick 执行；绑定 ARA 或析构时清理会话。
     // 启动会话 / 按钮可用性仍由 Editor 委托到 Processor。
     bool externalEditSessionActive() const noexcept
     {
@@ -736,10 +728,10 @@ public:
     bool externalEditLaunchRequested(ContentKey key, const EditableContentSnapshot& snapshot);
 
 private:
-#if !JucePlugin_Build_Standalone
+    void syncProcessorTimer();
+    void clearExternalEditSession();
     /** 30Hz timer 内的返回检查与应用（消息线程唯一所有权）。 */
     void pollReturnedExternalEdit();
-#endif
 public:
     /** RT-safe host metadata generation counter: bumped by the audio thread in
      *  updateHostTransportSnapshot when BPM/time signature change. The editor
@@ -763,15 +755,17 @@ public:
     void didBindToARA() noexcept override;
 
     void setNotePitchAuditionTargetRegion(juce::ARAPlaybackRegion* region) noexcept
-    { notePitchAuditionTargetRegion_ = region; }
+    {
+        if (region != notePitchAuditionTargetRegion_)
+            stopNotePitchAudition();
+        notePitchAuditionTargetRegion_ = region;
+    }
 #endif
 
 #if JucePlugin_Build_Standalone
     // Content and placement access (Standalone arrangement truth)
     uint64_t getPlacementId(int trackId, int placementIndex) const;
     int findPlacementIndexById(int trackId, uint64_t placementId) const;
-    bool getPlacementByIndex(int trackId, int placementIndex, StandaloneArrangement::Placement& out) const;
-    bool getPlacementById(int trackId, uint64_t placementId, StandaloneArrangement::Placement& out) const;
 #endif
     PitchShiftSettings getPitchShiftSettings(ContentKey key) const;
 
@@ -787,16 +781,22 @@ public:
     // ⚡️ vocal-time-stretch §3.6 — TimeGrid accessors per content
     bool ensureTimeToolAnchorSeed(ContentKey key);
 
+    /// 丢弃以 ContentKey 为键的消息线程瞬态状态（分析种子等待、渲染终态去重）。
+    /// 项目打开复用文件里的 content key，必须与各 store 一起清空。
+    void clearContentTransientState();
+
 private:
     void enqueueStage2WhenCanonicalSettled(
         ContentKey key,
         std::shared_ptr<const EditableContentSnapshot> snapshot,
         std::shared_ptr<const juce::AudioBuffer<float>> audioBuffer,
         double audioSampleRate);
-    // 纯数据 StandardAuto 特征生产（static：不访问 processor 状态，analysisRevision
-    // 由提交方在消息线程固定，worker 只读提交时捕获的不可变 snapshot）。
+    // 纯数据 StandardAuto 特征生产（static：不访问 processor 状态，worker 只读提交时
+    // 捕获的不可变 snapshot）。
     static ReferenceFeatureSet buildStandardAutoReferenceFeatureSet(
-        const EditableContentSnapshot& snapshot, int analysisRevision);
+        const EditableContentSnapshot& snapshot);
+    void forgetContentTransientState(ContentKey key);
+
 public:
 
     std::shared_ptr<ContentEditCommands> getContentCommands() const { return contentCommands_; }
@@ -807,8 +807,6 @@ public:
     void onContentLocalMutationCompletedSeconds(ContentKey key,
                                                const std::vector<NoteRangeSeconds>& affectedRanges,
                                                std::shared_ptr<const EditableContentSnapshot> snapshot);
-    void onContentLocalMutationCompleted(ContentKey key,
-                                         const std::vector<ContentEditRangeFrames>& affectedRanges);
     void onContentFullMutationCompleted(ContentKey key);
     void notifyContentEditCompleted(ContentKey key);
 
@@ -833,29 +831,21 @@ public:
     // audio buffer is left in place and the existing renderer is asked to run.
     bool applyReturnedExternalEdit(ContentKey key, const ExternalEditDocument& document);
     // 写区 W（帧域）与音符秒区 N（秒域，可空）显式提交：N 非空按 N 替换音符，
-    // N 为空是纯曲线提交（不动音符域）；joinAt 是写回后需要手工重接的段边界。
-    ContentCommitSnapshot commitContentNotesAndSegments(ContentKey key,
-                                        std::vector<Note> notes,
-                                        std::vector<PitchCorrectionSegment> segments,
-                                        ContentEditRangeFrames write,
-                                        std::vector<NoteRangeSeconds> noteRanges,
-                                        std::vector<int> joinAt = {});
+    // N 为空是纯曲线提交（不动音符域）。
     ContentCommitSnapshot commitContentNotesAndSegmentsInRanges(
         ContentKey key,
         std::vector<Note> notes,
         std::vector<PitchCorrectionSegment> segments,
-        const std::vector<ContentEditRangeFrames>& writes,
-        std::vector<NoteRangeSeconds> noteRanges,
-        std::vector<int> joinAt = {});
+        const std::vector<F0FrameRange>& writes,
+        std::vector<NoteRangeSeconds> noteRanges);
     ContentCommitSnapshot commitContentNotesAndSegmentsWithOriginalF0(
         ContentKey key,
         std::vector<Note> notes,
         std::vector<PitchCorrectionSegment> segments,
-        ContentEditRangeFrames write,
+        F0FrameRange write,
         std::vector<NoteRangeSeconds> noteRanges,
         std::vector<float> originalF0InRange,
-        std::optional<std::vector<F0FrameRange>> erasedRanges = std::nullopt,
-        std::vector<int> joinAt = {});
+        std::optional<std::vector<F0FrameRange>> erasedRanges);
     // Message-thread transaction for selected-note Retune/Vibrato parameter edits.
     SelectedNoteParameterEditResult editSelectedNoteParameter(
         ContentKey key,
@@ -864,8 +854,6 @@ public:
         AudioEditingScheme::ParameterId parameterId,
         float value,
         float retuneSpeedDefault,
-        float vibratoDepthDefault,
-        float vibratoRateDefault,
         juce::String undoDescription = "Edit note",
         bool preserveManualOutsideEdits = false,
         bool shiftManualWithPitchMoves = false);
@@ -887,6 +875,7 @@ public:
         ContentKey key,
         const std::vector<int>& selectedNoteIndices,
         uint64_t expectedNotesRevision,
+        bool notesPrimary,
         juce::String undoDescription);
     // Message-thread transaction for Piano Roll note paste. The UI resolves the
     // paste start (source seconds) and passes the clipboard verbatim; the plan
@@ -915,12 +904,6 @@ public:
         NoteDraftCommitStatus status = NoteDraftCommitStatus::Failed;
         ContentCommitSnapshot contentSnapshot;
     };
-    // Message-thread note-only transaction; patches and undo retain absolute seconds and ContentKey.
-    NoteDraftCommitResult commitNoteDraft(
-        ContentKey key,
-        uint64_t expectedNotesRevision,
-        const std::vector<Note>& workingNotes,
-        juce::String undoDescription);
     NoteDraftCommitResult commitNoteBasedCorrectionDraft(
         ContentKey key,
         uint64_t expectedNotesRevision,
@@ -959,9 +942,7 @@ public:
         double clampedTime,
         double minDuration,
         uint64_t expectedNotesRevision,
-        const std::vector<PitchCorrectionSegment>& segments,
-        const std::vector<F0FrameRange>& ranges,
-        const std::vector<int>& joinAt,
+        const NoteGeneratorParams& params,
         juce::String undoDescription);
     // Message-thread transaction for Scissors split/merge. The UI resolves the
     // split time and tolerance (pixel-faithful) and computes the pure planner plan;
@@ -984,7 +965,6 @@ public:
         int dirtyStartFrame,
         int dirtyEndFrame,
         juce::String undoDescription);
-    ContentCommitSnapshot commitContentNoteTopologyPatch(ContentKey key, ContentNoteRangePatch patch);
     // 一次替换整个 VolumeEnvelope，推进 notesRevision（owner 的 applyVolumeEnvelope
     // 只 ++notesRevision，不推进 contentRevision——gain 仅 playback 读 late apply，
     // 不使 render cache 失效），只走 republishPlaybackSource()（零 render enqueue）。
@@ -1040,9 +1020,8 @@ private:
         ContentKey key,
         std::vector<Note> notes,
         std::vector<PitchCorrectionSegment> segments,
-        std::vector<ContentEditRangeFrames> writes,
+        std::vector<F0FrameRange> writes,
         std::vector<NoteRangeSeconds> noteRanges,
-        std::vector<int> joinAt,
         std::vector<float> originalF0InRange,
         std::optional<std::vector<F0FrameRange>> erasedRanges);
     // 调式检测唯一入口（F0 提交成功链调用）：origin==Manual 的内容永不自动覆盖
@@ -1094,6 +1073,11 @@ public:
      *  Defined in PluginProcessor.cpp (requires complete OpenTuneDocumentController type). */
     const PlayHeadState& getPlayHeadState() const noexcept;
 
+    static constexpr bool isValidTimeSignature(int numerator, int denominator) noexcept
+    {
+        return OpenTune::isValidTimeSignature(numerator, denominator);
+    }
+
 #if JucePlugin_Build_Standalone
     double getPlayStartPosition() const { return playStartPosition_.load(); }
 
@@ -1121,15 +1105,11 @@ public:
     // the processor-owned canonical bpm_.
     void setBpm(double bpm);
 
-    // Standalone canonical time signature setter. Validates numerator 1..64
-    // and denominator in {1,2,4,8,16,32,64}; writes processor-owned canonical
-    // state only.
-    void setTimeSignature(int numerator, int denominator);
-#endif
+    // Returns true for any valid pair, including an unchanged signature.
+    bool setTimeSignature(int numerator, int denominator);
 
     // Each SharedCode target is single-format: the host-snapshot read path only
     // exists in host-plugin variants; Standalone reads its own canonical state.
-#if JucePlugin_Build_Standalone
     double getBpm() const { return bpm_; }
     int getTimeSigNumerator() const { return timeSigNumerator_; }
     int getTimeSigDenominator() const { return timeSigDenominator_; }
@@ -1200,7 +1180,7 @@ private:
     UndoManager undoManager_;
     PianoKeyAudition pianoKeyAudition_;
     std::shared_ptr<NoteAudition> noteAudition_ = std::make_shared<NoteAudition>();
-    NotePitchAudition notePitchAudition_;
+    std::unique_ptr<NotePitchAudition> localNotePitchAudition_;
     PlacementChangedCallback placementChangedCallback_;
 #if JucePlugin_Build_Standalone
     ContentChangedCallback contentChangedCallback_;
@@ -1222,6 +1202,7 @@ private:
 #endif
 #if JucePlugin_Enable_ARA
     juce::ARAPlaybackRegion* notePitchAuditionTargetRegion_ = nullptr;
+    uint64_t notePitchAuditionSessionId_ = 0;
     std::atomic<AuditionRoute*> auditionRoute_{nullptr};
     std::atomic<PlayHeadState*> sharedPlayHeadStateForAudio_{nullptr};
     uint64_t renderTerminalSubscription_{0};
@@ -1236,13 +1217,12 @@ private:
         const std::vector<NoteRangeSeconds>& affectedRanges,
         std::shared_ptr<const EditableContentSnapshot> snapshot);
 
-    // Owner-truth-only write helpers. These update the underlying content stores without triggering
-    // immediate render. They are designed for write-back mutation paths (Correction/Final F0) and are
-    // paired with onContentFullMutationCompleted() to trigger batch rendering.
-    // 两个助手对称：曲线落在 applyPitchCurve，音符落在 applyNotes；提交核心按
-    // 「写曲线 / 写音符」两个布尔组合出纯曲线、纯音符、混合三种提交，通知由核心统一发一次。
-    bool writePitchCurveToOwner(ContentKey key, std::shared_ptr<PitchCurve> curve);
-    bool writeNotesToOwner(ContentKey key, std::vector<Note> notes);
+    // Owner-truth-only write helper. Updates the underlying content store without
+    // triggering immediate render; callers pair it with onContentFullMutationCompleted().
+    // 音符/曲线一次写入：owner 层只收到一次提交、一次发布。
+    bool writeContentToOwner(ContentKey key,
+                             std::optional<std::vector<Note>> notes,
+                             std::shared_ptr<PitchCurve> curve);
     // For OriginalF0 analysis data only — does NOT trigger audio rendering, only updates analysis state.
     bool writeOriginalF0ToOwner(ContentKey key, std::shared_ptr<PitchCurve> curve);
 
