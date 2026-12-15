@@ -131,6 +131,7 @@ public:
     // 用户 Read 入口：只读取当前内容范围内的首个 PlaybackRegion。
     // archive 恢复且已有有效 F0 的内容由 readRestoredAudio 自动读取，无需此入口。
     int requestReadAudioForPlaybackRegion(juce::ARAPlaybackRegion* playbackRegion);
+    int requestReanalyzeOriginalF0(ContentKey key);
     void collectPlaybackSnapshots();
 
     void didUpdateRegionSequenceProperties(juce::ARARegionSequence* regionSequence) override;
@@ -358,12 +359,13 @@ private:
     bool initializePendingNoteTopology(AudioModification& modification);
     bool generateNotesOnly(AudioModification& modification, const NoteGeneratorParams& params);
     void readRestoredAudio(const AudioSource* enabledSource);
+    int requestReadAudioForModification(AudioModification& modification, bool forceAnalysis);
     // analysisIntent 為 true 時 birth 同時建立 F0 分析意圖（silent gaps、
     // Extracting 狀態與非同步提取）；為 false 時只物化 PCM 供播放 passthrough，
     // 不排程分析。只有使用者明確 Read 或保存的 continuation 才帶分析意圖。
     bool birthContentForModification(AudioModification& modification, const AudioSource& source,
                                       const OriginalF0InputStamp& currentStamp,
-                                      bool analysisIntent);
+                                      bool analysisIntent, bool forceAnalysis = false);
     // document controller 重新綁定後的保守分析 recovery：比對自動備份中最新
     // .otedits 的分析證據。比對成立代表此 clip 曾經分析過、但現行文件遺失該狀態，
     // 以 analysisContinuationPending 重進分析；證據不成立時 clip 僅維持

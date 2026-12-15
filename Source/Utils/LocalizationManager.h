@@ -450,6 +450,8 @@ constexpr const char* kAnalysisHintAnalyzing = "Analyzing audio...";
 constexpr const char* kAnalysisHintFailed = "Audio analysis failed.";
 constexpr const char* kAutoNeedsActiveAra = "AUTO needs an active ARA audio modification.";
 constexpr const char* kOriginalF0 = "OriginalF0";
+constexpr const char* kReanalyzeOriginalF0 = "Re-analyze Original Pitch";
+constexpr const char* kConfirmReanalyzeOriginalF0 = "Replace this clip's existing pitch analysis?";
 constexpr const char* kOriginalF0Extracting = "OriginalF0 is being extracted. Please retry in a moment.";
 constexpr const char* kOriginalF0ExtractionFailed = "OriginalF0 extraction failed for this clip. Re-import the audio to regenerate OriginalF0.";
 constexpr const char* kOriginalF0FailureTitle = "Original Pitch Analysis Failed";
@@ -825,6 +827,8 @@ inline juce::String get(Language lang, const char* key)
         { Keys::kAnalysisHintFailed, "Audio analysis failed.", "音频分析失败。", "オーディオの解析に失敗しました。", "Анализ аудио не удался.", "Error al analizar el audio." },
         { Keys::kAutoNeedsActiveAra, "AUTO needs an active ARA audio modification.", "AUTO 需要活动的 ARA 音频修改。", "AUTOにはアクティブなARAオーディオモディフィケーションが必要です。", "Для AUTO требуется активная аудиомодификация ARA.", "AUTO necesita una modificación de audio ARA activa." },
         { Keys::kOriginalF0, "Original Pitch", "原始音高", "元のピッチ", "Исходная высота тона", "Tono original" },
+        { Keys::kReanalyzeOriginalF0, "Re-analyze Original Pitch", "重新分析原始音高", "元のピッチを再解析", "Повторно проанализировать исходную высоту тона", "Volver a analizar el tono original" },
+        { Keys::kConfirmReanalyzeOriginalF0, "This will replace the existing original pitch analysis for this clip and any pooled clips. Your notes and edits will be kept.", "这将替换此片段及共享音频修改的片段的原始音高分析。音符和编辑将保留。", "このクリップと同じ編集内容を共有するクリップの元のピッチ解析結果が置き換わります。ノートと編集内容は保持されます。", "Результаты анализа исходной высоты тона этого клипа и связанных клипов будут заменены. Ноты и правки сохранятся.", "Se reemplazará el análisis del tono original de este clip y de los clips vinculados. Se conservarán tus notas y ediciones." },
         { Keys::kOriginalF0Extracting, "Original Pitch is being extracted. Please retry in a moment.", "正在提取原始音高，请稍后重试。", "元のピッチを抽出中です。しばらくしてからもう一度お試しください。", "Выполняется извлечение исходной высоты тона. Повторите попытку через некоторое время.", "Se está extrayendo el tono original. Inténtalo de nuevo en un momento." },
         { Keys::kOriginalF0ExtractionFailed, "Original Pitch extraction failed for this clip. Re-import the audio to regenerate the original pitch.", "此片段的原始音高提取失败。请重新导入音频以重新生成原始音高。", "このクリップの元のピッチの抽出に失敗しました。元のピッチを再生成するにはオーディオを再インポートしてください。", "Не удалось извлечь исходную высоту тона для этого клипа. Импортируйте аудио заново, чтобы восстановить исходную высоту тона.", "Falló la extracción del tono original para este clip. Vuelve a importar el audio para regenerar el tono original." },
         { Keys::kOriginalF0FailureTitle, "Original Pitch Analysis Failed", "原始音高分析失败", "元のピッチの解析に失敗しました", "Не удалось проанализировать исходную высоту тона", "Falló el análisis del tono original" },

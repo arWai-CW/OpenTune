@@ -151,6 +151,10 @@ OpenTuneAudioProcessorEditor::OpenTuneAudioProcessorEditor(OpenTuneAudioProcesso
     menuBar_.onRestoreSelectedNotes = [this]() { pianoRoll_.restoreSelectedNotes(); };
     menuBar_.canResetClipTimingQuery = [this]() { return pianoRoll_.canResetClipTiming(); };
     menuBar_.onResetClipTiming = [this]() { pianoRoll_.resetClipTiming(); };
+#if JucePlugin_Enable_ARA
+    menuBar_.showReanalyzeOriginalF0 = [this] { return processorRef_.getDocumentController() != nullptr; };
+    menuBar_.onReanalyzeOriginalF0 = [this] { reanalyzeOriginalF0Requested(); };
+#endif
     menuBar_.noteGenerationContext = [this] {
         return std::make_pair(pianoRoll_.editedContentKey(), pianoRoll_.getCurrentAutoTuneParams());
     };
@@ -1130,6 +1134,57 @@ void OpenTuneAudioProcessorEditor::updateOriginalF0OverlayProgress()
         message += juce::String::fromUTF8(" · ")
             + Loc::format(LOC_RAW("About {0} s left"), juce::String(*progress.secondsLeft));
     autoRenderOverlay_.setMessageText(message);
+}
+
+void OpenTuneAudioProcessorEditor::reanalyzeOriginalF0Requested()
+{
+    auto* dc = processorRef_.getDocumentController();
+    if (dc == nullptr)
+        return;
+    const auto key = resolveCurrentContentKey();
+    if (!key.isValid()) {
+        ConfirmDialogContent::showMessage(&contentRoot_, LOC(kReanalyzeOriginalF0),
+                                          LOC(kVst3ReadAudioSelectionNotReady));
+        return;
+    }
+    if (dc->readOriginalF0State(key) == OriginalF0State::Extracting) {
+        ConfirmDialogContent::showMessage(&contentRoot_, LOC(kReanalyzeOriginalF0), LOC(kOriginalF0Extracting));
+        return;
+    }
+
+    const auto snapshot = dc->readContentSnapshot(key);
+    const bool hasData = snapshot != nullptr
+        && (snapshot->hasUsableOriginalF0() || snapshot->noteTopologyInitialized || !snapshot->notes.empty()
+            || (snapshot->pitchCurve && (snapshot->pitchCurve->hasCorrectionLayer()
+                                        || !snapshot->pitchCurve->getErasedRanges().empty()))
+            || !snapshot->timeGrid->isIdentity() || !snapshot->pitchShiftSettings.isIdentity()
+            || !snapshot->volumeEnvelope.empty() || !snapshot->vocalCleanup.empty()
+            || snapshot->detectedKey.origin == Origin::Manual);
+
+    juce::Component::SafePointer<OpenTuneAudioProcessorEditor> safe(this);
+    auto reanalyze = [safe, dc, key] {
+        if (safe == nullptr || safe->processorRef_.getDocumentController() != dc
+            || safe->resolveCurrentContentKey() != key)
+            return;
+
+        const int result = dc->requestReanalyzeOriginalF0(key);
+        if (result < 0) {
+            ConfirmDialogContent::showMessage(&safe->contentRoot_, LOC(kReanalyzeOriginalF0),
+                                              LOC(kVst3ReadAudioRegionsFailed));
+        } else if (result > 0) {
+            safe->originalF0OverlayPercent_ = 0;
+            safe->originalF0OverlayTargetContentKey_ = key;
+            a11y::announce(safe->pianoRoll_, LOC_RAW("Processing audio"), a11y::SpeechQueue::keepAll);
+        }
+    };
+    if (!hasData) {
+        reanalyze();
+        return;
+    }
+
+    ConfirmDialogContent::launch(new ConfirmDialogContent(
+        LOC(kReanalyzeOriginalF0), LOC(kConfirmReanalyzeOriginalF0),
+        {{LOC(kCancel), nullptr, true}, {LOC(kReanalyzeOriginalF0), std::move(reanalyze)}}), &contentRoot_);
 }
 
 void OpenTuneAudioProcessorEditor::syncOriginalF0Overlay()

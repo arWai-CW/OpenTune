@@ -2830,6 +2830,23 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
     expect(controller.readAudioBuffer(reopenKey) != nullptr,
            "rebind_reopen_not_materialized");
 
+    expect(controller.requestReanalyzeOriginalF0(reopenKey) == 1,
+           "reanalyze_did_not_bypass_same_stamp");
+    const auto reanalyzingCurve = controller.readPitchCurve(reopenKey);
+    expect(controller.readOriginalF0State(reopenKey) == OriginalF0State::Extracting
+               && reanalyzingCurve != nullptr && reanalyzingCurve->getOriginalF0().empty()
+               && reanalyzingCurve->getCorrectionSegments().size() == 1
+               && reanalyzingCurve->getErasedRanges().size() == 1,
+           "reanalyze_did_not_replace_analysis_or_preserve_edits");
+    expect(controller.requestReanalyzeOriginalF0(reopenKey) == 0,
+           "reanalyze_duplicated_inflight_analysis");
+    const auto reanalysisTask = ControllerAccess::f0Task(controller, reopenKey);
+    if (expect(reanalysisTask.value != 0, "reanalyze_did_not_submit_extraction"))
+        ControllerAccess::deliverF0(controller, reanalysisTask, result);
+    expect(controller.readOriginalF0State(reopenKey) == OriginalF0State::Ready
+               && retainsSavedNote(reopenKey),
+           "reanalyze_completion_did_not_preserve_saved_notes");
+
     documentController.beginEditing();
     documentController.destroyPlaybackRegion(archiveRegion);
     documentController.destroyPlaybackRegion(pasteRegion);

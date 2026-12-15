@@ -142,6 +142,8 @@ juce::PopupMenu MenuBarComponent::getMenuForIndex(int topLevelMenuIndex, const j
                 menu.addItem(EditRegenerateNotes, LOC(kRegenerateNotes),
                              snapshot != nullptr && ContentEditCommands::canGenerateNotesOnly(*snapshot));
             }
+            if (showReanalyzeOriginalF0 && showReanalyzeOriginalF0())
+                menu.addItem(EditReanalyzeOriginalF0, LOC(kReanalyzeOriginalF0));
             menu.addSeparator();
             menu.addItem(RestoreSelectedNotes, LOC(kRestoreSelectedNotes),
                          canRestoreSelectedNotesQuery && canRestoreSelectedNotesQuery());
@@ -431,6 +433,11 @@ void MenuBarComponent::menuItemSelected(int menuItemID, int topLevelMenuIndex)
             processor_.getContentCommands()->generateNotesOnly(key, params);
             break;
         }
+
+        case EditReanalyzeOriginalF0:
+            if (onReanalyzeOriginalF0)
+                onReanalyzeOriginalF0();
+            break;
 
         default:
         {
