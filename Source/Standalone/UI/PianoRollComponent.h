@@ -841,7 +841,11 @@ private:
     ContentKey cleanupScanningKey_;
     ContentKey cleanupEmptyResultKey_;
     bool cleanupGesture_ = false;
-    uint64_t pendingAraActivationRegionId_ = 0;
+    struct PendingAraActivation {
+        uint64_t regionId;
+        juce::MouseEvent mouseDown;
+    };
+    std::optional<PendingAraActivation> pendingAraActivation_;
     ContentKey pendingInitialF0ViewContentKey_;
     bool experimentalFeaturesEnabled_ = false;
     std::vector<Note> cachedNotes_;

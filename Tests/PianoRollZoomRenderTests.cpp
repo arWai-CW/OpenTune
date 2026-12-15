@@ -585,6 +585,12 @@ bool verifyAraClipActivation(const std::shared_ptr<const EditableContentSnapshot
     Probe::toolbarMouseDrag(roll, event(boxEnd, boxStart));
     Probe::toolbarMouseUp(roll, event(boxEnd, boxStart));
     ok &= ctx.getState().noteSelection.selectedIndices == std::vector<int>{0};
+    ctx.getState().noteSelection.clear();
+    listener.requested = 0;
+    Probe::toolbarMouseDown(roll, event(boxEnd, boxEnd));
+    Probe::toolbarMouseDrag(roll, event(boxStart, boxEnd));
+    Probe::toolbarMouseUp(roll, event(boxStart, boxEnd));
+    ok &= listener.requested == 0 && ctx.getState().noteSelection.selectedIndices == std::vector<int>{0};
     roll.removeListener(&listener);
     if (!ok)
         std::fputs("ARA clip activation or active-only selection failed\n", stderr);

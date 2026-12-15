@@ -5611,7 +5611,7 @@ void PianoRollComponent::mouseMove(const juce::MouseEvent& e) {
 }
 
 void PianoRollComponent::mouseDoubleClick(const juce::MouseEvent& e) {
-    if (cleanupGesture_ || pendingAraActivationRegionId_ != 0)
+    if (cleanupGesture_ || pendingAraActivation_)
         return;
     if (std::exchange(fingerGesture_.suppressDoubleClick, false))
         return;
@@ -5635,7 +5635,7 @@ void PianoRollComponent::mouseDoubleClick(const juce::MouseEvent& e) {
 
 void PianoRollComponent::mouseDown(const juce::MouseEvent& e) {
     dismissToolPopup();
-    pendingAraActivationRegionId_ = 0;
+    pendingAraActivation_.reset();
     cleanupGesture_ = cleanupMouseDown(e);
     if (cleanupGesture_)
         return;
@@ -5931,7 +5931,7 @@ void PianoRollComponent::dispatchMouseDown(const juce::MouseEvent& e) {
                 for (auto it = timelineContentPlacements_.rbegin(); it != timelineContentPlacements_.rend(); ++it) {
                     if (&*it == active || it->araRegionId == 0 || !coversClick(*it) || (inActive && !hitsNote(*it)))
                         continue;
-                    pendingAraActivationRegionId_ = it->araRegionId;
+                    pendingAraActivation_.emplace(PendingAraActivation{it->araRegionId, e});
                     return;
                 }
             }
@@ -5997,8 +5997,15 @@ void PianoRollComponent::dispatchMouseDown(const juce::MouseEvent& e) {
 }
 
 void PianoRollComponent::dispatchMouseDrag(const juce::MouseEvent& e) {
-    if (pendingAraActivationRegionId_ != 0)
-        return;
+    if (pendingAraActivation_) {
+        const auto delta = e.getPosition() - pendingAraActivation_->mouseDown.getPosition();
+        constexpr int threshold = PianoRollInteractionPolicy::kDragThresholdPx;
+        if (delta.getDistanceSquaredFromOrigin() <= threshold * threshold)
+            return;
+        const auto pending = *pendingAraActivation_;
+        pendingAraActivation_.reset();
+        toolHandler_->mouseDown(pending.mouseDown);
+    }
     if (openDyneZoomPanActive_) {
         updateOpenDyneZoomPan(e);
         return;
@@ -6059,13 +6066,16 @@ void PianoRollComponent::dispatchMouseDrag(const juce::MouseEvent& e) {
 }
 
 void PianoRollComponent::dispatchMouseUp(const juce::MouseEvent& e) {
-    if (const auto regionId = std::exchange(pendingAraActivationRegionId_, 0)) {
-        if (e.getDistanceFromDragStart() < PianoRollInteractionPolicy::kDragThresholdPx) {
+    if (pendingAraActivation_) {
+        dispatchMouseDrag(e);
+        if (pendingAraActivation_) {
+            const auto regionId = pendingAraActivation_->regionId;
+            pendingAraActivation_.reset();
             if (isShowing())
                 grabKeyboardFocus();
             listeners_.call([regionId](Listener& listener) { listener.araRegionActivationRequested(regionId); });
+            return;
         }
-        return;
     }
     if (openDyneZoomPanActive_) {
         endOpenDyneZoomPan();
