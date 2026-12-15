@@ -897,6 +897,13 @@ void ReferenceEditor::toggleLeadIsolation()
     }
     if (leadRun_ != nullptr)
         return;
+    // A model changed in Preferences drops the old isolation results before either branch uses them.
+    if (const auto resolved = readLeadModelPath(); resolved != leadModelPath_)
+        leadModelPath_ = resolved;
+    if (refreshLeadModelVersion())
+        syncOverlay(lastFocusedTrack_, lastActiveContent_);
+    if (harmonyInputs_.empty() || leadRun_ != nullptr)
+        return;
     if (!focusedOnReferenceTrack())
     {
         // Switch only: the isolation itself runs on the reference track.
@@ -906,12 +913,6 @@ void ReferenceEditor::toggleLeadIsolation()
         syncOverlay(lastFocusedTrack_, lastActiveContent_);
         return;
     }
-    if (const auto resolved = readLeadModelPath(); resolved != leadModelPath_)
-        leadModelPath_ = resolved;
-    if (refreshLeadModelVersion())
-        syncOverlay(lastFocusedTrack_, lastActiveContent_);
-    if (harmonyInputs_.empty() || leadRun_ != nullptr)
-        return;
     if (leadModelVersion_.bytes <= 0)
     {
         promptForLeadModel(leadModelPath_ == juce::File{} ? LOC(kLeadIsolationModelInstructions)
