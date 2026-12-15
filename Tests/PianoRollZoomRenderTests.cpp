@@ -1,6 +1,7 @@
 #include "ContentEditCommandsStub.h"
 #include "../Source/PluginProcessor.h"
 #include "Content/EditableContentSnapshot.h"
+#include "Plugin/AraPlayheadClipFollow.h"
 #include "Standalone/UI/ParameterPanel.h"
 #include "Standalone/UI/PianoRollComponent.h"
 #include "Standalone/UI/PianoRoll/EqPopupComponent.h"
@@ -451,6 +452,31 @@ bool verifyMovedPooledRegions(const std::shared_ptr<const EditableContentSnapsho
                 return false;
             }
         }
+    }
+    return true;
+}
+
+bool verifyAraPlayheadClipFollow()
+{
+    const ContentKey key{DomainKind::ARAAudioModification, 1};
+    const TimelineContentPlacement first{key, {0.0, 2.0, 0.0, 2.0}, juce::Colours::cyan, 1};
+    const TimelineContentPlacement second{key, {2.0, 2.0, 0.0, 2.0}, juce::Colours::cyan, 2};
+    const TimelineContentPlacement third{key, {5.0, 2.0, 0.0, 2.0}, juce::Colours::cyan, 3};
+    const std::vector<TimelineContentPlacement> firstActive{first, second, third};
+    const std::vector<TimelineContentPlacement> secondActive{second, first, third};
+    PluginUI::AraPlayheadClipFollow follow;
+
+    if (follow.update(firstActive, 1.0, true, false) != 0
+        || follow.update(firstActive, 2.0, true, true) != 0
+        || follow.update(firstActive, 2.5, true, false) != second.araRegionId
+        || follow.update(secondActive, 4.0, true, false) != 0
+        || follow.update(secondActive, 5.5, false, false) != third.araRegionId
+        || follow.update(firstActive, 5.5, false, false) != 0
+        || follow.update(firstActive, 6.0, true, false) != 0
+        || follow.update(firstActive, 6.5, false, false) != third.araRegionId) {
+        std::fputs("ARA clip follow switched in a gap or gesture, missed playback or seek, or overrode a manual activation\n",
+                   stderr);
+        return false;
     }
     return true;
 }
@@ -2737,6 +2763,8 @@ int main()
     if (!verifyNotesWithoutAnalysis(snapshot))
         return 1;
     if (!verifyMovedPooledRegions(snapshot))
+        return 1;
+    if (!verifyAraPlayheadClipFollow())
         return 1;
     if (!verifyAraClipActivation(snapshot))
         return 1;

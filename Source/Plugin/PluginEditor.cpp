@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 #include "Editor/ConfirmDialogContent.h"
 #include "Editor/AboutDialogContent.h"
@@ -775,16 +776,27 @@ void OpenTuneAudioProcessorEditor::timerCallback()
         lastExternalEditAppliedCount_ = externalEditApplied;
     }
 
-    // Playhead position: TransportBar gets presented position via processorRef_.getPosition()
-    // which maps to the shared PlayHeadState projection. PianoRoll reads presented position
-    // directly from PlayHeadState in its VBlank callback.
-    const double positionSeconds = processorRef_.getPosition();
-    transportBar_.setPositionSeconds(positionSeconds);
+    // The transport bar and ARA clip follow share the presented playhead sample.
+    const auto playhead = processorRef_.getPlayHeadState().getPresentedSnapshot(TimeCoordinate::monotonicSeconds());
+    transportBar_.setPositionSeconds(playhead.positionSeconds);
 
     // Playing state sync: TransportBar reflects canonical state from the processor.
-    if (transportBar_.isPlaying() != processorRef_.isPlaying()) {
-        transportBar_.setPlaying(processorRef_.isPlaying());
+    if (transportBar_.isPlaying() != playhead.transport.isPlaying) {
+        transportBar_.setPlaying(playhead.transport.isPlaying);
     }
+
+#if JucePlugin_Enable_ARA
+    if (hasAraController && !araHostSelectionPending_) {
+        const bool interactionInProgress = juce::Desktop::getInstance().getNumDraggingMouseSources() > 0
+            || juce::ModalComponentManager::getInstance()->getNumModalComponents() > 0;
+        const auto stoppedReaperPosition = pianoRoll_.currentSongPosition();
+        const double seconds = stoppedReaperPosition ? stoppedReaperPosition->seconds : playhead.positionSeconds;
+        const bool playing = !stoppedReaperPosition && playhead.transport.isPlaying;
+        if (const auto region = araPlayheadClipFollow_.update(araPresentation_.placements, seconds, playing,
+                                                              interactionInProgress))
+            activateAraRegion(region);
+    }
+#endif
 
     // 离散：宿主循环态（音频线程 release 置位，acquire 消费）→ 循环值只读一次再比较/设置。
     if (hasDirty(EditorDiscrete::LoopState)) {
@@ -1074,13 +1086,29 @@ void OpenTuneAudioProcessorEditor::attachAraPresentation()
 
 void OpenTuneAudioProcessorEditor::onNewSelection(const juce::ARAViewSelection& selection)
 {
-    if (!selection.getPlaybackRegions<juce::ARAPlaybackRegion>().empty())
+    if (!selection.getPlaybackRegions<juce::ARAPlaybackRegion>().empty()) {
         requestedAraRegionId_ = 0;
+        araHostSelectionPending_ = true;
+    }
     if (auto* dc = processorRef_.getDocumentController())
         dc->presentationChanges().sendChangeMessage();
 }
 
 void OpenTuneAudioProcessorEditor::araRegionActivationRequested(uint64_t regionId)
+{
+    anchorAraClipFollow();
+    activateAraRegion(regionId);
+}
+
+void OpenTuneAudioProcessorEditor::anchorAraClipFollow()
+{
+    const auto stoppedReaperPosition = pianoRoll_.currentSongPosition();
+    const double seconds = stoppedReaperPosition ? stoppedReaperPosition->seconds : processorRef_.getPosition();
+    araPlayheadClipFollow_ = {};
+    araPlayheadClipFollow_.update(araPresentation_.placements, seconds, false, false);
+}
+
+void OpenTuneAudioProcessorEditor::activateAraRegion(uint64_t regionId)
 {
     requestedAraRegionId_ = regionId;
     refreshAraPresentation();
@@ -1101,6 +1129,8 @@ void OpenTuneAudioProcessorEditor::refreshAraPresentation()
         syncSharedAppPreferences();
 
     araPresentation_ = syncContentProjectionToPianoRoll();
+    if (std::exchange(araHostSelectionPending_, false))
+        anchorAraClipFollow();
     const auto& sync = araPresentation_;
     const auto snapshot = processorRef_.getContentSnapshot(sync.activeContentKey);
     araOverviewSampleRates_.clear();

@@ -42,6 +42,8 @@
 #include "AnalysisStateHintComponent.h"
 
 #if JucePlugin_Enable_ARA
+#include "AraPlayheadClipFollow.h"
+
 namespace OpenTune::ProjectBackup { class ProjectFileEditor; }
 #endif
 
@@ -192,6 +194,8 @@ private:
     void attachAraPresentation();
     void onNewSelection(const juce::ARAViewSelection&) override;
     void changeListenerCallback(juce::ChangeBroadcaster*) override;
+    void activateAraRegion(uint64_t regionId);
+    void anchorAraClipFollow();
     void refreshAraPresentation();
     void syncOriginalF0Overlay();
     void reanalyzeOriginalF0Requested();
@@ -200,6 +204,8 @@ private:
     PianoRollContentSync araPresentation_;
     std::vector<double> araOverviewSampleRates_;
     bool araPresentationAttached_ = false;
+    bool araHostSelectionPending_ = false;
+    AraPlayheadClipFollow araPlayheadClipFollow_;
     uint64_t requestedAraRegionId_ = 0;
     uint64_t presentedAraRegionId_ = 0;
 #endif
