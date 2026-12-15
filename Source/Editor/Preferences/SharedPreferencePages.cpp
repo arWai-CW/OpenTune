@@ -99,8 +99,8 @@ public:
         addAndMakeVisible(themeLabel_);
 
         // AppPreferences 读入时已把主题归一到这两个可见选项。
-        constexpr int kAuroraItemId = 1;
-        constexpr int kNeutralGrayItemId = 2;
+        static constexpr int kAuroraItemId = 1;
+        static constexpr int kNeutralGrayItemId = 2;
         themeSelector_.addItem(LOC(kThemeAurora), kAuroraItemId);
         themeSelector_.addItem(LOC(kThemeNeutralGray), kNeutralGrayItemId);
         themeSelector_.setSelectedId(state.shared.theme == ThemeId::NeutralGray ? kNeutralGrayItemId : kAuroraItemId,
