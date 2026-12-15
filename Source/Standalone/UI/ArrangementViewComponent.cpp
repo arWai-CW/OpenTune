@@ -1138,6 +1138,7 @@ ForegroundGenerationSignature ArrangementViewComponent::makeForegroundSignature(
     sig.trackHeight = processor_.getTrackHeight();
     sig.contentRevision = contentMetrics_.revision;
     sig.selectionRevision = computeSelectionRevision();
+    sig.themeId = static_cast<int>(UIColors::currentThemeId());
     return sig;
 }
 

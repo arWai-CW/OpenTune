@@ -31,6 +31,7 @@ struct ForegroundGenerationSignature {
     int trackHeight = 0;
     uint64_t contentRevision = 0;
     uint64_t selectionRevision = 0;
+    int themeId = 0;
 
     bool operator==(const ForegroundGenerationSignature&) const;
 };
