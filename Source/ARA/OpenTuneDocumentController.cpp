@@ -498,10 +498,26 @@ int OpenTuneDocumentController::requestReadAudioForPlaybackRegion(
         return -1;
 
     auto* modification = findAudioModification(playbackRegion->getAudioModification());
-    if (modification == nullptr || !modification->hasContentState())
+    return modification != nullptr ? requestReadAudioForModification(*modification, false) : -1;
+}
+
+int OpenTuneDocumentController::requestReanalyzeOriginalF0(ContentKey key)
+{
+    jassert(juce::MessageManager::getInstance()->isThisTheMessageThread());
+    auto* modification = findAudioModificationByContentKey(key);
+    return modification != nullptr ? requestReadAudioForModification(*modification, true) : -1;
+}
+
+int OpenTuneDocumentController::requestReadAudioForModification(AudioModification& target, bool forceAnalysis)
+{
+    auto* modification = &target;
+    if (!modification->hasContentState())
         return -1;
 
     auto* source = findAudioSource(modification->audioModification->getAudioSource());
+    if (forceAnalysis && (source == nullptr || !source->getShape().isValid() || !source->canReadSamples()))
+        return -1;
+
     if (source == nullptr || !source->getShape().isValid())
     {
         const auto reason = source == nullptr
@@ -526,7 +542,9 @@ int OpenTuneDocumentController::requestReadAudioForPlaybackRegion(
     const auto task = f0Flights_.taskForReceiver(modification->wrapperGeneration);
     const bool hasLiveReceiver = task.value != 0
         && ProcessF0Runtime::getInstance().araAnalysisQueue()->isActive(task);
-    if (sameStamp && (hasLiveReceiver || (hasValidF0 && modification->birthState == AudioModificationBirthState::Ready)))
+    if ((hasLiveReceiver && (sameStamp || forceAnalysis))
+        || (!forceAnalysis && sameStamp && hasValidF0
+            && modification->birthState == AudioModificationBirthState::Ready))
     {
         AppLogger::log(f0Diagnostic(this, modification->persistentId, modification->birthRevision)
             + "read_audio_same_input");
@@ -535,7 +553,7 @@ int OpenTuneDocumentController::requestReadAudioForPlaybackRegion(
 
     // 使用者明確 Read 永遠帶分析意圖。PCM-only 物化的 clip 沒有 Ready F0，
     // 上面的 sameStamp 提前返回不會攔截它，此處重新 birth 並排程 F0 提取。
-    const bool materialized = birthContentForModification(*modification, *source, currentStamp, true);
+    const bool materialized = birthContentForModification(*modification, *source, currentStamp, true, forceAnalysis);
     publishDocumentChanges();
     return materialized ? 1 : -1;
 }
@@ -1670,12 +1688,12 @@ AraContentArchive::ArchivedF0InputStamp OpenTuneDocumentController::makeArchiveC
 
 bool OpenTuneDocumentController::birthContentForModification(AudioModification& modification,
                                                             const AudioSource& source,
-                                                             const OriginalF0InputStamp& currentStamp,
-                                                             bool analysisIntent)
+                                                            const OriginalF0InputStamp& currentStamp,
+                                                            bool analysisIntent, bool forceAnalysis)
 {
     jassert(juce::MessageManager::getInstance()->isThisTheMessageThread());
     auto& content = *modification.content;
-    const bool alreadyHasF0 = modification.originalF0InputStamp == currentStamp
+    const bool alreadyHasF0 = !forceAnalysis && modification.originalF0InputStamp == currentStamp
         && modification.hasReadyOriginalF0();
     const bool wasPending = modification.analysisContinuationPending;
     // extract 為 true 的 birth 才建立 F0 分析：使用者明確 Read、保存的

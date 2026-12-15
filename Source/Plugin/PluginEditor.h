@@ -190,6 +190,7 @@ private:
     void changeListenerCallback(juce::ChangeBroadcaster*) override;
     void refreshAraPresentation();
     void syncOriginalF0Overlay();
+    void reanalyzeOriginalF0Requested();
     void updateOriginalF0OverlayProgress();
     void updateAnalysisStateHint();
     PianoRollContentSync araPresentation_;

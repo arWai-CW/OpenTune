@@ -258,6 +258,8 @@
     { Keys::kAnalysisHintFailed, "音訊分析失敗。" },
     { Keys::kAutoNeedsActiveAra, "AUTO 需要活動的 ARA 音訊修改。" },
     { Keys::kOriginalF0, "原始音高" },
+    { Keys::kReanalyzeOriginalF0, "重新分析原始音高" },
+    { Keys::kConfirmReanalyzeOriginalF0, "這會取代此片段及共用音訊修改的片段的原始音高分析。音符及編輯會保留。" },
     { Keys::kOriginalF0Extracting, "正在提取原始音高，請稍後重試。" },
     { Keys::kOriginalF0ExtractionFailed, "此片段的原始音高提取失敗。請重新匯入音訊以重新生成原始音高。" },
     { Keys::kOriginalF0FailureTitle, "原始音高分析失敗" },
