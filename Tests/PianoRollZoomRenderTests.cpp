@@ -663,7 +663,8 @@ bool verifyAraClipActivation(const std::shared_ptr<const EditableContentSnapshot
     ctx.openEqPreview(0);
     ctx.getState().frameSelection.addRange(1600, 3300);
     auto trimmed = expanded;
-    trimmed.projection = {expanded.projection.timelineStartSeconds, 4.0, 30.0, 4.0};
+    const auto trimStart = snapshot->timeGrid->tauForward(30.0);
+    trimmed.projection = {expanded.projection.timelineStartSeconds, 4.0, trimStart, 4.0};
     roll.setTimelineContentPlacements({trimmed, other});
     roll.setEditedContent(key, snapshot->pitchCurve, nullptr, 48000.0, true);
     ok &= !Probe::hasEqPopup(roll) && ctx.getState().noteSelection.selectedIndices == std::vector<int>{1};
