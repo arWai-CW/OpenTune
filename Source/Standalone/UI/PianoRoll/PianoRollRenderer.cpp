@@ -211,6 +211,11 @@ bool usesNoteBlobs(PianoRollRenderer::PlacedContent item)
         && pitch->getClipRefMag() > 0.0f;
 }
 
+float noteBlobHalfHeight(const PianoRollRenderer::RenderContext& ctx)
+{
+    return ctx.pixelsPerSemitone * 1.5f;
+}
+
 juce::Rectangle<float> noteRectangle(int x1, int x2, float centerY, float height)
 {
     return {static_cast<float>(x1), centerY - height * 0.5f,
@@ -234,7 +239,7 @@ static bool buildNoteBlobPath(
     const auto& timeline = item.content.f0Timeline;
     const float clipRefMag = pitch.getClipRefMag();
     const auto* volumeEnvelope = item.content.volumeEnvelope;
-    const float halfH = ctx.pixelsPerSemitone * 1.5f;
+    const float halfH = noteBlobHalfHeight(ctx);
     const auto range = timeline.rangeForTimes(note.startTime, note.endTime);
     if (range.isEmpty())
         return false;
@@ -936,6 +941,11 @@ void PianoRollRenderer::drawNotes(juce::Graphics& g,
     // ── OpenDyne waveform blob 模式 ──────────────────────────────
     if (usesNoteBlobs(item))
     {
+        const auto& pitch = *item.content.ownerSnapshot->pitchCurve;
+        const auto& energy = pitch.getOriginalEnergy();
+        const float clipRefMag = pitch.getClipRefMag();
+        const float halfH = noteBlobHalfHeight(ctx);
+
         for (auto noteIt = firstVisibleNote; noteIt != lastVisibleNote; ++noteIt)
         {
             const auto& note = *noteIt;
