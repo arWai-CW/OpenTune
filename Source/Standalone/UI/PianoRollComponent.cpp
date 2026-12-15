@@ -4403,6 +4403,52 @@ bool PianoRollComponent::setEditedContentAndProjection(ContentKey contentKey,
     return projectionChanged;
 }
 
+bool PianoRollComponent::pruneAraSelection(const ContentTimelineProjection& projection,
+                                          const EditableContentSnapshot& snapshot)
+{
+    auto& notes = interactionState_.noteSelection;
+    auto& frames = interactionState_.frameSelection;
+    if (notes.empty() && frames.empty() && eqEditTargetIndices_.empty())
+        return false;
+
+    const double start = projection.contentStartSeconds;
+    const double end = start + projection.contentDurationSeconds;
+    const auto& grid = *snapshot.timeGrid;
+    const auto outside = [&](int index) {
+        if (index < 0 || static_cast<size_t>(index) >= snapshot.notes.size())
+            return true;
+        const auto& note = snapshot.notes[static_cast<size_t>(index)];
+        return grid.tauForward(note.endTime) <= start || grid.tauForward(note.startTime) >= end;
+    };
+    auto visibleNotes = notes.selectedIndices;
+    visibleNotes.erase(std::remove_if(visibleNotes.begin(), visibleNotes.end(), outside), visibleNotes.end());
+    const bool notesChanged = visibleNotes != notes.selectedIndices;
+    const bool invalidateEq = std::any_of(eqEditTargetIndices_.begin(), eqEditTargetIndices_.end(), outside);
+    FrameSelection visibleFrames;
+    if (!frames.empty() && snapshot.pitchCurve != nullptr) {
+        const auto timeline = F0Timeline::forCurve(*snapshot.pitchCurve);
+        if (!timeline.isEmpty()) {
+            const int first = timeline.exclusiveFrameAt(grid.tauInverse(start));
+            const int last = timeline.exclusiveFrameAt(grid.tauInverse(end));
+            for (const auto& range : frames.ranges)
+                visibleFrames.addRange(std::max(first, range.first), std::min(last, range.second));
+        }
+    }
+    const bool framesChanged = visibleFrames.ranges != frames.ranges;
+    if (!notesChanged && !framesChanged && !invalidateEq)
+        return false;
+
+    if (notesChanged || framesChanged)
+        parameterTargetWillChange(Listener::ParameterTargetChangePolicy::Cancel);
+    if (invalidateEq)
+        invalidateEqPopup();
+    if (notesChanged)
+        notes.setFromIndices(std::move(visibleNotes), static_cast<int>(snapshot.notes.size()));
+    if (framesChanged)
+        frames = std::move(visibleFrames);
+    return notesChanged || framesChanged;
+}
+
 void PianoRollComponent::applyEditedContent(ContentKey contentKey,
                                              std::shared_ptr<const PitchCurveSnapshot> curve,
                                              std::shared_ptr<const juce::AudioBuffer<float>> buffer,
@@ -4428,6 +4474,9 @@ void PianoRollComponent::applyEditedContent(ContentKey contentKey,
             || incomingSnapshot->pitchRevision != lastKnownPitchRevision_);
     if (contentChanged || externalRevisionChanged || araSelectionChanged)
         parameterTargetWillChange(Listener::ParameterTargetChangePolicy::Cancel);
+    const bool selectionPruned = !araSelectionChanged && activePlacementChanged && araPlacement != nullptr
+        && incomingSnapshot != nullptr && incomingSnapshot->timeGrid != nullptr
+        && pruneAraSelection(araPlacement->projection, *incomingSnapshot);
 
     if (activePlacementChanged || araSelectionChanged) {
         // Pending seek 属于活动 placement，切换编辑目标即失效。
@@ -4498,7 +4547,7 @@ void PianoRollComponent::applyEditedContent(ContentKey contentKey,
         repaint();
     }
 
-    if (contentChanged || externalRevisionChanged || araSelectionChanged)
+    if (contentChanged || externalRevisionChanged || araSelectionChanged || selectionPruned)
         parameterTargetDidChange();
 }
 

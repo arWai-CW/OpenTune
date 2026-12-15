@@ -112,7 +112,7 @@ struct PianoRollComponentTestProbe
     {
         return roll.keyPressed(juce::KeyPress('A', juce::ModifierKeys::commandModifier, 0));
     }
-    static bool hasEqPopup(const PianoRollComponent& roll) { return roll.eqPopup_ != nullptr; }
+    static bool hasEqPopup(const PianoRollComponent& roll) { return roll.eqPopup_ && roll.eqPopup_->isVisible(); }
     static ToolId selectedTool(const PianoRollComponent& roll) { return roll.currentTool_; }
     static ToolId rememberedPitchTool(const PianoRollComponent& roll) { return roll.rememberedPitchGroupTool_; }
     static std::optional<ToolId> rememberedDrawTool(const PianoRollComponent& roll) { return roll.rememberedDrawGroupTool_; }
@@ -655,6 +655,23 @@ bool verifyAraClipActivation(const std::shared_ptr<const EditableContentSnapshot
     roll.setTimelineContentPlacements({moved, other});
     roll.setEditedContent(key, snapshot->pitchCurve, nullptr, 48000.0, true);
     ok &= Probe::hasEqPopup(roll) && ctx.getState().noteSelection.selectedIndices == std::vector<int>{0};
+    auto expanded = moved;
+    expanded.projection = {moved.projection.timelineStartSeconds, 20.0, 14.0, 20.0};
+    roll.setTimelineContentPlacements({expanded, other});
+    roll.setEditedContent(key, snapshot->pitchCurve, nullptr, 48000.0, true);
+    ok &= Probe::selectAll(roll) && ctx.getState().noteSelection.selectedIndices == std::vector<int>{0, 1};
+    ctx.openEqPreview(0);
+    ctx.getState().frameSelection.addRange(1600, 3300);
+    auto trimmed = expanded;
+    trimmed.projection = {expanded.projection.timelineStartSeconds, 4.0, 30.0, 4.0};
+    roll.setTimelineContentPlacements({trimmed, other});
+    roll.setEditedContent(key, snapshot->pitchCurve, nullptr, 48000.0, true);
+    ok &= !Probe::hasEqPopup(roll) && ctx.getState().noteSelection.selectedIndices == std::vector<int>{1};
+    ok &= ctx.getState().frameSelection.ranges == std::vector<std::pair<int, int>>{{3000, 3300}};
+    roll.setTimelineContentPlacements({moved, other});
+    roll.setEditedContent(key, snapshot->pitchCurve, nullptr, 48000.0, true);
+    ok &= Probe::selectAll(roll);
+    ctx.openEqPreview(0);
     roll.setTimelineContentPlacements({other, moved});
     roll.setEditedContent(key, snapshot->pitchCurve, nullptr, 48000.0, true);
     ok &= !Probe::hasEqPopup(roll) && ctx.getState().noteSelection.empty();

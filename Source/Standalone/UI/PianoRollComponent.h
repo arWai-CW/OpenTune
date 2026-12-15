@@ -644,6 +644,7 @@ private:
 
     const TimelineContentPlacement* findPlacementFor(ContentKey key) const noexcept;
     const TimelineContentPlacement* findEditedPlacement() const noexcept { return findPlacementFor(editedContentKey_); }
+    bool pruneAraSelection(const ContentTimelineProjection& projection, const EditableContentSnapshot& snapshot);
     double sourceTimeToTimelineTime(double sourceSeconds) const;
     int  sourceTimeToX(double sourceSeconds) const;
     SourceEditRange sourceEditRange() const;
