@@ -5,6 +5,7 @@
 #include "DarkBlueGreyTheme.h"
 #include "AuroraTheme.h"
 #include "OverdoseTheme.h"
+#include "NeutralGrayTheme.h"
 
 namespace OpenTune {
 
@@ -13,7 +14,8 @@ enum class ThemeId : int
     BlueBreeze = 0,
     DarkBlueGrey = 1,
     Aurora = 2,
-    Overdose = 3
+    Overdose = 3,
+    NeutralGray = 4
 };
 
 struct ThemeTokens
@@ -121,6 +123,12 @@ struct ThemeStyle
 class Theme
 {
 public:
+    // Themes drawn by the flat dark render paths (soft shadows, thin borders, no glass).
+    static constexpr bool isFlatDark(ThemeId themeId)
+    {
+        return themeId == ThemeId::DarkBlueGrey || themeId == ThemeId::NeutralGray;
+    }
+
     static const ThemeTokens& getTokens(ThemeId themeId)
     {
         switch (themeId)
@@ -133,6 +141,8 @@ public:
                 return auroraTokens();
             case ThemeId::Overdose:
                 return overdoseTokens();
+            case ThemeId::NeutralGray:
+                return neutralGrayTokens();
             default:
                 return blueBreezeTokens();
         }
@@ -150,6 +160,8 @@ public:
                 return auroraStyle();
             case ThemeId::Overdose:
                 return overdoseStyle();
+            case ThemeId::NeutralGray:
+                return neutralGrayStyle();
             default:
                 return blueBreezeStyle();
         }
@@ -371,6 +383,116 @@ private:
             juce::Colour { DarkBlueGrey::Colors::GlowColor }.withAlpha(0.25f),
 
             DarkBlueGrey::Style::CornerRadius
+        };
+
+        return tokens;
+    }
+
+    static const ThemeStyle& neutralGrayStyle()
+    {
+        static const ThemeStyle style {
+            NeutralGray::Style::PanelRadius,
+            NeutralGray::Style::ControlRadius,
+            NeutralGray::Style::FieldRadius,
+
+            NeutralGray::Style::StrokeThin,
+            NeutralGray::Style::StrokeThick,
+            NeutralGray::Style::FocusRingThickness,
+
+            NeutralGray::Style::ShadowAlpha,
+            NeutralGray::Style::ShadowRadius,
+            { NeutralGray::Style::ShadowOffsetX, NeutralGray::Style::ShadowOffsetY },
+
+            NeutralGray::Style::GlowAlpha,
+
+            juce::Colour { NeutralGray::Colors::TimeActive },
+            juce::Colour { NeutralGray::Colors::TimeInactive },
+
+            false
+        };
+
+        return style;
+    }
+
+    static const ThemeTokens& neutralGrayTokens()
+    {
+        static const ThemeTokens tokens {
+            juce::Colour { NeutralGray::Colors::PrimaryAccent },
+            juce::Colour { NeutralGray::Colors::Accent },
+            juce::Colour { NeutralGray::Colors::LightAccent },
+
+            juce::Colour { NeutralGray::Colors::BackgroundDark },
+            juce::Colour { NeutralGray::Colors::BackgroundMedium },
+            juce::Colour { NeutralGray::Colors::BackgroundLight },
+
+            juce::Colour { NeutralGray::Colors::GradientTop },
+            juce::Colour { NeutralGray::Colors::GradientBottom },
+
+            juce::Colour { NeutralGray::Colors::PanelBorder },
+            juce::Colour { NeutralGray::Colors::ButtonNormal },
+            juce::Colour { NeutralGray::Colors::ButtonHover },
+            juce::Colour { NeutralGray::Colors::ButtonPressed },
+
+            juce::Colour { NeutralGray::Colors::BevelLight },
+            juce::Colour { NeutralGray::Colors::BevelDark },
+
+            juce::Colour { NeutralGray::Colors::TextPrimary },
+            juce::Colour { NeutralGray::Colors::TextSecondary },
+            juce::Colour { NeutralGray::Colors::TextDisabled },
+
+            juce::Colour { NeutralGray::Colors::RollBackground },
+            juce::Colour { NeutralGray::Colors::GridLine },
+
+            juce::Colour { NeutralGray::Colors::CorrectedF0 },
+
+            juce::Colour { NeutralGray::Colors::NoteBlock },
+            juce::Colour { NeutralGray::Colors::NoteBlockBorder },
+            juce::Colour { NeutralGray::Colors::NoteBlockSelected },
+
+            juce::Colour { NeutralGray::Colors::Playhead },
+
+            juce::Colour { NeutralGray::Colors::StatusError },
+
+            juce::Colour { NeutralGray::Colors::WaveformFill },
+
+            juce::Colour { NeutralGray::Colors::KnobBody },
+            juce::Colour { NeutralGray::Colors::KnobIndicator },
+            juce::Colour { NeutralGray::Colors::BackgroundDark },
+            juce::Colour { NeutralGray::Colors::BackgroundDark }.darker(0.18f),
+            juce::Colour { NeutralGray::Colors::PanelBorder },
+            juce::Colour { NeutralGray::Colors::TextPrimary },
+            juce::Colour { NeutralGray::Colors::TextDisabled },
+            juce::Colour { NeutralGray::Colors::BackgroundDark },
+            juce::Colour { NeutralGray::Colors::PanelBorder },
+            juce::Colour { NeutralGray::Colors::TextPrimary },
+            juce::Colour { NeutralGray::Colors::BackgroundDark },
+            juce::Colour { NeutralGray::Colors::PanelBorder },
+
+            juce::Colour { NeutralGray::Colors::BackgroundMedium },
+            juce::Colour { NeutralGray::Colors::BevelLight },
+            juce::Colour { NeutralGray::Colors::PanelBorder },
+            juce::Colour { NeutralGray::Colors::Accent }.withAlpha(0.25f),
+            juce::Colour { NeutralGray::Colors::ButtonNormal },
+            juce::Colour { NeutralGray::Colors::ButtonHover },
+            juce::Colour { NeutralGray::Colors::ButtonPressed },
+            juce::Colour { NeutralGray::Colors::RollBackground },
+            juce::Colour { NeutralGray::Colors::LaneC },
+            juce::Colour { NeutralGray::Colors::GridLine },
+            juce::Colour { NeutralGray::Colors::WaveformFill },
+            juce::Colour { NeutralGray::Colors::RollBackground },
+            juce::Colour { NeutralGray::Colors::ShadowTrack },
+            juce::Colour { NeutralGray::Colors::BackgroundMedium },
+            juce::Colour { NeutralGray::Colors::BackgroundDark },
+            juce::Colour { NeutralGray::Colors::BackgroundDark }.darker(0.18f),
+            juce::Colour { NeutralGray::Colors::BevelLight }.withAlpha(0.16f),
+            juce::Colour { NeutralGray::Colors::PanelBorder }.withAlpha(0.64f),
+            juce::Colour { NeutralGray::Colors::Accent }.withAlpha(0.16f),
+            juce::Colour { NeutralGray::Colors::Accent }.withAlpha(0.08f),
+            juce::Colour { NeutralGray::Colors::Accent }.withAlpha(0.06f),
+            juce::Colour { NeutralGray::Colors::KnobIndicator },
+            juce::Colour { NeutralGray::Colors::Accent }.withAlpha(0.25f),
+
+            NeutralGray::Style::CornerRadius
         };
 
         return tokens;

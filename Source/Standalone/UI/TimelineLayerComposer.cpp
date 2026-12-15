@@ -109,7 +109,7 @@ static juce::Colour resolveGridLineColour(ThemeId themeId, bool isMeasure) {
         return UIColors::pianoRollGrid.withAlpha(isMeasure ? 0.040f : 0.016f);
     if (themeId == ThemeId::Overdose)
         return UIColors::pianoRollGrid.withAlpha(isMeasure ? 0.10f : 0.05f);
-    if (themeId == ThemeId::DarkBlueGrey)
+    if (Theme::isFlatDark(themeId))
         return UIColors::textSecondary.withAlpha(0.18f);
     return UIColors::panelBorder.withAlpha(isMeasure ? 0.35f : 0.25f);
 }

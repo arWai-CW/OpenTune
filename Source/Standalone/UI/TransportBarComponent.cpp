@@ -503,7 +503,7 @@ void BpmValueField::paint(juce::Graphics& g)
                                          nullptr,
                                          kAuroraToolbarChromeIntensity);
     }
-    else if (themeId == ThemeId::DarkBlueGrey)
+    else if (Theme::isFlatDark(themeId))
     {
         juce::ColourGradient grad(UIColors::backgroundLight.brighter(0.06f), bounds.getX(), bounds.getY(),
                                   UIColors::backgroundLight.darker(0.08f), bounds.getX(), bounds.getBottom(), false);

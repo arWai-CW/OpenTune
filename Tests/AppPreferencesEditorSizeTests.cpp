@@ -297,6 +297,42 @@ bool testTraditionalChinesePreference()
         && Loc::get(Language::TraditionalChinese, "Untranslated string") == "Untranslated string";
 }
 
+bool testThemePreference()
+{
+    using namespace OpenTune;
+    const auto directory = juce::File::getCurrentWorkingDirectory()
+        .getChildFile("OpenTuneAppPreferences-" + juce::Uuid().toString());
+    AppPreferences::StorageOptions options;
+    options.settingsDirectory = directory;
+
+    bool passed = true;
+    {
+        AppPreferences fresh(options);
+        passed = fresh.getState().shared.theme == ThemeId::Aurora;
+    }
+    for (const auto theme : { ThemeId::NeutralGray, ThemeId::Aurora }) {
+        {
+            AppPreferences writer(options);
+            writer.setTheme(theme);
+        }
+        AppPreferences reader(options);
+        passed = passed && reader.getState().shared.theme == theme;
+    }
+    {
+        // Themes not offered in the UI fall back to Aurora on load.
+        AppPreferences writer(options);
+        writer.setTheme(ThemeId::Overdose);
+    }
+    {
+        AppPreferences reader(options);
+        passed = passed && reader.getState().shared.theme == ThemeId::Aurora;
+    }
+    directory.deleteRecursively();
+    return passed
+        && Loc::get(Language::Chinese, Loc::Keys::kThemeNeutralGray) == juce::String::fromUTF8("中性灰")
+        && Loc::get(Language::TraditionalChinese, Loc::Keys::kThemeNeutralGray) == juce::String::fromUTF8("中性灰");
+}
+
 bool testShortcutScopesAndConflicts()
 {
     using namespace OpenTune::KeyShortcutConfig;
@@ -944,6 +980,11 @@ int main()
 
     if (!testTraditionalChinesePreference()) {
         std::fputs("FAIL: Traditional Chinese selection and localization\n", stderr);
+        return 1;
+    }
+
+    if (!testThemePreference()) {
+        std::fputs("FAIL: theme preference persistence\n", stderr);
         return 1;
     }
 

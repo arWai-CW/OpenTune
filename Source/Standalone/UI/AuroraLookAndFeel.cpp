@@ -100,7 +100,7 @@ void AuroraLookAndFeel::drawLinearSlider(juce::Graphics& g, int x, int y, int wi
         : track.withRight(juce::jlimit(track.getX(), track.getRight(), sliderPos));
     if (!fill.isEmpty())
     {
-        g.setColour(juce::Colour(Aurora::Colors::Cyan));
+        g.setColour(UIColors::accent);
         g.fillRoundedRectangle(fill, trackThickness * 0.5f);
     }
 
@@ -109,7 +109,7 @@ void AuroraLookAndFeel::drawLinearSlider(juce::Graphics& g, int x, int y, int wi
         ? juce::Point<float>(bounds.getCentreX(), sliderPos)
         : juce::Point<float>(sliderPos, bounds.getCentreY()));
 
-    const auto thumbColour = juce::Colour(Aurora::Colors::TextPrimary);
+    const auto thumbColour = UIColors::textPrimary;
     g.setColour(thumbColour);
     g.fillEllipse(thumb);
 
@@ -163,23 +163,23 @@ void AuroraLookAndFeel::drawToggleButton(juce::Graphics& g, juce::ToggleButton& 
     float checkRadius = 4.0f;
     
     // Checkbox Background
-    g.setColour(juce::Colour(Aurora::Colors::BgDeep));
+    g.setColour(UIColors::backgroundDark);
     g.fillRoundedRectangle(tickBounds, checkRadius);
     
-    g.setColour(juce::Colour(Aurora::Colors::BorderLight));
+    g.setColour(UIColors::panelBorder);
     g.drawRoundedRectangle(tickBounds, checkRadius, 1.0f);
 
     if (button.getToggleState())
     {
-        g.setColour(juce::Colour(Aurora::Colors::Cyan));
+        g.setColour(UIColors::accent);
         g.fillRoundedRectangle(tickBounds.reduced(3.0f), checkRadius * 0.5f);
         
         juce::Path p;
         p.addRoundedRectangle(tickBounds.reduced(3.0f), checkRadius * 0.5f);
-        drawNeonGlow(g, p, juce::Colour(Aurora::Colors::Cyan), 0.8f);
+        drawNeonGlow(g, p, UIColors::accent, 0.8f);
     }
 
-    g.setColour(juce::Colour(Aurora::Colors::TextPrimary));
+    g.setColour(UIColors::textPrimary);
     g.setFont(fontSize);
 
     if (!button.getButtonText().isEmpty())
@@ -328,10 +328,10 @@ void AuroraLookAndFeel::drawPopupMenuBackground(juce::Graphics& g, int width, in
     float radius = Aurora::Style::ControlRadius;
     
     // Dark Glass
-    g.setColour(juce::Colour(Aurora::Colors::BgDeep).withAlpha(0.95f));
+    g.setColour(UIColors::backgroundDark.withAlpha(0.95f));
     g.fillRoundedRectangle(bounds, radius);
     
-    g.setColour(juce::Colour(Aurora::Colors::BorderLight));
+    g.setColour(UIColors::panelBorder);
     g.drawRoundedRectangle(bounds, radius, 1.0f);
 }
 
@@ -344,25 +344,25 @@ void AuroraLookAndFeel::drawPopupMenuItem(juce::Graphics& g, const juce::Rectang
     if (isSeparator)
     {
         auto r = area.reduced(5, 0);
-        g.setColour(juce::Colour(Aurora::Colors::BorderLight));
+        g.setColour(UIColors::panelBorder);
         g.fillRect(r.removeFromTop(1));
         return;
     }
 
     if (isHighlighted)
     {
-        g.setColour(juce::Colour(Aurora::Colors::Cyan).withAlpha(0.15f));
+        g.setColour(UIColors::accent.withAlpha(0.15f));
         g.fillRect(area);
         
-        g.setColour(juce::Colour(Aurora::Colors::Cyan));
+        g.setColour(UIColors::accent);
         auto r = area.reduced(2, 0);
         g.fillRect(r.removeFromLeft(3)); // Side highlight bar
         
-        g.setColour(juce::Colour(Aurora::Colors::TextPrimary));
+        g.setColour(UIColors::textPrimary);
     }
     else
     {
-        g.setColour(juce::Colour(Aurora::Colors::TextSecondary));
+        g.setColour(UIColors::textSecondary);
     }
 
     g.setFont(UIColors::getUIFont(14.0f));
@@ -376,7 +376,7 @@ void AuroraLookAndFeel::drawPopupMenuItem(juce::Graphics& g, const juce::Rectang
         auto tickCenter = tickArea.getCentre().toFloat();
         float tickRadius = 4.0f;
         
-        g.setColour(juce::Colour(Aurora::Colors::Cyan));
+        g.setColour(UIColors::accent);
         g.fillEllipse(tickCenter.x - tickRadius, tickCenter.y - tickRadius, 
                       tickRadius * 2.0f, tickRadius * 2.0f);
     }
@@ -471,12 +471,12 @@ void AuroraLookAndFeel::drawDocumentWindowTitleBar(juce::DocumentWindow& window,
     g.fillAll();
 
     // Bottom separator
-    g.setColour(juce::Colour(Aurora::Colors::BorderLight));
+    g.setColour(UIColors::panelBorder);
     g.drawLine(bounds.getX(), bounds.getBottom() - 1.0f,
                bounds.getRight(), bounds.getBottom() - 1.0f, 1.0f);
 
     // Title text — always white on dark Aurora background
-    g.setColour(juce::Colour(Aurora::Colors::TextPrimary).withAlpha(0.92f));
+    g.setColour(UIColors::textPrimary.withAlpha(0.92f));
     g.setFont(UIColors::getUIFont(14.0f));
 
     auto font = g.getCurrentFont();

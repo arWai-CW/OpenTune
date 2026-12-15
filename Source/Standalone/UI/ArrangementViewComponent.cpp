@@ -206,7 +206,15 @@ static void paintHistoricalClipShellAndWaveform(juce::Graphics& g,
 
     const auto bounds = clip.fullBounds;
     const auto themeId = UIColors::currentThemeId();
-    if (themeId == ThemeId::DarkBlueGrey && clip.selected) {
+    if (themeId == ThemeId::NeutralGray && clip.selected) {
+        juce::ColourGradient sel(UIColors::buttonHover, bounds.getX(), bounds.getBottom(),
+                                 UIColors::buttonHover.interpolatedWith(UIColors::accent, 0.28f),
+                                 bounds.getX(), bounds.getY(), false);
+        g.setGradientFill(sel);
+        g.fillRoundedRectangle(bounds, 6.0f);
+        g.setColour(UIColors::accent.withAlpha(0.7f));
+        g.drawRoundedRectangle(bounds.reduced(0.5f), 6.0f, 1.0f);
+    } else if (themeId == ThemeId::DarkBlueGrey && clip.selected) {
         juce::ColourGradient sel(juce::Colour{0xFFF7F3EA}, bounds.getX(), bounds.getBottom(),
                                  juce::Colour{0xFFBFE0EF}, bounds.getX(), bounds.getY(), false);
         g.setGradientFill(sel);
@@ -844,7 +852,7 @@ void ArrangementViewComponent::rebuildThemeBackdrop()
         UIColors::fillMistedTimelineField(g, bf, 0.0f);
     else if (themeId == ThemeId::Overdose)
         UIColors::fillOverdoseEditorBackground(g, bf, 0.0f);
-    else if (themeId == ThemeId::DarkBlueGrey)
+    else if (Theme::isFlatDark(themeId))
         UIColors::fillSoothe2SpectrumBackground(g, bf, 0.0f);
     else
         g.fillAll(UIColors::rollBackground);
@@ -1166,7 +1174,7 @@ void ArrangementViewComponent::buildCompositeBackground(
                 : ((trackId % 2 == 0) ? UIColors::pianoRollLane.withAlpha(0.060f) : UIColors::glassSurface.withAlpha(0.022f));
             g.setColour(laneFill);
             g.fillRect(lane);
-            const auto separatorColour = themeId == ThemeId::DarkBlueGrey
+            const auto separatorColour = Theme::isFlatDark(themeId)
                 ? UIColors::textSecondary.withAlpha(0.10f)
                 : (themeId == ThemeId::Aurora ? UIColors::gridLine : UIColors::pianoRollGrid)
                     .withAlpha(themeId == ThemeId::Aurora ? 0.026f : 0.036f);

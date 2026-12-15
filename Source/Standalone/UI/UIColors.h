@@ -1322,11 +1322,13 @@ struct UIColors
             ds.radius = radius;
             ds.offset = { 0, offsetY };
         }
-        else if (themeId == ThemeId::DarkBlueGrey)
+        else if (Theme::isFlatDark(themeId))
         {
             // 深蓝灰主题：不要用纯黑阴影，使用带环境色偏移的“冷色空气感”
             // 注意：这里故意不复用 style.shadowAlpha/radius，因为我们需要 L1/L2 分层。
-            const auto shadowBase = juce::Colour { 0xFF050A12 }; // 冷色深阴影基色
+            const auto shadowBase = themeId == ThemeId::NeutralGray
+                ? juce::Colour { 0xFF0A0A0B }
+                : juce::Colour { 0xFF050A12 }; // 冷色深阴影基色
             if (level == ShadowLevel::Ambient)
             {
                 ds.colour = shadowBase.withAlpha(0.28f);
@@ -1390,7 +1392,7 @@ struct UIColors
         const auto themeId = currentThemeId();
 
         // For DarkBlueGrey (Soothe2 style): Use the actual theme colors
-        if (themeId == ThemeId::DarkBlueGrey)
+        if (Theme::isFlatDark(themeId))
         {
             // 1. Base Dark Background with subtle gradient
             juce::ColourGradient baseGrad(
@@ -1432,7 +1434,7 @@ struct UIColors
             return;
         }
 
-        if (themeId == ThemeId::DarkBlueGrey)
+        if (Theme::isFlatDark(themeId))
         {
             // 深蓝灰：现代面板背景（阴影由 drawShadow 统一处理，避免重复叠加）
 
@@ -1525,7 +1527,7 @@ struct UIColors
 
         float borderAlpha = 0.66f;
         float innerAlpha = 0.26f;
-        if (themeId == ThemeId::DarkBlueGrey)
+        if (Theme::isFlatDark(themeId))
         {
             borderAlpha = 0.55f;  // 深色底上的边框需要更清晰，但仍保持克制
             innerAlpha = 0.06f;   // 内高光更弱，避免“发灰”

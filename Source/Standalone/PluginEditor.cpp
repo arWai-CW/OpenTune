@@ -193,6 +193,7 @@ ThemeId resolveEffectiveTheme(ThemeId configured)
     if (env == "aurora")       return ThemeId::Aurora;
     if (env == "bluebreeze")   return ThemeId::BlueBreeze;
     if (env == "darkbluegrey") return ThemeId::DarkBlueGrey;
+    if (env == "neutralgray")  return ThemeId::NeutralGray;
     return configured;
 }
 

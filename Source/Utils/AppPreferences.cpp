@@ -13,6 +13,7 @@ namespace OpenTune {
 namespace {
 
 constexpr const char* kSharedLanguageKey = "shared.language";
+constexpr const char* kSharedThemeKey = "shared.theme";
 constexpr const char* kSharedAudioEditingSchemeKey = "shared.audioEditing.scheme";
 constexpr const char* kSharedOpenDyneMixKey = "shared.audioEditing.openDyneMix";
 constexpr const char* kSharedPianoRollNoteNameModeKey = "shared.pianoRoll.noteNameMode";
@@ -202,6 +203,18 @@ NoteNameMode noteNameModeFromToken(const juce::String& token)
     if (token == "show-all") return NoteNameMode::ShowAll;
     if (token == "hide") return NoteNameMode::Hide;
     return NoteNameMode::COnly;
+}
+
+const char* toThemeToken(ThemeId theme)
+{
+    return theme == ThemeId::NeutralGray ? "neutral-gray" : "aurora";
+}
+
+// Only the themes offered in the UI are restored; anything else falls back to Aurora.
+ThemeId themeFromToken(const juce::String& token)
+{
+    if (token == "neutral-gray") return ThemeId::NeutralGray;
+    return ThemeId::Aurora;
 }
 
 const char* toMouseTrailThemeToken(MouseTrailConfig::TrailTheme theme)
@@ -441,6 +454,7 @@ AppPreferencesState loadStateFromProperties(const juce::PropertiesFile& properti
         state.shared.language = languageFromSystemLocale();
 #endif
     state.shared.language = languageFromToken(properties.getValue(kSharedLanguageKey, toLanguageToken(state.shared.language)));
+    state.shared.theme = themeFromToken(properties.getValue(kSharedThemeKey, toThemeToken(state.shared.theme)));
     state.shared.audioEditingScheme = audioEditingSchemeFromToken(
         properties.getValue(kSharedAudioEditingSchemeKey, toAudioEditingSchemeToken(state.shared.audioEditingScheme)));
     // 向下相容迁移：旧配置文件 notes-primary + openDyneMix=true 即旧的混合模式，
@@ -559,6 +573,7 @@ AppPreferencesState loadStateFromProperties(const juce::PropertiesFile& properti
 void writeStateToProperties(juce::PropertiesFile& properties, const AppPreferencesState& state)
 {
     properties.setValue(kSharedLanguageKey, toLanguageToken(state.shared.language));
+    properties.setValue(kSharedThemeKey, toThemeToken(state.shared.theme));
     properties.setValue(kSharedAudioEditingSchemeKey, toAudioEditingSchemeToken(state.shared.audioEditingScheme));
     // 混合模式已独立为 scheme token；移除旧布尔键，避免迁移用户切回纯 OpenDyne
     // 后重启时再次被旧键强制迁回 Mix，也避免旧版读取时误开混合模式。

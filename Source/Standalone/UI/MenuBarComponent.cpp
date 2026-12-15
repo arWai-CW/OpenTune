@@ -169,6 +169,7 @@ juce::PopupMenu MenuBarComponent::getMenuForIndex(int topLevelMenuIndex, const j
 
             juce::PopupMenu themeMenu;
             themeMenu.addItem(ThemeAurora, LOC(kThemeAurora), true, UIColors::currentThemeId() == ThemeId::Aurora);
+            themeMenu.addItem(ThemeNeutralGray, LOC(kThemeNeutralGray), true, UIColors::currentThemeId() == ThemeId::NeutralGray);
             menu.addSeparator();
             menu.addSubMenu(LOC(kTheme), themeMenu);
 
@@ -316,6 +317,10 @@ void MenuBarComponent::menuItemSelected(int menuItemID, int topLevelMenuIndex)
         }
         case ThemeAurora:
             listeners_.call([](Listener& l) { l.themeChanged(ThemeId::Aurora); });
+            menuItemsChanged();
+            break;
+        case ThemeNeutralGray:
+            listeners_.call([](Listener& l) { l.themeChanged(ThemeId::NeutralGray); });
             menuItemsChanged();
             break;
 
