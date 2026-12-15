@@ -3639,6 +3639,12 @@ RenderCache::ChunkStats OpenTuneAudioProcessor::getReadableContentChunkStats(Con
     return renderCache != nullptr ? renderCache->getChunkStats() : RenderCache::ChunkStats{};
 }
 
+bool OpenTuneAudioProcessor::isReadableContentTimingRendering(ContentKey key) const noexcept
+{
+    const auto* readableCrs = resolveReadableContentRenderService(key);
+    return readableCrs != nullptr && key.isValid() && readableCrs->hasStage2Work(key);
+}
+
 ContentRenderService* OpenTuneAudioProcessor::resolveMutableLocalContentRenderService(ContentKey key) const noexcept
 {
     switch (key.domainKind) {

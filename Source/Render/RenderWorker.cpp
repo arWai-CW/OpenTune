@@ -236,6 +236,8 @@ bool RenderWorker::enqueue(RenderJob job)
     }
     if (accepted)
         cv_.notify_one();
+    if (accepted && job.kind == RenderJob::Kind::Stage2Rebuild)
+        notifyStateChanged();
     else if (job.kind == RenderJob::Kind::Stage1Render)
         job.renderCache->completeChunkRenderFailure(
             job.startSample, job.targetRevision, RenderCache::FailureMatch::RejectedBeforeClaim);
@@ -312,6 +314,16 @@ int RenderWorker::inFlight() const noexcept
     return inFlight_;
 }
 
+bool RenderWorker::hasStage2Work(ContentKey key) const noexcept
+{
+    std::lock_guard<std::mutex> lk(mutex_);
+    if (runningStage2Key_ == key)
+        return true;
+    return std::any_of(queue_.begin(), queue_.end(), [&key](const RenderJob& job) {
+        return job.kind == RenderJob::Kind::Stage2Rebuild && job.contentKey == key;
+    });
+}
+
 void RenderWorker::settleRenderCallbackFailure(const RenderJob& job,
                                                const RenderExecutionLease& leaseCopy,
                                                const juce::String& logMessage,
@@ -377,6 +389,7 @@ void RenderWorker::loop()
                     else if (job.kind == RenderJob::Kind::Stage2Rebuild)
                     {
                         hasJob = true;
+                        runningStage2Key_ = job.contentKey;
                     }
                 }
             }
@@ -391,6 +404,7 @@ void RenderWorker::loop()
                 {
                     std::lock_guard<std::mutex> lk(worker.mutex_);
                     --worker.inFlight_;
+                    worker.runningStage2Key_.reset();
                     changed = worker.stateChangedCallback_;
                 }
                 worker.cv_.notify_all();

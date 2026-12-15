@@ -84,6 +84,7 @@ public:
 
     std::size_t renderQueueDepth() const noexcept;
     int renderInFlight() const noexcept;
+    bool hasStage2Work(ContentKey key) const noexcept { return renderWorker_.hasStage2Work(key); }
 
     std::shared_ptr<SoundTouchStretcher> getStretcher(
         ContentKey key, double sampleRate, int channels);

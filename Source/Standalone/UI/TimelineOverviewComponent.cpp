@@ -453,6 +453,29 @@ void TimelineOverviewComponent::mouseWheelMove(const juce::MouseEvent& e,
     listeners_.call([&e, &wheel](Listener& listener) { listener.overviewWheelMoved(e, wheel); });
 }
 
+void TimelineOverviewComponent::setPlayhead(double timelineSeconds, juce::Colour colour)
+{
+    if (timelineSeconds == playheadSeconds_ && colour == playheadColour_)
+        return;
+    playheadSeconds_ = timelineSeconds;
+    playheadColour_ = colour;
+    repaint();
+}
+
+void TimelineOverviewComponent::paintPlayhead(juce::Graphics& g, const Geometry& geometry,
+                                              double originSeconds) const
+{
+    if (playheadSeconds_ < 0.0 || geometry.previewPixelsPerSecond <= 0.0)
+        return;
+    const auto& bounds = geometry.contentBounds;
+    const float x = bounds.getX()
+        + static_cast<float>((playheadSeconds_ - originSeconds) * geometry.previewPixelsPerSecond);
+    if (x < bounds.getX() || x > bounds.getRight())
+        return;
+    g.setColour(playheadColour_);
+    g.drawLine(x, bounds.getY(), x, bounds.getBottom(), 1.5f);
+}
+
 void TimelineOverviewComponent::paint(juce::Graphics& g)
 {
     auto panelBounds = getLocalBounds();
@@ -530,6 +553,7 @@ void TimelineOverviewComponent::paint(juce::Graphics& g)
                     g.setColour(juce::Colour(0xff888888).withAlpha(0.60f));
                     g.drawRoundedRectangle(viewBounds, vr, 1.0f);
                 }
+                paintPlayhead(g, geometry, regularTimelineStart_);
             }
         }
         else
@@ -564,6 +588,7 @@ void TimelineOverviewComponent::paint(juce::Graphics& g)
                     g.setColour(juce::Colour(0xff888888).withAlpha(0.60f));
                     g.drawRoundedRectangle(viewBounds, vr, 1.0f);
                 }
+                paintPlayhead(g, geometry, projection_.timelineStartSeconds);
             }
         }
     }

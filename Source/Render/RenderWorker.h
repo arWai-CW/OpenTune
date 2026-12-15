@@ -1,5 +1,7 @@
 #pragma once
 
+#include <optional>
+
 #include "RenderJob.h"
 #include <atomic>
 #include <cstdint>
@@ -100,6 +102,8 @@ public:
 
     std::size_t queueDepth() const noexcept;
     int inFlight() const noexcept;
+    // True while a Stage2 rebuild for key is queued or running.
+    bool hasStage2Work(ContentKey key) const noexcept;
 
 private:
     void loop();
@@ -126,6 +130,7 @@ private:
     std::atomic<bool> stopping_{false};
     bool paused_{false};
     int inFlight_{0};
+    std::optional<ContentKey> runningStage2Key_;
     std::function<void()> stateChangedCallback_;
 };
 
