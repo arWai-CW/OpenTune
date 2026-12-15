@@ -465,7 +465,7 @@ void TimelineOverviewComponent::setPlayhead(double timelineSeconds, juce::Colour
 void TimelineOverviewComponent::paintPlayhead(juce::Graphics& g, const Geometry& geometry,
                                               double originSeconds) const
 {
-    if (playheadSeconds_ < 0.0 || geometry.previewPixelsPerSecond <= 0.0)
+    if (!std::isfinite(playheadSeconds_) || geometry.previewPixelsPerSecond <= 0.0)
         return;
     const auto& bounds = geometry.contentBounds;
     const float x = bounds.getX()

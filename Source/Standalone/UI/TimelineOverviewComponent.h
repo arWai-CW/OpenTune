@@ -2,6 +2,7 @@
 
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 #include "../../Content/ContentKey.h"
@@ -104,7 +105,7 @@ private:
     double regularTimelineEnd_ = 0.0;
     uint64_t lastRegularSignature_ = 0;
 
-    double playheadSeconds_ = -1.0;
+    double playheadSeconds_ = std::numeric_limits<double>::quiet_NaN();
     juce::Colour playheadColour_;
 
     bool isDragging_ = false;
