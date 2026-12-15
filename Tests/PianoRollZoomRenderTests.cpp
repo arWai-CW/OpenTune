@@ -2593,6 +2593,52 @@ bool verifyParameterPanelToolStrip()
 
 } // namespace
 
+static bool verifyEraserAtMovedRegionEdge()
+{
+    using namespace OpenTune;
+    juce::Component eventTarget;
+    InteractionState state;
+    ViewMapper mapper;
+    mapper.pixelsPerSecond = 100.0;
+    mapper.pixelsPerSemitone = 4.0f;
+    const ContentTimelineProjection projection{20.0, 1.0, 1.0, 1.0};
+    const auto grid = TimeGridSnapshot::makeIdentity(3.0);
+    std::vector<Note> notes(2);
+    notes[0].startTime = 0.8;
+    notes[0].endTime = 0.99;
+    notes[1].startTime = 1.0;
+    notes[1].endTime = 1.2;
+    for (auto& note : notes)
+        note.pitch = note.originalPitch = 440.0f;
+
+    PianoRollToolHandler::Context ctx;
+    ctx.getState = [&]() -> InteractionState& { return state; };
+    ctx.getViewMapper = [&] { return mapper; };
+    ctx.getPianoKeyWidth = [] { return 0; };
+    ctx.contentOriginY = 0;
+    ctx.grabKeyboardFocus = [] {};
+    ctx.clearNoteDraft = [&] { state.noteDraft.clear(); };
+    ctx.getNotesRevision = [] { return uint64_t{1}; };
+    ctx.getContentProjection = [&] { return projection; };
+    ctx.getActiveContentTimeGrid = [&] { return grid; };
+    ctx.isEditingAraRegion = [] { return true; };
+    ctx.getF0Timeline = [] { return F0Timeline(1, 100.0, 300); };
+    ctx.getCommittedNotes = [&]() -> const std::vector<Note>& { return notes; };
+
+    PianoRollToolHandler handler(std::move(ctx));
+    handler.setTool(ToolId::Eraser);
+    const juce::Point<float> pos{static_cast<float>(mapper.timeToX(20.0) + 1), mapper.freqToY(440.0f)};
+    const auto now = juce::Time::getCurrentTime();
+    handler.mouseDown(juce::MouseEvent(juce::Desktop::getInstance().getMainMouseSource(), pos,
+        juce::ModifierKeys::leftButtonModifier, 0, 0, 0, 0, 0, &eventTarget, &eventTarget,
+        now, pos, now, 1, false));
+    if (state.eraser.noteIndices != std::vector<int>{1} || state.eraser.startFrame != 100) {
+        std::fputs("Eraser did not clip notes and F0 to the moved ARA region\n", stderr);
+        return false;
+    }
+    return true;
+}
+
 int main()
 {
     juce::ScopedJuceInitialiser_GUI gui;
@@ -2618,6 +2664,8 @@ int main()
     if (!verifyNotesWithoutAnalysis(snapshot))
         return 1;
     if (!verifyMovedPooledRegions(snapshot))
+        return 1;
+    if (!verifyEraserAtMovedRegionEdge())
         return 1;
     if (!verifyVerticalZoom(snapshot))
         return 1;
