@@ -1703,11 +1703,18 @@ bool testProjectSwitchDropsQueuedF0Completion()
                 "Ready restore must request both chunks covering the full content")) return false;
 
     // Stop only after the already-posted completion has been dispatched.
+    // macOS 上 runDispatchLoop/stopDispatchLoop 只能用一次且 quitMessagePosted 永久鎖存：
+    // testImportFileErrors 已用過，此處必須以有限次數 runDispatchLoopUntil 轮询代替。
     auto* messages = juce::MessageManager::getInstance();
     bool drained = false;
-    if (!expect(messages->callAsync([&] { drained = true; messages->stopDispatchLoop(); }),
+    if (!expect(messages->callAsync([&] { drained = true; }),
                 "queue end of message dispatch")) return false;
-    messages->runDispatchLoop();
+    int drainPumps = 0;
+    while (!drained && drainPumps < 200) {
+        ++drainPumps;
+        messages->runDispatchLoopUntil(50);
+    }
+    expect(drained, "queued drain marker must be dispatched within the pump budget");
     const auto after = processor.getContentSnapshot(key);
     return expect(drained && after && after->originalF0State == OriginalF0State::Ready
                       && after->contentRevision == old->contentRevision && after->pitchCurve
@@ -1770,7 +1777,15 @@ bool testImportFileErrors()
         if (operation.finished()) messages->stopDispatchLoop();
     });
     operation.start();
-    if (!operation.finished()) messages->runDispatchLoop();
+    // JUCE 的 runDispatchLoop/stopDispatchLoop 只可用一次且會鎖存 quit 狀態：本進程內
+    // 其他測試（或之後的測試）一旦投過 quit 訊息，之後的 runDispatchLoop 會立即退出，
+    // 異步解碼永遠等不到。改為有限次數的 runDispatchLoopUntil 輪詢，不投 quit。
+    int pumps = 0;
+    while (!operation.finished() && pumps < 200) {
+        ++pumps;
+        messages->runDispatchLoopUntil(50);
+    }
+    expect(operation.finished(), "import operation must finish within the pump budget");
 
     const auto& items = operation.items();
     auto state = std::make_shared<LocalizationManager::LanguageState>();

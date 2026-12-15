@@ -2439,11 +2439,13 @@ if(OPENTUNE_BUILD_TESTS)
     target_link_libraries(OpenTuneStandaloneArrangementMoveTests PRIVATE
         OpenTuneStandalone
         OpenTuneResources
+        juce::juce_events
         juce::juce_audio_basics
         juce::juce_core
     )
     target_compile_definitions(OpenTuneStandaloneArrangementMoveTests PRIVATE
-        JucePlugin_Build_Standalone=1)
+        JucePlugin_Build_Standalone=1
+        JUCE_MODAL_LOOPS_PERMITTED=1)
     add_test(NAME StandaloneArrangementMoveTests COMMAND OpenTuneStandaloneArrangementMoveTests)
 
     add_executable(OpenTuneNoteDraftTransactionTests
@@ -2608,6 +2610,7 @@ if(OPENTUNE_BUILD_TESTS)
             ${ARA_SDK_PATH})
         target_link_libraries(${render_contract} PRIVATE
             OpenTune
+            OpenTuneResources
             juce::juce_audio_basics
             juce::juce_core
             juce::juce_events)

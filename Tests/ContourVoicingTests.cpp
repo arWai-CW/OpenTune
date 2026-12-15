@@ -1,6 +1,7 @@
 #include "Harmony/ContourVoicing.h"
 #include "Harmony/EffectiveMelodyPitch.h"
 #include "Utils/NoteGeneratorTypes.h"
+#include "Utils/ScaleSnap.h"
 
 #include <cstdlib>
 #include <iostream>

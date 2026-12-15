@@ -44,7 +44,7 @@ bool runTransactions()
     auto changed = original;
     changed[1].pitch = 660.0f;
     changed[1].endTime = 0.9375;
-    auto result = processor.commitNoteDraft(key, initial->notesRevision, changed, "Change draft");
+    auto result = processor.commitNoteBasedCorrectionDraft(key, initial->notesRevision, changed, {}, NoteGeneratorParams{}, "Change draft");
     if (!expect(result.status == Status::Applied && history.size() == 1
                     && result.contentSnapshot->notes[1].pitch == 660.0f
                     && result.contentSnapshot->notes[1].endTime == 0.9375
@@ -56,7 +56,7 @@ bool runTransactions()
     const auto changedSnapshot = result.contentSnapshot;
     auto staleWorking = original;
     staleWorking[0].pitch = 880.0f;
-    result = processor.commitNoteDraft(key, initial->notesRevision, staleWorking, "Stale draft");
+    result = processor.commitNoteBasedCorrectionDraft(key, initial->notesRevision, staleWorking, {}, NoteGeneratorParams{}, "Stale draft");
     if (!expect(result.status == Status::StaleRevision && history.size() == 1
                     && result.contentSnapshot->notesRevision == changedSnapshot->notesRevision
                     && result.contentSnapshot->notes[0].pitch == original[0].pitch
@@ -68,7 +68,7 @@ bool runTransactions()
     const auto otherBefore = processor.getContentSnapshot(otherKey);
     auto otherWorking = otherBefore->notes;
     otherWorking[0].pitch = 770.0f;
-    result = processor.commitNoteDraft(otherKey, otherBefore->notesRevision, otherWorking, "Other content");
+    result = processor.commitNoteBasedCorrectionDraft(otherKey, otherBefore->notesRevision, otherWorking, {}, NoteGeneratorParams{}, "Other content");
     if (!expect(result.status == Status::Applied && history.size() == 2,
                 "Second content must have an independent transaction"))
         return false;
@@ -80,7 +80,7 @@ bool runTransactions()
                 "Undo must retain each transaction's original content key"))
         return false;
     const auto undone = processor.getContentSnapshot(key);
-    result = processor.commitNoteDraft(key, undone->notesRevision, undone->notes, "Unchanged after undo");
+    result = processor.commitNoteBasedCorrectionDraft(key, undone->notesRevision, undone->notes, {}, NoteGeneratorParams{}, "Unchanged after undo");
     if (!expect(result.status == Status::NoChange && history.size() == 2,
                 "NoChange after undo must preserve the redo branch"))
         return false;
@@ -111,7 +111,7 @@ bool runCorrectionDraftTransaction()
 
     auto external = baseline->notes;
     external[0].pitch = 330.0f;
-    const auto newer = processor.commitNoteDraft(key, baseline->notesRevision, external, "External edit");
+    const auto newer = processor.commitNoteBasedCorrectionDraft(key, baseline->notesRevision, external, {}, NoteGeneratorParams{}, "External edit");
     const auto* expectedUndo = history.peekUndo();
     const NoteGeneratorParams params;
     const F0FrameRange range{0, 128};
@@ -168,7 +168,7 @@ bool runInsertionAndDeletionTransactions()
     const auto initial = processor.getContentSnapshot(key);
     auto inserted = initial->notes;
     inserted.push_back(makeNote(1.125, 1.375, 440.0f));
-    auto result = processor.commitNoteDraft(key, initial->notesRevision, inserted, "Insert draft note");
+    auto result = processor.commitNoteBasedCorrectionDraft(key, initial->notesRevision, inserted, {}, NoteGeneratorParams{}, "Insert draft note");
     if (!expect(result.status == Status::Applied && result.contentSnapshot->notes.size() == 3
                     && history.size() == 1,
                 "Draft insertion must commit as one transaction"))
@@ -186,7 +186,7 @@ bool runInsertionAndDeletionTransactions()
 
     auto deleted = afterInsert->notes;
     deleted.erase(deleted.begin() + 1);
-    result = processor.commitNoteDraft(key, afterInsert->notesRevision, deleted, "Delete draft note");
+    result = processor.commitNoteBasedCorrectionDraft(key, afterInsert->notesRevision, deleted, {}, NoteGeneratorParams{}, "Delete draft note");
     if (!expect(result.status == Status::Applied && result.contentSnapshot->notes.size() == 2
                     && result.contentSnapshot->notes[1].pitch == 440.0f && history.size() == 2,
                 "Draft deletion must commit the remaining notes as one transaction"))
@@ -226,8 +226,11 @@ bool runMixAutoSnapScope()
     const auto snapDrawnNote = commands->planAutoSnap(
         snapshot, std::vector<std::size_t>{1}, ScaleSnapConfig{}, NoteGeneratorParams{}, true);
     using SnapStatus = ContentAutoSnapPlan::Status;
-    return expect(snapOuterNotes.status == SnapStatus::NoChange,
-                  "A drawing between snapped selections must not trigger a recompute")
+    // 上游 6c6ce7e3 刻意移除了 no-op 短路：覆盖段的存在不证明 F0 等于目标，
+    // Snap 一律 Commit 重算（对齐上游 testSnapRecomputesEvenWhenStoredFieldsMatch）。
+    // 关键是写区语义：snap 目标之间的手绘段不被重算波及，snap 目标上的手绘段被替换。
+    return expect(snapOuterNotes.status == SnapStatus::Commit,
+                  "Snapping aligned notes still commits (coverage does not prove correctness)")
         && expect(snapDrawnNote.status == SnapStatus::Commit,
                   "A drawing on the selected note must be replaced by Snap");
 }
@@ -254,7 +257,7 @@ bool runMixParameterUndoRestoresLineBase()
     const auto before = processor.getContentSnapshot(key);
     const auto edit = processor.editSelectedNoteParameter(
         key, {0}, before->notesRevision, AudioEditingScheme::ParameterId::RetuneSpeed,
-        0.8f, 0.15f, 0.0f, 7.5f, "Mix Retune", true);
+        0.8f, 0.15f, "Mix Retune", true);
     if (!expect(edit.changed && edit.contentSnapshot && !edit.affectedRanges.empty(),
                 "The parameter edit must commit a curve change"))
         return false;

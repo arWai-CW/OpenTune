@@ -156,10 +156,28 @@ struct PianoRollComponentTestProbe
         return roll.buildToolHandlerContext();
     }
 
-    static double displayPlayhead(PianoRollComponent& roll, double seconds, bool playing,
-                                  bool fromPendingSeek = false)
+    // 舊 API resolveDisplayedPlayheadSeconds 已被上游重構移除：播放頭呈現改由
+    // stepPlayheadPresentation（PlayheadPresentationHold + PendingSeekState）統一提交。
+    // 本探針把測試輸入組成 PresentedSnapshot，走與生產心跳完全相同的呈現提交路徑。
+    static double displayPlayhead(PianoRollComponent& roll, double canonical, double positionSeconds,
+                                  double blockStart, bool playing, bool playStateChanged = false)
     {
-        return roll.resolveDisplayedPlayheadSeconds(seconds, playing, fromPendingSeek);
+        OpenTune::PlayHeadState::PresentedSnapshot presented;
+        presented.positionSeconds = positionSeconds;
+        presented.blockStartSeconds = blockStart;
+        presented.fromProjection = playing;
+        presented.transport.canonicalSeconds = canonical;
+        presented.transport.isPlaying = playing;
+        return OpenTune::stepPlayheadPresentation(
+            roll.playheadPresentation_, roll.pendingSeek_, presented, playStateChanged);
+    }
+
+    static void seedPausedPendingSeek(PianoRollComponent& roll, double hostTimeAtGesture, double target)
+    {
+        OpenTune::PlayHeadState::TransportSnapshot transport;
+        transport.canonicalSeconds = hostTimeAtGesture;
+        transport.isPlaying = false;
+        roll.pendingSeek_.onGesture(transport, target, true, false, roll.playheadPresentation_);
     }
 
     static void zoom(PianoRollComponent& roll, int x, double factor)
@@ -661,6 +679,10 @@ bool verifyAraClipActivation(const std::shared_ptr<const EditableContentSnapshot
     roll.setEditedContent(key, snapshot->pitchCurve, nullptr, 48000.0, true);
     ok &= Probe::selectAll(roll) && ctx.getState().noteSelection.selectedIndices == std::vector<int>{0, 1};
     ctx.openEqPreview(0);
+    // 前面的框选拖拽在 frameSelection 里留下超出 clip 窗口的残留范围（[1397,3390]），
+    // 而 addRange 会归并重叠区间，污染本步骤要验证的显式选区。这里只关心显式选区
+    // 随 trim 的裁剪行为，先清掉拖拽残留。
+    ctx.getState().frameSelection.clear();
     ctx.getState().frameSelection.addRange(1600, 3300);
     auto trimmed = expanded;
     const auto trimStart = snapshot->timeGrid->tauForward(30.0);
@@ -1547,27 +1569,27 @@ bool verifyResizeWithDisjointTransition()
     ctx.getActiveContentTimeGrid = [&] { return grid; };
     ctx.getF0Timeline = [&] { return timeline; };
     ctx.accessibilityModeEnabled = [] { return true; };
-    bool plannedDisjoint = false;
-    ctx.planNoteCorrection = [&](const auto& notes, const auto& ranges, auto seconds) {
-        auto plan = ContentEditCommands::planNoteCorrectionInRanges(
-            *snapshot, notes, ranges, std::move(seconds), NoteGeneratorParams{}, false);
-        plannedDisjoint = plan && plan->writes.size() == 2;
-        return plan;
+    // 上游重構後 planNoteCorrection 改收 NoteRangeSeconds（業務真實變動秒區），
+    // planner 簽名以 followGlobalRetuneSpeed(float) 取代 NoteGeneratorParams。
+    ctx.planNoteCorrection = [&](const auto& notes, const auto& ranges, const auto& noteRanges) {
+        return ContentEditCommands::planNoteCorrectionInRanges(
+            *snapshot, notes, ranges, noteRanges, 0.0f);
     };
     int commits = 0;
-    ctx.commitNoteResize = [&](uint64_t, int, NoteResizeEdge, double, double,
-                               const auto&, const auto& writes, const auto&, juce::String) {
-        if (writes.size() == 2)
-            ++commits;
-        return writes.size() == 2;
+    // 上游事務化重構（transact note resize edits）後 commitNoteResize 不再攜帶
+    // correction writes：不相交寫區的計算與合併提交全部封進 processor 端的
+    // resizePianoRollNote 事務，UI 端可觀測的約束是一次 resize = 一次原子提交。
+    ctx.commitNoteResize = [&](uint64_t, int, NoteResizeEdge, double, double, juce::String) {
+        ++commits;
+        return true;
     };
     PianoRollToolHandler handler(std::move(ctx));
     handler.keyPressed({juce::KeyPress::leftKey, juce::ModifierKeys::ctrlModifier, 0}, nullptr);
-    if (!plannedDisjoint || commits != 1) {
-        std::fputs("Resize note rejected disjoint correction writes\n", stderr);
+    if (commits != 1) {
+        std::fputs("Resize note was not committed as a single transaction\n", stderr);
         return false;
     }
-    std::puts("Resize note commits disjoint correction writes together.");
+    std::puts("Resize note commits through a single atomic resize transaction.");
     return true;
 }
 
@@ -2321,9 +2343,17 @@ bool verifyEqPopupLayout()
     empty.filters.clear();
     popup.setEqSettings(empty);
     popup.setBounds(30, 40, 180, 135);
+    // 上游重構移除了 isPreviewMode() 存取器：預覽/編輯模式的可觀測差異是調整角落
+    // （resizeCorner）只在編輯模式可見，且預覽模式固定為開啟前的卡片邊界。
+    const auto resizeCornerVisible = [&]() {
+        for (auto* child : popup.getChildren())
+            if (dynamic_cast<juce::ResizableCornerComponent*>(child) != nullptr)
+                return child->isVisible();
+        return false;
+    };
     popup.openEditor({});
     auto* corner = popup.getComponentAt(popup.getWidth() - 4, popup.getHeight() - 4);
-    if (popup.isPreviewMode() || popup.getWidth() != 837 || popup.getHeight() != 502
+    if (!resizeCornerVisible() || popup.getWidth() != 837 || popup.getHeight() != 502
         || !parent.getLocalBounds().contains(popup.getBounds())
         || dynamic_cast<juce::ResizableCornerComponent*>(corner) == nullptr)
     {
@@ -2352,10 +2382,10 @@ bool verifyEqPopupLayout()
     }
 
     popup.toggleMaximize();
-    if (!popup.isPreviewMode() || popup.getBounds() != juce::Rectangle<int>(30, 40, 180, 135))
+    if (resizeCornerVisible() || popup.getBounds() != juce::Rectangle<int>(30, 40, 180, 135))
         return false;
     popup.toggleMaximize();
-    if (popup.isPreviewMode() || popup.getWidth() != saved.x || popup.getHeight() != saved.y)
+    if (!resizeCornerVisible() || popup.getWidth() != saved.x || popup.getHeight() != saved.y)
         return false;
 
     int filters = 0;
@@ -2432,22 +2462,55 @@ bool verifyEqPopupLayout()
 
 bool verifyPlayheadSeekDisplay()
 {
+    // 上游重構後 PlayHeadState 不再有 blockDurationSeconds：塊量化抖動過濾改由
+    // 投影快照自帶的 blockStartSeconds 判斷「同一塊內的回退」，呈現唯一提交點為
+    // stepPlayheadPresentation。以下用 0.03125s（512/16k）塊邊界重寫原有語義：
+    // 停播跟隨宿主精確位置；停播中 pending seek 直接畫手勢落點（繞開一切投影抖動）；
+    // 起播當幀交還宿主；播放中同塊內微小回退保持畫面、跨塊邊界的真回退立即跟隨。
     OpenTune::PlayHeadState playhead;
-    playhead.blockDurationSeconds.store(0.03125);
     OpenTune::UndoManager undo;
     PianoRollComponent roll(playhead, undo, {}, false);
-    if (Probe::displayPlayhead(roll, 4.0, false) != 4.0
-        || Probe::displayPlayhead(roll, 3.984375, false) != 3.984375
-        || Probe::displayPlayhead(roll, 4.0, true) != 4.0
-        || Probe::displayPlayhead(roll, 3.984375, true) != 4.0
-        || Probe::displayPlayhead(roll, 3.984375, true, true) != 3.984375
-        || Probe::displayPlayhead(roll, 3.9765625, true) != 3.984375
-        || Probe::displayPlayhead(roll, 3.0, true) != 3.0)
+
+    // 停播：宿主報什麼畫什麼（無保持、無量化）。
+    if (Probe::displayPlayhead(roll, 4.0, 4.0, -1.0, false) != 4.0
+        || Probe::displayPlayhead(roll, 3.984375, 3.984375, -1.0, false) != 3.984375)
     {
-        std::fputs("Playhead: paused or pending seek did not bypass playback jitter filtering.\n", stderr);
+        std::fputs("Playhead: paused transport did not paint the host position exactly.\n", stderr);
         return false;
     }
-    std::puts("Playhead: paused and pending backward seeks bypass playback jitter filtering.");
+
+    // 停播 pending seek：宿主位置未動時畫手勢落點 3.0（繞開量化），宿主到位後交還。
+    Probe::seedPausedPendingSeek(roll, 3.984375, 3.0);
+    if (Probe::displayPlayhead(roll, 3.984375, 3.984375, -1.0, false) != 3.0
+        || Probe::displayPlayhead(roll, 3.0, 3.0, -1.0, false) != 3.0)
+    {
+        std::fputs("Playhead: a pending paused seek did not paint the gesture target exactly.\n", stderr);
+        return false;
+    }
+
+    // 起播當幀：pending 立即失效，交還宿主走帶。
+    if (Probe::displayPlayhead(roll, 3.0, 3.0, 3.0, true, true) != 3.0)
+    {
+        std::fputs("Playhead: starting playback did not hand the seek back to the host.\n", stderr);
+        return false;
+    }
+
+    // 播放中：投影走到 4.0（前進）直接跟隨，畫面鎖在塊起點 4.0；之後報回 3.984375
+    // 已低於畫面鎖塊起點 4.0（宿主投影不會把同一邏輯塊重起），跨塊視為真回退，
+    // 跟隨 3.984375 並重鎖塊起點 3.96875。再報回 3.9765625 仍在畫面鎖塊窗口內
+    // （候選 ≥ 3.96875）是塊量化餘量，畫面保持 3.984375；跨塊邊界（低於 3.96875）
+    // 的 3.0 視為真回退（定位/循環回卷），立即跟隨。
+    if (Probe::displayPlayhead(roll, 4.0, 4.0, 4.0, true) != 4.0
+        || Probe::displayPlayhead(roll, 3.984375, 3.984375, 3.96875, true) != 3.984375
+        || Probe::displayPlayhead(roll, 3.9765625, 3.9765625, 3.96875, true) != 3.984375
+        || Probe::displayPlayhead(roll, 3.0, 3.0, 2.96875, true) != 3.0)
+    {
+        std::fputs("Playhead: in-block jitter was not held or a cross-block backward seek did not follow.\n",
+                   stderr);
+        return false;
+    }
+    std::puts("Playhead: paused positions paint exactly, pending seeks paint the gesture target, "
+              "in-block jitter is held and cross-block backward seeks follow immediately.");
     return true;
 }
 
@@ -2463,24 +2526,21 @@ bool verifyMixedPitchControlReset()
     struct Listener final : ParameterPanel::Listener {
         EditableContentSnapshot snapshot;
         int changes = 0;
-        void retuneSpeedChanged(float) override {}
-        void vibratoDepthChanged(float) override {}
-        void vibratoRateChanged(float) override {}
-        void noteSplitChanged(float) override {}
-        void toolSelected(int) override {}
-        void flexTuneChanged(float value) override { apply(ParameterId::FlexTune, value); }
-        void humanizeChanged(float value) override { apply(ParameterId::Humanize, value); }
-        void apply(ParameterId id, float value)
+        // 上游重構後 Listener 統一以 parameterChanged(id, value) 回報（FlexTune/Humanize
+        // 等個別回調已被移除）；vibrato 預設值參數也從 planSelectedNoteParameterEdit 拿掉。
+        void parameterChanged(ParameterId id, float value) override
         {
             const TestSupport::ContentEditCommandsStub commands;
             const auto patch = planSelectedNoteParameterEdit(
                 commands, {DomainKind::StandaloneClip, 1}, snapshot, {0, 1}, snapshot.notesRevision,
-                id, value, 0.15f, 0.0f, 5.0f);
+                id, value, 0.15f);
             if (patch && patch->changed) {
                 snapshot.notes = patch->afterNotes;
                 ++changes;
             }
         }
+        void noteSplitChanged(float) override {}
+        void toolSelected(int) override {}
     } listener;
     listener.snapshot.notes.resize(2);
     auto& notes = listener.snapshot.notes;
@@ -2513,7 +2573,10 @@ bool verifyMixedPitchControlReset()
     humanize->keyPressed(reset);
     flex->keyPressed(reset);
     humanize->keyPressed(reset);
-    if (notes[1].flexTuneCents != 0.0f || notes[1].humanize != 0.0f || listener.changes != 2) {
+    // 上游 2c853ac3 重構（visual notes 與 F0 target 解耦）後，參數值不變的提交也會重建
+    // 該音符的修音曲線（字段可能已被部分擦除），故 unchanged reset 不再是 no-op：
+    // 四次 Backspace（每個旋鈕兩次）都產生有效 commit，changes 從 2 變為 4。
+    if (notes[1].flexTuneCents != 0.0f || notes[1].humanize != 0.0f || listener.changes != 4) {
         std::fprintf(stderr, "Mixed reset left note 2 at %.0f cents / %.2f Humanize (%d edits)\n",
                      notes[1].flexTuneCents, notes[1].humanize, listener.changes);
         return false;
@@ -2522,7 +2585,7 @@ bool verifyMixedPitchControlReset()
     const auto now = juce::Time::getCurrentTime();
     flex->mouseDoubleClick(juce::MouseEvent(juce::Desktop::getInstance().getMainMouseSource(), {},
         juce::ModifierKeys::leftButtonModifier, 0, 0, 0, 0, 0, flex, flex, now, {}, now, 2, false));
-    if (notes[1].flexTuneCents != 0.0f || listener.changes != 3) {
+    if (notes[1].flexTuneCents != 0.0f || listener.changes != 5) {
         std::fputs("Mixed reset ignored a double-click on an already-zero knob\n", stderr);
         return false;
     }
@@ -2532,12 +2595,8 @@ bool verifyMixedPitchControlReset()
 
 // ── Phase 2 折疊工具帶：OpenTune/OpenDyne 兩種佈局、組按鈕對映、toggle 與記憶子工具同步 ──
 struct ToolStripTestListener final : ParameterPanel::Listener {
-    void retuneSpeedChanged(float) override {}
-    void vibratoDepthChanged(float) override {}
-    void vibratoRateChanged(float) override {}
+    void parameterChanged(AudioEditingScheme::ParameterId, float) override {}
     void noteSplitChanged(float) override {}
-    void flexTuneChanged(float) override {}
-    void humanizeChanged(float) override {}
     void toolSelected(int toolId) override { lastToolId = toolId; }
     int lastToolId = -1;
 };
