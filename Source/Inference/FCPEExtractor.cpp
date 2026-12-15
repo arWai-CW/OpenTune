@@ -257,7 +257,9 @@ std::vector<float> FCPEExtractor::extractF0(
     const float* audio,
     size_t length,
     int sampleRate,
-    Ort::RunOptions& runOptions)
+    Ort::RunOptions& runOptions,
+    std::function<void(float)> progressCallback,
+    std::function<void(const std::vector<float>&, int)> partialCallback)
 {
     if (!audio || length == 0)
         throw std::invalid_argument("[FCPE] audio is null or empty");
@@ -272,6 +274,7 @@ std::vector<float> FCPEExtractor::extractF0(
     if (!preflight.success)
         throw std::runtime_error(preflight.errorMessage);
 
+    if (progressCallback) progressCallback(0.1f);
     std::vector<float> audio16k;
     if (sampleRate != SAMPLE_RATE)
         audio16k = resampler_->downsampleForInference(audio, length, sampleRate, SAMPLE_RATE);
@@ -280,6 +283,8 @@ std::vector<float> FCPEExtractor::extractF0(
 
     if (audio16k.empty())
         throw std::runtime_error("[FCPE] Resampling failed");
+
+    if (progressCallback) progressCallback(0.3f);
 
     // ---- 前处理：对齐 RMVPEExtractor ----
 
@@ -302,6 +307,8 @@ std::vector<float> FCPEExtractor::extractF0(
     for (auto& sample : audio16k)
         if (std::abs(sample) < kNoiseGateThreshold)
             sample = 0.0f;
+
+    if (progressCallback) progressCallback(0.5f);
 
     auto mel = extractMel(audio16k);
     if (mel.empty())
@@ -337,6 +344,8 @@ std::vector<float> FCPEExtractor::extractF0(
     const char* outputNames[] = {"latent"};
     std::vector<Ort::Value> inputTensors;
     inputTensors.push_back(std::move(inputTensor));
+
+    if (progressCallback) progressCallback(0.6f);
 
     static F0RunDurationEstimate runDuration;
     if (analysisProgress_ != nullptr)
@@ -416,6 +425,8 @@ std::vector<float> FCPEExtractor::extractF0(
     if (referenceHarmonyResult_ != nullptr)
         *referenceHarmonyResult_ = ReferenceHarmony::detect(outputData, outFrames, confidenceThreshold_);
 
+    if (progressCallback) progressCallback(0.8f);
+
     auto f0 = decodeF0(outputData, outFrames, confidenceThreshold_);
 
     // ---- 后处理：对齐官方 torchfcpe infer() ----
@@ -433,6 +444,10 @@ std::vector<float> FCPEExtractor::extractF0(
         for (auto& v : f0)
             if (v > f0Max_) v = f0Max_;
     }
+
+    if (partialCallback && !f0.empty())
+        partialCallback(f0, 0);
+    if (progressCallback) progressCallback(1.0f);
 
     return f0;
 }

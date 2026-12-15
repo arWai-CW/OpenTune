@@ -28,7 +28,9 @@ public:
         const float* audio,
         size_t length,
         int sampleRate,
-        Ort::RunOptions& runOptions
+        Ort::RunOptions& runOptions,
+        std::function<void(float)> progressCallback = nullptr,
+        std::function<void(const std::vector<float>&, int)> partialCallback = nullptr
     ) override;
 
     int getHopSize() const override { return HOP; }
