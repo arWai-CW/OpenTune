@@ -960,7 +960,6 @@ void OpenTuneAudioProcessor::initializeRuntimeStateOnce()
             return changed;
         }
 
-        // 逐目标音符、逐字段判定本次请求是否带来实际变化：存储值为哨兵（< 0）时
         OpenTuneAudioProcessor& proc_;
     };
     auto commands = std::make_shared<ProcessorContentCommands>(*this);
