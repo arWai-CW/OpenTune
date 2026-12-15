@@ -36,7 +36,7 @@ const std::array<juce::Colour, 10> EqGraphRenderer::kPalette = {
 // 颜色常量
 // ============================================================================
 
-juce::Colour EqGraphRenderer::backgroundColor() { return juce::Colour(Aurora::Colors::PianoRollBg); }
+juce::Colour EqGraphRenderer::backgroundColor() { return UIColors::pianoRollBackground; }
 juce::Colour EqGraphRenderer::gridMajorColor() { return juce::Colour(0x596D7681u); }
 juce::Colour EqGraphRenderer::axisLabelColor() { return juce::Colour(0xFFAAB4C0u); }
 juce::Colour EqGraphRenderer::combinedCurveColor() { return juce::Colour::fromRGB(255, 200, 72); }

@@ -173,7 +173,7 @@ void TrackPanelComponent::paint(juce::Graphics& g)
         UIColors::drawShadow(g, bounds);
         UIColors::fillTrackPanelBackground(g, bounds, style.panelRadius);
     }
-    else if (themeId == ThemeId::DarkBlueGrey) {
+    else if (Theme::isFlatDark(themeId)) {
         // Draw Soft Shadow for the whole panel
         UIColors::drawShadow(g, bounds);
         
@@ -407,7 +407,7 @@ void TrackPanelComponent::paint(juce::Graphics& g)
                 g.strokePath(cardShape, juce::PathStrokeType(0.5f));
             }
         }
-        else if (themeId == ThemeId::DarkBlueGrey)
+        else if (Theme::isFlatDark(themeId))
         {
             // 深蓝灰：清爽线条 + 轻洗色强调（避免厚重黑边）
             auto activeBg = UIColors::backgroundLight.brighter(0.03f);

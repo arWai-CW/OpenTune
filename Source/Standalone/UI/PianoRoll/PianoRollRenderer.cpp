@@ -270,7 +270,7 @@ void PianoRollRenderer::drawUnvoicedFrameBands(juce::Graphics& g,
     if (originalF0.empty())
         return;
 
-    const auto bandColour = UIColors::currentThemeId() == ThemeId::DarkBlueGrey
+    const auto bandColour = Theme::isFlatDark(UIColors::currentThemeId())
         ? UIColors::backgroundDark.withAlpha(0.28f)
         : UIColors::backgroundMedium.withAlpha(0.22f);
     g.setColour(bandColour);

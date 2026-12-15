@@ -55,6 +55,7 @@
     { Keys::kDeleteTrack, "刪除軌道" },
     { Keys::kTheme, "主題" },
     { Keys::kThemeAurora, "極光玻璃" },
+    { Keys::kThemeNeutralGray, "中性灰" },
     { Keys::kMouseTrail, "滑鼠軌跡" },
     { Keys::kOff, "關閉" },
     { Keys::kReferenceTrack, "音高參考軌" },

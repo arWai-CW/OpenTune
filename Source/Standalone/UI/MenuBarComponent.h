@@ -145,6 +145,7 @@ private:
         NoteNameModeHide,
         ShowUnvoicedFrames,
         ThemeAurora,
+        ThemeNeutralGray,
 
         MouseTrailNone = 150,
         MouseTrailClassic,

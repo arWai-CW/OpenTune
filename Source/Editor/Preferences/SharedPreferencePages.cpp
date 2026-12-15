@@ -98,11 +98,18 @@ public:
         initialiseLabel(themeLabel_, LOC(kTheme));
         addAndMakeVisible(themeLabel_);
 
-        // 主题只有 Aurora 一项，且状态真源在 AppPreferences 读入时已归一到可见集合：
-        // 下拉只展示当前主题，没有第二个可选值，因此不挂 onChange。
-        constexpr int kThemeItemId = 1;
-        themeSelector_.addItem(LOC(kThemeAurora), kThemeItemId);
-        themeSelector_.setSelectedId(kThemeItemId, juce::dontSendNotification);
+        // AppPreferences 读入时已把主题归一到这两个可见选项。
+        static constexpr int kAuroraItemId = 1;
+        static constexpr int kNeutralGrayItemId = 2;
+        themeSelector_.addItem(LOC(kThemeAurora), kAuroraItemId);
+        themeSelector_.addItem(LOC(kThemeNeutralGray), kNeutralGrayItemId);
+        themeSelector_.setSelectedId(state.shared.theme == ThemeId::NeutralGray ? kNeutralGrayItemId : kAuroraItemId,
+                                     juce::dontSendNotification);
+        themeSelector_.onChange = [this] {
+            appPreferences_.setTheme(themeSelector_.getSelectedId() == kNeutralGrayItemId ? ThemeId::NeutralGray
+                                                                                         : ThemeId::Aurora);
+            notifyChanged();
+        };
         initialiseComboBox(themeSelector_);
         addAndMakeVisible(themeSelector_);
 

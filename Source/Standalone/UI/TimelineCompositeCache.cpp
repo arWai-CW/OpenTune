@@ -21,7 +21,8 @@ bool ForegroundGenerationSignature::operator==(const ForegroundGenerationSignatu
         && renderScale == o.renderScale
         && trackHeight == o.trackHeight
         && contentRevision == o.contentRevision
-        && selectionRevision == o.selectionRevision;
+        && selectionRevision == o.selectionRevision
+        && themeId == o.themeId;
 }
 
 void TimelineCompositeCache::prepare(

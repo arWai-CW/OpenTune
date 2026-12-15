@@ -216,6 +216,7 @@ constexpr const char* kTrackColor = "Track Color";
 constexpr const char* kDeleteTrack = "Delete Track";
 constexpr const char* kTheme = "Theme";
 constexpr const char* kThemeAurora = "Aurora Glass";
+constexpr const char* kThemeNeutralGray = "Neutral Gray";
 constexpr const char* kMouseTrail = "Mouse Trail";
 constexpr const char* kOff = "Off";
 constexpr const char* kReferenceTrack = "Pitch Reference Track";
@@ -606,6 +607,7 @@ inline juce::String get(Language lang, const char* key)
         { Keys::kDeleteTrack, "Delete Track", "删除轨道", "トラックを削除", "Удалить дорожку", "Eliminar pista" },
         { Keys::kTheme, "Theme", "主题", "テーマ", "Тема", "Tema" },
         { Keys::kThemeAurora, "Aurora Glass", "极光玻璃", "オーロラグラス", "Аврора", "Aurora cristal" },
+        { Keys::kThemeNeutralGray, "Neutral Gray", "中性灰", "ニュートラルグレー", "Нейтральный серый", "Gris neutro" },
         { Keys::kMouseTrail, "Mouse Trail", "鼠标轨迹", "マウストレイル", "След мыши", "Ratón" },
         { Keys::kOff, "Off", "关闭", "オフ", "Выкл", "Apagado" },
         { Keys::kReferenceTrack, "Pitch Reference Track", "音高参考轨", "ピッチ参照トラック", "Дорожка-ориентир высоты тона", "Pista de referencia tonal" },

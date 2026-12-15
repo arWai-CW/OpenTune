@@ -3048,7 +3048,7 @@ void PianoRollComponent::drawSelectionBox(juce::Graphics& g, const PianoRollTime
     float strokeAlpha = 0.5f;
     float strokeThickness = 1.0f;
 
-    if (themeId == ThemeId::DarkBlueGrey) {
+    if (Theme::isFlatDark(themeId)) {
         fill = juce::Colours::white;
         stroke = juce::Colours::white;
         fillAlpha = 0.20f;
@@ -3345,6 +3345,7 @@ void PianoRollComponent::drawFixedChrome(juce::Graphics& g, juce::Rectangle<int>
         juce::Graphics::ScopedSaveState css(g);
         g.reduceClipRegion(chromePath);
         switch (UIColors::currentThemeId()) {
+            case ThemeId::NeutralGray:
             case ThemeId::DarkBlueGrey: UIColors::fillSoothe2SpectrumBackground(g, juce::Rectangle<float>(0, 0, static_cast<float>(imgW), static_cast<float>(imgH)), UIColors::cornerRadius); break;
             case ThemeId::Aurora: g.setColour(UIColors::rollBackground); g.fillPath(chromePath); break;
             case ThemeId::BlueBreeze: UIColors::fillMistedTimelineField(g, juce::Rectangle<float>(0,0,static_cast<float>(imgW),static_cast<float>(imgH)), UIColors::cornerRadius); break;

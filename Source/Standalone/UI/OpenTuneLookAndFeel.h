@@ -297,7 +297,7 @@ public:
 
         auto themeId = UIColors::currentThemeId();
 
-        if (themeId == ThemeId::DarkBlueGrey)
+        if (Theme::isFlatDark(themeId))
         {
             drawDarkBlueGreyButton(g, button, bounds, radius, shouldDrawButtonAsHighlighted, shouldDrawButtonAsDown, base);
         }
@@ -486,7 +486,7 @@ public:
 
         // Dark Blue-Grey：清爽、线条明快。设计原则：不用“大面积纯强调色填充”，而是用“细描边 + 轻洗色”表达激活；阴影使用冷色环境阴影，减少厚重纯黑。
         const auto themeId = UIColors::currentThemeId();
-        if (themeId != ThemeId::DarkBlueGrey)
+        if (!Theme::isFlatDark(themeId))
         {
             // 防御性：本函数只为 DarkBlueGrey 设计
             return;
@@ -596,7 +596,7 @@ public:
         }
 
         const auto themeId = UIColors::currentThemeId();
-        if (themeId != ThemeId::DarkBlueGrey
+        if (!Theme::isFlatDark(themeId)
             && themeId != ThemeId::BlueBreeze
             && themeId != ThemeId::Overdose)
         {
@@ -849,7 +849,7 @@ public:
         float thumbH = 10.0f;
         juce::Rectangle<float> thumb(bounds.getCentreX() - thumbW * 0.5f, sliderPos - thumbH * 0.5f, thumbW, thumbH);
 
-        if (themeId == ThemeId::DarkBlueGrey)
+        if (Theme::isFlatDark(themeId))
         {
             drawDarkBlueGreySliderThumb(g, thumb, themeStyle);
         }
@@ -969,7 +969,7 @@ public:
 
         juce::Rectangle<float> knob(cx - radius, cy - radius, radius * 2.0f, radius * 2.0f);
 
-        if (themeId == ThemeId::DarkBlueGrey)
+        if (Theme::isFlatDark(themeId))
         {
             drawDarkBlueGreyKnob(g, bounds, cx, cy, radius, angle, rotaryStartAngle, rotaryEndAngle, themeStyle, slider);
         }
@@ -1108,7 +1108,7 @@ public:
         const auto themeId = UIColors::currentThemeId();
         auto bg = textEditor.findColour(juce::TextEditor::backgroundColourId);
 
-        if (themeId == ThemeId::DarkBlueGrey)
+        if (Theme::isFlatDark(themeId))
         {
             juce::ColourGradient grad(bg.brighter(0.05f), 0.0f, 0.0f, bg.darker(0.06f), 0.0f, static_cast<float>(height), false);
             g.setGradientFill(grad);
@@ -1189,7 +1189,7 @@ public:
                 }
                 else
                 {
-                    if (themeId == ThemeId::DarkBlueGrey)
+                    if (Theme::isFlatDark(themeId))
                         border = UIColors::panelBorder.withAlpha(0.72f);
                     g.setColour(border);
                     g.drawRoundedRectangle(0.5f, 0.5f, static_cast<float>(width) - 1.0f, static_cast<float>(height) - 1.0f, style.fieldRadius, style.strokeThin);
@@ -1261,7 +1261,7 @@ public:
         auto bg = box.findColour(juce::ComboBox::backgroundColourId);
         // 背景与 UnifiedToolbarButton 一致缩进 2px，视觉高度统一 36px
         const auto bgBounds = boxBounds.reduced(2.0f);
-        if (themeId == ThemeId::DarkBlueGrey)
+        if (Theme::isFlatDark(themeId))
         {
             g.setColour(bg);
             g.fillRoundedRectangle(bgBounds, cornerSize);
@@ -1273,7 +1273,7 @@ public:
         }
 
         auto outline = box.findColour(juce::ComboBox::outlineColourId);
-        if (themeId == ThemeId::DarkBlueGrey)
+        if (Theme::isFlatDark(themeId))
             outline = UIColors::panelBorder.withAlpha(0.74f);
         g.setColour(outline);
         g.drawRoundedRectangle(bgBounds.reduced(0.5f, 0.5f), cornerSize, style.strokeThin);
@@ -1460,7 +1460,11 @@ public:
         auto bg = window.findColour(juce::DocumentWindow::backgroundColourId);
         auto titleBarBg = bg;
 
-        if (themeId == ThemeId::DarkBlueGrey)
+        if (themeId == ThemeId::NeutralGray)
+        {
+            titleBarBg = UIColors::backgroundDark;
+        }
+        else if (themeId == ThemeId::DarkBlueGrey)
         {
             auto base = juce::Colour { 0xFF8FA3B5 };
             titleBarBg = base.darker(0.15f);
@@ -1469,7 +1473,7 @@ public:
         g.setColour(titleBarBg);
         g.fillRect(bounds);
 
-        g.setColour(UIColors::panelBorder.withAlpha(themeId == ThemeId::DarkBlueGrey ? 0.55f : 0.9f));
+        g.setColour(UIColors::panelBorder.withAlpha(Theme::isFlatDark(themeId) ? 0.55f : 0.9f));
         g.drawLine(bounds.getX(), bounds.getBottom() - 1.0f, bounds.getRight(), bounds.getBottom() - 1.0f, style.strokeThin);
 
         auto titleArea = juce::Rectangle<int>(titleSpaceX, 0, titleSpaceW, h);
@@ -1594,7 +1598,7 @@ public:
             thumbPressed = juce::Colour(BlueBreeze::Colors::ControlPressed);
             highlight = juce::Colour(BlueBreeze::Colors::SourceLight);
         }
-        else if (themeId == ThemeId::DarkBlueGrey)
+        else if (Theme::isFlatDark(themeId))
         {
             // DarkBlueGrey 主题 - 浅灰色调
             trackBg = UIColors::backgroundLight.darker(0.15f);
