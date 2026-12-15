@@ -810,9 +810,14 @@ bool ReferenceEditor::LeadCacheEntry::hasUsablePitch() const
 
 bool ReferenceEditor::hasUsableIsolatedLead() const
 {
-    return std::any_of(harmonyInputs_.begin(), harmonyInputs_.end(), [this](const auto& input) {
-        return leadCache_.at(input.cacheKey()).hasUsablePitch();
-    });
+    // Every harmony region must be isolated, so the switch never mixes isolated and original curves.
+    const auto isolated = [this](const auto& input) {
+        return leadCache_.at(input.cacheKey()).isolatedPitch != nullptr;
+    };
+    return std::all_of(harmonyInputs_.begin(), harmonyInputs_.end(), isolated)
+        && std::any_of(harmonyInputs_.begin(), harmonyInputs_.end(), [this](const auto& input) {
+               return leadCache_.at(input.cacheKey()).hasUsablePitch();
+           });
 }
 
 bool ReferenceEditor::focusedOnReferenceTrack() const
