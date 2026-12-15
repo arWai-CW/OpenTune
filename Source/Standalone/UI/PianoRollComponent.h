@@ -846,6 +846,8 @@ private:
     struct PendingAraActivation {
         uint64_t regionId;
         juce::MouseEvent mouseDown;
+        bool allowBoxSelection;
+        bool dragged = false;
     };
     std::optional<PendingAraActivation> pendingAraActivation_;
     ContentKey pendingInitialF0ViewContentKey_;

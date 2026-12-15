@@ -658,6 +658,22 @@ bool verifyAraClipActivation(const std::shared_ptr<const EditableContentSnapshot
     roll.setTimelineContentPlacements({other, moved});
     roll.setEditedContent(key, snapshot->pitchCurve, nullptr, 48000.0, true);
     ok &= !Probe::hasEqPopup(roll) && ctx.getState().noteSelection.empty();
+
+    const TimelineContentPlacement overlapping{key, {3.0, 2.0, 24.0, 2.0}, juce::Colours::cyan, 3};
+    roll.setTimelineContentPlacements({overlapping, active});
+    roll.setEditedContent(key, snapshot->pitchCurve, nullptr, 48000.0, true);
+    Probe::setCurrentTool(roll, ToolId::Eraser);
+    const auto onInactiveNote = posAt(4.0, noteY);
+    const auto eraserEnd = posAt(4.5, noteY);
+    listener.requested = 0;
+    Probe::toolbarMouseDown(roll, event(onInactiveNote, onInactiveNote));
+    Probe::toolbarMouseDrag(roll, event(eraserEnd, onInactiveNote));
+    ok &= !ctx.getState().eraser.isErasing && ctx.getState().eraser.startFrame < 0;
+    Probe::toolbarMouseUp(roll, event(eraserEnd, onInactiveNote));
+    ok &= listener.requested == 0;
+    Probe::toolbarMouseDown(roll, event(onInactiveNote, onInactiveNote));
+    Probe::toolbarMouseUp(roll, event(onInactiveNote, onInactiveNote));
+    ok &= listener.requested == active.araRegionId;
     roll.removeListener(&listener);
     if (!ok)
         std::fputs("ARA clip activation or active-only selection failed\n", stderr);

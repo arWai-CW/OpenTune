@@ -263,6 +263,7 @@ public:
     void setPitchGridMode(PitchGridMode mode) { pitchGridMode_ = mode; }
     void mouseMove(const juce::MouseEvent& e);
     void mouseDown(const juce::MouseEvent& e);
+    bool beginInactiveClipBoxSelection(const juce::MouseEvent& e);
     void mouseDrag(const juce::MouseEvent& e);
     void mouseUp(const juce::MouseEvent& e);
     // ⚡️ §8.4 — double-click insert (Time tool only)

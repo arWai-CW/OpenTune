@@ -5929,10 +5929,19 @@ void PianoRollComponent::dispatchMouseDown(const juce::MouseEvent& e) {
             };
             const bool inActive = coversClick(*active);
             if (!inActive || !hitsNote(*active)) {
+                const TimelineContentPlacement* emptyClip = nullptr;
                 for (auto it = timelineContentPlacements_.rbegin(); it != timelineContentPlacements_.rend(); ++it) {
-                    if (&*it == active || it->araRegionId == 0 || !coversClick(*it) || (inActive && !hitsNote(*it)))
+                    if (&*it == active || it->araRegionId == 0 || !coversClick(*it))
                         continue;
-                    pendingAraActivation_.emplace(PendingAraActivation{it->araRegionId, e});
+                    if (hitsNote(*it)) {
+                        pendingAraActivation_.emplace(PendingAraActivation{it->araRegionId, e, false});
+                        return;
+                    }
+                    if (!inActive && emptyClip == nullptr)
+                        emptyClip = &*it;
+                }
+                if (emptyClip != nullptr) {
+                    pendingAraActivation_.emplace(PendingAraActivation{emptyClip->araRegionId, e, true});
                     return;
                 }
             }
@@ -5999,13 +6008,17 @@ void PianoRollComponent::dispatchMouseDown(const juce::MouseEvent& e) {
 
 void PianoRollComponent::dispatchMouseDrag(const juce::MouseEvent& e) {
     if (pendingAraActivation_) {
+        if (pendingAraActivation_->dragged)
+            return;
         const auto delta = e.getPosition() - pendingAraActivation_->mouseDown.getPosition();
         constexpr int threshold = PianoRollInteractionPolicy::kDragThresholdPx;
         if (delta.getDistanceSquaredFromOrigin() <= threshold * threshold)
             return;
-        const auto pending = *pendingAraActivation_;
+        pendingAraActivation_->dragged = true;
+        if (!pendingAraActivation_->allowBoxSelection
+            || !toolHandler_->beginInactiveClipBoxSelection(pendingAraActivation_->mouseDown))
+            return;
         pendingAraActivation_.reset();
-        toolHandler_->mouseDown(pending.mouseDown);
     }
     if (openDyneZoomPanActive_) {
         updateOpenDyneZoomPan(e);
@@ -6070,10 +6083,13 @@ void PianoRollComponent::dispatchMouseUp(const juce::MouseEvent& e) {
     if (pendingAraActivation_) {
         dispatchMouseDrag(e);
         if (pendingAraActivation_) {
-            const auto regionId = pendingAraActivation_->regionId;
+            const auto pending = *pendingAraActivation_;
             pendingAraActivation_.reset();
+            if (pending.dragged)
+                return;
             if (isShowing())
                 grabKeyboardFocus();
+            const auto regionId = pending.regionId;
             listeners_.call([regionId](Listener& listener) { listener.araRegionActivationRequested(regionId); });
             return;
         }
