@@ -40,6 +40,12 @@ public:
 
     std::function<void()> onCommit;
 
+    bool hasPendingKeyboardEdit() const
+    {
+        const auto* box = valueBox();
+        return pending_ || (box != nullptr && box->isBeingEdited());
+    }
+
     void commitPending()
     {
         if (!pending_)

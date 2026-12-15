@@ -501,7 +501,27 @@ bool verifyAraPlayheadClipFollow()
     const std::vector<TimelineContentPlacement> firstActive{first, second, third};
     const std::vector<TimelineContentPlacement> secondActive{second, first, third};
     PluginUI::AraPlayheadClipFollow follow;
+    a11y::AccessibleKnob knob;
+    knob.setRange(0.0, 100.0, 1.0);
+    int commits = 0;
+    knob.onCommit = [&] { ++commits; };
 
+    if (follow.update(firstActive, 1.0, true, false) != 0
+        || !knob.keyPressed(juce::KeyPress(juce::KeyPress::upKey))
+        || !knob.hasPendingKeyboardEdit()
+        || follow.update(firstActive, 2.25, true, knob.hasPendingKeyboardEdit()) != 0
+        || commits != 0) {
+        std::fputs("ARA clip follow did not defer a switch during a pending keyboard parameter edit\n", stderr);
+        return false;
+    }
+    knob.commitPending();
+    if (commits != 1 || knob.hasPendingKeyboardEdit()
+        || follow.update(firstActive, 2.25, true, knob.hasPendingKeyboardEdit()) != second.araRegionId) {
+        std::fputs("ARA clip follow did not resume after the keyboard parameter edit committed\n", stderr);
+        return false;
+    }
+
+    follow = {};
     if (follow.update(firstActive, 1.0, true, false) != 0
         || follow.update(firstActive, 2.0, true, true) != 0
         || follow.update(firstActive, 2.5, true, false) != second.araRegionId

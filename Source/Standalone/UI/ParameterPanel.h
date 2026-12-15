@@ -98,6 +98,7 @@ public:
     void setVibratoRate(float value);
     void setNotePitchControls(bool enabled, float flexTuneCents, float humanize);
     void setPitchShiftIndicator(int semitone, int cents);
+    bool hasPendingKeyboardEdit() const;
     void commitPendingEdits();
     void cancelPendingEdits();
 

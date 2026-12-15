@@ -788,7 +788,8 @@ void OpenTuneAudioProcessorEditor::timerCallback()
 #if JucePlugin_Enable_ARA
     if (hasAraController && !araHostSelectionPending_) {
         const bool interactionInProgress = juce::Desktop::getInstance().getNumDraggingMouseSources() > 0
-            || juce::ModalComponentManager::getInstance()->getNumModalComponents() > 0;
+            || juce::ModalComponentManager::getInstance()->getNumModalComponents() > 0
+            || parameterPanel_.hasPendingKeyboardEdit();
         const auto stoppedReaperPosition = pianoRoll_.currentSongPosition();
         const double seconds = stoppedReaperPosition ? stoppedReaperPosition->seconds : playhead.positionSeconds;
         const bool playing = !stoppedReaperPosition && playhead.transport.isPlaying;
