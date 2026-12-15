@@ -18,6 +18,19 @@ namespace OpenTune {
 // ============================================================================
 namespace {
 
+bool clipToPlaybackRegion(juce::Graphics& g, const PianoRollRenderer::RenderContext& ctx,
+                          const TimelineContentPlacement& placement)
+{
+    if (placement.contentKey.domainKind != DomainKind::ARAAudioModification)
+        return true;
+
+    const auto& projection = placement.projection;
+    const int left = std::max(ctx.contentStartX, ctx.coords.timeToX(projection.timelineStartSeconds));
+    const int right = std::min(ctx.width, ctx.coords.timeToX(projection.timelineEndSeconds()));
+    return right > left
+        && g.reduceClipRegion(left, ctx.rulerHeight, right - left, ctx.height - ctx.rulerHeight);
+}
+
 struct VisibleTimeWindow {
     int viewportStartX = 0;
     int viewportEndX = 0;
@@ -825,6 +838,10 @@ void PianoRollRenderer::drawNotes(juce::Graphics& g,
     const auto& notes = *item.content.displayNotes;
     if (notes.empty()) return;
 
+    juce::Graphics::ScopedSaveState clip(g);
+    if (!clipToPlaybackRegion(g, ctx, item.placement))
+        return;
+
     const auto visibleWindow = computeVisibleTimeWindow(ctx, item);
     if (!visibleWindow.isValid())
         return;
@@ -1100,6 +1117,10 @@ void PianoRollRenderer::drawSelectedNoteHighlights(juce::Graphics& g,
     if (notes.empty() || selectedNoteIndices.empty())
         return;
 
+    juce::Graphics::ScopedSaveState clip(g);
+    if (!clipToPlaybackRegion(g, ctx, item.placement))
+        return;
+
     const auto visibleWindow = computeVisibleTimeWindow(ctx, item);
     if (!visibleWindow.isValid())
         return;
@@ -1321,6 +1342,10 @@ void PianoRollRenderer::drawF0SelectionHighlight(juce::Graphics& g,
 
     if (!item.placement.projection.isValid()) return;
 
+    juce::Graphics::ScopedSaveState clip(g);
+    if (!clipToPlaybackRegion(g, ctx, item.placement))
+        return;
+
     const std::vector<float>* originalEnergy = &pitchSnapshot->getOriginalEnergy();
     if (originalEnergy->empty()) originalEnergy = nullptr;
 
@@ -1469,6 +1494,10 @@ void PianoRollRenderer::drawF0Curve(juce::Graphics& g,
 
     const auto& pitchSnapshot = item.content.ownerSnapshot->pitchCurve;
     if (!pitchSnapshot || pitchSnapshot->size() == 0)
+        return;
+
+    juce::Graphics::ScopedSaveState clip(g);
+    if (!clipToPlaybackRegion(g, ctx, item.placement))
         return;
 
     const F0VisualCacheEntry* f0Cache = f0CacheStore.resolve(item.content.ownerSnapshot,
