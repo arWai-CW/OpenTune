@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <iterator>
 #include <map>
+#include <utility>
 
 namespace OpenTune {
 
@@ -61,6 +62,12 @@ void RenderWorker::setStateChangedCallback(std::function<void()> callback)
 {
     std::lock_guard<std::mutex> lock(mutex_);
     stateChangedCallback_ = std::move(callback);
+}
+
+void RenderWorker::setStage2StateCallback(std::function<void(ContentKey)> callback)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    stage2StateCallback_ = std::move(callback);
 }
 
 void RenderWorker::notifyStateChanged() const
@@ -218,6 +225,9 @@ void RenderWorker::discardStage1Queue(RenderCache* cache)
 bool RenderWorker::enqueue(RenderJob job)
 {
     bool accepted;
+    bool isStage2 = false;
+    ContentKey stage2Key{};
+    std::function<void(ContentKey)> stage2Changed;
     {
         std::lock_guard<std::mutex> lk(mutex_);
         if (job.kind == RenderJob::Kind::Stage1Render)
@@ -232,13 +242,21 @@ bool RenderWorker::enqueue(RenderJob job)
             }))
                 return true;
         }
+        isStage2 = job.kind == RenderJob::Kind::Stage2Rebuild;
+        stage2Key = job.contentKey;
+        if (isStage2)
+            stage2Changed = stage2StateCallback_;
         accepted = enqueueLocked(std::move(job));
     }
     if (accepted)
     {
         cv_.notify_one();
-        if (job.kind == RenderJob::Kind::Stage2Rebuild)
+        if (isStage2)
+        {
             notifyStateChanged();
+            if (stage2Changed)
+                stage2Changed(stage2Key);
+        }
     }
     else if (job.kind == RenderJob::Kind::Stage1Render)
         job.renderCache->completeChunkRenderFailure(
@@ -403,15 +421,21 @@ void RenderWorker::loop()
             ~InFlightGuard() noexcept
             {
                 std::function<void()> changed;
+                std::function<void(ContentKey)> stage2Changed;
+                std::optional<ContentKey> finishedStage2;
                 {
                     std::lock_guard<std::mutex> lk(worker.mutex_);
                     --worker.inFlight_;
-                    worker.runningStage2Key_.reset();
+                    finishedStage2 = std::exchange(worker.runningStage2Key_, std::nullopt);
                     changed = worker.stateChangedCallback_;
+                    if (finishedStage2)
+                        stage2Changed = worker.stage2StateCallback_;
                 }
                 worker.cv_.notify_all();
                 if (changed)
                     changed();
+                if (stage2Changed)
+                    stage2Changed(*finishedStage2);
             }
         } guard{*this};
 

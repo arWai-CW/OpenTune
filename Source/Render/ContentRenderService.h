@@ -75,6 +75,10 @@ public:
     /** 本 CRS 的租约代际：attach/detach 各推进一次，域等待者据此放弃所属 lane 的发布资格。 */
     uint64_t leaseEpoch() const noexcept { return leaseEpoch_.load(std::memory_order_acquire); }
     void setStateChangedCallback(std::function<void()> callback);
+    void setStage2StateCallback(std::function<void(ContentKey)> callback)
+    {
+        renderWorker_.setStage2StateCallback(std::move(callback));
+    }
     void notifyWorkStateChanged();
     // Message thread: forwards a shared backend change to the attached lease.
     void notifyBackendChanged();
