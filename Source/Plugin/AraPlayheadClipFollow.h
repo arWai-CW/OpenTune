@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace OpenTune::PluginUI {
@@ -19,7 +20,10 @@ public:
             *this = {};
             return 0;
         }
-        if (interactionInProgress || !std::isfinite(seconds) || previousSeconds_ == seconds)
+        if (!std::isfinite(seconds))
+            return 0;
+        const bool justStopped = std::exchange(wasPlaying_, playing) && !playing;
+        if (!justStopped && (interactionInProgress || previousSeconds_ == seconds))
             return 0;
 
         uint64_t region = 0;
@@ -37,7 +41,8 @@ public:
         }
 
         // A manual selection holds until playback enters another clip or the stopped cursor is relocated.
-        const bool shouldSwitch = playing ? region != previousRegion_ : previousSeconds_.has_value();
+        const bool shouldSwitch = !justStopped
+            && (playing ? region != previousRegion_ : previousSeconds_.has_value());
         previousSeconds_ = seconds;
         previousRegion_ = region;
         return shouldSwitch && region != placements.front().araRegionId ? region : 0;
@@ -46,6 +51,7 @@ public:
 private:
     std::optional<double> previousSeconds_;
     uint64_t previousRegion_ = 0;
+    bool wasPlaying_ = false;
 };
 
 } // namespace OpenTune::PluginUI

@@ -1102,10 +1102,12 @@ void OpenTuneAudioProcessorEditor::araRegionActivationRequested(uint64_t regionI
 
 void OpenTuneAudioProcessorEditor::anchorAraClipFollow()
 {
+    const auto playhead = processorRef_.getPlayHeadState().getPresentedSnapshot(TimeCoordinate::monotonicSeconds());
     const auto stoppedReaperPosition = pianoRoll_.currentSongPosition();
-    const double seconds = stoppedReaperPosition ? stoppedReaperPosition->seconds : processorRef_.getPosition();
+    const double seconds = stoppedReaperPosition ? stoppedReaperPosition->seconds : playhead.positionSeconds;
     araPlayheadClipFollow_ = {};
-    araPlayheadClipFollow_.update(araPresentation_.placements, seconds, false, false);
+    araPlayheadClipFollow_.update(araPresentation_.placements, seconds,
+                                 !stoppedReaperPosition && playhead.transport.isPlaying, false);
 }
 
 void OpenTuneAudioProcessorEditor::activateAraRegion(uint64_t regionId)

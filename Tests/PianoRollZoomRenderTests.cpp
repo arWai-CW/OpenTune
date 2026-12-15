@@ -506,9 +506,11 @@ bool verifyAraPlayheadClipFollow()
         || follow.update(firstActive, 2.0, true, true) != 0
         || follow.update(firstActive, 2.5, true, false) != second.araRegionId
         || follow.update(secondActive, 4.0, true, false) != 0
+        || follow.update(secondActive, 4.5, false, false) != 0
         || follow.update(secondActive, 5.5, false, false) != third.araRegionId
         || follow.update(firstActive, 5.5, false, false) != 0
         || follow.update(firstActive, 6.0, true, false) != 0
+        || follow.update(firstActive, 5.75, false, false) != 0
         || follow.update(firstActive, 6.5, false, false) != third.araRegionId) {
         std::fputs("ARA clip follow switched in a gap or gesture, missed playback or seek, or overrode a manual activation\n",
                    stderr);
