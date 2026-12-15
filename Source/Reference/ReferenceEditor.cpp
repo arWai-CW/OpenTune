@@ -772,7 +772,7 @@ void ReferenceEditor::syncOverlay(const juce::ARARegionSequence* focusedTrack, C
                 }
                 if (useIsolatedLead_ && entry.harmony.value_or(false) && entry.hasUsablePitch())
                     curve = entry.isolatedPitch;
-                leadPitchPending = isolatingLead_ && useIsolatedLead_ && entry.harmony.value_or(true)
+                leadPitchPending = useIsolatedLead_ && entry.harmony.value_or(true)
                     && entry.isolatedPitch == nullptr;
             }
             if (showReferences && region.contentKey != activeContent
