@@ -112,6 +112,7 @@ struct PianoRollComponentTestProbe
     {
         return roll.keyPressed(juce::KeyPress('A', juce::ModifierKeys::commandModifier, 0));
     }
+    static bool hasEqPopup(const PianoRollComponent& roll) { return roll.eqPopup_ != nullptr; }
     static ToolId selectedTool(const PianoRollComponent& roll) { return roll.currentTool_; }
     static ToolId rememberedPitchTool(const PianoRollComponent& roll) { return roll.rememberedPitchGroupTool_; }
     static std::optional<ToolId> rememberedDrawTool(const PianoRollComponent& roll) { return roll.rememberedDrawGroupTool_; }
@@ -626,6 +627,15 @@ bool verifyAraClipActivation(const std::shared_ptr<const EditableContentSnapshot
     Probe::toolbarMouseDrag(roll, event(boxStart, boxEnd));
     Probe::toolbarMouseUp(roll, event(boxStart, boxEnd));
     ok &= listener.requested == 0 && ctx.getState().noteSelection.selectedIndices == std::vector<int>{0};
+    ctx.openEqPreview(0);
+    auto moved = active;
+    moved.projection.timelineStartSeconds += 0.25;
+    roll.setTimelineContentPlacements({moved, other});
+    roll.setEditedContent(key, snapshot->pitchCurve, nullptr, 48000.0, true);
+    ok &= Probe::hasEqPopup(roll) && ctx.getState().noteSelection.selectedIndices == std::vector<int>{0};
+    roll.setTimelineContentPlacements({other, moved});
+    roll.setEditedContent(key, snapshot->pitchCurve, nullptr, 48000.0, true);
+    ok &= !Probe::hasEqPopup(roll) && ctx.getState().noteSelection.empty();
     roll.removeListener(&listener);
     if (!ok)
         std::fputs("ARA clip activation or active-only selection failed\n", stderr);

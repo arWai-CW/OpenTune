@@ -4222,13 +4222,13 @@ void PianoRollComponent::applyEditedContentAudioBuffer(std::shared_ptr<const juc
     // placement 集合驱动 setAudioSource/清理，每个实际变化只置一次债。
 }
 
-const PianoRollComponent::TimelineContentPlacement* PianoRollComponent::findEditedPlacement() const noexcept
+const PianoRollComponent::TimelineContentPlacement* PianoRollComponent::findPlacementFor(ContentKey key) const noexcept
 {
-    if (!editedContentKey_.isValid())
+    if (!key.isValid())
         return nullptr;
     for (const auto& placement : timelineContentPlacements_)
     {
-        if (placement.contentKey == editedContentKey_ && placement.projection.isValid())
+        if (placement.contentKey == key && placement.projection.isValid())
             return &placement;
     }
     return nullptr;
@@ -4413,10 +4413,12 @@ void PianoRollComponent::applyEditedContent(ContentKey contentKey,
     const bool contentChanged = editedContentKey_ != contentKey;
     const bool curveChanged = currentCurve_ != curve;
     const bool bufferChanged = audioBuffer_ != buffer || audioBufferSampleRate_ != sampleRate;
-    const bool araSelectionChanged = activePlacementChanged
-        && contentKey.domainKind == DomainKind::ARAAudioModification;
+    const auto* araPlacement = contentKey.domainKind == DomainKind::ARAAudioModification
+        ? findPlacementFor(contentKey) : nullptr;
+    const auto araRegionId = araPlacement != nullptr ? araPlacement->araRegionId : 0;
+    const bool araSelectionChanged = araRegionId != editedAraRegionId_;
 
-    if (!contentChanged && !activePlacementChanged && !curveChanged && !bufferChanged) {
+    if (!contentChanged && !activePlacementChanged && !araSelectionChanged && !curveChanged && !bufferChanged) {
         return;
     }
 
@@ -4427,7 +4429,7 @@ void PianoRollComponent::applyEditedContent(ContentKey contentKey,
     if (contentChanged || externalRevisionChanged || araSelectionChanged)
         parameterTargetWillChange(Listener::ParameterTargetChangePolicy::Cancel);
 
-    if (activePlacementChanged) {
+    if (activePlacementChanged || araSelectionChanged) {
         // Pending seek 属于活动 placement，切换编辑目标即失效。
         pendingSeek_.targetSeconds = -1.0;
     }
@@ -4440,6 +4442,7 @@ void PianoRollComponent::applyEditedContent(ContentKey contentKey,
         if (!contentKey.isValid())
             pendingInitialF0ViewContentKey_ = ContentKey{};
         editedContentKey_ = contentKey;
+        editedAraRegionId_ = araRegionId;
         // 切换编辑目标：清除全部拖拽/绘制瞬态与 note draft（noteDraft 是
         // interactionState_ 成员，resetTransient 的 noteDraft.clear() 已覆盖）
         toolHandler_->resetTransientInteraction();

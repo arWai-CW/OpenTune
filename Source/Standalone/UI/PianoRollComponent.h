@@ -642,7 +642,8 @@ private:
         return F0Timeline::forCurve(*currentCurve_);
     }
 
-    const TimelineContentPlacement* findEditedPlacement() const noexcept;
+    const TimelineContentPlacement* findPlacementFor(ContentKey key) const noexcept;
+    const TimelineContentPlacement* findEditedPlacement() const noexcept { return findPlacementFor(editedContentKey_); }
     double sourceTimeToTimelineTime(double sourceSeconds) const;
     int  sourceTimeToX(double sourceSeconds) const;
     SourceEditRange sourceEditRange() const;
@@ -828,6 +829,7 @@ private:
     }
 
     ContentKey editedContentKey_;
+    uint64_t editedAraRegionId_ = 0;
     struct CleanupLane {
         juce::Rectangle<int> scanButton;
         std::vector<std::pair<size_t, juce::Rectangle<int>>> markers;
