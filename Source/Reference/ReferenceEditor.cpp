@@ -37,7 +37,8 @@ juce::File readLeadModelPath()
 
 bool rememberLeadModelPath(const juce::File& file)
 {
-    return file == LeadModelLocation::modelsFolderFile() || LeadModelLocation::rememberChosenFile(file);
+    // Picking the models-folder copy clears any earlier explicit choice so it cannot shadow the default.
+    return LeadModelLocation::rememberChosenFile(file == LeadModelLocation::modelsFolderFile() ? juce::File{} : file);
 }
 
 } // namespace
