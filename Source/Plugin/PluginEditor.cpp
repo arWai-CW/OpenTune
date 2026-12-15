@@ -154,15 +154,6 @@ OpenTuneAudioProcessorEditor::OpenTuneAudioProcessorEditor(OpenTuneAudioProcesso
 #if JucePlugin_Enable_ARA
     menuBar_.showReanalyzeOriginalF0 = [this] { return processorRef_.getDocumentController() != nullptr; };
     menuBar_.onReanalyzeOriginalF0 = [this] { reanalyzeOriginalF0Requested(); };
-    menuBar_.araSingleClipMode = [this]() -> std::optional<bool> {
-        if (processorRef_.getDocumentController() == nullptr)
-            return std::nullopt;
-        return appPreferences_.getState().shared.pianoRollVisualPreferences.araSingleClipMode;
-    };
-    menuBar_.onAraClipModeChanged = [this](bool single) {
-        appPreferences_.setAraSingleClipMode(single);
-        pianoRoll_.setAraSingleClipMode(single);
-    };
 #endif
     menuBar_.noteGenerationContext = [this] {
         return std::make_pair(pianoRoll_.editedContentKey(), pianoRoll_.getCurrentAutoTuneParams());
@@ -583,7 +574,6 @@ void OpenTuneAudioProcessorEditor::syncSharedAppPreferences()
     pianoRoll_.setZoomSensitivity(sharedPreferences.zoomSensitivity);
     pianoRoll_.setNoteNameMode(visualPreferences.noteNameMode);
     pianoRoll_.setShowUnvoicedFrames(visualPreferences.showUnvoicedFrames);
-    pianoRoll_.setAraSingleClipMode(visualPreferences.araSingleClipMode);
     pianoRoll_.setBackgroundBrightness(visualPreferences.backgroundBrightness);
     pianoRoll_.setCorrectedF0Colour(juce::Colour(visualPreferences.correctedF0Colour));
     pianoRoll_.setOriginalF0Colour(juce::Colour(visualPreferences.originalF0Colour));

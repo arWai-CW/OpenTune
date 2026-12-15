@@ -13,7 +13,6 @@
 #include <juce_gui_basics/juce_gui_basics.h>
 
 #include <functional>
-#include <optional>
 #include <utility>
 
 #include "../../Utils/PianoRollVisualPreferences.h"
@@ -89,8 +88,6 @@ public:
     std::function<bool()> canResetClipTimingQuery;
     std::function<void()> onResetClipTiming;
     std::function<bool()> showReanalyzeOriginalF0;
-    std::function<std::optional<bool>()> araSingleClipMode;
-    std::function<void(bool)> onAraClipModeChanged;
     std::function<void()> onReanalyzeOriginalF0;
     std::function<std::pair<ContentKey, NoteGeneratorParams>()> noteGenerationContext;
 
@@ -152,8 +149,6 @@ private:
         ShowUnvoicedFrames,
         ThemeAurora,
         ThemeNeutralGray,
-        AraSingleClipMode,
-        AraMultiClipMode,
 
         MouseTrailNone = 150,
         MouseTrailClassic,

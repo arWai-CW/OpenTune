@@ -3618,7 +3618,7 @@ void PianoRollComponent::drawContent(juce::Graphics& g, const ViewportState& vie
         if (!placement.isValid()) continue;
         const auto it = items.find(placement.contentKey);
         if (it == items.end()) continue;
-        const bool inactiveAra = araSingleClipMode_ && placement.araRegionId != 0 && &placement != active;
+        const bool inactiveAra = placement.araRegionId != 0 && &placement != active;
         placed.push_back({placement, it->second, inactiveAra ? 0.35f : 1.0f});
     }
 
@@ -5504,14 +5504,6 @@ void PianoRollComponent::setShowUnvoicedFrames(bool shouldShow) {
     contentDirty_ = true;
 
     repaint();
-}
-
-void PianoRollComponent::setAraSingleClipMode(bool enabled)
-{
-    if (araSingleClipMode_ == enabled)
-        return;
-    araSingleClipMode_ = enabled;
-    requestContentRedraw();
 }
 
 void PianoRollComponent::setBackgroundBrightness(float brightness)

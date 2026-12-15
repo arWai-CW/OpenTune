@@ -156,11 +156,6 @@ juce::PopupMenu MenuBarComponent::getMenuForIndex(int topLevelMenuIndex, const j
         }
         case 2:  // View
         {
-            if (const auto single = araSingleClipMode ? araSingleClipMode() : std::nullopt) {
-                menu.addItem(AraSingleClipMode, LOC(kSingleClipMode), true, *single);
-                menu.addItem(AraMultiClipMode, LOC(kMultiClipMode), true, !*single);
-                menu.addSeparator();
-            }
             menu.addItem(ShowWaveform, LOC(kShowWaveform), true, processor_.getShowWaveform());
             menu.addItem(PianoKeyboard, LOC(kPianoKeyboard), true, showPianoKeyboard_);
             menu.addItem(ScaleBrightness, LOC(kScaleBrightness), true, scaleAssistEnabled_);
@@ -281,12 +276,6 @@ void MenuBarComponent::menuItemSelected(int menuItemID, int topLevelMenuIndex)
 
         case OpenAbout:
             listeners_.call([](Listener& l) { l.aboutRequested(); });
-            break;
-
-        case AraSingleClipMode:
-        case AraMultiClipMode:
-            if (onAraClipModeChanged)
-                onAraClipModeChanged(menuItemID == AraSingleClipMode);
             break;
 
         case ShowWaveform:

@@ -190,8 +190,6 @@ constexpr const char* kNoteLabelsShowAll = "Show All";
 constexpr const char* kNoteLabelsCOnly = "C Only";
 constexpr const char* kNoteLabelsHide = "Hide";
 constexpr const char* kShowUnvoicedFrames = "Show Unvoiced Frames";
-constexpr const char* kSingleClipMode = "Single Clip Mode";
-constexpr const char* kMultiClipMode = "Multi-Clip Mode";
 constexpr const char* kUiZoom = "UI Zoom";
 constexpr const char* kBackgroundBrightness = "Background Brightness";
 constexpr const char* kCorrectedF0Colour = "Corrected F0 Curve Color";
@@ -587,8 +585,6 @@ inline juce::String get(Language lang, const char* key)
         { Keys::kNoteLabelsCOnly, "C Only", "仅 C", "C のみ", "Только C", "Solo C" },
         { Keys::kNoteLabelsHide, "Hide", "隐藏", "非表示", "Скрыть", "Ocultar" },
         { Keys::kShowUnvoicedFrames, "Show Unvoiced Frames", "显示无声音帧", "無声音フレームを表示", "Показывать глухие кадры", "Mostrar cuadros sordos" },
-        { Keys::kSingleClipMode, "Single Clip Mode", "单片段模式", "単一クリップモード", "Режим одного клипа", "Modo de un clip" },
-        { Keys::kMultiClipMode, "Multi-Clip Mode", "多片段模式", "複数クリップモード", "Режим нескольких клипов", "Modo multiclips" },
         { Keys::kUiZoom, "UI Zoom", "界面缩放", "UIズーム", "Масштаб интерфейса", "Zoom de interfaz" },
         { Keys::kBackgroundBrightness, "Background Brightness", "背景亮度", "背景の明るさ", "Яркость фона", "Brillo de fondo" },
         { Keys::kCorrectedF0Colour, "Pitch Correction Curve Color", "音高修正曲线颜色", "ピッチ補正曲線の色", "Цвет кривой коррекции высоты тона", "Color de la curva de corrección de tono" },

@@ -53,7 +53,6 @@ inline PitchRowVisualRole classifyPitchRow(bool showPianoKeyboard, bool scaleAss
 struct PianoRollVisualPreferences {
     NoteNameMode noteNameMode = NoteNameMode::COnly;
     bool showUnvoicedFrames = false;
-    bool araSingleClipMode = true;
     bool showPianoKeyboard = true;
     bool scaleAssistEnabled = false;
     float backgroundBrightness = 1.0f; // 0.0=纯黑, 1.0=当前默认, 2.0=高亮

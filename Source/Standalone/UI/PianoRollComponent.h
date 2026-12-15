@@ -230,7 +230,6 @@ public:
     void setGridStyle(PianoGridStyle gridStyle);
     void setNoteNameMode(NoteNameMode noteNameMode);
     void setShowUnvoicedFrames(bool shouldShow);
-    void setAraSingleClipMode(bool enabled);
     void setBackgroundBrightness(float brightness);
     /** Non-ARA capture is writing unscanned host audio. The timeline wash is the activity cue. */
     void setTrackCaptureTint(bool active);
@@ -789,7 +788,6 @@ private:
     PianoGridStyle gridStyle_ = PianoGridStyle::PianoLanes;
     NoteNameMode noteNameMode_ = NoteNameMode::COnly;
     bool showUnvoicedFrames_ = false;
-    bool araSingleClipMode_ = true;
     float backgroundBrightness_ = 1.0f;
     juce::Colour correctedF0Colour_{0xFF1D6FC0};
     juce::Colour originalF0Colour_{0xFFC91B1E};

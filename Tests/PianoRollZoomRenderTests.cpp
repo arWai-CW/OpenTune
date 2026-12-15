@@ -512,7 +512,7 @@ bool verifyNotesWithoutAnalysis(const std::shared_ptr<const EditableContentSnaps
     return true;
 }
 
-bool verifyAraClipModeActivation(const std::shared_ptr<const EditableContentSnapshot>& snapshot)
+bool verifyAraClipActivation(const std::shared_ptr<const EditableContentSnapshot>& snapshot)
 {
     PlayHeadState playhead;
     UndoManager undo;
@@ -551,19 +551,14 @@ bool verifyAraClipModeActivation(const std::shared_ptr<const EditableContentSnap
     const auto noteY = ctx.contentOriginY + mapper.freqToY(220.0f);
     const auto boxStart = posAt(3.1, noteY - 35.0f);
     const auto boxEnd = posAt(20.0, noteY + 35.0f);
-    bool ok = true;
-    for (bool single : {true, false}) {
-        roll.setAraSingleClipMode(single);
-        listener.requested = 0;
-        Probe::toolbarMouseDown(roll, event(pos, pos));
-        Probe::toolbarMouseUp(roll, event(pos, pos));
-        ok &= listener.requested == other.araRegionId;
-        ok &= Probe::selectAll(roll) && ctx.getState().noteSelection.selectedIndices == std::vector<int>{0};
-        Probe::toolbarMouseDown(roll, event(boxStart, boxStart));
-        Probe::toolbarMouseDrag(roll, event(boxEnd, boxStart));
-        Probe::toolbarMouseUp(roll, event(boxEnd, boxStart));
-        ok &= ctx.getState().noteSelection.selectedIndices == std::vector<int>{0};
-    }
+    Probe::toolbarMouseDown(roll, event(pos, pos));
+    Probe::toolbarMouseUp(roll, event(pos, pos));
+    bool ok = listener.requested == other.araRegionId;
+    ok &= Probe::selectAll(roll) && ctx.getState().noteSelection.selectedIndices == std::vector<int>{0};
+    Probe::toolbarMouseDown(roll, event(boxStart, boxStart));
+    Probe::toolbarMouseDrag(roll, event(boxEnd, boxStart));
+    Probe::toolbarMouseUp(roll, event(boxEnd, boxStart));
+    ok &= ctx.getState().noteSelection.selectedIndices == std::vector<int>{0};
     roll.removeListener(&listener);
     if (!ok)
         std::fputs("ARA clip activation or active-only selection failed\n", stderr);
@@ -2743,7 +2738,7 @@ int main()
         return 1;
     if (!verifyMovedPooledRegions(snapshot))
         return 1;
-    if (!verifyAraClipModeActivation(snapshot))
+    if (!verifyAraClipActivation(snapshot))
         return 1;
     if (!verifyEraserAtMovedRegionEdge())
         return 1;
