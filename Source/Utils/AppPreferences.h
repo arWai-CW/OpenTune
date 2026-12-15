@@ -132,6 +132,7 @@ public:
     void setShowPianoKeyboard(bool shouldShow);
     void setScaleAssistEnabled(bool enabled);
     void setShowUnvoicedFrames(bool shouldShow);
+    void setAraSingleClipMode(bool enabled);
     void setBackgroundBrightness(float brightness);
     void setCorrectedF0Colour(std::uint32_t colour);
     void setOriginalF0Colour(std::uint32_t colour);

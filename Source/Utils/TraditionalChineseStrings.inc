@@ -29,6 +29,8 @@
     { Keys::kNoteLabelsCOnly, "僅 C" },
     { Keys::kNoteLabelsHide, "隱藏" },
     { Keys::kShowUnvoicedFrames, "顯示無聲音幀" },
+    { Keys::kSingleClipMode, "單片段模式" },
+    { Keys::kMultiClipMode, "多片段模式" },
     { Keys::kUiZoom, "界面縮放" },
     { Keys::kBackgroundBrightness, "背景亮度" },
     { Keys::kCorrectedF0Colour, "音高修正曲線顏色" },

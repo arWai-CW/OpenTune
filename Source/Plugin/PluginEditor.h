@@ -123,6 +123,9 @@ public:
     void currentToolChanged(ToolId tool) override;
     void parameterTargetWillChange(PianoRollComponent::Listener::ParameterTargetChangePolicy policy) override;
     void parameterTargetDidChange() override;
+#if JucePlugin_Enable_ARA
+    void araRegionActivationRequested(uint64_t regionId) override;
+#endif
 
 private:
     struct PianoRollContentSync
@@ -135,6 +138,7 @@ private:
         bool isRegularVst3Capture = false;
 #if JucePlugin_Enable_ARA
         const juce::ARARegionSequence* focusedAraTrack = nullptr;
+        juce::ARAPlaybackRegion* activeAraRegion = nullptr;
 #endif
         /** 本拍投影切换了活动内容（placement identity 变化）：ActiveContent 位的同拍来源。 */
         bool presentedIdentityChanged = false;
@@ -196,6 +200,8 @@ private:
     PianoRollContentSync araPresentation_;
     std::vector<double> araOverviewSampleRates_;
     bool araPresentationAttached_ = false;
+    uint64_t requestedAraRegionId_ = 0;
+    uint64_t presentedAraRegionId_ = 0;
 #endif
     void syncPresentedContentRevisions(ContentKey key, const EditableContentSnapshot* snapshot);
     void showOriginalF0Failures(std::deque<OriginalF0FailureEvent> events);

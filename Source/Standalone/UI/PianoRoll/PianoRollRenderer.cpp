@@ -18,6 +18,27 @@ namespace OpenTune {
 // ============================================================================
 namespace {
 
+class ScopedContentOpacity
+{
+public:
+    ScopedContentOpacity(juce::Graphics& graphics, float opacity)
+        : graphics_(graphics), dimmed_(opacity < 1.0f)
+    {
+        if (dimmed_)
+            graphics_.beginTransparencyLayer(opacity);
+    }
+
+    ~ScopedContentOpacity()
+    {
+        if (dimmed_)
+            graphics_.endTransparencyLayer();
+    }
+
+private:
+    juce::Graphics& graphics_;
+    bool dimmed_;
+};
+
 bool clipToPlaybackRegion(juce::Graphics& g, const PianoRollRenderer::RenderContext& ctx,
                           const TimelineContentPlacement& placement)
 {
@@ -842,6 +863,7 @@ void PianoRollRenderer::drawNotes(juce::Graphics& g,
     if (!clipToPlaybackRegion(g, ctx, item.placement))
         return;
 
+    const ScopedContentOpacity opacity(g, item.opacity);
     const auto visibleWindow = computeVisibleTimeWindow(ctx, item);
     if (!visibleWindow.isValid())
         return;
@@ -1500,6 +1522,7 @@ void PianoRollRenderer::drawF0Curve(juce::Graphics& g,
     if (!clipToPlaybackRegion(g, ctx, item.placement))
         return;
 
+    const ScopedContentOpacity opacity(g, item.opacity);
     const F0VisualCacheEntry* f0Cache = f0CacheStore.resolve(item.content.ownerSnapshot,
                                                              item.content.committedSnapshot,
                                                              item.placement.projection);

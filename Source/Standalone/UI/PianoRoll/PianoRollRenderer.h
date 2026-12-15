@@ -32,6 +32,7 @@ struct TimelineContentPlacement
     ContentKey contentKey;
     ContentTimelineProjection projection;
     juce::Colour displayColour{0xFF4A90D9}; // 轨道主题色/音符主色
+    uint64_t araRegionId = 0;
 
     bool isValid() const noexcept
     {
@@ -67,6 +68,7 @@ public:
     {
         const TimelineContentPlacement& placement;
         const ContentRenderItem& content;
+        float opacity = 1.0f;
     };
 
     using ContentRenderItems = std::map<ContentKey, ContentRenderItem>;

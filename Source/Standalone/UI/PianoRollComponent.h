@@ -110,6 +110,7 @@ public:
         virtual void undoRequested() {}
         virtual void redoRequested() {}
         virtual bool pointerShortcutRequested(KeyShortcutConfig::ShortcutId /*id*/) { return false; }
+        virtual void araRegionActivationRequested(uint64_t /*regionId*/) {}
         virtual void currentToolChanged(ToolId tool) { (void)tool; }
         virtual void timelineDisplayModeChanged(TimelineDisplayMode mode) { (void)mode; }
         virtual void parameterTargetWillChange(ParameterTargetChangePolicy policy) { (void)policy; }
@@ -229,6 +230,7 @@ public:
     void setGridStyle(PianoGridStyle gridStyle);
     void setNoteNameMode(NoteNameMode noteNameMode);
     void setShowUnvoicedFrames(bool shouldShow);
+    void setAraSingleClipMode(bool enabled);
     void setBackgroundBrightness(float brightness);
     /** Non-ARA capture is writing unscanned host audio. The timeline wash is the activity cue. */
     void setTrackCaptureTint(bool active);
@@ -787,6 +789,7 @@ private:
     PianoGridStyle gridStyle_ = PianoGridStyle::PianoLanes;
     NoteNameMode noteNameMode_ = NoteNameMode::COnly;
     bool showUnvoicedFrames_ = false;
+    bool araSingleClipMode_ = true;
     float backgroundBrightness_ = 1.0f;
     juce::Colour correctedF0Colour_{0xFF1D6FC0};
     juce::Colour originalF0Colour_{0xFFC91B1E};
@@ -840,6 +843,7 @@ private:
     ContentKey cleanupScanningKey_;
     ContentKey cleanupEmptyResultKey_;
     bool cleanupGesture_ = false;
+    uint64_t pendingAraActivationRegionId_ = 0;
     ContentKey pendingInitialF0ViewContentKey_;
     bool experimentalFeaturesEnabled_ = false;
     std::vector<Note> cachedNotes_;
