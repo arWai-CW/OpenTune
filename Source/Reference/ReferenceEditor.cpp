@@ -115,10 +115,6 @@ void ReferenceEditor::extendTransportMenu(int menuIndex, juce::PopupMenu& menu)
                 if (safeEditor != nullptr)
                     safeEditor->toggleLeadIsolation();
             });
-            menu.addItem(LOC(kChooseLeadModel), leadRun_ == nullptr, false, [safeEditor] {
-                if (safeEditor != nullptr)
-                    safeEditor->promptForLeadModel(LOC(kLeadIsolationModelInstructions));
-            });
         }
         menu.addItem(LOC_RAW("Restore Original Clip Timing"), true, false, [safeEditor] {
             if (safeEditor != nullptr)
