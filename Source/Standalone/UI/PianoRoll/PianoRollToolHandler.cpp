@@ -202,16 +202,64 @@ SourceEditRange PianoRollToolHandler::sourceEditRange(double minDurationSeconds)
     return SourceEditRange::fromTimeGrid(*grid, minDurationSeconds);
 }
 
+std::optional<juce::Range<int>> PianoRollToolHandler::activePlaybackRegionPixels() const
+{
+    if (!ctx_.isEditingAraRegion || !ctx_.isEditingAraRegion())
+        return std::nullopt;
+    return playbackRegionPixels(ctx_.getContentProjection(), ctx_.getViewMapper());
+}
+
+bool PianoRollToolHandler::isInPlaybackRegion(int x) const
+{
+    const auto span = activePlaybackRegionPixels();
+    return !span || (x >= ctx_.getPianoKeyWidth() && span->contains(x));
+}
+
+bool PianoRollToolHandler::isNoteVisible(const Note& note) const
+{
+    const auto span = activePlaybackRegionPixels();
+    if (!span)
+        return true;
+    return span->intersects(notePixels(sourceTimeToScreenX(note.startTime),
+                                       sourceTimeToScreenX(note.endTime)));
+}
+
+F0FrameRange PianoRollToolHandler::clipFramesToPlaybackRegion(const F0Timeline& timeline,
+                                                              F0FrameRange range) const
+{
+    const auto span = activePlaybackRegionPixels();
+    if (!span || range.isEmpty())
+        return range;
+    const auto firstFrameAtX = [&](int x) {
+        int lo = range.startFrame;
+        int hi = range.endFrameExclusive;
+        while (lo < hi) {
+            const int mid = lo + (hi - lo) / 2;
+            if (sourceTimeToScreenX(timeline.timeAtFrame(mid)) < x)
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+        return lo;
+    };
+    return { firstFrameAtX(span->getStart()), firstFrameAtX(span->getEnd()) };
+}
+
 PianoRollToolHandler::NoteHitResult PianoRollToolHandler::hitTestNoteAt(
     const std::vector<Note>& notes,
     const juce::MouseEvent& e) const
 {
+    if (!isInPlaybackRegion(e.x))
+        return {};
+
     const auto mapper = ctx_.getViewMapper();
     const float mousePitch = mapper.yToFreq(static_cast<float>(e.y - ctx_.contentOriginY));
     const float mouseMidi = mapper.freqToMidi(mousePitch);
 
     for (int noteIndex = 0; noteIndex < static_cast<int>(notes.size()); ++noteIndex) {
         const auto& note = notes[static_cast<size_t>(noteIndex)];
+        if (!isNoteVisible(note))
+            continue;
         const float noteMidi = mapper.freqToMidi(note.getAdjustedPitch());
         if (std::abs(mouseMidi - noteMidi) > kNotePitchHitToleranceSemitones)
             continue;
@@ -228,9 +276,9 @@ PianoRollToolHandler::NoteHitResult PianoRollToolHandler::hitTestNoteAt(
         if (width <= 2 * kNoteResizeEdgeThresholdPx + 1)
             return { noteIndex, NoteResizeEdge::None };
 
-        if (e.x - left <= kNoteResizeEdgeThresholdPx)
+        if (e.x - left <= kNoteResizeEdgeThresholdPx && isInPlaybackRegion(left))
             return { noteIndex, x1 <= x2 ? NoteResizeEdge::Left : NoteResizeEdge::Right };
-        if (right - e.x <= kNoteResizeEdgeThresholdPx)
+        if (right - e.x <= kNoteResizeEdgeThresholdPx && isInPlaybackRegion(right))
             return { noteIndex, x1 <= x2 ? NoteResizeEdge::Right : NoteResizeEdge::Left };
 
         return { noteIndex, NoteResizeEdge::None };
@@ -717,7 +765,9 @@ bool PianoRollToolHandler::keyPressed(const juce::KeyPress& key,
         if (hasCurve && !isOpenDyne) {
             const int frameCount = static_cast<int>(contentSnapshot->pitchCurve->size());
             ctx_.getState().frameSelection.clear();
-            ctx_.getState().frameSelection.addRange(0, frameCount);
+            const auto range = clipFramesToPlaybackRegion(
+                F0Timeline::forCurve(*contentSnapshot->pitchCurve), {0, frameCount});
+            ctx_.getState().frameSelection.addRange(range.startFrame, range.endFrameExclusive);
         }
         finishParameterTargetChange(before);
 
@@ -976,9 +1026,15 @@ bool PianoRollToolHandler::handleNoteArrowKey(const juce::KeyPress& key)
     }
 
     // First / last note by start time; array order is not treated as time order.
-    const auto edgeNote = [&notes, noteCount](bool last) {
-        int edge = 0;
-        for (int index = 1; index < noteCount; ++index) {
+    const auto edgeNote = [&](bool last) {
+        int edge = -1;
+        for (int index = 0; index < noteCount; ++index) {
+            if (!isNoteVisible(notes[static_cast<size_t>(index)]))
+                continue;
+            if (edge < 0) {
+                edge = index;
+                continue;
+            }
             const double startTime = notes[static_cast<size_t>(index)].startTime;
             const double edgeTime = notes[static_cast<size_t>(edge)].startTime;
             if (last ? startTime > edgeTime : startTime < edgeTime)
@@ -986,6 +1042,11 @@ bool PianoRollToolHandler::handleNoteArrowKey(const juce::KeyPress& key)
         }
         return edge;
     };
+
+    if (edgeNote(false) < 0) {
+        notifyKeyboardNote(KeyboardNoteEvent::NoNotes, notes, -1);
+        return true;
+    }
 
     if (isHomeOrEnd) {
         selectNoteFromKeyboard(notes, edgeNote(keyCode == juce::KeyPress::endKey));
@@ -1022,7 +1083,7 @@ bool PianoRollToolHandler::handleNoteArrowKey(const juce::KeyPress& key)
             for (int index = 0; index < noteCount; ++index) {
                 const auto& note = notes[static_cast<size_t>(index)];
                 const bool candidate = right ? note.endTime > *cursor : note.startTime < *cursor;
-                if (!candidate)
+                if (!candidate || !isNoteVisible(note))
                     continue;
                 const double startTime = note.startTime;
                 if (target < 0 || (right ? startTime < notes[static_cast<size_t>(target)].startTime
@@ -1040,7 +1101,10 @@ bool PianoRollToolHandler::handleNoteArrowKey(const juce::KeyPress& key)
     const bool moveRight = keyCode == juce::KeyPress::rightKey;
     // All notes selected (Ctrl+A): the selection has no neighbours, so the arrows would be silent.
     // Right goes to the first note, Left to the last one.
-    if (noteCount > 1 && static_cast<int>(selectedIndices.size()) == noteCount) {
+    const auto visibleCount = std::count_if(notes.begin(), notes.end(), [&](const Note& note) {
+        return isNoteVisible(note);
+    });
+    if (visibleCount > 1 && static_cast<int>(selectedIndices.size()) == visibleCount) {
         selectNoteFromKeyboard(notes, edgeNote(!moveRight));
         return true;
     }
@@ -1054,6 +1118,8 @@ bool PianoRollToolHandler::handleNoteArrowKey(const juce::KeyPress& key)
 
     int adjacentIndex = -1;
     for (int index = 0; index < static_cast<int>(notes.size()); ++index) {
+        if (!isNoteVisible(notes[static_cast<size_t>(index)]))
+            continue;
         const double startTime = notes[static_cast<size_t>(index)].startTime;
         if (moveRight && startTime > boundaryTime
             && (adjacentIndex < 0 || startTime < notes[static_cast<size_t>(adjacentIndex)].startTime)) {
@@ -1121,26 +1187,28 @@ void PianoRollToolHandler::extendSelectionByKeyboard(bool moveRight)
 {
     const auto& notes = committedNotes(ctx_);
     const int noteCount = static_cast<int>(notes.size());
-    if (noteCount == 0) {
+    std::vector<int> order;
+    for (int i = 0; i < noteCount; ++i)
+        if (isNoteVisible(notes[static_cast<size_t>(i)]))
+            order.push_back(i);
+    const int visibleCount = static_cast<int>(order.size());
+    if (visibleCount == 0) {
         notifyKeyboardNote(KeyboardNoteEvent::NoNotes, notes, -1);
         return;
     }
 
     // Time order: array order is not treated as time order.
-    std::vector<int> order(static_cast<size_t>(noteCount));
-    for (int i = 0; i < noteCount; ++i)
-        order[static_cast<size_t>(i)] = i;
     std::stable_sort(order.begin(), order.end(), [&notes](int a, int b) {
         return notes[static_cast<size_t>(a)].startTime < notes[static_cast<size_t>(b)].startTime;
     });
-    std::vector<int> position(static_cast<size_t>(noteCount));
-    for (int i = 0; i < noteCount; ++i)
+    std::vector<int> position(static_cast<size_t>(noteCount), -1);
+    for (int i = 0; i < visibleCount; ++i)
         position[static_cast<size_t>(order[static_cast<size_t>(i)])] = i;
     const auto posOf = [&position](int index) { return position[static_cast<size_t>(index)]; };
 
     const auto selected = collectSelectedNoteIndices(notes);
     if (selected.empty()) {
-        const int first = order[static_cast<size_t>(moveRight ? 0 : noteCount - 1)];
+        const int first = order[static_cast<size_t>(moveRight ? 0 : visibleCount - 1)];
         keyboardRangeAnchor_ = keyboardRangeActive_ = first;
         const auto before = beginParameterTargetChange();
         ctx_.getState().noteSelection.setSingle(first, noteCount);
@@ -1154,7 +1222,8 @@ void PianoRollToolHandler::extendSelectionByKeyboard(bool moveRight)
     // Keep the anchor only while the selection is still exactly the range made with Shift;
     // after a click, an edit or plain arrows start again from the current selection.
     bool rangeStillValid = keyboardRangeAnchor_ >= 0 && keyboardRangeAnchor_ < noteCount
-                        && keyboardRangeActive_ >= 0 && keyboardRangeActive_ < noteCount;
+                        && keyboardRangeActive_ >= 0 && keyboardRangeActive_ < noteCount
+                        && posOf(keyboardRangeAnchor_) >= 0 && posOf(keyboardRangeActive_) >= 0;
     if (rangeStillValid) {
         const int lo = std::min(posOf(keyboardRangeAnchor_), posOf(keyboardRangeActive_));
         const int hi = std::max(posOf(keyboardRangeAnchor_), posOf(keyboardRangeActive_));
@@ -1163,7 +1232,7 @@ void PianoRollToolHandler::extendSelectionByKeyboard(bool moveRight)
             rangeStillValid = rangeStillValid && posOf(index) >= lo && posOf(index) <= hi;
     }
     if (!rangeStillValid) {
-        int minPos = noteCount, maxPos = -1;
+        int minPos = visibleCount, maxPos = -1;
         for (int index : selected) {
             minPos = std::min(minPos, posOf(index));
             maxPos = std::max(maxPos, posOf(index));
@@ -1174,7 +1243,7 @@ void PianoRollToolHandler::extendSelectionByKeyboard(bool moveRight)
 
     // Stay silent at the ends of the list.
     const int next = posOf(keyboardRangeActive_) + (moveRight ? 1 : -1);
-    if (next < 0 || next >= noteCount)
+    if (next < 0 || next >= visibleCount)
         return;
     keyboardRangeActive_ = order[static_cast<size_t>(next)];
 
@@ -1737,7 +1806,7 @@ bool PianoRollToolHandler::hitsNoteBodyOrResizeEdge(const juce::MouseEvent& e)
 bool PianoRollToolHandler::hitTestF0Curve(const juce::MouseEvent& e, int& frameIndex) const
 {
     frameIndex = -1;
-    if (e.x < ctx_.getPianoKeyWidth()) {
+    if (e.x < ctx_.getPianoKeyWidth() || !isInPlaybackRegion(e.x)) {
         return false;
     }
 
@@ -1766,8 +1835,8 @@ bool PianoRollToolHandler::hitTestF0Curve(const juce::MouseEvent& e, int& frameI
 
     const int frameCount = static_cast<int>(curveSnapshot.size());
     const int centerFrame = juce::jlimit(0, frameCount - 1, f0tl.frameAtOrBefore(*sourceTime));
-    const int startFrame = std::max(0, centerFrame - 2);
-    const int endFrameExclusive = std::min(frameCount, centerFrame + 3);
+    const auto candidates = clipFramesToPlaybackRegion(
+        f0tl, {std::max(0, centerFrame - 2), std::min(frameCount, centerFrame + 3)});
     const auto& originalF0 = curveSnapshot.getOriginalF0();
 
     constexpr float kHitTolerancePx = 7.0f;
@@ -1793,7 +1862,7 @@ bool PianoRollToolHandler::hitTestF0Curve(const juce::MouseEvent& e, int& frameI
         }
     };
 
-    contentSnapshot->forEachEffectiveF0Span(startFrame, endFrameExclusive,
+    contentSnapshot->forEachEffectiveF0Span(candidates.startFrame, candidates.endFrameExclusive,
         [&](int spanStart, const float* data, int length, float gain) {
             for (int i = 0; i < length; ++i) {
                 const int frame = spanStart + i;
@@ -2180,10 +2249,16 @@ void PianoRollToolHandler::handleEraserTool(const juce::MouseEvent& e)
     if (f0tl.isEmpty())
         return;
 
-    const auto leftSourceTime = pixelXToSourceTime(
-        e.x - static_cast<int>(std::ceil(kEraserBrushRadiusPx)));
-    const auto rightSourceTime = pixelXToSourceTime(
-        e.x + static_cast<int>(std::ceil(kEraserBrushRadiusPx)));
+    const int radius = static_cast<int>(std::ceil(kEraserBrushRadiusPx));
+    const auto span = activePlaybackRegionPixels();
+    auto brushPixels = juce::Range<int>(e.x - radius, e.x + radius);
+    if (span) {
+        brushPixels = brushPixels.getIntersectionWith(*span);
+        if (brushPixels.isEmpty())
+            return;
+    }
+    const auto leftSourceTime = pixelXToSourceTime(brushPixels.getStart());
+    const auto rightSourceTime = pixelXToSourceTime(brushPixels.getEnd());
     if (!leftSourceTime || !rightSourceTime)
         return;
 
@@ -2194,7 +2269,7 @@ void PianoRollToolHandler::handleEraserTool(const juce::MouseEvent& e)
     const double endTime = juce::jlimit(editRange.startSeconds,
                                         editRange.endSeconds,
                                         std::max(*leftSourceTime, *rightSourceTime));
-    const auto brushRange = f0tl.nonEmptyRangeForTimes(startTime, endTime);
+    const auto brushRange = clipFramesToPlaybackRegion(f0tl, f0tl.nonEmptyRangeForTimes(startTime, endTime));
     if (!brushRange.isEmpty()) {
         if (eraser.startFrame < 0) {
             eraser.startFrame = brushRange.startFrame;
@@ -2224,10 +2299,13 @@ void PianoRollToolHandler::handleEraserTool(const juce::MouseEvent& e)
         const int x2 = sourceTimeToScreenX(note.endTime);
         const float noteHeight = std::max(1.0f, mapper.pixelsPerSemitone);
         const float noteY = mapper.freqToY(adjustedPitch) - noteHeight * 0.5f;
-        const juce::Rectangle<float> noteBounds(
+        auto noteBounds = juce::Rectangle<float>(
             static_cast<float>(std::min(x1, x2)), noteY,
             static_cast<float>(std::max(1, std::abs(x2 - x1))), noteHeight);
-        if (!eraserTouchesRectangle(point, noteBounds, kEraserBrushRadiusPx))
+        if (span)
+            noteBounds = noteBounds.getIntersection(
+                {static_cast<float>(span->getStart()), noteY, static_cast<float>(span->getLength()), noteHeight});
+        if (noteBounds.isEmpty() || !eraserTouchesRectangle(point, noteBounds, kEraserBrushRadiusPx))
             continue;
 
         eraser.noteIndices.push_back(noteIndex);
@@ -2419,6 +2497,10 @@ void PianoRollToolHandler::handleSelectDrag(const juce::MouseEvent& e)
         float selMaxMidi = std::max(ctx_.getState().selection.selectionStartMidi, ctx_.getState().selection.selectionEndMidi);
 
         const auto& notes = displayNotes(ctx_);
+        const auto regionPixels = activePlaybackRegionPixels();
+        const auto selectionPixels = regionPixels
+            ? regionPixels->getIntersectionWith({sourceTimeToScreenX(selStartTime), sourceTimeToScreenX(selEndTime)})
+            : juce::Range<int>{};
         std::vector<int> selectedIndices;
         selectedIndices.reserve(notes.size());
         for (int noteIndex = 0; noteIndex < static_cast<int>(notes.size()); ++noteIndex) {
@@ -2426,7 +2508,10 @@ void PianoRollToolHandler::handleSelectDrag(const juce::MouseEvent& e)
             float noteMidi = ctx_.getViewMapper().freqToMidi(note.getAdjustedPitch());
             bool timeOverlap = (note.endTime > selStartTime && note.startTime < selEndTime);
             bool pitchOverlap = (noteMidi >= selMinMidi - 0.5f && noteMidi <= selMaxMidi + 0.5f);
-            if (timeOverlap && pitchOverlap) {
+            if (timeOverlap && pitchOverlap
+                && (!regionPixels || (!selectionPixels.isEmpty()
+                    && selectionPixels.intersects(notePixels(sourceTimeToScreenX(note.startTime),
+                                                             sourceTimeToScreenX(note.endTime)))))) {
                 selectedIndices.push_back(noteIndex);
             }
         }
@@ -2599,7 +2684,7 @@ void PianoRollToolHandler::clearPitchTransitionHover()
 
 std::pair<int, juce::Point<float>> PianoRollToolHandler::hitPitchTransition(const juce::MouseEvent& e) const
 {
-    if (!AudioEditingScheme::usesNotesPrimaryScheme(ctx_.getAudioEditingScheme()))
+    if (!isInPlaybackRegion(e.x) || !AudioEditingScheme::usesNotesPrimaryScheme(ctx_.getAudioEditingScheme()))
         return {-1, {}};
     const auto content = ctx_.getEditableContentSnapshot();
     if (!content || !content->pitchCurve || !content->pitchCurve->hasOriginalF0Data())
@@ -2619,7 +2704,7 @@ std::pair<int, juce::Point<float>> PianoRollToolHandler::hitPitchTransition(cons
         if (!editRange.contains(center))
             continue;
         const int x = sourceTimeToScreenX(center);
-        if (x < ctx_.getPianoKeyWidth() || std::abs(e.x - x) > 8)
+        if (x < ctx_.getPianoKeyWidth() || !isInPlaybackRegion(x) || std::abs(e.x - x) > 8)
             continue;
         const float y1 = ctx_.contentOriginY + mapper.freqToY(left.getAdjustedPitch());
         const float y2 = ctx_.contentOriginY + mapper.freqToY(right.getAdjustedPitch());
@@ -3328,7 +3413,7 @@ void PianoRollToolHandler::updateScissorsPreview(const juce::MouseEvent& e)
     auto& state = ctx_.getState();
     double newPreview = -1.0;
     const auto sourceTime = pixelXToSourceTime(e.x);
-    if (sourceTime) {
+    if (sourceTime && isInPlaybackRegion(e.x)) {
         const auto editRange = sourceEditRange();
         if (editRange.contains(*sourceTime)) {
             // 分离线容差：鼠标在音符边界 ±kScissorsSeparatorTolerancePx 像素内
@@ -3365,7 +3450,7 @@ void PianoRollToolHandler::handleScissorsToolUp(const juce::MouseEvent& e)
 
     const auto beforeNotes = committedNotes(ctx_);
     const auto sourceTime = pixelXToSourceTime(e.x);
-    if (!sourceTime)
+    if (!sourceTime || !isInPlaybackRegion(e.x))
         return;
     const auto editRange = sourceEditRange();
     if (!editRange.contains(*sourceTime))
@@ -3475,7 +3560,7 @@ bool PianoRollToolHandler::handleScissorsToolMerge(const juce::MouseEvent& e)
 
     const auto beforeNotes = committedNotes(ctx_);
     const auto sourceTime = pixelXToSourceTime(e.x);
-    if (!sourceTime)
+    if (!sourceTime || !isInPlaybackRegion(e.x))
         return false;
     const auto editRange = sourceEditRange();
     if (!editRange.contains(*sourceTime))
@@ -3732,10 +3817,13 @@ int PianoRollToolHandler::findNoteIndexAt(const std::vector<Note>& notes,
                                           float targetPitchHz,
                                           float pitchToleranceSemitones)
 {
+    if (activePlaybackRegionPixels() && !isInPlaybackRegion(sourceTimeToScreenX(time)))
+        return -1;
+
     const float targetMidi = ctx_.getViewMapper().freqToMidi(targetPitchHz);
     for (int i = 0; i < static_cast<int>(notes.size()); ++i) {
         const auto& note = notes[static_cast<size_t>(i)];
-        if (time >= note.startTime && time < note.endTime) {
+        if (time >= note.startTime && time < note.endTime && isNoteVisible(note)) {
             const float adjustedPitch = note.getAdjustedPitch();
             const float noteMidi = ctx_.getViewMapper().freqToMidi(adjustedPitch);
             if (std::abs(noteMidi - targetMidi) <= pitchToleranceSemitones) {
@@ -3750,7 +3838,11 @@ std::vector<int> PianoRollToolHandler::collectSelectedNoteIndices(const std::vec
 {
     auto& selection = ctx_.getState().noteSelection;
     selection.trimToNoteCount(static_cast<int>(notes.size()));
-    return selection.selectedIndices;
+    auto indices = selection.selectedIndices;
+    indices.erase(std::remove_if(indices.begin(), indices.end(), [&](int index) {
+        return !isNoteVisible(notes[static_cast<size_t>(index)]);
+    }), indices.end());
+    return indices;
 }
 
 void PianoRollToolHandler::deselectAllNotes()
@@ -3761,6 +3853,10 @@ void PianoRollToolHandler::deselectAllNotes()
 void PianoRollToolHandler::selectAllNotes(const std::vector<Note>& notes)
 {
     ctx_.getState().noteSelection.selectAll(static_cast<int>(notes.size()));
+    if (!activePlaybackRegionPixels())
+        return;
+    auto visible = collectSelectedNoteIndices(notes);
+    ctx_.getState().noteSelection.setFromIndices(std::move(visible), static_cast<int>(notes.size()));
 }
 
 int PianoRollToolHandler::findLastSelectedNoteIndex(const std::vector<Note>& notes)
@@ -3781,7 +3877,15 @@ int PianoRollToolHandler::findLastSelectedNoteIndex(const std::vector<Note>& not
 
 void PianoRollToolHandler::selectNotesBetween(const std::vector<Note>& notes, int startIndex, int endIndex)
 {
-    ctx_.getState().noteSelection.selectRange(startIndex, endIndex, notes);
+    auto& selection = ctx_.getState().noteSelection;
+    selection.selectRange(startIndex, endIndex, notes);
+    if (!activePlaybackRegionPixels())
+        return;
+    const int anchor = selection.anchorIndex;
+    auto visible = collectSelectedNoteIndices(notes);
+    selection.setFromIndices(std::move(visible), static_cast<int>(notes.size()));
+    if (selection.isSelected(anchor))
+        selection.anchorIndex = anchor;
 }
 
 // ============================================================================
@@ -3798,8 +3902,9 @@ void PianoRollToolHandler::collectF0StretchesInRange(double startTime, double en
     auto contentSnapshot = ctx_.getEditableContentSnapshot();
     if (!contentSnapshot) return;
     // 与 F0Timeline::rangeForTimes 一致的端点语义
-    collectF0StretchesInFrames(*contentSnapshot, f0tl.frameAtOrBefore(startTime),
-                               f0tl.exclusiveFrameAt(endTime), out);
+    const auto range = clipFramesToPlaybackRegion(
+        f0tl, {f0tl.frameAtOrBefore(startTime), f0tl.exclusiveFrameAt(endTime)});
+    collectF0StretchesInFrames(*contentSnapshot, range.startFrame, range.endFrameExclusive, out);
 }
 
 void PianoRollToolHandler::collectF0StretchesInFrames(const EditableContentSnapshot& contentSnapshot,
@@ -3831,12 +3936,22 @@ FrameSelection PianoRollToolHandler::collectSelectedFrameRanges(const EditableCo
             for (int idx : selectedIndices) {
                 if (idx < 0 || idx >= static_cast<int>(notes.size())) continue;
                 const auto& note = notes[static_cast<size_t>(idx)];
-                const auto range = f0tl.rangeForTimesWithMargin(note.startTime, note.endTime, kGapMarginFrames);
+                if (!isNoteVisible(note)) continue;
+                const auto range = clipFramesToPlaybackRegion(
+                    f0tl, f0tl.rangeForTimesWithMargin(note.startTime, note.endTime, kGapMarginFrames));
                 collectF0StretchesInFrames(*committed, range.startFrame, range.endFrameExclusive, result);
             }
         }
     }
-    result.merge(ctx_.getState().frameSelection);
+    if (committed != nullptr && committed->pitchCurve != nullptr) {
+        const auto f0tl = F0Timeline::forCurve(*committed->pitchCurve);
+        for (const auto& range : ctx_.getState().frameSelection.ranges) {
+            const auto visible = clipFramesToPlaybackRegion(f0tl, {range.first, range.second});
+            result.addRange(visible.startFrame, visible.endFrameExclusive);
+        }
+    } else {
+        result.merge(ctx_.getState().frameSelection);
+    }
     return result;
 }
 
@@ -3847,7 +3962,8 @@ bool PianoRollToolHandler::findF0ContiguousStretch(int frame, int& outStart, int
         return false;
 
     const int n = static_cast<int>(contentSnapshot->pitchCurve->size());
-    if (frame < 0 || frame >= n) return false;
+    const auto visible = clipFramesToPlaybackRegion(F0Timeline::forCurve(*contentSnapshot->pitchCurve), {0, n});
+    if (frame < visible.startFrame || frame >= visible.endFrameExclusive) return false;
 
     // 一次遍历构建有效帧掩码，再向两侧扩展
     std::vector<char> effective(static_cast<size_t>(n), 0);
@@ -3864,8 +3980,8 @@ bool PianoRollToolHandler::findF0ContiguousStretch(int frame, int& outStart, int
 
     outStart = frame;
     outEndExclusive = frame + 1;
-    while (outStart > 0 && effective[static_cast<size_t>(outStart - 1)]) --outStart;
-    while (outEndExclusive < n && effective[static_cast<size_t>(outEndExclusive)]) ++outEndExclusive;
+    while (outStart > visible.startFrame && effective[static_cast<size_t>(outStart - 1)]) --outStart;
+    while (outEndExclusive < visible.endFrameExclusive && effective[static_cast<size_t>(outEndExclusive)]) ++outEndExclusive;
     return true;
 }
 
@@ -3907,7 +4023,7 @@ PianoRollToolHandler::NoteHitResult PianoRollToolHandler::hitTestTimeToolNoteEdg
 {
     const auto projection = ctx_.getContentProjection();
     if (e.x < ctx_.getPianoKeyWidth() || e.y < ctx_.contentOriginY + kTimelineExtendedHitArea
-        || !projection.isValid())
+        || !projection.isValid() || !isInPlaybackRegion(e.x))
         return {};
 
     const auto mapper = ctx_.getViewMapper();
@@ -3923,7 +4039,10 @@ PianoRollToolHandler::NoteHitResult PianoRollToolHandler::hitTestTimeToolNoteEdg
         const auto consider = [&](double source, NoteResizeEdge edge) {
             if (!(source > 0.0 && source < grid.totalDurationSeconds()))
                 return;
-            const int distance = std::abs(e.x - map.sourceToX(source));
+            const int x = map.sourceToX(source);
+            if (!isInPlaybackRegion(x))
+                return;
+            const int distance = std::abs(e.x - x);
             if (distance < closest) {
                 closest = distance;
                 hit = {i, edge};

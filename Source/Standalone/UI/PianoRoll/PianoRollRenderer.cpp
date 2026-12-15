@@ -24,9 +24,9 @@ bool clipToPlaybackRegion(juce::Graphics& g, const PianoRollRenderer::RenderCont
     if (placement.contentKey.domainKind != DomainKind::ARAAudioModification)
         return true;
 
-    const auto& projection = placement.projection;
-    const int left = std::max(ctx.contentStartX, ctx.coords.timeToX(projection.timelineStartSeconds));
-    const int right = std::min(ctx.width, ctx.coords.timeToX(projection.timelineEndSeconds()));
+    const auto span = playbackRegionPixels(placement.projection, ctx.coords);
+    const int left = std::max(ctx.contentStartX, span.getStart());
+    const int right = std::min(ctx.width, span.getEnd());
     return right > left
         && g.reduceClipRegion(left, ctx.rulerHeight, right - left, ctx.height - ctx.rulerHeight);
 }
