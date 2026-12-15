@@ -22,6 +22,7 @@
 #include "Utils/AppPreferences.h"
 #include "Utils/LocalizationManager.h"
 #include "Utils/ModelPathResolver.h"
+#include "Utils/LeadModelLocation.h"
 #include "Utils/ScreenReaderAnnouncer.h"
 #include "Utils/TimeGridEditAction.h"
 
@@ -29,22 +30,14 @@ namespace OpenTune::PluginUI {
 
 namespace {
 
-juce::File leadModelPreferenceFile()
-{
-    return AppPreferences::getStorageDirectory().getChildFile("reference-lead-model.path");
-}
-
 juce::File readLeadModelPath()
 {
-    const auto path = leadModelPreferenceFile().loadFileAsString();
-    return juce::File::isAbsolutePath(path) ? juce::File(path) : juce::File{};
+    return LeadModelLocation::resolve();
 }
 
 bool rememberLeadModelPath(const juce::File& file)
 {
-    const auto target = leadModelPreferenceFile();
-    return target.getParentDirectory().createDirectory().wasOk()
-        && target.replaceWithText(file.getFullPathName());
+    return file == LeadModelLocation::modelsFolderFile() || LeadModelLocation::rememberChosenFile(file);
 }
 
 } // namespace
@@ -860,8 +853,10 @@ void ReferenceEditor::chooseLeadModel()
 {
     if (leadModelChooser_ != nullptr || harmonyInputs_.empty())
         return;
-    const auto initial = leadModelPath_ == juce::File{}
-        ? juce::File::getSpecialLocation(juce::File::userHomeDirectory) : leadModelPath_;
+    const auto modelsFolder = LeadModelLocation::modelsFolderFile().getParentDirectory();
+    const auto initial = leadModelPath_.existsAsFile() ? leadModelPath_
+        : modelsFolder.isDirectory() ? modelsFolder
+        : juce::File::getSpecialLocation(juce::File::userHomeDirectory);
     leadModelChooser_ = std::make_unique<juce::FileChooser>(LOC(kChooseLeadModel),
         initial, "*.onnx", true, false, &contentRoot_);
     const juce::WeakReference<ReferenceEditor> safe(this);
@@ -896,6 +891,8 @@ void ReferenceEditor::toggleLeadIsolation()
     }
     if (leadRun_ != nullptr)
         return;
+    if (const auto resolved = readLeadModelPath(); resolved != leadModelPath_)
+        leadModelPath_ = resolved;
     if (refreshLeadModelVersion())
         syncOverlay(lastFocusedTrack_, lastActiveContent_);
     if (harmonyInputs_.empty() || leadRun_ != nullptr)

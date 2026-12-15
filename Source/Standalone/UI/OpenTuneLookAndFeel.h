@@ -267,7 +267,8 @@ public:
             return UIColors::getUIFont(UIColors::navFontHeight);
         }
 
-        return UIColors::getUIFont(static_cast<float>(juce::jmax(height, 16)));
+        juce::ignoreUnused(height);
+        return UIColors::getUIFont(14.0f);
     }
 
     void drawButtonText(juce::Graphics& g, juce::TextButton& button, bool, bool) override
@@ -708,6 +709,13 @@ public:
     {
         juce::ignoreUnused(minSliderPos, maxSliderPos);
 
+        if (slider.getProperties().contains(UIColors::auroraCustomLinearSliderProperty))
+        {
+            drawZoomSlider(g, { static_cast<float>(x), static_cast<float>(y), static_cast<float>(width), static_cast<float>(height) },
+                           sliderPos, style == juce::Slider::LinearVertical, slider.isMouseOverOrDragging());
+            return;
+        }
+
         const auto themeId = UIColors::currentThemeId();
         const auto& themeStyle = UIColors::currentThemeStyle();
         auto bounds = juce::Rectangle<float>(static_cast<float>(x), static_cast<float>(y), static_cast<float>(width), static_cast<float>(height))
@@ -809,6 +817,37 @@ public:
         }
     }
     
+    // Piano roll zoom sliders: one shape for both orientations, matching the Aurora pair.
+    static void drawZoomSlider(juce::Graphics& g, juce::Rectangle<float> bounds, float sliderPos,
+                               bool vertical, bool highlighted)
+    {
+        constexpr float trackThickness = 4.0f;
+        constexpr float thumbDiameter = 12.0f;
+        const auto track = vertical
+            ? bounds.withWidth(trackThickness).withX(bounds.getCentreX() - trackThickness * 0.5f)
+            : bounds.withHeight(trackThickness).withY(bounds.getCentreY() - trackThickness * 0.5f);
+
+        g.setColour(UIColors::bevelDark);
+        g.fillRoundedRectangle(track, trackThickness * 0.5f);
+
+        const auto fill = vertical
+            ? track.withTop(juce::jlimit(track.getY(), track.getBottom(), sliderPos))
+            : track.withRight(juce::jlimit(track.getX(), track.getRight(), sliderPos));
+        if (!fill.isEmpty())
+        {
+            g.setColour(UIColors::accent);
+            g.fillRoundedRectangle(fill, trackThickness * 0.5f);
+        }
+
+        const auto thumb = juce::Rectangle<float>(thumbDiameter, thumbDiameter).withCentre(vertical
+            ? juce::Point<float>(bounds.getCentreX(), sliderPos)
+            : juce::Point<float>(sliderPos, bounds.getCentreY()));
+        g.setColour(highlighted ? UIColors::textPrimary : UIColors::textPrimary.withAlpha(0.88f));
+        g.fillEllipse(thumb);
+        g.setColour(UIColors::bevelDark.withAlpha(0.6f));
+        g.drawEllipse(thumb.reduced(0.5f), 1.0f);
+    }
+
     void drawVerticalSlider(juce::Graphics& g, juce::Rectangle<float> bounds, float sliderPos, 
                            juce::Slider& slider, ThemeId themeId, const ThemeStyle& themeStyle)
     {

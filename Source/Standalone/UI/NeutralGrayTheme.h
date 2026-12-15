@@ -37,7 +37,7 @@ namespace NeutralGray {
 
         // Piano roll: lighter than the chrome so the editing field leads
         static const juce::uint32 RollBackground = 0xFF3C3C40;
-        static const juce::uint32 LaneC          = 0xFF444448;
+        static const juce::uint32 LaneC          = 0xFF4A4A4F;
         static const juce::uint32 GridLine       = 0xFF505055;
 
         static const juce::uint32 CorrectedF0 = 0xFF1E1E20;

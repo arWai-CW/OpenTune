@@ -10,6 +10,7 @@
 #include "Utils/KeyShortcutConfig.h"
 #include "Utils/LocalizationManager.h"
 #include "Utils/ModelPathResolver.h"
+#include "Utils/LeadModelLocation.h"
 #include "Editor/ComponentListenerSubscription.h"
 
 #include <juce_gui_extra/juce_gui_extra.h>
@@ -275,6 +276,37 @@ public:
         addAndMakeVisible(chooseModelDirectory_);
         addAndMakeVisible(resetModelDirectory_);
         refreshModelDirectory();
+
+        initialiseLabel(leadModelPath_, {});
+        initialiseLabel(leadModelHint_, LOC(kLeadModelHint));
+        chooseLeadModel_.setButtonText(LOC(kChooseLeadModel));
+        resetLeadModel_.setButtonText(LOC(kResetToDefaults));
+        chooseLeadModel_.onClick = [this] {
+            const auto chosen = LeadModelLocation::readChosenFile();
+            const auto modelsFolder = LeadModelLocation::modelsFolderFile().getParentDirectory();
+            const auto initial = chosen.existsAsFile() ? chosen
+                : modelsFolder.isDirectory() ? modelsFolder
+                : juce::File::getSpecialLocation(juce::File::userHomeDirectory);
+            chooser_ = std::make_unique<juce::FileChooser>(LOC(kChooseLeadModel), initial, "*.onnx");
+            chooseLeadModel_.setEnabled(false);
+            const juce::Component::SafePointer<SharedAudioPage> self(this);
+            chooser_->launchAsync(juce::FileBrowserComponent::openMode
+                                      | juce::FileBrowserComponent::canSelectFiles,
+                                  [self](const juce::FileChooser& chooser) {
+                if (self == nullptr)
+                    return;
+                self->chooseLeadModel_.setEnabled(true);
+                const auto file = chooser.getResult();
+                if (file.existsAsFile())
+                    self->saveLeadModel(file);
+            });
+        };
+        resetLeadModel_.onClick = [this] { saveLeadModel({}); };
+        addAndMakeVisible(leadModelPath_);
+        addAndMakeVisible(leadModelHint_);
+        addAndMakeVisible(chooseLeadModel_);
+        addAndMakeVisible(resetLeadModel_);
+        refreshLeadModel();
 #endif
 
         f0ModelSelector_.onChange = [this] {
@@ -332,7 +364,7 @@ public:
             const int hintHeight = isVst3Plugin_ ? 0 : 42;
             contentHeight_ = vPad + rowH + 8 + rows * rowH + gaps + hintHeight;
 #if !JUCE_IOS
-            contentHeight_ += 8 + rowH + 22;
+            contentHeight_ += 2 * (8 + rowH + 22);
 #endif
         }
     }
@@ -372,6 +404,15 @@ public:
         row.removeFromRight(8);
         modelDirectoryPath_.setBounds(row);
         modelDirectoryHint_.setBounds(bounds.removeFromTop(22));
+
+        bounds.removeFromTop(8);
+        row = bounds.removeFromTop(rowHeight);
+        chooseLeadModel_.setBounds(row.removeFromLeft(labelWidth + 60).reduced(0, 4));
+        row.removeFromLeft(8);
+        resetLeadModel_.setBounds(row.removeFromRight(128).reduced(0, 4));
+        row.removeFromRight(8);
+        leadModelPath_.setBounds(row);
+        leadModelHint_.setBounds(bounds.removeFromTop(22));
 #endif
 
         if (!isVst3Plugin_) {
@@ -399,6 +440,25 @@ private:
         modelDirectoryPath_.setText(shownPath, juce::dontSendNotification);
         modelDirectoryPath_.setTooltip(shownPath);
         resetModelDirectory_.setEnabled(custom.isNotEmpty());
+    }
+
+    void refreshLeadModel()
+    {
+        const auto chosen = LeadModelLocation::readChosenFile();
+        const auto shown = chosen != juce::File{} ? chosen.getFullPathName() : juce::String(LOC(kLeadModelFromModelsFolder));
+        leadModelPath_.setText(shown, juce::dontSendNotification);
+        leadModelPath_.setTooltip(shown);
+        resetLeadModel_.setEnabled(chosen != juce::File{});
+    }
+
+    void saveLeadModel(const juce::File& file)
+    {
+        if (LeadModelLocation::rememberChosenFile(file)) {
+            refreshLeadModel();
+            return;
+        }
+        juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
+                                              LOC(kChooseLeadModel), LOC(kModelsFolderSaveFailed));
     }
 
     void saveModelDirectory(const juce::String& directory)
@@ -429,6 +489,10 @@ private:
     juce::Label modelDirectoryHint_;
     juce::TextButton chooseModelDirectory_;
     juce::TextButton resetModelDirectory_;
+    juce::Label leadModelPath_;
+    juce::Label leadModelHint_;
+    juce::TextButton chooseLeadModel_;
+    juce::TextButton resetLeadModel_;
     std::unique_ptr<juce::FileChooser> chooser_;
 #endif
     a11y::AccessibleToggleButton experimentalFeaturesToggle_;
