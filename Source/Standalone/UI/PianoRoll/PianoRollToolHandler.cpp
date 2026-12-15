@@ -2042,8 +2042,16 @@ void PianoRollToolHandler::beginAreaSelection(const juce::MouseEvent& e)
         return;
 
     beginMouseParameterTargetChange();
-    deselectAllNotes();
-    ctx_.getState().frameSelection.clear();
+    auto& selection = ctx_.getState().selection;
+    if (e.mods.isShiftDown()) {
+        selection.additiveBaseNotes = collectSelectedNoteIndices(displayNotes(ctx_));
+        selection.additiveBaseFrames = ctx_.getState().frameSelection;
+    } else {
+        selection.additiveBaseNotes.clear();
+        selection.additiveBaseFrames.clear();
+        deselectAllNotes();
+        ctx_.getState().frameSelection.clear();
+    }
     ctx_.getState().noteDrag.draggedNoteIndices.clear();
     ctx_.getState().noteDrag.previewSnapshot.reset();
     ctx_.getState().noteResize.clear();
@@ -2419,7 +2427,7 @@ void PianoRollToolHandler::handleSelectDrag(const juce::MouseEvent& e)
         float selMaxMidi = std::max(ctx_.getState().selection.selectionStartMidi, ctx_.getState().selection.selectionEndMidi);
 
         const auto& notes = displayNotes(ctx_);
-        std::vector<int> selectedIndices;
+        std::vector<int> selectedIndices = ctx_.getState().selection.additiveBaseNotes;
         selectedIndices.reserve(notes.size());
         for (int noteIndex = 0; noteIndex < static_cast<int>(notes.size()); ++noteIndex) {
             const auto& note = notes[static_cast<size_t>(noteIndex)];
@@ -2430,11 +2438,13 @@ void PianoRollToolHandler::handleSelectDrag(const juce::MouseEvent& e)
                 selectedIndices.push_back(noteIndex);
             }
         }
+        std::sort(selectedIndices.begin(), selectedIndices.end());
+        selectedIndices.erase(std::unique(selectedIndices.begin(), selectedIndices.end()), selectedIndices.end());
         ctx_.getState().noteSelection.setFromIndices(std::move(selectedIndices),
                                                      static_cast<int>(notes.size()));
         // 显式 F0 选择 = 框选时间范围内所有有效帧；音符派生范围由
         // collectSelectedFrameRanges 在消费时按需合并，不在此存储。
-        ctx_.getState().frameSelection.clear();
+        ctx_.getState().frameSelection = ctx_.getState().selection.additiveBaseFrames;
         collectF0StretchesInRange(selStartTime, selEndTime, ctx_.getState().frameSelection);
         if (ctx_.invalidateSelectionFeedback) ctx_.invalidateSelectionFeedback();
         return;
@@ -2564,6 +2574,8 @@ void PianoRollToolHandler::handleSelectUp(const juce::MouseEvent& e)
 
     if (ctx_.getState().selection.isSelectingArea) {
         ctx_.getState().selection.isSelectingArea = false;
+        ctx_.getState().selection.additiveBaseNotes.clear();
+        ctx_.getState().selection.additiveBaseFrames.clear();
         // frameSelection 已在拖拽中构建（框内显式 F0），音符派生范围由
         // collectSelectedFrameRanges 消费时按需合并，此处不再重建。
         // EQ 工具：框选完成且 selection 非空时，以 anchor 音符打开 EQ 弹窗一次。

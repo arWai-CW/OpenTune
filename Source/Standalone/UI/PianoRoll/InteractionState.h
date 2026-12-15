@@ -42,6 +42,9 @@ struct SelectionState
     double selectionEndTime = 0.0;
     float selectionStartMidi = 0.0f;
     float selectionEndMidi = 0.0f;
+    // Shift+drag: notes and F0 frames selected before the box started, kept under the box.
+    std::vector<int> additiveBaseNotes;
+    FrameSelection additiveBaseFrames;
 
     // F0 拖拽中间态（仅拖拽中使用，mouseUp 后清零）
     bool isSelectingF0 = false;
