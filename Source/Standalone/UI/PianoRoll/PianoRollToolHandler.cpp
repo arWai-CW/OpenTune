@@ -4327,8 +4327,8 @@ void PianoRollToolHandler::handleEqToolMouseDown(const juce::MouseEvent& e)
     beginMouseParameterTargetChange();
     auto& noteSelection = ctx_.getState().noteSelection;
     const int noteCount = static_cast<int>(notes.size());
-    if (noteSelection.isSelected(clickedNoteIndex)) {
-        // 命中已选音符：保留组选中，并把该音符设为 anchor（add 内部维护 anchorIndex）
+    if (noteSelection.isSelected(clickedNoteIndex) || e.mods.isShiftDown()) {
+        // 命中已选音符或按住 Shift：保留组选中，并把该音符设为 anchor（add 内部维护 anchorIndex）
         noteSelection.add(clickedNoteIndex, noteCount);
     } else {
         noteSelection.setSingle(clickedNoteIndex, noteCount);
