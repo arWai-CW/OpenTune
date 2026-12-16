@@ -1179,6 +1179,10 @@ void UnifiedToolbarButton::paintButton(juce::Graphics& g, bool shouldDrawButtonA
         else
             iconColor = UIColors::textPrimary.withAlpha(isTransportButton ? 0.92f : 0.78f);
     }
+    else if (hasAccent_)
+    {
+        iconColor = accentColour_;
+    }
     else
     {
         iconColor = isEnabled() ? UIColors::textPrimary : UIColors::textDisabled;
@@ -1237,7 +1241,8 @@ void UnifiedToolbarButton::paintButton(juce::Graphics& g, bool shouldDrawButtonA
     }
     else
     {
-        ToolbarIcons::drawIcon(g, path, iconArea, iconColor, 1.5f, false);
+        const bool filledAccent = themeId == ThemeId::NeutralGray && hasAccent_ && solidIcon_;
+        ToolbarIcons::drawIcon(g, path, iconArea, iconColor, 1.5f, filledAccent);
     }
 }
 

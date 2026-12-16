@@ -228,8 +228,8 @@ constexpr const char* kIsolateLeadToolbarLabel = "Lead";
 constexpr const char* kCancelLeadIsolation = "Cancel lead isolation";
 constexpr const char* kUseOriginalReferencePitch = "Use original reference pitch";
 constexpr const char* kDownloadLeadModel = "Download KARA 2";
-constexpr const char* kChooseLeadModel = "Choose Model File…";
-constexpr const char* kLeadIsolationModelInstructions = "Download UVR_MDXNET_KARA_2.onnx from the official UVR model release, then select the downloaded file. OpenTune does not include this model.";
+constexpr const char* kChooseLeadModel = "Choose KARA 2 Model File…";
+constexpr const char* kLeadIsolationModelInstructions = "Isolate lead needs the KARA 2 model (UVR_MDXNET_KARA_2.onnx), which OpenTune does not include. Download it from the official UVR release, then put it in the models folder or choose the file.";
 constexpr const char* kLeadIsolationModelMissing = "The saved model file is missing or empty. Download and select UVR_MDXNET_KARA_2.onnx. The original reference pitch is unchanged.";
 constexpr const char* kLeadIsolationModelInvalid = "Could not load the selected file as KARA 2. Select UVR_MDXNET_KARA_2.onnx from the official UVR model release. The original reference pitch is unchanged.";
 constexpr const char* kLeadIsolationFailed = "Could not isolate the lead. The original reference pitch is unchanged.";
@@ -314,6 +314,8 @@ constexpr const char* kLightPitchMode = "Light Pitch Mode";
 constexpr const char* kModelsFolder = "Choose Models Folder…";
 constexpr const char* kModelsFolderRestart = "Restart OpenTune or the DAW to apply the models folder.";
 constexpr const char* kModelsFolderSaveFailed = "Could not save the models folder.";
+constexpr const char* kLeadModelFromModelsFolder = "Not chosen: OpenTune looks for UVR_MDXNET_KARA_2.onnx in the models folder.";
+constexpr const char* kLeadModelHint = "Isolate lead uses KARA 2. Put UVR_MDXNET_KARA_2.onnx in the models folder, or choose the file here.";
 
 constexpr const char* kSetShortcut = "Set Shortcut";
 constexpr const char* kPressNewKeyCombination = "Press the new key combination";
@@ -618,12 +620,12 @@ inline juce::String get(Language lang, const char* key)
         { "Mixed", "Mixed", "混合", "混合", "Смешанное", "Mezclado" },
         { Keys::kAlignTimingToReference, "Align Timing to Reference", "按参考轨对齐时序", "参照トラックにタイミングを合わせる", "Выровнять по опорной дорожке", "Alinear con la pista de referencia" },
         { Keys::kIsolateLead, "Isolate lead", "分离主唱", "リードボーカルを分離", "Выделить ведущий вокал", "Aislar voz principal" },
-        { Keys::kIsolateLeadToolbarLabel, "Lead", "主唱", "リード", "Вокал", "Voz" },
+        { Keys::kIsolateLeadToolbarLabel, "Lead", "分离主唱", "リード", "Вокал", "Voz" },
         { Keys::kCancelLeadIsolation, "Cancel lead isolation", "取消分离主唱", "リードの分離を中止", "Отменить выделение вокала", "Cancelar el aislamiento" },
         { Keys::kUseOriginalReferencePitch, "Use original reference pitch", "使用原参考音高", "元の参照ピッチを使用", "Использовать исходную высоту", "Usar tono de referencia original" },
         { Keys::kDownloadLeadModel, "Download KARA 2", "下载 KARA 2", "KARA 2 をダウンロード", "Скачать KARA 2", "Descargar KARA 2" },
-        { Keys::kChooseLeadModel, "Choose Model File…", "选择模型文件…", "モデルファイルを選択…", "Выбрать файл модели…", "Elegir archivo del modelo…" },
-        { Keys::kLeadIsolationModelInstructions, Keys::kLeadIsolationModelInstructions, "请从 UVR 官方模型发布页下载 UVR_MDXNET_KARA_2.onnx，再选择下载的文件。OpenTune 不附带此模型。", "UVR の公式モデルリリースから UVR_MDXNET_KARA_2.onnx をダウンロードし、ファイルを選択してください。このモデルは OpenTune に同梱されていません。", "Скачайте UVR_MDXNET_KARA_2.onnx из официального релиза UVR и выберите файл. Модель не входит в OpenTune.", "Descarga UVR_MDXNET_KARA_2.onnx de la publicación oficial de UVR y selecciona el archivo. OpenTune no incluye este modelo." },
+        { Keys::kChooseLeadModel, "Choose KARA 2 Model File…", "选择 KARA 2 模型文件…", "モデルファイルを選択…", "Выбрать файл модели…", "Elegir archivo del modelo…" },
+        { Keys::kLeadIsolationModelInstructions, Keys::kLeadIsolationModelInstructions, "分离主唱需要 KARA 2 模型（UVR_MDXNET_KARA_2.onnx），OpenTune 不附带。请从 UVR 官方发布页下载，然后放进模型文件夹或选择该文件。", "UVR の公式モデルリリースから UVR_MDXNET_KARA_2.onnx をダウンロードし、ファイルを選択してください。このモデルは OpenTune に同梱されていません。", "Скачайте UVR_MDXNET_KARA_2.onnx из официального релиза UVR и выберите файл. Модель не входит в OpenTune.", "Descarga UVR_MDXNET_KARA_2.onnx de la publicación oficial de UVR y selecciona el archivo. OpenTune no incluye este modelo." },
         { Keys::kLeadIsolationModelMissing, Keys::kLeadIsolationModelMissing, "保存的模型文件不存在或为空。请下载并选择 UVR_MDXNET_KARA_2.onnx。原参考音高未更改。", "保存したモデルファイルが見つからないか空です。UVR_MDXNET_KARA_2.onnx をダウンロードして選択してください。元の参照ピッチは変更されていません。", "Сохранённый файл модели отсутствует или пуст. Скачайте и выберите UVR_MDXNET_KARA_2.onnx. Исходная высота не изменена.", "El archivo guardado falta o está vacío. Descarga y selecciona UVR_MDXNET_KARA_2.onnx. El tono original no cambió." },
         { Keys::kLeadIsolationModelInvalid, Keys::kLeadIsolationModelInvalid, "无法将所选文件作为 KARA 2 加载。请选择 UVR 官方发布的 UVR_MDXNET_KARA_2.onnx。原参考音高未更改。", "選んだファイルを KARA 2 として読み込めませんでした。UVR 公式リリースの UVR_MDXNET_KARA_2.onnx を選択してください。元の参照ピッチは変更されていません。", "Не удалось загрузить файл как KARA 2. Выберите UVR_MDXNET_KARA_2.onnx из официального релиза UVR. Исходная высота не изменена.", "No se pudo cargar el archivo como KARA 2. Selecciona UVR_MDXNET_KARA_2.onnx de la publicación oficial de UVR. El tono original no cambió." },
         { Keys::kLeadIsolationFailed, "Could not isolate the lead. The original reference pitch is unchanged.", "无法分离主唱，原参考音高未更改。", "リードを分離できませんでした。元の参照ピッチは変更されていません。", "Не удалось выделить вокал. Исходная высота не изменена.", "No se pudo aislar la voz. El tono original no cambió." },
@@ -708,6 +710,8 @@ inline juce::String get(Language lang, const char* key)
         { Keys::kModelsFolder, "Choose Models Folder…", "选择模型文件夹…", "モデルフォルダーを選択…", "Выбрать папку моделей…", "Elegir carpeta de modelos…" },
         { Keys::kModelsFolderRestart, "Restart OpenTune or the DAW to apply the models folder.", "重启 OpenTune 或 DAW 以应用模型文件夹。", "モデルフォルダーを適用するには OpenTune または DAW を再起動してください。", "Перезапустите OpenTune или DAW, чтобы сменить папку моделей.", "Reinicia OpenTune o el DAW para aplicar la carpeta de modelos." },
         { Keys::kModelsFolderSaveFailed, "Could not save the models folder.", "无法保存模型文件夹。", "モデルフォルダーを保存できませんでした。", "Не удалось сохранить папку моделей.", "No se pudo guardar la carpeta de modelos." },
+        { Keys::kLeadModelFromModelsFolder, Keys::kLeadModelFromModelsFolder, "未选择：OpenTune 会在模型文件夹中查找 UVR_MDXNET_KARA_2.onnx。", "未選択：モデルフォルダー内の UVR_MDXNET_KARA_2.onnx を使います。", "Не выбран: OpenTune ищет UVR_MDXNET_KARA_2.onnx в папке моделей.", "Sin elegir: OpenTune busca UVR_MDXNET_KARA_2.onnx en la carpeta de modelos." },
+        { Keys::kLeadModelHint, Keys::kLeadModelHint, "分离主唱使用 KARA 2。把 UVR_MDXNET_KARA_2.onnx 放进模型文件夹，或在这里选择文件。", "リード分離は KARA 2 を使います。UVR_MDXNET_KARA_2.onnx をモデルフォルダーに置くか、ここで選択してください。", "Для выделения вокала нужен KARA 2. Положите UVR_MDXNET_KARA_2.onnx в папку моделей или выберите файл здесь.", "Aislar voz usa KARA 2. Pon UVR_MDXNET_KARA_2.onnx en la carpeta de modelos o elige el archivo aquí." },
 
         { Keys::kSetShortcut, "Set Shortcut", "设置快捷键", "ショートカットを設定", "Назначить сочетание", "Atajo" },
         { Keys::kPressNewKeyCombination, "Press a key, wheel, middle or side button", "按下按键、滚动滚轮或点击鼠标中键/侧键", "キー、ホイール、中央またはサイドボタンを操作してください", "Нажмите клавишу, прокрутите колесо или нажмите среднюю/боковую кнопку", "Pulse una tecla, la rueda o un botón central/lateral" },

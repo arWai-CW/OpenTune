@@ -22,6 +22,7 @@
 #include "Utils/AppPreferences.h"
 #include "Utils/LocalizationManager.h"
 #include "Utils/ModelPathResolver.h"
+#include "Utils/LeadModelLocation.h"
 #include "Utils/ScreenReaderAnnouncer.h"
 #include "Utils/TimeGridEditAction.h"
 
@@ -29,22 +30,15 @@ namespace OpenTune::PluginUI {
 
 namespace {
 
-juce::File leadModelPreferenceFile()
-{
-    return AppPreferences::getStorageDirectory().getChildFile("reference-lead-model.path");
-}
-
 juce::File readLeadModelPath()
 {
-    const auto path = leadModelPreferenceFile().loadFileAsString();
-    return juce::File::isAbsolutePath(path) ? juce::File(path) : juce::File{};
+    return LeadModelLocation::resolve();
 }
 
 bool rememberLeadModelPath(const juce::File& file)
 {
-    const auto target = leadModelPreferenceFile();
-    return target.getParentDirectory().createDirectory().wasOk()
-        && target.replaceWithText(file.getFullPathName());
+    // Picking the models-folder copy clears any earlier explicit choice so it cannot shadow the default.
+    return LeadModelLocation::rememberChosenFile(file == LeadModelLocation::modelsFolderFile() ? juce::File{} : file);
 }
 
 } // namespace
@@ -121,10 +115,6 @@ void ReferenceEditor::extendTransportMenu(int menuIndex, juce::PopupMenu& menu)
             menu.addItem(isolateLeadButton_.getTitle(), leadRun_ == nullptr || isolatingLead_, useIsolatedLead_, [safeEditor] {
                 if (safeEditor != nullptr)
                     safeEditor->toggleLeadIsolation();
-            });
-            menu.addItem(LOC(kChooseLeadModel), leadRun_ == nullptr, false, [safeEditor] {
-                if (safeEditor != nullptr)
-                    safeEditor->promptForLeadModel(LOC(kLeadIsolationModelInstructions));
             });
         }
         menu.addItem(LOC_RAW("Restore Original Clip Timing"), true, false, [safeEditor] {
@@ -860,8 +850,10 @@ void ReferenceEditor::chooseLeadModel()
 {
     if (leadModelChooser_ != nullptr || harmonyInputs_.empty())
         return;
-    const auto initial = leadModelPath_ == juce::File{}
-        ? juce::File::getSpecialLocation(juce::File::userHomeDirectory) : leadModelPath_;
+    const auto modelsFolder = LeadModelLocation::modelsFolderFile().getParentDirectory();
+    const auto initial = leadModelPath_.existsAsFile() ? leadModelPath_
+        : modelsFolder.isDirectory() ? modelsFolder
+        : juce::File::getSpecialLocation(juce::File::userHomeDirectory);
     leadModelChooser_ = std::make_unique<juce::FileChooser>(LOC(kChooseLeadModel),
         initial, "*.onnx", true, false, &contentRoot_);
     const juce::WeakReference<ReferenceEditor> safe(this);
@@ -873,6 +865,8 @@ void ReferenceEditor::chooseLeadModel()
             safe->leadModelChooser_.reset();
             if (selected == juce::File{} || safe->harmonyInputs_.empty())
                 return;
+            if (!rememberLeadModelPath(selected))
+                AppLogger::warn("[ReferenceLead] Could not save model path");
             if (selected != safe->leadModelPath_)
             {
                 safe->leadModelPath_ = selected;
@@ -896,6 +890,8 @@ void ReferenceEditor::toggleLeadIsolation()
     }
     if (leadRun_ != nullptr)
         return;
+    if (const auto resolved = readLeadModelPath(); resolved != leadModelPath_)
+        leadModelPath_ = resolved;
     if (refreshLeadModelVersion())
         syncOverlay(lastFocusedTrack_, lastActiveContent_);
     if (harmonyInputs_.empty() || leadRun_ != nullptr)
@@ -940,7 +936,6 @@ void ReferenceEditor::startLeadAnalysis(std::vector<ReferenceLeadIsolation::Inpu
         std::vector<std::optional<bool>> detections(inputs.size());
         std::vector<std::shared_ptr<const PitchCurveSnapshot>> isolated(inputs.size());
         bool failed = false;
-        bool modelOpened = false;
         bool modelLoadFailed = false;
         try
         {
@@ -958,7 +953,6 @@ void ReferenceEditor::startLeadAnalysis(std::vector<ReferenceLeadIsolation::Inpu
                 modelLoadFailed = true;
                 session = ReferenceLeadIsolation::openModel(model.file, *env);
                 modelLoadFailed = false;
-                modelOpened = true;
             }
             for (size_t i = 0; i < inputs.size() && !run->cancelled.load(); ++i)
             {
@@ -976,7 +970,7 @@ void ReferenceEditor::startLeadAnalysis(std::vector<ReferenceLeadIsolation::Inpu
             if (!run->cancelled.load())
                 AppLogger::warn("[ReferenceLead] " + juce::String(e.what()));
         }
-        juce::MessageManager::callAsync([safe, run, inputs = std::move(inputs), isolate, failed, model, modelOpened, modelLoadFailed,
+        juce::MessageManager::callAsync([safe, run, inputs = std::move(inputs), isolate, failed, model, modelLoadFailed,
                                          detections = std::move(detections), isolated = std::move(isolated)]() mutable {
             if (safe == nullptr || safe->leadRun_ != run)
                 return;
@@ -998,10 +992,6 @@ void ReferenceEditor::startLeadAnalysis(std::vector<ReferenceLeadIsolation::Inpu
                 if (!isolate)
                     it->second.harmony = detections[i].value_or(false);
             }
-            if (isolate && modelOpened
-                && model.file != readLeadModelPath()
-                && !rememberLeadModelPath(model.file))
-                AppLogger::warn("[ReferenceLead] Could not save model path");
             if (isolate)
                 safe->useIsolatedLead_ = !failed && (safe->useIsolatedLead_ || safe->hasUsableIsolatedLead());
             safe->syncOverlay(safe->lastFocusedTrack_, safe->lastActiveContent_);

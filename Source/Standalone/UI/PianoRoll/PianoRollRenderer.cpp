@@ -1510,7 +1510,10 @@ void PianoRollRenderer::drawPitchReference(juce::Graphics& g, const RenderContex
 
     juce::Graphics::ScopedSaveState saved(g);
     g.reduceClipRegion(left, 0, right - left, ctx.height);
-    g.setColour(juce::Colour(0xffa8adb5).withAlpha(0.72f));
+    // On Neutral Gray the default light gray blends into the UI, so the reference gets its own hue.
+    const bool neutralGray = UIColors::currentThemeId() == ThemeId::NeutralGray;
+    g.setColour(neutralGray ? juce::Colour(0xFF9BD67A).withAlpha(0.9f)
+                            : juce::Colour(0xffa8adb5).withAlpha(0.72f));
     juce::Path path;
     for (const auto& segment : segments) {
         if (segment.points.empty())
@@ -1523,7 +1526,7 @@ void PianoRollRenderer::drawPitchReference(juce::Graphics& g, const RenderContex
             appendLinearF0Path(path, segment.points, segment.pathFirst, segment.pathLast);
         }
     }
-    g.strokePath(path, juce::PathStrokeType(1.4f));
+    g.strokePath(path, juce::PathStrokeType(neutralGray ? 1.6f : 1.4f));
 }
 
 void PianoRollRenderer::drawF0Curve(juce::Graphics& g,

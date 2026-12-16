@@ -312,6 +312,8 @@ void TimelineLayerComposer::drawLaneStripRepeats(juce::Graphics& g, const Render
                 // 暗色 lane（物理键明暗：物理黑键；音阶明暗：调外）
                 if (isAurora) {
                     g.setColour(UIColors::glassSurface.withAlpha(0.095f));
+                } else if (themeId == ThemeId::NeutralGray) {
+                    g.setColour(juce::Colours::black.withAlpha(0.22f));
                 } else {
                     g.setColour((themeId == ThemeId::BlueBreeze || themeId == ThemeId::Overdose)
                         ? UIColors::pianoRollLane.withAlpha(0.16f)
@@ -324,6 +326,10 @@ void TimelineLayerComposer::drawLaneStripRepeats(juce::Graphics& g, const Render
                 // 亮色 lane（物理键明暗：物理白键；音阶明暗：调内）
                 if (isAurora) {
                     g.setColour(UIColors::pianoRollLane.withAlpha(0.032f));
+                    g.fillRect(0.0f, y, static_cast<float>(w), laneH);
+                } else if (themeId == ThemeId::NeutralGray) {
+                    // Melodyne-style: in-scale (or white-key) rows are a lighter gray.
+                    g.setColour(juce::Colours::white.withAlpha(0.07f));
                     g.fillRect(0.0f, y, static_cast<float>(w), laneH);
                 }
                 break;
