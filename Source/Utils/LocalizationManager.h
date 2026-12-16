@@ -229,6 +229,8 @@ constexpr const char* kCancelLeadIsolation = "Cancel lead isolation";
 constexpr const char* kUseOriginalReferencePitch = "Use original reference pitch";
 constexpr const char* kUseIsolatedLead = "Use isolated lead";
 constexpr const char* kIsolateLeadOnReferenceFirst = "Run Isolate lead on the reference track first.";
+constexpr const char* kLeadIsolationAnalyzingReference = "Analyzing the reference for harmony…";
+constexpr const char* kLeadIsolationNoHarmonyDetected = "No harmony detected in the reference track.";
 constexpr const char* kLeadAlreadyIsolated = "The lead on this track is already isolated. Switch to it on the track you are tuning.";
 constexpr const char* kDownloadLeadModel = "Download KARA 2";
 constexpr const char* kChooseLeadModel = "Choose KARA 2 Model File…";
@@ -628,6 +630,8 @@ inline juce::String get(Language lang, const char* key)
         { Keys::kUseOriginalReferencePitch, "Use original reference pitch", "使用原参考音高", "元の参照ピッチを使用", "Использовать исходную высоту", "Usar tono de referencia original" },
         { Keys::kUseIsolatedLead, "Use isolated lead", "使用分离出的主唱", "分離したリードを使用", "Использовать выделенный вокал", "Usar voz principal aislada" },
         { Keys::kIsolateLeadOnReferenceFirst, "Run Isolate lead on the reference track first.", "请先在参考轨上分离主唱。", "先に参照トラックでリードを分離してください。", "Сначала выделите вокал на опорной дорожке.", "Primero aísla la voz principal en la pista de referencia." },
+        { Keys::kLeadIsolationAnalyzingReference, "Analyzing the reference for harmony…", "正在检查参考轨是否有和声…", "参照トラックのハーモニーを解析中…", "Анализ опорной дорожки на наличие гармонии…", "Analizando la referencia en busca de armonía…" },
+        { Keys::kLeadIsolationNoHarmonyDetected, "No harmony detected in the reference track.", "参考轨未检测到和声。", "参照トラックでハーモニーは検出されませんでした。", "На опорной дорожке гармония не обнаружена.", "No se detectó armonía en la pista de referencia." },
         { Keys::kLeadAlreadyIsolated, "The lead on this track is already isolated. Switch to it on the track you are tuning.", "此轨的主唱已分离。请在正在调音的轨上切换使用。", "このトラックのリードは分離済みです。調整中のトラックで切り替えてください。", "Вокал на этой дорожке уже выделен. Переключитесь на него на настраиваемой дорожке.", "La voz principal de esta pista ya está aislada. Cámbiala en la pista que estás afinando." },
         { Keys::kDownloadLeadModel, "Download KARA 2", "下载 KARA 2", "KARA 2 をダウンロード", "Скачать KARA 2", "Descargar KARA 2" },
         { Keys::kChooseLeadModel, "Choose KARA 2 Model File…", "选择 KARA 2 模型文件…", "モデルファイルを選択…", "Выбрать файл модели…", "Elegir archivo del modelo…" },

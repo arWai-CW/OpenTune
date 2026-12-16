@@ -86,8 +86,17 @@ private:
         std::shared_ptr<const PitchCurveSnapshot> isolatedPitch; // Empty curve: no voiced lead.
         bool matches(const ReferenceLeadIsolation::Input&) const;
     };
+    enum class LeadAvailability
+    {
+        noReference,
+        analyzing,
+        noHarmony,
+        ready
+    };
+
     std::map<ReferenceLeadIsolation::CacheKey, LeadCacheEntry> leadCache_;
     std::vector<ReferenceLeadIsolation::Input> harmonyInputs_;
+    LeadAvailability leadAvailability_ = LeadAvailability::noReference;
     std::unique_ptr<juce::ThreadPool> leadWorker_;
     std::shared_ptr<ReferenceLeadIsolation::Run> leadRun_;
     juce::File leadModelPath_;
