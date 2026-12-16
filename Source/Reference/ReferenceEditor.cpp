@@ -749,6 +749,8 @@ void ReferenceEditor::syncOverlay(const juce::ARARegionSequence* focusedTrack, C
                 continue;
             const auto content = dc->readContentSnapshot(region.contentKey);
             currentContents.insert(region.contentKey);
+            if (content != nullptr && content->originalF0State == OriginalF0State::NotRequested)
+                dc->requestReadAudioForPlaybackRegion(region.playbackRegion);
             if (content != nullptr && (content->originalF0State == OriginalF0State::NotRequested
                                        || content->originalF0State == OriginalF0State::Extracting))
                 waitingForOriginalPitch = true;
