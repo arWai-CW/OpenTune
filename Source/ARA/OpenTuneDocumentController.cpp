@@ -535,6 +535,9 @@ int OpenTuneDocumentController::requestReadAudioForModification(AudioModificatio
         || modification->audioModification->isDeactivatedForUndoHistory())
         return -1;
 
+    if (!source->canReadSamples() && modification->analysisContinuationPending)
+        return 0;
+
     const auto currentStamp = makeF0InputStamp(*source, *modification);
 
     const bool hasValidF0 = modification->hasReadyOriginalF0();
