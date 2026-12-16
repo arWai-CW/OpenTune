@@ -95,4 +95,8 @@ TimeGridDeleteManyResult planTimeGridDeleteMany(
     const std::shared_ptr<const TimeGridSnapshot>& original,
     const std::vector<uint64_t>& handleIds);
 
+std::shared_ptr<const TimeGridSnapshot> planTimeGridDeleteAll(
+    const std::shared_ptr<const TimeGridSnapshot>& original,
+    std::optional<juce::Range<double>> clipRange = std::nullopt);
+
 } // namespace OpenTune

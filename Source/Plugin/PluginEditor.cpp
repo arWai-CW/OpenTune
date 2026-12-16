@@ -152,6 +152,8 @@ OpenTuneAudioProcessorEditor::OpenTuneAudioProcessorEditor(OpenTuneAudioProcesso
     menuBar_.onRestoreSelectedNotes = [this]() { pianoRoll_.restoreSelectedNotes(); };
     menuBar_.canResetClipTimingQuery = [this]() { return pianoRoll_.canResetClipTiming(); };
     menuBar_.onResetClipTiming = [this]() { pianoRoll_.resetClipTiming(); };
+    menuBar_.canDeleteAllTimeAdjustmentLinesQuery = [this]() { return pianoRoll_.canDeleteAllTimeAdjustmentLines(); };
+    menuBar_.onDeleteAllTimeAdjustmentLines = [this]() { pianoRoll_.deleteAllTimeAdjustmentLines(); };
 #if JucePlugin_Enable_ARA
     menuBar_.showReanalyzeOriginalF0 = [this] { return processorRef_.getDocumentController() != nullptr; };
     menuBar_.onReanalyzeOriginalF0 = [this] { reanalyzeOriginalF0Requested(); };

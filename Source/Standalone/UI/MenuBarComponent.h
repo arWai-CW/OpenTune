@@ -87,6 +87,8 @@ public:
     std::function<void()> onRestoreSelectedNotes;
     std::function<bool()> canResetClipTimingQuery;
     std::function<void()> onResetClipTiming;
+    std::function<bool()> canDeleteAllTimeAdjustmentLinesQuery;
+    std::function<void()> onDeleteAllTimeAdjustmentLines;
     std::function<bool()> showReanalyzeOriginalF0;
     std::function<void()> onReanalyzeOriginalF0;
     std::function<std::pair<ContentKey, NoteGeneratorParams>()> noteGenerationContext;
@@ -138,6 +140,7 @@ private:
         RestoreSelectedNotes,
         EditRegenerateNotes,
         ResetClipTiming,
+        DeleteAllTimeAdjustmentLines,
         EditReanalyzeOriginalF0,
 
         ShowWaveform = 100,

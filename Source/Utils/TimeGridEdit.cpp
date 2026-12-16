@@ -181,7 +181,7 @@ std::shared_ptr<const TimeGridSnapshot> planTimeGridDrag(
             newHandles[j].output_seconds += delta;
     }
 
-    auto snapshot = TimeGridSnapshot::makeFromHandles(std::move(newHandles));
+    auto snapshot = original->withHandles(std::move(newHandles));
     validationRejected = snapshot == nullptr;
     return snapshot;
 }
@@ -223,7 +223,7 @@ std::shared_ptr<const TimeGridSnapshot> planTimeGridMoves(
             changed |= std::abs(output - handles[j].output_seconds) > 1e-9;
         }
     }
-    return changed ? TimeGridSnapshot::makeFromHandles(std::move(next)) : nullptr;
+    return changed ? original->withHandles(std::move(next)) : nullptr;
 }
 
 std::shared_ptr<const TimeGridSnapshot> planTimeGridReset(
@@ -237,7 +237,7 @@ std::shared_ptr<const TimeGridSnapshot> planTimeGridReset(
     if (!clipRange) {
         for (auto& handle : handles)
             handle.output_seconds = handle.source_seconds;
-        return TimeGridSnapshot::makeFromHandles(std::move(handles));
+        return original->withHandles(std::move(handles));
     }
 
     const auto isInClip = [&](const TimeHandle& handle) {
@@ -282,7 +282,7 @@ std::shared_ptr<const TimeGridSnapshot> planTimeGridReset(
             }) != handles.end())
         return nullptr;
 
-    return TimeGridSnapshot::makeFromHandles(std::move(handles));
+    return original->withHandles(std::move(handles));
 }
 
 std::shared_ptr<const TimeGridSnapshot> planNoteBoundaryReset(
@@ -301,7 +301,7 @@ std::shared_ptr<const TimeGridSnapshot> planNoteBoundaryReset(
     if (removed == handles.end())
         return nullptr;
     handles.erase(removed, handles.end());
-    return TimeGridSnapshot::makeFromHandles(std::move(handles));
+    return original->withHandles(std::move(handles));
 }
 
 TimeGridInsertResult planTimeGridInsert(
@@ -366,7 +366,7 @@ TimeGridInsertResult planTimeGridInsert(
     insertedHandle.kind = HandleKind::UserAdded;
     newHandles.insert(newHandles.begin() + static_cast<std::ptrdiff_t>(insertIndex), insertedHandle);
 
-    result.snapshot = TimeGridSnapshot::makeFromHandles(std::move(newHandles));
+    result.snapshot = original->withHandles(std::move(newHandles));
     if (result.snapshot == nullptr) {
         result.status = TimeGridInsertStatus::ValidationRejected;
         return result;
@@ -423,7 +423,7 @@ NoteBoundaryDragPlan planNoteBoundaryDrag(
     const auto id = pin(edgeSourceSeconds);
     if (id == 0)
         return {};
-    auto grid = TimeGridSnapshot::makeFromHandles(std::move(handles));
+    auto grid = original->withHandles(std::move(handles));
     return grid ? NoteBoundaryDragPlan{std::move(grid), id, original->tauForward(edgeSourceSeconds)}
                 : NoteBoundaryDragPlan{};
 }
@@ -454,7 +454,7 @@ TimeGridDeleteResult planTimeGridDelete(
 
     std::vector<TimeHandle> newHandles(handles.begin(), handles.end());
     newHandles.erase(newHandles.begin() + targetIndex);
-    result.snapshot = TimeGridSnapshot::makeFromHandles(std::move(newHandles));
+    result.snapshot = original->withHandles(std::move(newHandles));
     if (result.snapshot == nullptr) {
         result.status = TimeGridDeleteStatus::ValidationRejected;
         return result;
@@ -464,9 +464,9 @@ TimeGridDeleteResult planTimeGridDelete(
     return result;
 }
 
-TimeGridDeleteManyResult planTimeGridDeleteMany(
+static TimeGridDeleteManyResult planTimeGridDeleteMany(
     const std::shared_ptr<const TimeGridSnapshot>& original,
-    const std::vector<uint64_t>& handleIds)
+    const std::vector<uint64_t>& handleIds, bool disableAutoSeed)
 {
     TimeGridDeleteManyResult result;
     if (original == nullptr || handleIds.empty())
@@ -502,7 +502,7 @@ TimeGridDeleteManyResult planTimeGridDeleteMany(
         return result;
     }
 
-    result.snapshot = TimeGridSnapshot::makeFromHandles(std::move(newHandles));
+    result.snapshot = original->withHandles(std::move(newHandles), disableAutoSeed);
     if (result.snapshot == nullptr) {
         result.deletedHandleIds.clear();
         result.status = TimeGridDeleteStatus::ValidationRejected;
@@ -511,6 +511,29 @@ TimeGridDeleteManyResult planTimeGridDeleteMany(
 
     result.status = TimeGridDeleteStatus::Deleted;
     return result;
+}
+
+TimeGridDeleteManyResult planTimeGridDeleteMany(
+    const std::shared_ptr<const TimeGridSnapshot>& original,
+    const std::vector<uint64_t>& handleIds)
+{
+    return planTimeGridDeleteMany(original, handleIds, false);
+}
+
+std::shared_ptr<const TimeGridSnapshot> planTimeGridDeleteAll(
+    const std::shared_ptr<const TimeGridSnapshot>& original,
+    std::optional<juce::Range<double>> clipRange)
+{
+    if (original == nullptr || (clipRange && clipRange->isEmpty()))
+        return nullptr;
+
+    std::vector<uint64_t> ids;
+    for (const auto& handle : original->handles()) {
+        if (!handle.isEndpoint() && (!clipRange || clipRange->contains(handle.source_seconds)
+                                                || clipRange->contains(handle.output_seconds)))
+            ids.push_back(handle.id);
+    }
+    return planTimeGridDeleteMany(original, ids, true).snapshot;
 }
 
 } // namespace OpenTune

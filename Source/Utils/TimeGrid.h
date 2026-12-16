@@ -113,6 +113,9 @@ public:
      * 失败返回 nullptr,日志记录失败原因。
      */
     static std::shared_ptr<const TimeGridSnapshot> makeFromHandles(std::vector<TimeHandle> handles);
+    std::shared_ptr<const TimeGridSnapshot> withHandles(std::vector<TimeHandle> handles,
+                                                        bool disableAutoSeed = false) const;
+    bool isAutoSeedDisabled() const noexcept { return autoSeedDisabled_; }
 
     /**
      * 按来源秒区间 [startSeconds, endSeconds) 切出子网格 (source/output 同时重定基)。
@@ -156,10 +159,13 @@ public:
     bool isIdentityInOutputRange(double begin, double end) const noexcept;
 
 private:
-    explicit TimeGridSnapshot(std::vector<TimeHandle> h)
-        : handles_(std::move(h)) {}
+    explicit TimeGridSnapshot(std::vector<TimeHandle> h, bool autoSeedDisabled)
+        : handles_(std::move(h)), autoSeedDisabled_(autoSeedDisabled) {}
 
+    static std::shared_ptr<const TimeGridSnapshot> makeValidated(std::vector<TimeHandle> handles,
+                                                                 bool autoSeedDisabled);
     std::vector<TimeHandle> handles_;
+    bool autoSeedDisabled_ = false;
 };
 
 } // namespace OpenTune
