@@ -2099,6 +2099,16 @@ void PianoRollToolHandler::handleSelectTool(const juce::MouseEvent& e)
     }
 }
 
+bool PianoRollToolHandler::beginInactiveClipBoxSelection(const juce::MouseEvent& e)
+{
+    if (currentTool_ != ToolId::Select && currentTool_ != ToolId::Eq
+        && currentTool_ != ToolId::Pitch && currentTool_ != ToolId::PitchModulation
+        && currentTool_ != ToolId::PitchDrift)
+        return false;
+    beginAreaSelection(e);
+    return ctx_.getState().selection.isSelectingArea;
+}
+
 void PianoRollToolHandler::beginAreaSelection(const juce::MouseEvent& e)
 {
     if (e.mods.isCtrlDown() || e.mods.isCommandDown()) {

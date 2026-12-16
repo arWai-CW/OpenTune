@@ -3613,11 +3613,13 @@ void PianoRollComponent::drawContent(juce::Graphics& g, const ViewportState& vie
     // Notes 层按 placements 原顺序绘制；同 key 多 placement 共享同一 item
     std::vector<PianoRollRenderer::PlacedContent> placed;
     placed.reserve(timelineContentPlacements_.size());
+    const auto* active = findEditedPlacement();
     for (const auto& placement : timelineContentPlacements_) {
         if (!placement.isValid()) continue;
         const auto it = items.find(placement.contentKey);
         if (it == items.end()) continue;
-        placed.push_back({placement, it->second});
+        const bool inactiveAra = placement.araRegionId != 0 && &placement != active;
+        placed.push_back({placement, it->second, inactiveAra ? 0.35f : 1.0f});
     }
 
     // unvoiced bands 与 F0 curve 由 RenderContext 显示开关（showUnvoicedFrames_）决定，与 scheme 无关
@@ -4220,13 +4222,13 @@ void PianoRollComponent::applyEditedContentAudioBuffer(std::shared_ptr<const juc
     // placement 集合驱动 setAudioSource/清理，每个实际变化只置一次债。
 }
 
-const PianoRollComponent::TimelineContentPlacement* PianoRollComponent::findEditedPlacement() const noexcept
+const PianoRollComponent::TimelineContentPlacement* PianoRollComponent::findPlacementFor(ContentKey key) const noexcept
 {
-    if (!editedContentKey_.isValid())
+    if (!key.isValid())
         return nullptr;
     for (const auto& placement : timelineContentPlacements_)
     {
-        if (placement.contentKey == editedContentKey_ && placement.projection.isValid())
+        if (placement.contentKey == key && placement.projection.isValid())
             return &placement;
     }
     return nullptr;
@@ -4276,6 +4278,7 @@ bool PianoRollComponent::applyTimelineContentPlacements(std::vector<TimelineCont
         || !std::equal(placements.begin(), placements.end(), timelineContentPlacements_.begin(),
             [](const auto& lhs, const auto& rhs) {
                 return lhs.contentKey == rhs.contentKey
+                    && lhs.araRegionId == rhs.araRegionId
                     && lhs.displayColour == rhs.displayColour
                     && std::abs(lhs.projection.timelineStartSeconds - rhs.projection.timelineStartSeconds) <= 1.0e-9
                     && std::abs(lhs.projection.timelineDurationSeconds - rhs.projection.timelineDurationSeconds) <= 1.0e-9
@@ -4380,7 +4383,6 @@ bool PianoRollComponent::setEditedContentAndProjection(ContentKey contentKey,
     const bool contentChanged = editedContentKey_ != contentKey;
     const bool curveChanged = currentCurve_ != curve;
     const bool bufferChanged = audioBuffer_ != buffer || audioBufferSampleRate_ != sampleRate;
-
     if (!projectionChanged && !contentChanged && !activePlacementChanged && !curveChanged && !bufferChanged)
         return false;
 
@@ -4401,6 +4403,52 @@ bool PianoRollComponent::setEditedContentAndProjection(ContentKey contentKey,
     return projectionChanged;
 }
 
+bool PianoRollComponent::pruneAraSelection(const ContentTimelineProjection& projection,
+                                          const EditableContentSnapshot& snapshot)
+{
+    auto& notes = interactionState_.noteSelection;
+    auto& frames = interactionState_.frameSelection;
+    if (notes.empty() && frames.empty() && eqEditTargetIndices_.empty())
+        return false;
+
+    const double start = projection.contentStartSeconds;
+    const double end = start + projection.contentDurationSeconds;
+    const auto& grid = *snapshot.timeGrid;
+    const auto outside = [&](int index) {
+        if (index < 0 || static_cast<size_t>(index) >= snapshot.notes.size())
+            return true;
+        const auto& note = snapshot.notes[static_cast<size_t>(index)];
+        return grid.tauForward(note.endTime) <= start || grid.tauForward(note.startTime) >= end;
+    };
+    auto visibleNotes = notes.selectedIndices;
+    visibleNotes.erase(std::remove_if(visibleNotes.begin(), visibleNotes.end(), outside), visibleNotes.end());
+    const bool notesChanged = visibleNotes != notes.selectedIndices;
+    const bool invalidateEq = std::any_of(eqEditTargetIndices_.begin(), eqEditTargetIndices_.end(), outside);
+    FrameSelection visibleFrames;
+    if (!frames.empty() && snapshot.pitchCurve != nullptr) {
+        const auto timeline = F0Timeline::forCurve(*snapshot.pitchCurve);
+        if (!timeline.isEmpty()) {
+            const int first = timeline.exclusiveFrameAt(grid.tauInverse(start));
+            const int last = timeline.exclusiveFrameAt(grid.tauInverse(end));
+            for (const auto& range : frames.ranges)
+                visibleFrames.addRange(std::max(first, range.first), std::min(last, range.second));
+        }
+    }
+    const bool framesChanged = visibleFrames.ranges != frames.ranges;
+    if (!notesChanged && !framesChanged && !invalidateEq)
+        return false;
+
+    if (notesChanged || framesChanged)
+        parameterTargetWillChange(Listener::ParameterTargetChangePolicy::Cancel);
+    if (invalidateEq)
+        invalidateEqPopup();
+    if (notesChanged)
+        notes.setFromIndices(std::move(visibleNotes), static_cast<int>(snapshot.notes.size()));
+    if (framesChanged)
+        frames = std::move(visibleFrames);
+    return notesChanged || framesChanged;
+}
+
 void PianoRollComponent::applyEditedContent(ContentKey contentKey,
                                              std::shared_ptr<const PitchCurveSnapshot> curve,
                                              std::shared_ptr<const juce::AudioBuffer<float>> buffer,
@@ -4411,8 +4459,12 @@ void PianoRollComponent::applyEditedContent(ContentKey contentKey,
     const bool contentChanged = editedContentKey_ != contentKey;
     const bool curveChanged = currentCurve_ != curve;
     const bool bufferChanged = audioBuffer_ != buffer || audioBufferSampleRate_ != sampleRate;
+    const auto* araPlacement = contentKey.domainKind == DomainKind::ARAAudioModification
+        ? findPlacementFor(contentKey) : nullptr;
+    const auto araRegionId = araPlacement != nullptr ? araPlacement->araRegionId : 0;
+    const bool araSelectionChanged = araRegionId != editedAraRegionId_;
 
-    if (!contentChanged && !activePlacementChanged && !curveChanged && !bufferChanged) {
+    if (!contentChanged && !activePlacementChanged && !araSelectionChanged && !curveChanged && !bufferChanged) {
         return;
     }
 
@@ -4420,15 +4472,18 @@ void PianoRollComponent::applyEditedContent(ContentKey contentKey,
     const bool externalRevisionChanged = incomingSnapshot != nullptr
         && (incomingSnapshot->notesRevision != lastKnownNotesRevision_
             || incomingSnapshot->pitchRevision != lastKnownPitchRevision_);
-    if (contentChanged || externalRevisionChanged)
+    if (contentChanged || externalRevisionChanged || araSelectionChanged)
         parameterTargetWillChange(Listener::ParameterTargetChangePolicy::Cancel);
+    const bool selectionPruned = !araSelectionChanged && activePlacementChanged && araPlacement != nullptr
+        && incomingSnapshot != nullptr && incomingSnapshot->timeGrid != nullptr
+        && pruneAraSelection(araPlacement->projection, *incomingSnapshot);
 
-    if (activePlacementChanged) {
+    if (activePlacementChanged || araSelectionChanged) {
         // Pending seek 属于活动 placement，切换编辑目标即失效。
         pendingSeek_.targetSeconds = -1.0;
     }
 
-    if (contentChanged) {
+    if (contentChanged || araSelectionChanged) {
         // 切换编辑目标：EQ 弹窗由选中组驱动，内容切换即失效
         closeEqPopup();
         stopNotePitchAudition();
@@ -4436,13 +4491,16 @@ void PianoRollComponent::applyEditedContent(ContentKey contentKey,
         if (!contentKey.isValid())
             pendingInitialF0ViewContentKey_ = ContentKey{};
         editedContentKey_ = contentKey;
+        editedAraRegionId_ = araRegionId;
         // 切换编辑目标：清除全部拖拽/绘制瞬态与 note draft（noteDraft 是
         // interactionState_ 成员，resetTransient 的 noteDraft.clear() 已覆盖）
         toolHandler_->resetTransientInteraction();
         pendingUndoDescription_ = {};
-        lastKnownNotesRevision_ = 0;
-        lastKnownPitchRevision_ = 0;
-        lastKnownTimeGridRevision_ = 0;
+        if (contentChanged) {
+            lastKnownNotesRevision_ = 0;
+            lastKnownPitchRevision_ = 0;
+            lastKnownTimeGridRevision_ = 0;
+        }
         // 切换编辑目标时清空全部选择状态，避免旧 clip 选择残留
         interactionState_.noteSelection.clear();
         interactionState_.frameSelection.clear();
@@ -4489,7 +4547,7 @@ void PianoRollComponent::applyEditedContent(ContentKey contentKey,
         repaint();
     }
 
-    if (contentChanged || externalRevisionChanged)
+    if (contentChanged || externalRevisionChanged || araSelectionChanged || selectionPruned)
         parameterTargetDidChange();
 }
 
@@ -5605,7 +5663,7 @@ void PianoRollComponent::mouseMove(const juce::MouseEvent& e) {
 }
 
 void PianoRollComponent::mouseDoubleClick(const juce::MouseEvent& e) {
-    if (cleanupGesture_)
+    if (cleanupGesture_ || pendingAraActivation_)
         return;
     if (std::exchange(fingerGesture_.suppressDoubleClick, false))
         return;
@@ -5629,6 +5687,7 @@ void PianoRollComponent::mouseDoubleClick(const juce::MouseEvent& e) {
 
 void PianoRollComponent::mouseDown(const juce::MouseEvent& e) {
     dismissToolPopup();
+    pendingAraActivation_.reset();
     cleanupGesture_ = cleanupMouseDown(e);
     if (cleanupGesture_)
         return;
@@ -5898,6 +5957,46 @@ void PianoRollComponent::dispatchMouseDown(const juce::MouseEvent& e) {
         return;
     }
 
+    if (e.mods.isLeftButtonDown() && !e.mods.isAnyModifierKeyDown()
+        && getTimelineViewportBounds().contains(e.getPosition())
+        && e.x >= getTimelineContentStartX()
+        && !PianoRollInteractionPolicy::isTimelineSeekZone(e.x, e.y, rulerHeight_, getTimelineContentStartX())) {
+        const auto* active = findEditedPlacement();
+        if (active != nullptr && active->araRegionId != 0) {
+            const auto mapper = makeViewMapper();
+            const auto coversClick = [&](const auto& placement) {
+                return playbackRegionPixels(placement.projection, mapper).contains(e.x);
+            };
+            const auto hitsNote = [&](const auto& placement) {
+                const auto item = buildContentRenderItem(placement.contentKey);
+                if (!item || !item->committedSnapshot->timeGrid)
+                    return false;
+                PianoRollRenderer::RenderContext ctx;
+                ctx.coords = mapper;
+                ctx.pixelsPerSemitone = pixelsPerSemitone_;
+                return renderer_->hitTestNoteBody(ctx, {placement, *item}, {e.x, e.y - rulerHeight_});
+            };
+            const bool inActive = coversClick(*active);
+            if (!inActive || !hitsNote(*active)) {
+                const TimelineContentPlacement* emptyClip = nullptr;
+                for (auto it = timelineContentPlacements_.rbegin(); it != timelineContentPlacements_.rend(); ++it) {
+                    if (&*it == active || it->araRegionId == 0 || !coversClick(*it))
+                        continue;
+                    if (hitsNote(*it)) {
+                        pendingAraActivation_.emplace(PendingAraActivation{it->araRegionId, e, false});
+                        return;
+                    }
+                    if (!inActive && emptyClip == nullptr)
+                        emptyClip = &*it;
+                }
+                if (emptyClip != nullptr) {
+                    pendingAraActivation_.emplace(PendingAraActivation{emptyClip->araRegionId, e, true});
+                    return;
+                }
+            }
+        }
+    }
+
     // ── OpenDyne：Command+Alt+拖拽 = 同时缩放两轴；Command+Shift+拖拽 = 平移视区 ──
     if (isOpenDyne()) {
         if (e.mods.isCommandDown() && e.mods.isAltDown() && e.x >= getTimelineContentStartX()) {
@@ -5957,6 +6056,19 @@ void PianoRollComponent::dispatchMouseDown(const juce::MouseEvent& e) {
 }
 
 void PianoRollComponent::dispatchMouseDrag(const juce::MouseEvent& e) {
+    if (pendingAraActivation_) {
+        if (pendingAraActivation_->dragged)
+            return;
+        const auto delta = e.getPosition() - pendingAraActivation_->mouseDown.getPosition();
+        constexpr int threshold = PianoRollInteractionPolicy::kDragThresholdPx;
+        if (delta.getDistanceSquaredFromOrigin() <= threshold * threshold)
+            return;
+        pendingAraActivation_->dragged = true;
+        if (!pendingAraActivation_->allowBoxSelection
+            || !toolHandler_->beginInactiveClipBoxSelection(pendingAraActivation_->mouseDown))
+            return;
+        pendingAraActivation_.reset();
+    }
     if (openDyneZoomPanActive_) {
         updateOpenDyneZoomPan(e);
         return;
@@ -6017,6 +6129,20 @@ void PianoRollComponent::dispatchMouseDrag(const juce::MouseEvent& e) {
 }
 
 void PianoRollComponent::dispatchMouseUp(const juce::MouseEvent& e) {
+    if (pendingAraActivation_) {
+        dispatchMouseDrag(e);
+        if (pendingAraActivation_) {
+            const auto pending = *pendingAraActivation_;
+            pendingAraActivation_.reset();
+            if (pending.dragged)
+                return;
+            if (isShowing())
+                grabKeyboardFocus();
+            const auto regionId = pending.regionId;
+            listeners_.call([regionId](Listener& listener) { listener.araRegionActivationRequested(regionId); });
+            return;
+        }
+    }
     if (openDyneZoomPanActive_) {
         endOpenDyneZoomPan();
         grabKeyboardFocus();

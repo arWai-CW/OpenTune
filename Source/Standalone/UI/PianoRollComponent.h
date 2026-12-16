@@ -110,6 +110,7 @@ public:
         virtual void undoRequested() {}
         virtual void redoRequested() {}
         virtual bool pointerShortcutRequested(KeyShortcutConfig::ShortcutId /*id*/) { return false; }
+        virtual void araRegionActivationRequested(uint64_t /*regionId*/) {}
         virtual void currentToolChanged(ToolId tool) { (void)tool; }
         virtual void timelineDisplayModeChanged(TimelineDisplayMode mode) { (void)mode; }
         virtual void parameterTargetWillChange(ParameterTargetChangePolicy policy) { (void)policy; }
@@ -641,7 +642,9 @@ private:
         return F0Timeline::forCurve(*currentCurve_);
     }
 
-    const TimelineContentPlacement* findEditedPlacement() const noexcept;
+    const TimelineContentPlacement* findPlacementFor(ContentKey key) const noexcept;
+    const TimelineContentPlacement* findEditedPlacement() const noexcept { return findPlacementFor(editedContentKey_); }
+    bool pruneAraSelection(const ContentTimelineProjection& projection, const EditableContentSnapshot& snapshot);
     double sourceTimeToTimelineTime(double sourceSeconds) const;
     int  sourceTimeToX(double sourceSeconds) const;
     SourceEditRange sourceEditRange() const;
@@ -827,6 +830,7 @@ private:
     }
 
     ContentKey editedContentKey_;
+    uint64_t editedAraRegionId_ = 0;
     struct CleanupLane {
         juce::Rectangle<int> scanButton;
         std::vector<std::pair<size_t, juce::Rectangle<int>>> markers;
@@ -840,6 +844,13 @@ private:
     ContentKey cleanupScanningKey_;
     ContentKey cleanupEmptyResultKey_;
     bool cleanupGesture_ = false;
+    struct PendingAraActivation {
+        uint64_t regionId;
+        juce::MouseEvent mouseDown;
+        bool allowBoxSelection;
+        bool dragged = false;
+    };
+    std::optional<PendingAraActivation> pendingAraActivation_;
     ContentKey pendingInitialF0ViewContentKey_;
     bool experimentalFeaturesEnabled_ = false;
     std::vector<Note> cachedNotes_;

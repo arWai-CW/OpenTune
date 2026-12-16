@@ -1705,6 +1705,16 @@ void ParameterPanel::setNotePitchControls(bool enabled, float flexTuneCents, flo
     humanizeSlider_.setValue(humanize * 100.0f, juce::dontSendNotification);
 }
 
+bool ParameterPanel::hasPendingKeyboardEdit() const
+{
+    return retuneSpeedSlider_.hasPendingKeyboardEdit()
+        || flexTuneSlider_.hasPendingKeyboardEdit()
+        || humanizeSlider_.hasPendingKeyboardEdit()
+        || vibratoDepthSlider_.hasPendingKeyboardEdit()
+        || vibratoRateSlider_.hasPendingKeyboardEdit()
+        || noteSplitSlider_.hasPendingKeyboardEdit();
+}
+
 void ParameterPanel::commitPendingEdits()
 {
     retuneSpeedSlider_.commitPending();

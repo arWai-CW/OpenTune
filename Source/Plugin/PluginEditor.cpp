@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 #include "Editor/ConfirmDialogContent.h"
 #include "Editor/AboutDialogContent.h"
@@ -775,16 +776,28 @@ void OpenTuneAudioProcessorEditor::timerCallback()
         lastExternalEditAppliedCount_ = externalEditApplied;
     }
 
-    // Playhead position: TransportBar gets presented position via processorRef_.getPosition()
-    // which maps to the shared PlayHeadState projection. PianoRoll reads presented position
-    // directly from PlayHeadState in its VBlank callback.
-    const double positionSeconds = processorRef_.getPosition();
-    transportBar_.setPositionSeconds(positionSeconds);
+    // The transport bar and ARA clip follow share the presented playhead sample.
+    const auto playhead = processorRef_.getPlayHeadState().getPresentedSnapshot(TimeCoordinate::monotonicSeconds());
+    transportBar_.setPositionSeconds(playhead.positionSeconds);
 
     // Playing state sync: TransportBar reflects canonical state from the processor.
-    if (transportBar_.isPlaying() != processorRef_.isPlaying()) {
-        transportBar_.setPlaying(processorRef_.isPlaying());
+    if (transportBar_.isPlaying() != playhead.transport.isPlaying) {
+        transportBar_.setPlaying(playhead.transport.isPlaying);
     }
+
+#if JucePlugin_Enable_ARA
+    if (hasAraController && !araHostSelectionPending_) {
+        const bool interactionInProgress = juce::Desktop::getInstance().getNumDraggingMouseSources() > 0
+            || juce::ModalComponentManager::getInstance()->getNumModalComponents() > 0
+            || parameterPanel_.hasPendingKeyboardEdit();
+        const auto stoppedReaperPosition = pianoRoll_.currentSongPosition();
+        const double seconds = stoppedReaperPosition ? stoppedReaperPosition->seconds : playhead.positionSeconds;
+        const bool playing = !stoppedReaperPosition && playhead.transport.isPlaying;
+        if (const auto region = araPlayheadClipFollow_.update(araPresentation_.placements, seconds, playing,
+                                                              interactionInProgress))
+            activateAraRegion(region);
+    }
+#endif
 
     // 离散：宿主循环态（音频线程 release 置位，acquire 消费）→ 循环值只读一次再比较/设置。
     if (hasDirty(EditorDiscrete::LoopState)) {
@@ -1072,10 +1085,36 @@ void OpenTuneAudioProcessorEditor::attachAraPresentation()
     dc->presentationChanges().sendChangeMessage();
 }
 
-void OpenTuneAudioProcessorEditor::onNewSelection(const juce::ARAViewSelection&)
+void OpenTuneAudioProcessorEditor::onNewSelection(const juce::ARAViewSelection& selection)
 {
+    if (!selection.getPlaybackRegions<juce::ARAPlaybackRegion>().empty()) {
+        requestedAraRegionId_ = 0;
+        araHostSelectionPending_ = true;
+    }
     if (auto* dc = processorRef_.getDocumentController())
         dc->presentationChanges().sendChangeMessage();
+}
+
+void OpenTuneAudioProcessorEditor::araRegionActivationRequested(uint64_t regionId)
+{
+    anchorAraClipFollow();
+    activateAraRegion(regionId);
+}
+
+void OpenTuneAudioProcessorEditor::anchorAraClipFollow()
+{
+    const auto playhead = processorRef_.getPlayHeadState().getPresentedSnapshot(TimeCoordinate::monotonicSeconds());
+    const auto stoppedReaperPosition = pianoRoll_.currentSongPosition();
+    const double seconds = stoppedReaperPosition ? stoppedReaperPosition->seconds : playhead.positionSeconds;
+    araPlayheadClipFollow_ = {};
+    araPlayheadClipFollow_.update(araPresentation_.placements, seconds,
+                                 !stoppedReaperPosition && playhead.transport.isPlaying, false);
+}
+
+void OpenTuneAudioProcessorEditor::activateAraRegion(uint64_t regionId)
+{
+    requestedAraRegionId_ = regionId;
+    refreshAraPresentation();
 }
 
 void OpenTuneAudioProcessorEditor::changeListenerCallback(juce::ChangeBroadcaster*)
@@ -1093,6 +1132,8 @@ void OpenTuneAudioProcessorEditor::refreshAraPresentation()
         syncSharedAppPreferences();
 
     araPresentation_ = syncContentProjectionToPianoRoll();
+    if (std::exchange(araHostSelectionPending_, false))
+        anchorAraClipFollow();
     const auto& sync = araPresentation_;
     const auto snapshot = processorRef_.getContentSnapshot(sync.activeContentKey);
     araOverviewSampleRates_.clear();
@@ -1269,25 +1310,26 @@ OpenTuneAudioProcessorEditor::resolveCurrentContentSync()
         // 參考軌選單便無法正確排除自身（會列出自己、漏列正確的 focused 軌）。
         if (!projections.empty() && projections.front().playbackRegion != nullptr)
             sync.focusedAraTrack = projections.front().playbackRegion->getRegionSequence();
-        juce::ARAPlaybackRegion* activeRegion = nullptr;
-        std::vector<const juce::ARAPlaybackRegion*> placedRegions;
+        std::vector<juce::ARAPlaybackRegion*> placedRegions;
+        const auto appendRegion = [&](const auto& region) {
+            placedRegions.push_back(region.playbackRegion);
+            auto placement = makePlacement(region.contentKey, region.contentProjection,
+                region.displayColour.value_or(UIColors::noteBlock));
+            placement.araRegionId = region.regionId;
+            sync.placements.push_back(placement);
+        };
         for (const auto& region : projections) {
             if (!region.contentKey.isValid() || !region.contentProjection.isValid())
                 continue;
             const auto* track = region.playbackRegion->getRegionSequence();
             if (track != sync.focusedAraTrack)
                 continue;
-            if (activeRegion == nullptr)
-                activeRegion = region.playbackRegion;
-            placedRegions.push_back(region.playbackRegion);
-            sync.placements.push_back(makePlacement(region.contentKey, region.contentProjection,
-                region.displayColour.value_or(UIColors::noteBlock)));
+            appendRegion(region);
         }
-        processorRef_.setNotePitchAuditionTargetRegion(activeRegion);
 
         // Hosts such as REAPER give each chopped item its own plug-in instance, so the
         // instance scope holds one clip. Show the rest of the focused track as well;
-        // the scoped clip stays first and remains the edited one.
+        // the scoped clip is the default edit target.
         if (sync.focusedAraTrack != nullptr) {
             for (const auto& region : dc->getPlaybackRegionProjectionsFor(
                      sync.focusedAraTrack->getPlaybackRegions())) {
@@ -1295,14 +1337,27 @@ OpenTuneAudioProcessorEditor::resolveCurrentContentSync()
                     || std::find(placedRegions.begin(), placedRegions.end(), region.playbackRegion)
                            != placedRegions.end())
                     continue;
-                placedRegions.push_back(region.playbackRegion);
-                sync.placements.push_back(makePlacement(region.contentKey, region.contentProjection,
-                    region.displayColour.value_or(UIColors::noteBlock)));
+                appendRegion(region);
             }
         }
 
-        if (sync.placements.empty())
+        if (sync.placements.empty()) {
+            requestedAraRegionId_ = 0;
+            processorRef_.setNotePitchAuditionTargetRegion(nullptr);
             return sync;
+        }
+
+        const auto requested = std::find_if(sync.placements.begin(), sync.placements.end(),
+            [this](const auto& placement) { return placement.araRegionId == requestedAraRegionId_; });
+        if (requested != sync.placements.end()) {
+            const auto index = static_cast<size_t>(requested - sync.placements.begin());
+            std::rotate(sync.placements.begin(), requested, requested + 1);
+            std::rotate(placedRegions.begin(), placedRegions.begin() + index, placedRegions.begin() + index + 1);
+        } else {
+            requestedAraRegionId_ = 0;
+        }
+        sync.activeAraRegion = placedRegions.front();
+        processorRef_.setNotePitchAuditionTargetRegion(sync.activeAraRegion);
 
         sync.activeContentKey = sync.placements.front().contentKey;
         sync.activePlacementIdentity = PianoRollPlacementIdentity{
@@ -1853,8 +1908,10 @@ void OpenTuneAudioProcessorEditor::recordRequested()
         + juce::String::toHexString(reinterpret_cast<uintptr_t>(&processorRef_))
         + " dc=" + juce::String::toHexString(reinterpret_cast<uintptr_t>(dc)));
 
-    const auto scopedProjections = dc->getPlaybackRegionProjectionsFor(resolveContentScopeRegions());
-    if (scopedProjections.empty() || scopedProjections.front().playbackRegion == nullptr)
+    const auto sync = resolveCurrentContentSync();
+    const auto targets = dc->getPlaybackRegionProjectionsFor(sync.activeAraRegion != nullptr
+        ? std::vector<juce::ARAPlaybackRegion*>{sync.activeAraRegion} : resolveContentScopeRegions());
+    if (targets.empty() || targets.front().playbackRegion == nullptr)
     {
         AppLogger::log("VST3 recordRequested mode=ara-bound scoped region unavailable");
         transportBar_.setRecordButtonEnabled(false);
@@ -1864,7 +1921,7 @@ void OpenTuneAudioProcessorEditor::recordRequested()
         return;
     }
 
-    const auto& target = scopedProjections.front();
+    const auto& target = targets.front();
     const int refreshed = dc->requestReadAudioForPlaybackRegion(target.playbackRegion);
     if (refreshed < 0) {
         OpenTune::ConfirmDialogContent::showMessage(&contentRoot_, LOC(kTooltipRecord),
@@ -2079,9 +2136,13 @@ OpenTuneAudioProcessorEditor::PianoRollContentSync
 OpenTuneAudioProcessorEditor::syncContentProjectionToPianoRoll()
 {
     auto sync = resolveCurrentContentSync();
-    const bool identityChanged = sync.activePlacementIdentity.has_value() != presentedPlacementIdentity_.has_value()
+    const bool placementChanged = sync.activePlacementIdentity.has_value() != presentedPlacementIdentity_.has_value()
         || (sync.activePlacementIdentity.has_value() && !(*sync.activePlacementIdentity == *presentedPlacementIdentity_));
+    bool identityChanged = placementChanged;
 #if JucePlugin_Enable_ARA
+    const auto regionId = !sync.placements.empty() ? sync.placements.front().araRegionId : 0;
+    identityChanged |= regionId != presentedAraRegionId_;
+    presentedAraRegionId_ = regionId;
     referenceEditor_->syncOverlay(sync.focusedAraTrack, sync.activeContentKey);
 #endif
 

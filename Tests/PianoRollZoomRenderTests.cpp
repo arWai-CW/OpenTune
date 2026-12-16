@@ -1,6 +1,7 @@
 #include "ContentEditCommandsStub.h"
 #include "../Source/PluginProcessor.h"
 #include "Content/EditableContentSnapshot.h"
+#include "Plugin/AraPlayheadClipFollow.h"
 #include "Standalone/UI/ParameterPanel.h"
 #include "Standalone/UI/PianoRollComponent.h"
 #include "Standalone/UI/PianoRoll/EqPopupComponent.h"
@@ -107,6 +108,11 @@ struct PianoRollComponentTestProbe
     static void toolbarMouseDrag(PianoRollComponent& roll, const juce::MouseEvent& event) { roll.mouseDrag(event); }
     static void toolbarMouseUp(PianoRollComponent& roll, const juce::MouseEvent& event) { roll.mouseUp(event); }
     static bool toolbarEscape(PianoRollComponent& roll) { return roll.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)); }
+    static bool selectAll(PianoRollComponent& roll)
+    {
+        return roll.keyPressed(juce::KeyPress('A', juce::ModifierKeys::commandModifier, 0));
+    }
+    static bool hasEqPopup(const PianoRollComponent& roll) { return roll.eqPopup_ && roll.eqPopup_->isVisible(); }
     static ToolId selectedTool(const PianoRollComponent& roll) { return roll.currentTool_; }
     static ToolId rememberedPitchTool(const PianoRollComponent& roll) { return roll.rememberedPitchGroupTool_; }
     static std::optional<ToolId> rememberedDrawTool(const PianoRollComponent& roll) { return roll.rememberedDrawGroupTool_; }
@@ -389,19 +395,19 @@ bool verifyMovedPooledRegions(const std::shared_ptr<const EditableContentSnapsho
     for (const auto layer : {Layer::Notes, Layer::Pitch, Layer::SelectedNotes, Layer::SelectedPitch}) {
         item.notesPrimaryScheme = layer != Layer::SelectedPitch;
         second.projection.timelineStartSeconds = 19.0;
-        const auto render = [&] {
+        const auto render = [&](float inactiveOpacity = 1.0f) {
             juce::Image canvas(juce::Image::ARGB, ctx.width, ctx.height, true);
             juce::Graphics g(canvas);
-            const auto draw = [&](const TimelineContentPlacement& placement) {
+            const auto draw = [&](const TimelineContentPlacement& placement, float opacity) {
                 switch (layer) {
-                    case Layer::Notes: renderer.drawNotes(g, ctx, {placement, item}); break;
-                    case Layer::Pitch: renderer.drawF0Curve(g, ctx, {placement, item}, cache); break;
+                    case Layer::Notes: renderer.drawNotes(g, ctx, {placement, item, opacity}); break;
+                    case Layer::Pitch: renderer.drawF0Curve(g, ctx, {placement, item, opacity}, cache); break;
                     case Layer::SelectedNotes: renderer.drawSelectedNoteHighlights(g, ctx, {placement, item}, {0, 1}); break;
                     case Layer::SelectedPitch: renderer.drawF0SelectionHighlight(g, ctx, {placement, item}); break;
                 }
             };
-            draw(first);
-            draw(second);
+            draw(first, 1.0f);
+            draw(second, inactiveOpacity);
             cache.prune();
             return canvas;
         };
@@ -420,6 +426,22 @@ bool verifyMovedPooledRegions(const std::shared_ptr<const EditableContentSnapsho
             return false;
         }
 
+        if (layer == Layer::Notes || layer == Layer::Pitch) {
+            const auto dimmed = render(0.35f);
+            const auto peakAlphaAt = [&](const juce::Image& image, double time) {
+                int peak = 0;
+                for (int y = 0; y < image.getHeight(); ++y)
+                    peak = std::max(peak, static_cast<int>(image.getPixelAt(ctx.coords.timeToX(time), y).getAlpha()));
+                return peak;
+            };
+            if (peakAlphaAt(original, 4.0) != peakAlphaAt(dimmed, 4.0)
+                || peakAlphaAt(dimmed, 20.0) == 0
+                || peakAlphaAt(dimmed, 20.0) >= peakAlphaAt(original, 20.0)) {
+                std::fputs("Inactive ARA placement did not dim independently\n", stderr);
+                return false;
+            }
+        }
+
         for (double movedStart : {23.0, 11.0}) {
             second.projection.timelineStartSeconds = movedStart;
             const auto moved = render();
@@ -431,6 +453,88 @@ bool verifyMovedPooledRegions(const std::shared_ptr<const EditableContentSnapsho
                 return false;
             }
         }
+    }
+    return true;
+}
+
+bool verifyAraWideNoteHit(const std::shared_ptr<const EditableContentSnapshot>& snapshot)
+{
+    const ContentKey key{DomainKind::ARAAudioModification, 1};
+    const TimelineContentPlacement active{key, {3.0, 2.0, 24.0, 2.0}, juce::Colours::cyan, 1};
+    const TimelineContentPlacement inactive{key, {3.0, 2.0, 15.0, 2.0}, juce::Colours::cyan, 2};
+    PianoRollRenderer renderer;
+    PianoRollRenderer::RenderContext ctx;
+    ctx.width = 250;
+    ctx.height = 700;
+    ctx.coords.pixelsPerSecond = 25.0;
+    ctx.pixelsPerSemitone = ctx.coords.pixelsPerSemitone = 12.0f;
+    ctx.coords.maxMidi = 108.0f;
+
+    PianoRollRenderer::ContentRenderItem item;
+    item.committedSnapshot = item.ownerSnapshot = snapshot;
+    item.displayNotes = &snapshot->notes;
+    item.volumeEnvelope = &snapshot->volumeEnvelope;
+    item.f0Timeline = F0Timeline::forCurve(*snapshot->pitchCurve);
+    item.notesPrimaryScheme = true;
+
+    const auto noteY = ctx.coords.freqToY(220.0f);
+    const juce::Point<int> edge{ctx.coords.timeToX(4.0), juce::roundToInt(noteY + 12.0f)};
+    const juce::Point<int> outside{edge.x, juce::roundToInt(noteY + 24.0f)};
+    juce::Image canvas(juce::Image::ARGB, ctx.width, ctx.height, true);
+    juce::Graphics g(canvas);
+    renderer.drawNotes(g, ctx, {inactive, item});
+    const bool ok = canvas.getPixelAt(edge.x, edge.y).getAlpha() > 0
+        && !renderer.hitTestNoteBody(ctx, {active, item}, edge)
+        && renderer.hitTestNoteBody(ctx, {inactive, item}, edge)
+        && !renderer.hitTestNoteBody(ctx, {inactive, item}, outside);
+    if (!ok)
+        std::fputs("Overlapping ARA clip note hit did not match the visible OpenDyne body\n", stderr);
+    return ok;
+}
+
+bool verifyAraPlayheadClipFollow()
+{
+    const ContentKey key{DomainKind::ARAAudioModification, 1};
+    const TimelineContentPlacement first{key, {0.0, 2.0, 0.0, 2.0}, juce::Colours::cyan, 1};
+    const TimelineContentPlacement second{key, {2.0, 2.0, 0.0, 2.0}, juce::Colours::cyan, 2};
+    const TimelineContentPlacement third{key, {5.0, 2.0, 0.0, 2.0}, juce::Colours::cyan, 3};
+    const std::vector<TimelineContentPlacement> firstActive{first, second, third};
+    const std::vector<TimelineContentPlacement> secondActive{second, first, third};
+    PluginUI::AraPlayheadClipFollow follow;
+    a11y::AccessibleKnob knob;
+    knob.setRange(0.0, 100.0, 1.0);
+    int commits = 0;
+    knob.onCommit = [&] { ++commits; };
+
+    if (follow.update(firstActive, 1.0, true, false) != 0
+        || !knob.keyPressed(juce::KeyPress(juce::KeyPress::upKey))
+        || !knob.hasPendingKeyboardEdit()
+        || follow.update(firstActive, 2.25, true, knob.hasPendingKeyboardEdit()) != 0
+        || commits != 0) {
+        std::fputs("ARA clip follow did not defer a switch during a pending keyboard parameter edit\n", stderr);
+        return false;
+    }
+    knob.commitPending();
+    if (commits != 1 || knob.hasPendingKeyboardEdit()
+        || follow.update(firstActive, 2.25, true, knob.hasPendingKeyboardEdit()) != second.araRegionId) {
+        std::fputs("ARA clip follow did not resume after the keyboard parameter edit committed\n", stderr);
+        return false;
+    }
+
+    follow = {};
+    if (follow.update(firstActive, 1.0, true, false) != 0
+        || follow.update(firstActive, 2.0, true, true) != 0
+        || follow.update(firstActive, 2.5, true, false) != second.araRegionId
+        || follow.update(secondActive, 4.0, true, false) != 0
+        || follow.update(secondActive, 4.5, false, false) != 0
+        || follow.update(secondActive, 5.5, false, false) != third.araRegionId
+        || follow.update(firstActive, 5.5, false, false) != 0
+        || follow.update(firstActive, 6.0, true, false) != 0
+        || follow.update(firstActive, 5.75, false, false) != 0
+        || follow.update(firstActive, 6.5, false, false) != third.araRegionId) {
+        std::fputs("ARA clip follow switched in a gap or gesture, missed playback or seek, or overrode a manual activation\n",
+                   stderr);
+        return false;
     }
     return true;
 }
@@ -490,6 +594,108 @@ bool verifyNotesWithoutAnalysis(const std::shared_ptr<const EditableContentSnaps
         }
     }
     return true;
+}
+
+bool verifyAraClipActivation(const std::shared_ptr<const EditableContentSnapshot>& snapshot)
+{
+    PlayHeadState playhead;
+    UndoManager undo;
+    PianoRollComponent roll(playhead, undo, {}, false);
+    roll.setSize(1000, 600);
+    const ContentKey key{DomainKind::ARAAudioModification, 1};
+    const TimelineContentPlacement active{key, {3.0, 2.0, 15.0, 2.0}, juce::Colours::cyan, 1};
+    const TimelineContentPlacement other{key, {19.0, 2.0, 31.0, 2.0}, juce::Colours::cyan, 2};
+    roll.setReadContentSnapshot([&](ContentKey requested) { return requested == key ? snapshot : nullptr; });
+    roll.setTimelineContentPlacements({active, other});
+    roll.setEditedContent(key, snapshot->pitchCurve, nullptr, 48000.0, true);
+    auto view = roll.viewportState();
+    view.camera.visibleStartSeconds = 0.0;
+    view.camera.pixelsPerSecond = 25.0;
+    view.pixelsPerSemitone = 12.0f;
+    view.verticalScrollOffset = 300.0f;
+    roll.restoreViewportState(view);
+
+    struct Listener : PianoRollComponent::Listener {
+        void playheadPositionChangeRequested(double) override {}
+        void araRegionActivationRequested(uint64_t id) override { requested = id; }
+        uint64_t requested = 0;
+    } listener;
+    roll.addListener(&listener);
+    const auto ctx = Probe::toolContext(roll);
+    const auto mapper = ctx.getViewMapper();
+    const auto posAt = [&](double seconds, float y) {
+        return juce::Point<float>{static_cast<float>(mapper.timeToX(seconds)), y};
+    };
+    const auto pos = posAt(20.0, 400.0f);
+    const auto now = juce::Time::getCurrentTime();
+    const auto event = [&](juce::Point<float> point, juce::Point<float> down) {
+        return juce::MouseEvent(juce::Desktop::getInstance().getMainMouseSource(), point,
+            juce::ModifierKeys::leftButtonModifier, 0, 0, 0, 0, 0, &roll, &roll, now, down, now, 1, point != down);
+    };
+    const auto noteY = ctx.contentOriginY + mapper.freqToY(220.0f);
+    const auto boxStart = posAt(3.1, noteY - 35.0f);
+    const auto boxEnd = posAt(20.0, noteY + 35.0f);
+    Probe::toolbarMouseDown(roll, event(pos, pos));
+    Probe::toolbarMouseUp(roll, event(pos, pos));
+    bool ok = listener.requested == other.araRegionId;
+    ok &= Probe::selectAll(roll) && ctx.getState().noteSelection.selectedIndices == std::vector<int>{0};
+    Probe::toolbarMouseDown(roll, event(boxStart, boxStart));
+    Probe::toolbarMouseDrag(roll, event(boxEnd, boxStart));
+    Probe::toolbarMouseUp(roll, event(boxEnd, boxStart));
+    ok &= ctx.getState().noteSelection.selectedIndices == std::vector<int>{0};
+    ctx.getState().noteSelection.clear();
+    listener.requested = 0;
+    Probe::toolbarMouseDown(roll, event(boxEnd, boxEnd));
+    Probe::toolbarMouseDrag(roll, event(boxStart, boxEnd));
+    Probe::toolbarMouseUp(roll, event(boxStart, boxEnd));
+    ok &= listener.requested == 0 && ctx.getState().noteSelection.selectedIndices == std::vector<int>{0};
+    ctx.openEqPreview(0);
+    auto moved = active;
+    moved.projection.timelineStartSeconds += 0.25;
+    roll.setTimelineContentPlacements({moved, other});
+    roll.setEditedContent(key, snapshot->pitchCurve, nullptr, 48000.0, true);
+    ok &= Probe::hasEqPopup(roll) && ctx.getState().noteSelection.selectedIndices == std::vector<int>{0};
+    auto expanded = moved;
+    expanded.projection = {moved.projection.timelineStartSeconds, 20.0, 14.0, 20.0};
+    roll.setTimelineContentPlacements({expanded, other});
+    roll.setEditedContent(key, snapshot->pitchCurve, nullptr, 48000.0, true);
+    ok &= Probe::selectAll(roll) && ctx.getState().noteSelection.selectedIndices == std::vector<int>{0, 1};
+    ctx.openEqPreview(0);
+    ctx.getState().frameSelection.addRange(1600, 3300);
+    auto trimmed = expanded;
+    const auto trimStart = snapshot->timeGrid->tauForward(30.0);
+    trimmed.projection = {expanded.projection.timelineStartSeconds, 4.0, trimStart, 4.0};
+    roll.setTimelineContentPlacements({trimmed, other});
+    roll.setEditedContent(key, snapshot->pitchCurve, nullptr, 48000.0, true);
+    ok &= !Probe::hasEqPopup(roll) && ctx.getState().noteSelection.selectedIndices == std::vector<int>{1};
+    ok &= ctx.getState().frameSelection.ranges == std::vector<std::pair<int, int>>{{3000, 3300}};
+    roll.setTimelineContentPlacements({moved, other});
+    roll.setEditedContent(key, snapshot->pitchCurve, nullptr, 48000.0, true);
+    ok &= Probe::selectAll(roll);
+    ctx.openEqPreview(0);
+    roll.setTimelineContentPlacements({other, moved});
+    roll.setEditedContent(key, snapshot->pitchCurve, nullptr, 48000.0, true);
+    ok &= !Probe::hasEqPopup(roll) && ctx.getState().noteSelection.empty();
+
+    const TimelineContentPlacement overlapping{key, {3.0, 2.0, 24.0, 2.0}, juce::Colours::cyan, 3};
+    roll.setTimelineContentPlacements({overlapping, active});
+    roll.setEditedContent(key, snapshot->pitchCurve, nullptr, 48000.0, true);
+    Probe::setCurrentTool(roll, ToolId::Eraser);
+    const auto onInactiveNote = posAt(4.0, noteY);
+    const auto eraserEnd = posAt(4.5, noteY);
+    listener.requested = 0;
+    Probe::toolbarMouseDown(roll, event(onInactiveNote, onInactiveNote));
+    Probe::toolbarMouseDrag(roll, event(eraserEnd, onInactiveNote));
+    ok &= !ctx.getState().eraser.isErasing && ctx.getState().eraser.startFrame < 0;
+    Probe::toolbarMouseUp(roll, event(eraserEnd, onInactiveNote));
+    ok &= listener.requested == 0;
+    Probe::toolbarMouseDown(roll, event(onInactiveNote, onInactiveNote));
+    Probe::toolbarMouseUp(roll, event(onInactiveNote, onInactiveNote));
+    ok &= listener.requested == active.araRegionId;
+    roll.removeListener(&listener);
+    if (!ok)
+        std::fputs("ARA clip activation or active-only selection failed\n", stderr);
+    return ok;
 }
 
 bool verifyZoom(const std::shared_ptr<const EditableContentSnapshot>& snapshot,
@@ -2664,6 +2870,12 @@ int main()
     if (!verifyNotesWithoutAnalysis(snapshot))
         return 1;
     if (!verifyMovedPooledRegions(snapshot))
+        return 1;
+    if (!verifyAraWideNoteHit(snapshot))
+        return 1;
+    if (!verifyAraPlayheadClipFollow())
+        return 1;
+    if (!verifyAraClipActivation(snapshot))
         return 1;
     if (!verifyEraserAtMovedRegionEdge())
         return 1;

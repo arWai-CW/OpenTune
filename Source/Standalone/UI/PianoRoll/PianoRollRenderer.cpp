@@ -18,6 +18,27 @@ namespace OpenTune {
 // ============================================================================
 namespace {
 
+class ScopedContentOpacity
+{
+public:
+    ScopedContentOpacity(juce::Graphics& graphics, float opacity)
+        : graphics_(graphics), dimmed_(opacity < 1.0f)
+    {
+        if (dimmed_)
+            graphics_.beginTransparencyLayer(opacity);
+    }
+
+    ~ScopedContentOpacity()
+    {
+        if (dimmed_)
+            graphics_.endTransparencyLayer();
+    }
+
+private:
+    juce::Graphics& graphics_;
+    bool dimmed_;
+};
+
 bool clipToPlaybackRegion(juce::Graphics& g, const PianoRollRenderer::RenderContext& ctx,
                           const TimelineContentPlacement& placement)
 {
@@ -183,6 +204,24 @@ inline int sourceTimeToScreenX(double sourceTime,
     return map.sourceToX(sourceTime);
 }
 
+bool usesNoteBlobs(PianoRollRenderer::PlacedContent item)
+{
+    const auto& pitch = item.content.ownerSnapshot->pitchCurve;
+    return item.content.notesPrimaryScheme && pitch && !item.content.f0Timeline.isEmpty()
+        && pitch->getClipRefMag() > 0.0f;
+}
+
+float noteBlobHalfHeight(const PianoRollRenderer::RenderContext& ctx)
+{
+    return ctx.pixelsPerSemitone * 1.5f;
+}
+
+juce::Rectangle<float> noteRectangle(int x1, int x2, float centerY, float height)
+{
+    return {static_cast<float>(x1), centerY - height * 0.5f,
+            static_cast<float>(notePixels(x1, x2).getLength()), height};
+}
+
 // OpenDyne waveform blob：按 Note 的 F0Timeline 帧范围索引持久 originalEnergy，构建闭合波形 Path。
 // 几何按投影后的实际像素列分组采样：同列帧合并为一组，每组保留首/最低/最高/末帧，
 // 点数随屏幕像素间隔自适应。drawNotes 与选中高亮共用，保证 blob 几何完全一致。
@@ -190,16 +229,17 @@ static bool buildNoteBlobPath(
     const Note& note,
     const PianoRollRenderer::RenderContext& ctx,
     PianoRollRenderer::PlacedContent item,
-    const std::vector<float>& energy,
-    const F0Timeline& timeline,
-    float clipRefMag,
-    const AutomationLane* volumeEnvelope,
     float centerY,
-    float halfH,
     int x1,
     int x2,
     juce::Path& outPath)
 {
+    const auto& pitch = *item.content.ownerSnapshot->pitchCurve;
+    const auto& energy = pitch.getOriginalEnergy();
+    const auto& timeline = item.content.f0Timeline;
+    const float clipRefMag = pitch.getClipRefMag();
+    const auto* volumeEnvelope = item.content.volumeEnvelope;
+    const float halfH = noteBlobHalfHeight(ctx);
     const auto range = timeline.rangeForTimes(note.startTime, note.endTime);
     if (range.isEmpty())
         return false;
@@ -831,6 +871,34 @@ static NoteDisplayStyle computeNoteDisplayStyle(
     return { base };
 }
 
+bool PianoRollRenderer::hitTestNoteBody(const RenderContext& ctx, PlacedContent item,
+                                       juce::Point<int> position) const
+{
+    if (item.placement.contentKey.domainKind == DomainKind::ARAAudioModification
+        && !playbackRegionPixels(item.placement.projection, ctx.coords).contains(position.x))
+        return false;
+
+    const bool useBlobs = usesNoteBlobs(item);
+    for (const auto& note : *item.content.displayNotes) {
+        const float pitch = note.getAdjustedPitch();
+        if (pitch <= 0.0f)
+            continue;
+        const int x1 = sourceTimeToScreenX(note.startTime, ctx, item);
+        const int x2 = sourceTimeToScreenX(note.endTime, ctx, item);
+        if (!notePixels(x1, x2).contains(position.x))
+            continue;
+        const float centerY = ctx.coords.freqToY(pitch);
+        if (useBlobs) {
+            juce::Path blob;
+            if (buildNoteBlobPath(note, ctx, item, centerY, x1, x2, blob) && blob.contains(position.toFloat()))
+                return true;
+        } else if (noteRectangle(x1, x2, centerY, ctx.pixelsPerSemitone).contains(position.toFloat())) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void PianoRollRenderer::drawNotes(juce::Graphics& g,
                                   const RenderContext& ctx,
                                   PlacedContent item)
@@ -842,6 +910,7 @@ void PianoRollRenderer::drawNotes(juce::Graphics& g,
     if (!clipToPlaybackRegion(g, ctx, item.placement))
         return;
 
+    const ScopedContentOpacity opacity(g, item.opacity);
     const auto visibleWindow = computeVisibleTimeWindow(ctx, item);
     if (!visibleWindow.isValid())
         return;
@@ -870,16 +939,12 @@ void PianoRollRenderer::drawNotes(juce::Graphics& g,
         });
 
     // ── OpenDyne waveform blob 模式 ──────────────────────────────
-    const auto& pitchSnapshot = item.content.ownerSnapshot->pitchCurve;
-    if (item.content.notesPrimaryScheme && pitchSnapshot && !item.content.f0Timeline.isEmpty()
-        && pitchSnapshot->getClipRefMag() > 0.0f)
+    if (usesNoteBlobs(item))
     {
-        // clip 级振幅参考值随能量一起发布在快照内，绘制期不再扫描整段 energy
-        const float clipRefMag = pitchSnapshot->getClipRefMag();
-        const auto& energy = pitchSnapshot->getOriginalEnergy();
-
-        // blob 音量包络由 owner 在构建 item 时决定（含拖拽预览）
-        const AutomationLane* volumeEnvelope = item.content.volumeEnvelope;
+        const auto& pitch = *item.content.ownerSnapshot->pitchCurve;
+        const auto& energy = pitch.getOriginalEnergy();
+        const float clipRefMag = pitch.getClipRefMag();
+        const float halfH = noteBlobHalfHeight(ctx);
 
         for (auto noteIt = firstVisibleNote; noteIt != lastVisibleNote; ++noteIt)
         {
@@ -889,10 +954,6 @@ void PianoRollRenderer::drawNotes(juce::Graphics& g,
 
             float midi = ctx.coords.freqToMidi(adjustedPitch);
             float centerY = ctx.coords.midiToY(midi);
-            // 正常响度音频在 clipRefMag=1.0 时占 3 个 key（1.5 semitones × 2）
-            constexpr float kBlobHalfKeys = 1.5f;
-            const float halfH = ctx.pixelsPerSemitone * kBlobHalfKeys;
-
             int x1 = sourceTimeToScreenX(note.startTime, ctx, item);
             int x2 = sourceTimeToScreenX(note.endTime,   ctx, item);
             if (x2 <= visibleWindow.viewportStartX || x1 >= visibleWindow.viewportEndX)
@@ -902,8 +963,7 @@ void PianoRollRenderer::drawNotes(juce::Graphics& g,
 
             // 顶边 + 底边闭合 Path：X 用 source-time→timeline→screen 投影
             juce::Path blob;
-            if (!buildNoteBlobPath(note, ctx, item, energy, item.content.f0Timeline,
-                                   clipRefMag, volumeEnvelope, centerY, halfH, x1, x2, blob))
+            if (!buildNoteBlobPath(note, ctx, item, centerY, x1, x2, blob))
                 continue;
 
             // 能量自适应纵向渐变：像素列分组共享渐变，过渡带亮度和宽窄均随局部 energy 缩放
@@ -1015,16 +1075,12 @@ void PianoRollRenderer::drawNotes(juce::Graphics& g,
         if (adjustedPitch <= 0.0f) continue;
 
         float midi = ctx.coords.freqToMidi(adjustedPitch);
-        float y = ctx.coords.midiToY(midi) - (ctx.pixelsPerSemitone * 0.5f);
-        float h = ctx.pixelsPerSemitone;
-
         int x1 = sourceTimeToScreenX(note.startTime, ctx, item);
         int x2 = sourceTimeToScreenX(note.endTime,   ctx, item);
         if (x2 <= visibleWindow.viewportStartX || x1 >= visibleWindow.viewportEndX)
             continue;
 
-        float w = std::max(1.0f, static_cast<float>(x2 - x1));
-        auto noteBounds = juce::Rectangle<float>(static_cast<float>(x1), y, w, h);
+        auto noteBounds = noteRectangle(x1, x2, ctx.coords.midiToY(midi), ctx.pixelsPerSemitone);
 
         const auto noteStyle = computeNoteDisplayStyle(item, note);
         const auto& drawColor = noteStyle.colour;
@@ -1129,21 +1185,8 @@ void PianoRollRenderer::drawSelectedNoteHighlights(juce::Graphics& g,
     const bool isAurora = themeId == ThemeId::Aurora;
 
     // ── OpenDyne：选中高亮直接叠加在波形 blob 上（blob 几何与 drawNotes 完全一致） ──
-    const auto& pitchSnapshot = item.content.ownerSnapshot->pitchCurve;
-    if (item.content.notesPrimaryScheme && pitchSnapshot && !item.content.f0Timeline.isEmpty()
-        && pitchSnapshot->getClipRefMag() > 0.0f)
+    if (usesNoteBlobs(item))
     {
-        const auto& energy = pitchSnapshot->getOriginalEnergy();
-
-        // blob 音量包络由 owner 在构建 item 时决定（含拖拽预览），与 drawNotes 一致
-        const AutomationLane* volumeEnvelope = item.content.volumeEnvelope;
-
-        // clip 级振幅参考值：与 drawNotes 一致，读取快照参考值
-        const float clipRefMag = pitchSnapshot->getClipRefMag();
-
-        constexpr float kBlobHalfKeys = 1.5f;
-        const float halfH = ctx.pixelsPerSemitone * kBlobHalfKeys;
-
         for (int idx : selectedNoteIndices)
         {
             if (idx < 0 || idx >= static_cast<int>(notes.size()))
@@ -1167,8 +1210,7 @@ void PianoRollRenderer::drawSelectedNoteHighlights(juce::Graphics& g,
             x2 = juce::jmin(x2, visibleWindow.viewportEndX);
 
             juce::Path blob;
-            if (!buildNoteBlobPath(note, ctx, item, energy, item.content.f0Timeline,
-                                   clipRefMag, volumeEnvelope, centerY, halfH, x1, x2, blob))
+            if (!buildNoteBlobPath(note, ctx, item, centerY, x1, x2, blob))
                 continue;
 
             // 播放头高亮采用主题强调色，与真实选中态的轨道色描边区分。
@@ -1500,6 +1542,7 @@ void PianoRollRenderer::drawF0Curve(juce::Graphics& g,
     if (!clipToPlaybackRegion(g, ctx, item.placement))
         return;
 
+    const ScopedContentOpacity opacity(g, item.opacity);
     const F0VisualCacheEntry* f0Cache = f0CacheStore.resolve(item.content.ownerSnapshot,
                                                              item.content.committedSnapshot,
                                                              item.placement.projection);
