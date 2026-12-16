@@ -360,6 +360,8 @@ public:
     void restoreSelectedNotes();
     bool canResetClipTiming() const;
     void resetClipTiming();
+    bool canDeleteAllTimeAdjustmentLines() const;
+    void deleteAllTimeAdjustmentLines();
 
     // Note Copy / Paste / Duplicate
     void copySelectedNotes();
@@ -598,6 +600,8 @@ private:
     void stopNotePitchAudition();
     PianoRollToolHandler::Context buildToolHandlerContext();
     std::shared_ptr<const TimeGridSnapshot> planClipTimingReset(
+        const std::shared_ptr<const TimeGridSnapshot>& grid) const;
+    std::shared_ptr<const TimeGridSnapshot> planDeleteAllTimeAdjustmentLines(
         const std::shared_ptr<const TimeGridSnapshot>& grid) const;
     bool commitTimeGrid(std::shared_ptr<const TimeGridSnapshot> newSnapshot,
                         std::shared_ptr<const TimeGridSnapshot> oldSnapshot,

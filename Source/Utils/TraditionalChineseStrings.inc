@@ -21,6 +21,7 @@
     { Keys::kRedo, "重做" },
     { Keys::kRestoreSelectedNotes, "還原所選音符" },
     { Keys::kResetClipTiming, "還原片段時間調整" },
+    { Keys::kDeleteAllTimeAdjustmentLines, "刪除所有時間調整線" },
     { Keys::kShowWaveform, "顯示波形" },
     { Keys::kPianoKeyboard, "鋼琴鍵盤" },
     { Keys::kScaleBrightness, "音階明暗" },

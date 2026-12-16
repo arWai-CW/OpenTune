@@ -149,6 +149,8 @@ juce::PopupMenu MenuBarComponent::getMenuForIndex(int topLevelMenuIndex, const j
                          canRestoreSelectedNotesQuery && canRestoreSelectedNotesQuery());
             menu.addItem(ResetClipTiming, LOC(kResetClipTiming),
                          canResetClipTimingQuery && canResetClipTimingQuery());
+            menu.addItem(DeleteAllTimeAdjustmentLines, LOC(kDeleteAllTimeAdjustmentLines),
+                         canDeleteAllTimeAdjustmentLinesQuery && canDeleteAllTimeAdjustmentLinesQuery());
             menu.addSeparator();
             menu.addItem(OutOfScaleDrag, LOC(kOutOfScaleDrag), true,
                          processor_.getAppPreferences().getOutOfScaleDragEnabled());
@@ -426,6 +428,11 @@ void MenuBarComponent::menuItemSelected(int menuItemID, int topLevelMenuIndex)
         case ResetClipTiming:
             if (onResetClipTiming)
                 onResetClipTiming();
+            break;
+
+        case DeleteAllTimeAdjustmentLines:
+            if (onDeleteAllTimeAdjustmentLines)
+                onDeleteAllTimeAdjustmentLines();
             break;
 
         case EditRegenerateNotes: {

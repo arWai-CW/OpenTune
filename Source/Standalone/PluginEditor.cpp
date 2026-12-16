@@ -652,6 +652,8 @@ OpenTuneAudioProcessorEditor::OpenTuneAudioProcessorEditor(OpenTuneAudioProcesso
     menuBar_.onRestoreSelectedNotes = [this]() { pianoRoll_.restoreSelectedNotes(); };
     menuBar_.canResetClipTimingQuery = [this]() { return pianoRoll_.canResetClipTiming(); };
     menuBar_.onResetClipTiming = [this]() { pianoRoll_.resetClipTiming(); };
+    menuBar_.canDeleteAllTimeAdjustmentLinesQuery = [this]() { return pianoRoll_.canDeleteAllTimeAdjustmentLines(); };
+    menuBar_.onDeleteAllTimeAdjustmentLines = [this]() { pianoRoll_.deleteAllTimeAdjustmentLines(); };
     menuBar_.noteGenerationContext = [this] {
         return std::make_pair(pianoRoll_.editedContentKey(), pianoRoll_.getCurrentAutoTuneParams());
     };

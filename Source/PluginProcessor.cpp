@@ -5879,6 +5879,7 @@ bool OpenTuneAudioProcessor::writeOriginalF0ToOwner(
 bool OpenTuneAudioProcessor::setContentTimeGrid(ContentKey key,
                                                   std::shared_ptr<const TimeGridSnapshot> grid)
 {
+    const bool autoSeedDisabled = grid != nullptr && grid->isAutoSeedDisabled();
     bool ok = false;
     switch (key.domainKind) {
 #if JucePlugin_Build_Standalone
@@ -5911,6 +5912,8 @@ bool OpenTuneAudioProcessor::setContentTimeGrid(ContentKey key,
             break;
     }
     if (ok) {
+        if (autoSeedDisabled)
+            pendingTimeToolSeedKeys_.erase(key);
         notifyContentChanged(key);
         if (key.domainKind == DomainKind::ARAAudioModification)
             return true;

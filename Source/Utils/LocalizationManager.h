@@ -180,6 +180,7 @@ constexpr const char* kUndo = "Undo";
 constexpr const char* kRedo = "Redo";
 constexpr const char* kRestoreSelectedNotes = "Restore Selected Notes";
 constexpr const char* kResetClipTiming = "Reset Clip Timing";
+constexpr const char* kDeleteAllTimeAdjustmentLines = "Delete All Time Adjustment Lines";
 constexpr const char* kRegenerateNotes = "Regenerate Notes";
 
 constexpr const char* kShowWaveform = "Show Waveform";
@@ -580,6 +581,7 @@ inline juce::String get(Language lang, const char* key)
         { Keys::kRedo, "Redo", "重做", "やり直す", "Повтор", "Rehacer" },
         { Keys::kRestoreSelectedNotes, "Restore Selected Notes", "还原所选音符", "選択したノートを元に戻す", "Восстановить выбранные ноты", "Restaurar notas seleccionadas" },
         { Keys::kResetClipTiming, "Reset Clip Timing", "还原片段时间调整", "クリップのタイミングを元に戻す", "Восстановить исходный тайминг клипа", "Restaurar la temporización del clip" },
+        { Keys::kDeleteAllTimeAdjustmentLines, "Delete All Time Adjustment Lines", "删除所有时间调整线", "タイミング調整線をすべて削除", "Удалить все линии коррекции тайминга", "Eliminar todas las líneas de ajuste de tiempo" },
         { Keys::kRegenerateNotes, "Regenerate Notes", "重新生成音符", "ノートを再生成", "Создать ноты заново", "Regenerar notas" },
         
         { Keys::kShowWaveform, "Show Waveform", "显示波形", "波形を表示", "Волновая форма", "Ver forma de onda" },

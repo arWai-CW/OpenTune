@@ -3,8 +3,10 @@
 #include "Services/ImportedClipF0Extraction.h"
 #include "Utils/F0Timeline.h"
 #include "Utils/TimeGridEdit.h"
+#include "Utils/TimeGridEditAction.h"
 #include "Utils/NoteGenerator.h"
 #include "Utils/PitchUtils.h"
+#include "ContentEditCommandsStub.h"
 #include <algorithm>
 #include <cmath>
 #include <iostream>
@@ -1004,6 +1006,74 @@ bool checkBatchDeleteOnlyEndpointsOrUnknownIsNotApplied()
         && nullGrid.snapshot == nullptr;
 }
 
+bool checkDeleteAllTimeGridHandles()
+{
+    const auto original = grid({
+        handle(1, 0.0, 0.0, HandleKind::ClipStart),
+        handle(2, 0.3, 0.3, HandleKind::InternalOnset),
+        handle(3, 0.6, 0.6, HandleKind::NoteBoundary),
+        handle(4, 0.9, 0.9),
+        handle(5, 1.5, 1.5, HandleKind::ClipEnd)
+    });
+    const auto cleared = planTimeGridDeleteAll(original);
+    if (!original || !cleared || original->handles().size() != 5
+        || original->isAutoSeedDisabled() || !cleared->isAutoSeedDisabled()
+        || !cleared->isIdentity() || cleared->handles().size() != 2
+        || cleared->handles().front().id != 1 || cleared->handles().back().id != 5
+        || cleared->totalDurationSeconds() != original->totalDurationSeconds()
+        || !gridInvariantsHold(*cleared))
+        return false;
+
+    const auto inserted = planTimeGridInsert(cleared, 0.5);
+    return inserted.status == TimeGridInsertStatus::Inserted
+        && inserted.snapshot->isAutoSeedDisabled()
+        && !planTimeGridDeleteAll(cleared) && !planTimeGridDeleteAll(nullptr);
+}
+
+bool checkDeleteAllTimeGridHandlesInClipRange()
+{
+    const auto original = batchDeleteGrid();
+    const auto cleared = planTimeGridDeleteAll(original, juce::Range<double>{0.54, 0.59});
+    if (!cleared || cleared->handles().size() != 4)
+        return false;
+    const auto& handles = cleared->handles();
+    return handles[1].id == 52 && handles[1].output_seconds == 0.32
+        && handles[2].id == 54 && handles[2].output_seconds == 0.9
+        && !planTimeGridDeleteAll(original, juce::Range<double>{0.0, 0.1})
+        && !planTimeGridDeleteAll(original, juce::Range<double>{0.6, 0.6});
+}
+
+bool checkDeleteAllTimeGridUndoRedo()
+{
+    struct Commands : TestSupport::ContentEditCommandsStub
+    {
+        std::shared_ptr<const TimeGridSnapshot> current;
+
+        TimeGridReplayResult replaceTimeGridIfCurrent(
+            ContentKey, const std::shared_ptr<const TimeGridSnapshot>& expected,
+            std::shared_ptr<const TimeGridSnapshot> replacement) override
+        {
+            if (current != expected)
+                return TimeGridReplayResult::Conflict;
+            current = std::move(replacement);
+            return TimeGridReplayResult::Applied;
+        }
+    };
+
+    const auto original = batchDeleteGrid();
+    const auto cleared = planTimeGridDeleteAll(original);
+    if (!cleared)
+        return false;
+    auto commands = std::make_shared<Commands>();
+    commands->current = cleared;
+    TimeGridEditAction action(commands, "Delete All Time Adjustment Lines",
+                              {{{DomainKind::StandaloneClip, 1}, original, cleared}});
+    return action.tryReplay(true) && commands->current == original
+        && !commands->current->isAutoSeedDisabled()
+        && action.tryReplay(false) && commands->current == cleared
+        && commands->current->isAutoSeedDisabled();
+}
+
 bool checkResetRestoresSourceTimingAndPreservesHandles()
 {
     auto handles = insertGrid()->handles();
@@ -1301,6 +1371,12 @@ int main()
         return 1;
     }
     std::cout << "TimeGrid batch delete removes multiple non-endpoint handles in one validated snapshot.\n";
+    if (!checkDeleteAllTimeGridHandles() || !checkDeleteAllTimeGridHandlesInClipRange()
+        || !checkDeleteAllTimeGridUndoRedo()) {
+        std::cerr << "TimeGrid delete all, clip scoping, or undo/redo failed\n";
+        return 1;
+    }
+    std::cout << "TimeGrid delete all preserves endpoints and clip scope, and replays the auto-seed state on undo/redo.\n";
     if (!checkResetRestoresSourceTimingAndPreservesHandles()) {
         std::cerr << "TimeGrid reset failed\n";
         return 1;

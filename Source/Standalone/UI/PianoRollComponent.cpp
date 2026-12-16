@@ -5348,7 +5348,9 @@ void PianoRollComponent::setCurrentTool(ToolId tool) {
         && editedContentKey_.isValid()) {
         // TimeGrid anchor seed is a content command; the processor's async
         // preheat/F0 callback chain keeps driving the actual seeding.
-        contentCommands_->ensureTimeToolAnchorSeed(editedContentKey_);
+        const auto snapshot = readEditedSnapshot();
+        if (snapshot == nullptr || snapshot->timeGrid == nullptr || !snapshot->timeGrid->isAutoSeedDisabled())
+            contentCommands_->ensureTimeToolAnchorSeed(editedContentKey_);
     }
 
     // 記憶最近使用的子工具（涵蓋快捷鍵 / 工具列 / 右鍵工具條所有切換路徑）
@@ -7192,6 +7194,37 @@ void PianoRollComponent::resetClipTiming()
     const auto snapshot = readEditedSnapshot();
     if (snapshot != nullptr)
         commitTimeGrid(planClipTimingReset(snapshot->timeGrid), snapshot->timeGrid, LOC(kResetClipTiming));
+}
+
+std::shared_ptr<const TimeGridSnapshot> PianoRollComponent::planDeleteAllTimeAdjustmentLines(
+    const std::shared_ptr<const TimeGridSnapshot>& grid) const
+{
+    if (editedContentKey_.domainKind != DomainKind::ARAAudioModification)
+        return planTimeGridDeleteAll(grid);
+
+    const auto projection = activeContentProjection();
+    if (!projection.isValid())
+        return nullptr;
+
+    const auto start = projection.contentStartSeconds;
+    return planTimeGridDeleteAll(grid, juce::Range<double>{start, start + projection.contentDurationSeconds});
+}
+
+bool PianoRollComponent::canDeleteAllTimeAdjustmentLines() const
+{
+    if (processor_ == nullptr || contentCommands_ == nullptr || !editedContentKey_.isValid())
+        return false;
+
+    const auto snapshot = readEditedSnapshot();
+    return snapshot != nullptr && planDeleteAllTimeAdjustmentLines(snapshot->timeGrid) != nullptr;
+}
+
+void PianoRollComponent::deleteAllTimeAdjustmentLines()
+{
+    const auto snapshot = readEditedSnapshot();
+    if (snapshot != nullptr && commitTimeGrid(planDeleteAllTimeAdjustmentLines(snapshot->timeGrid),
+                                              snapshot->timeGrid, LOC(kDeleteAllTimeAdjustmentLines)))
+        interactionState_.timeTool.clear();
 }
 
 PianoRollComponent::AutoTuneApplyResult PianoRollComponent::applyAutoTuneToSelection()

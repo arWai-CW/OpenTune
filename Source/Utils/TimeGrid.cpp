@@ -192,13 +192,25 @@ std::shared_ptr<const TimeGridSnapshot> TimeGridSnapshot::makeIdentity(double to
 
 std::shared_ptr<const TimeGridSnapshot> TimeGridSnapshot::makeFromHandles(std::vector<TimeHandle> handles)
 {
+    return makeValidated(std::move(handles), false);
+}
+
+std::shared_ptr<const TimeGridSnapshot> TimeGridSnapshot::withHandles(
+    std::vector<TimeHandle> handles, bool disableAutoSeed) const
+{
+    return makeValidated(std::move(handles), autoSeedDisabled_ || disableAutoSeed);
+}
+
+std::shared_ptr<const TimeGridSnapshot> TimeGridSnapshot::makeValidated(
+    std::vector<TimeHandle> handles, bool autoSeedDisabled)
+{
     juce::String err;
     if (!validate(handles, err)) {
         AppLogger::warn("[TimeGrid] makeFromHandles rejected: " + err);
         return nullptr;
     }
     return std::shared_ptr<const TimeGridSnapshot>(
-        new TimeGridSnapshot(std::move(handles)));
+        new TimeGridSnapshot(std::move(handles), autoSeedDisabled));
 }
 
 std::shared_ptr<const TimeGridSnapshot> TimeGridSnapshot::bootstrapIdentity()
