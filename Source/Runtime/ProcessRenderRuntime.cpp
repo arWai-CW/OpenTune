@@ -6,6 +6,7 @@
 #include "../Editor/ConfirmDialogContent.h"
 #include "../DSP/MelSpectrogram.h"
 #include "../DSP/NoteEqProcessor.h"
+#include "../Formant/ChunkRenderPolicy.h"
 #include "../Inference/VocoderDomain.h"
 #include "../Inference/VocoderPitchConditioning.h"
 #include "../Render/RenderChunkPlanner.h"
@@ -406,14 +407,13 @@ RenderRouteDecision decideRoute(const EditableContentSnapshot& contentSnap,
                 && isManualCorrectionSource(seg.source);
         });
 
-    if (lightPitchEnabled && contentSnap.pitchShiftSettings.isIdentity()
-        && f0StartFrame >= 0 && f0StartFrame < originalF0Size)
+    if (f0StartFrame >= 0 && f0StartFrame < originalF0Size
+        && Formant::allowsLightChunk(lightPitchEnabled, contentSnap.pitchShiftSettings,
+                                     *pitchCurve, f0StartFrame, diagEndFrame,
+                                     decision.intersectsManualCorrection))
     {
-        if (!decision.intersectsManualCorrection)
-        {
-            decision.route = RenderRoute::AutoTune;
-            return decision;
-        }
+        decision.route = RenderRoute::AutoTune;
+        return decision;
     }
 
     decision.route = RenderRoute::Vocoder;

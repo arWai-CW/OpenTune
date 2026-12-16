@@ -35,7 +35,8 @@ constexpr const char* kSharedRecentProjectsKey = "shared.recentProjects";
 constexpr const char* kSharedSnapEnabledKey = "shared.snap.enabled";
 constexpr const char* kSharedSnapModeKey = "shared.snap.mode";
 constexpr const char* kSharedTrackColorModeKey = "shared.trackColor.mode";
-constexpr const char* kSharedLightPitchCorrectionEnabledKey = "shared.rendering.lightPitchCorrection";
+// The old key also stored the implicit on default during unrelated preference saves.
+constexpr const char* kSharedLightPitchCorrectionEnabledKey = "shared.rendering.lightPitchCorrectionOptIn";
 constexpr const char* kLegacyCustomModelsDirectoryKey = "shared.models.customDirectory";
 constexpr const char* kSharedTimelineDisplayModeKey = "shared.timeline.displayMode";
 constexpr const char* kSharedTuningHzKey = "shared.tuning.hz";
@@ -602,8 +603,6 @@ void writeStateToProperties(juce::PropertiesFile& properties, const AppPreferenc
                         toRenderingPriorityToken(state.shared.renderingPriority));
     properties.setValue(kSharedExperimentalFeaturesEnabledKey,
                         state.shared.experimentalFeaturesEnabled);
-    properties.setValue(kSharedLightPitchCorrectionEnabledKey,
-                        state.shared.lightPitchCorrectionEnabled);
     properties.setValue(kSharedOutOfScaleDragEnabledKey, state.shared.outOfScaleDragEnabled);
     properties.setValue(kSharedNoteTransposePreviewEnabledKey,
                         state.shared.noteTransposePreviewEnabled);
@@ -1114,7 +1113,10 @@ void AppPreferences::setLightPitchCorrectionEnabled(bool enabled)
 {
     const std::lock_guard<std::mutex> lock(mutex_);
     state_.shared.lightPitchCorrectionEnabled = enabled;
-    saveLocked();
+    if (auto* userSettings = properties_.getUserSettings()) {
+        userSettings->setValue(kSharedLightPitchCorrectionEnabledKey, enabled);
+        userSettings->saveIfNeeded();
+    }
 }
 
 void AppPreferences::setNoteTransposePreviewEnabled(bool enabled)
