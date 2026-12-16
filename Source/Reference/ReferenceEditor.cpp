@@ -1006,8 +1006,14 @@ void ReferenceEditor::startLeadAnalysis(std::vector<ReferenceLeadIsolation::Inpu
                     continue;
                 if (isolate && isolated[i] != nullptr)
                     it->second.isolatedPitch = std::move(isolated[i]);
-                if (!isolate)
+                if (!isolate) {
                     it->second.harmony = detections[i].value_or(false);
+                    // 覆蓋整個原始分析範圍的偵測結果寫回文件層並隨封存持久化；
+                    // applyReferenceHarmony 會拒收與當前分析不同輸入的過期判決。
+                    if (detections[i].has_value() && inputs[i].range.coversOriginalAnalysis)
+                        if (auto* dc = safe->processorRef_.getDocumentController())
+                            dc->applyReferenceHarmony(inputs[i].key, *detections[i]);
+                }
             }
             safe->syncOverlay(safe->lastFocusedTrack_, safe->lastActiveContent_);
             if (isolate && modelLoadFailed)

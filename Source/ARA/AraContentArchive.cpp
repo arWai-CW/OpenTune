@@ -58,6 +58,7 @@ bool decodeArchiveFloats(const juce::String& encoded, std::vector<float>& values
 void serializeAudioModificationContent(const ContentState& content,
                                        bool analysisContinuationPending,
                                        const std::optional<ArchivedF0InputStamp>& originalF0InputStamp,
+                                       const std::optional<bool>& referenceHarmony,
                                        juce::XmlElement& el)
 {
     writeSourceWindowToArchive(content.sourceWindow, el);
@@ -184,6 +185,10 @@ void serializeAudioModificationContent(const ContentState& content,
         analysis->setAttribute("sourceSampleRate", archiveSeconds(stamp->sourceSampleRate));
         analysis->setAttribute("numSamples", juce::String(static_cast<juce::int64>(stamp->numSamples)));
         analysis->setAttribute("numChannels", stamp->numChannels);
+        // harmony 判決無法從已存檔的 f0 curve 重算（需要 FCPE 原始 activations），
+        // 必須與產生它的那次分析一起落盤；stamp 不吻合時還原端連同分析一起丟棄。
+        if (referenceHarmony.has_value())
+            analysis->setAttribute("referenceHarmony", *referenceHarmony ? 1 : 0);
     }
 
     // DetectedKey
@@ -598,6 +603,8 @@ std::optional<RestoredModificationContent> restoreAudioModificationContent(
             stamp.sourceStartSeconds = content.sourceWindow.sourceStartSeconds;
             stamp.sourceEndSeconds = content.sourceWindow.sourceEndSeconds;
             restored.originalF0InputStamp = std::move(stamp);
+            if (analysis->hasAttribute("referenceHarmony"))
+                restored.referenceHarmony = analysis->getIntAttribute("referenceHarmony") != 0;
         }
 
         // DetectedKey: 可选，absence 保持默认（未检测）

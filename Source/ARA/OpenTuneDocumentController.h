@@ -113,6 +113,11 @@ public:
     /** 读取 OriginalF0 状态 */
     OriginalF0State readOriginalF0State(ContentKey key) const;
     F0AnalysisProgressSnapshot readOriginalF0Progress(ContentKey key) const;
+    // 本輪分析是否由使用者顯式觸發；編輯器重開後據此恢復百分比遮罩而非被動橫幅。
+    bool isAnalysisUserInitiated(ContentKey key) const;
+    // 寫回 harmony 判決：僅限原始分析已就緒的 clip。較晚抵達的背景偵測
+    // 若遇上重新 birth（判決已清空）或分析未完成，一律丟棄。
+    void applyReferenceHarmony(ContentKey key, bool harmony);
     std::string readOriginalF0FailureReason(ContentKey key) const;
     std::deque<OriginalF0FailureEvent> takeOriginalF0FailureEvents();
 
@@ -359,7 +364,7 @@ private:
     bool initializePendingNoteTopology(AudioModification& modification);
     bool generateNotesOnly(AudioModification& modification, const NoteGeneratorParams& params);
     void readRestoredAudio(const AudioSource* enabledSource);
-    int requestReadAudioForModification(AudioModification& modification, bool forceAnalysis);
+    int requestReadAudioForModification(AudioModification& modification, bool forceAnalysis, bool userInitiated = false);
     // analysisIntent 為 true 時 birth 同時建立 F0 分析意圖（silent gaps、
     // Extracting 狀態與非同步提取）；為 false 時只物化 PCM 供播放 passthrough，
     // 不排程分析。只有使用者明確 Read 或保存的 continuation 才帶分析意圖。

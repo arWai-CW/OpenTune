@@ -498,17 +498,17 @@ int OpenTuneDocumentController::requestReadAudioForPlaybackRegion(
         return -1;
 
     auto* modification = findAudioModification(playbackRegion->getAudioModification());
-    return modification != nullptr ? requestReadAudioForModification(*modification, false) : -1;
+    return modification != nullptr ? requestReadAudioForModification(*modification, false, true) : -1;
 }
 
 int OpenTuneDocumentController::requestReanalyzeOriginalF0(ContentKey key)
 {
     jassert(juce::MessageManager::getInstance()->isThisTheMessageThread());
     auto* modification = findAudioModificationByContentKey(key);
-    return modification != nullptr ? requestReadAudioForModification(*modification, true) : -1;
+    return modification != nullptr ? requestReadAudioForModification(*modification, true, true) : -1;
 }
 
-int OpenTuneDocumentController::requestReadAudioForModification(AudioModification& target, bool forceAnalysis)
+int OpenTuneDocumentController::requestReadAudioForModification(AudioModification& target, bool forceAnalysis, bool userInitiated)
 {
     auto* modification = &target;
     if (!modification->hasContentState())
@@ -556,6 +556,8 @@ int OpenTuneDocumentController::requestReadAudioForModification(AudioModificatio
 
     // 使用者明確 Read 永遠帶分析意圖。PCM-only 物化的 clip 沒有 Ready F0，
     // 上面的 sameStamp 提前返回不會攔截它，此處重新 birth 並排程 F0 提取。
+    if (userInitiated)
+        modification->analysisUserInitiated = true;
     const bool materialized = birthContentForModification(*modification, *source, currentStamp, true, forceAnalysis);
     publishDocumentChanges();
     return materialized ? 1 : -1;
@@ -1035,6 +1037,10 @@ bool OpenTuneDocumentController::restoreArchive(juce::InputStream& input,
                     + "restore_adopted_archive_f0 stamp="
                     + entry.source.getIdentity().persistentId.quoted());
                 target.originalF0InputStamp = inputStamp;
+                // harmony 判決與被採用的封存分析同生滅；無屬性的舊版封存保持未知，
+                // 由 ReferenceEditor 重新偵測一次後寫回。
+                if (entry.restored.referenceHarmony.has_value())
+                    target.referenceHarmony = entry.restored.referenceHarmony;
             }
             else
             {
@@ -1164,6 +1170,7 @@ bool OpenTuneDocumentController::writeArchive(juce::OutputStream& output,
         AraContentArchive::serializeAudioModificationContent(*modification->content,
                                                               modification->analysisContinuationPending,
                                                               archivedStamp,
+                                                              modification->referenceHarmony,
                                                               el);
         ok = output.writeString(el.toString()) && ok;
     }
@@ -1195,6 +1202,8 @@ juce::ARAAudioModification* OpenTuneDocumentController::doCreateAudioModificatio
             dto.content = cloneModificationContent(*sourceDto->content);
             dto.birthState = AudioModificationBirthState::WaitingForSource;
             dto.originalF0InputStamp = sourceDto->originalF0InputStamp;
+            // harmony 判決跟隨被複製的分析：同一 stamp 表示同一輸入，clone 免重跑偵測。
+            dto.referenceHarmony = sourceDto->referenceHarmony;
         }
     }
 
@@ -2135,6 +2144,7 @@ void OpenTuneDocumentController::commitF0Completion(const AraF0Target& target, c
     collectPlaybackSnapshots();
     if (!result.errorMessage.empty())
     {
+        mod->analysisUserInitiated = false;
         mod->applyOriginalF0State(OriginalF0State::Failed);
         applyOriginalF0FailureReasonToModification(target.key, result.errorMessage);
         AppLogger::error("ARA-F0: extraction failed reason=" + juce::String(result.errorMessage));
@@ -2156,6 +2166,7 @@ void OpenTuneDocumentController::commitF0Completion(const AraF0Target& target, c
         pitchCurve = std::make_shared<PitchCurve>();
     pitchCurve->replaceOriginalAnalysis(result.f0, result.energy, result.hopSize, result.f0SampleRate);
     mod->referenceHarmony = result.referenceHarmony;
+    mod->analysisUserInitiated = false;
     applyOriginalF0ToModification(target.key, std::move(pitchCurve));
     AppLogger::log(logPrefix + "commit_applied");
 }
@@ -2627,6 +2638,22 @@ OriginalF0State OpenTuneDocumentController::readOriginalF0State(ContentKey key) 
     const auto* mod = findAudioModificationByContentKey(key);
     if (mod == nullptr || !mod->hasContentState()) return OriginalF0State::NotRequested;
     return mod->content->analysis.originalF0State;
+}
+
+void OpenTuneDocumentController::applyReferenceHarmony(ContentKey key, bool harmony)
+{
+    jassert(juce::MessageManager::getInstance()->isThisTheMessageThread());
+    auto* mod = findAudioModificationByContentKey(key);
+    if (mod == nullptr || !mod->hasReadyOriginalF0())
+        return;
+    mod->referenceHarmony = harmony;
+}
+
+bool OpenTuneDocumentController::isAnalysisUserInitiated(ContentKey key) const
+{
+    jassert(juce::MessageManager::getInstance()->isThisTheMessageThread());
+    const auto* mod = findAudioModificationByContentKey(key);
+    return mod != nullptr && mod->analysisUserInitiated;
 }
 
 F0AnalysisProgressSnapshot OpenTuneDocumentController::readOriginalF0Progress(ContentKey key) const

@@ -3498,7 +3498,7 @@ bool runContentArchiveVersionRegression(ARA::Host::DocumentController& documentC
                 juce::XmlElement reserialized("AudioModificationContent");
                 OpenTune::AraContentArchive::serializeAudioModificationContent(
                     content, restored->analysisContinuationPending,
-                    restored->originalF0InputStamp, reserialized);
+                    restored->originalF0InputStamp, restored->referenceHarmony, reserialized);
                 expect(reserialized.toString() == versionRecords[0].xml,
                        "content_archive_v10_bytes_mismatch");
             }
@@ -3560,7 +3560,7 @@ bool runContentArchiveVersionRegression(ARA::Host::DocumentController& documentC
                 juce::XmlElement reserialized("AudioModificationContent");
                 OpenTune::AraContentArchive::serializeAudioModificationContent(
                     restored->content, restored->analysisContinuationPending,
-                    restored->originalF0InputStamp, reserialized);
+                    restored->originalF0InputStamp, restored->referenceHarmony, reserialized);
                 expect(reserialized.toString() == versionRecords[1].xml,
                        "content_archive_v10_bytes_mismatch");
             }
@@ -3836,7 +3836,7 @@ bool runContentArchiveVersionRegression(ARA::Host::DocumentController& documentC
 
         juce::XmlElement standardXml("AudioModificationContent");
         OpenTune::AraContentArchive::serializeAudioModificationContent(
-            standardContent, false, std::nullopt, standardXml);
+            standardContent, false, std::nullopt, std::nullopt, standardXml);
 
         const auto restoredStandard = OpenTune::AraContentArchive::restoreAudioModificationContent(
             standardXml, restoreWindow, OpenTune::AraContentArchive::kVersion);
@@ -3856,7 +3856,7 @@ bool runContentArchiveVersionRegression(ARA::Host::DocumentController& documentC
                 OpenTune::ReferenceFeatureStatus::Extracting;
             juce::XmlElement extractingXml("AudioModificationContent");
             OpenTune::AraContentArchive::serializeAudioModificationContent(
-                extractingContent, false, std::nullopt, extractingXml);
+                extractingContent, false, std::nullopt, std::nullopt, extractingXml);
             auto* extractingAnalysis = extractingXml.getChildByName("AnalysisState");
             expect(extractingAnalysis != nullptr
                        && extractingAnalysis->getChildByName("ReferenceFeatures") == nullptr,
@@ -3952,6 +3952,49 @@ bool runContentArchiveVersionRegression(ARA::Host::DocumentController& documentC
                    && timeGridMatches
                    && pitchCurveMatches,
                "unknown_producer_must_preserve_other_archive_fields");
+
+    // Harmony verdict archive round-trip：判決無法從已存檔的 f0 curve 重算，
+    // 必須與產生它的 stamp 一起落盤；無 stamp 時不落盤，無屬性（舊版封存）時還原為未知。
+    {
+        OpenTune::AraContentArchive::ArchivedF0InputStamp stamp;
+        stamp.sourcePersistentId = juce::String(sourceId);
+        stamp.sourceSampleGeneration = 7;
+        stamp.sourceSampleRate = 44100.0;
+        stamp.numSamples = 110250;
+        stamp.numChannels = 2;
+
+        juce::XmlElement harmonyXml("AudioModificationContent");
+        OpenTune::AraContentArchive::serializeAudioModificationContent(
+            standardContent, false, stamp, true, harmonyXml);
+        auto* harmonyAnalysis = harmonyXml.getChildByName("AnalysisState");
+        expect(harmonyAnalysis != nullptr
+                   && harmonyAnalysis->hasAttribute("referenceHarmony")
+                   && harmonyAnalysis->getIntAttribute("referenceHarmony") == 1,
+               "harmony_verdict_must_persist_with_stamp");
+
+        const auto restoredHarmony = OpenTune::AraContentArchive::restoreAudioModificationContent(
+            harmonyXml, restoreWindow, OpenTune::AraContentArchive::kVersion);
+        if (expect(restoredHarmony.has_value(), "harmony_verdict_restore_failed"))
+            expect(restoredHarmony->referenceHarmony.has_value()
+                       && *restoredHarmony->referenceHarmony,
+                   "harmony_verdict_roundtrip_mismatch");
+
+        // 無 stamp（提取中或無輸入身份）時判決不落盤。
+        juce::XmlElement stampLessXml("AudioModificationContent");
+        OpenTune::AraContentArchive::serializeAudioModificationContent(
+            standardContent, false, std::nullopt, true, stampLessXml);
+        auto* stampLessAnalysis = stampLessXml.getChildByName("AnalysisState");
+        expect(stampLessAnalysis != nullptr
+                   && !stampLessAnalysis->hasAttribute("referenceHarmony"),
+               "harmony_verdict_must_not_persist_without_stamp");
+
+        // 舊版封存無屬性：還原為未知，由 ReferenceEditor 重新偵測一次後寫回。
+        const auto restoredLegacy = OpenTune::AraContentArchive::restoreAudioModificationContent(
+            stampLessXml, restoreWindow, OpenTune::AraContentArchive::kVersion);
+        if (expect(restoredLegacy.has_value(), "harmony_verdict_legacy_restore_failed"))
+            expect(!restoredLegacy->referenceHarmony.has_value(),
+                   "harmony_verdict_legacy_must_restore_as_unknown");
+    }
     }
 
     return passed;

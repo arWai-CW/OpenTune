@@ -37,6 +37,10 @@ struct AudioModification
     std::optional<OriginalF0InputStamp> originalF0InputStamp;
     std::optional<bool> referenceHarmony;
     bool analysisContinuationPending{false};
+    // 本輪分析是否由使用者顯式觸發（重新分析 / Read）。sticky：只在
+    // commitF0Completion 落地時清除，內部的 continuation re-birth 不清除，
+    // 讓編輯器重開後仍能識別「使用者正在等這次分析的進度」並恢復百分比遮罩。
+    bool analysisUserInitiated{false};
     bool noteTopologyInitPending{false};
     // document controller rebind recovery：每個 modification 只比對一次備份
     // 分析證據；restore 還原內容時重置，以便以還原後的狀態重新判決。

@@ -58,6 +58,9 @@ struct RestoredModificationContent
     ContentState content;
     bool analysisContinuationPending{false};
     std::optional<ArchivedF0InputStamp> originalF0InputStamp;
+    // harmony 判決是 F0 extraction 的副產品，與 stamp 同生滅：只有 stamp 完整
+    // 落盤時才有意義。缺席（舊版封存）表示未知，回退為重新偵測一次。
+    std::optional<bool> referenceHarmony;
 };
 
 void writeSourceWindowToArchive(const SourceWindow& window, juce::XmlElement& element);
@@ -69,6 +72,7 @@ std::optional<ArchivedSourceWindow> readArchivedSourceWindow(const juce::XmlElem
 void serializeAudioModificationContent(const ContentState& content,
                                        bool analysisContinuationPending,
                                        const std::optional<ArchivedF0InputStamp>& originalF0InputStamp,
+                                       const std::optional<bool>& referenceHarmony,
                                        juce::XmlElement& element);
 
 std::optional<RestoredModificationContent> restoreAudioModificationContent(

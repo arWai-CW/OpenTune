@@ -1238,8 +1238,22 @@ void OpenTuneAudioProcessorEditor::reanalyzeOriginalF0Requested()
 
 void OpenTuneAudioProcessorEditor::syncOriginalF0Overlay()
 {
-    if (!originalF0OverlayTargetContentKey_.isValid())
-        return;
+    // 遮罩目標 key 是編輯器本地狀態，關閉即遺失。若使用者觸發的分析在編輯器
+    // 關閉期間仍在進行，重開時依 DC 端 sticky 旗標重新武裝遮罩，避免退化為
+    // 無百分比的被動橫幅。
+    if (!originalF0OverlayTargetContentKey_.isValid()) {
+        if (auto* dc = processorRef_.getDocumentController()) {
+            const auto key = araPresentation_.activeContentKey;
+            if (key.isValid()
+                && dc->readOriginalF0State(key) == OriginalF0State::Extracting
+                && dc->isAnalysisUserInitiated(key)) {
+                originalF0OverlayTargetContentKey_ = key;
+                originalF0OverlayPercent_ = 0;
+            }
+        }
+        if (!originalF0OverlayTargetContentKey_.isValid())
+            return;
+    }
 
     const auto snapshot = processorRef_.getContentSnapshot(originalF0OverlayTargetContentKey_);
     if (snapshot != nullptr) {
