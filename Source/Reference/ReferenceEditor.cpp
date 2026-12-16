@@ -732,7 +732,7 @@ void ReferenceEditor::syncOverlay(const juce::ARARegionSequence* focusedTrack, C
     lastFocusedTrack_ = focusedTrack;
     lastActiveContent_ = activeContent;
     refreshLeadModelVersion();
-    const auto* dc = processorRef_.getDocumentController();
+    auto* dc = processorRef_.getDocumentController();
     std::vector<PitchReferenceSnapshot> references;
     std::vector<ReferenceLeadIsolation::Input> unknown;
     std::set<ContentKey> currentContents;
