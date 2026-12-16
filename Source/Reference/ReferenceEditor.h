@@ -49,6 +49,7 @@ private:
     void restoreOriginalClipTiming();
     void toggleLeadIsolation();
     bool hasUsableIsolatedLead() const;
+    bool focusedOnReferenceTrack() const;
     void promptForLeadModel(const juce::String&);
     void chooseLeadModel();
     bool refreshLeadModelVersion();

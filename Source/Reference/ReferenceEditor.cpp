@@ -112,7 +112,8 @@ void ReferenceEditor::extendTransportMenu(int menuIndex, juce::PopupMenu& menu)
                 safeEditor->alignTimingToPitchReference();
         });
         if (!harmonyInputs_.empty()) {
-            menu.addItem(isolateLeadButton_.getTitle(), leadRun_ == nullptr || isolatingLead_, useIsolatedLead_, [safeEditor] {
+            menu.addItem(isolateLeadButton_.getTitle(), isolateLeadButton_.isEnabled(),
+                         isolateLeadButton_.getToggleState(), [safeEditor] {
                 if (safeEditor != nullptr)
                     safeEditor->toggleLeadIsolation();
             });
@@ -207,13 +208,20 @@ void ReferenceEditor::refreshControls()
         isolateLeadButton_.setVisible(showIsolate);
         topBar_.resized();
     }
+    // On the reference track the button runs the isolation; on other tracks it switches the
+    // reference curve between the isolated lead and the original pitch.
+    const bool onReference = focusedOnReferenceTrack();
+    const bool hasIsolated = hasUsableIsolatedLead();
     const auto isolateTitle = isolatingLead_ ? LOC(kCancelLeadIsolation)
-        : useIsolatedLead_ ? LOC(kUseOriginalReferencePitch) : LOC(kIsolateLead);
+        : onReference ? LOC(kIsolateLead)
+        : useIsolatedLead_ ? LOC(kUseOriginalReferencePitch) : LOC(kUseIsolatedLead);
+    const bool isolateEnabled = isolatingLead_ || (leadRun_ == nullptr && (onReference || hasIsolated));
     isolateLeadButton_.setTitle(isolateTitle);
-    isolateLeadButton_.setTooltip(isolateTitle);
+    isolateLeadButton_.setTooltip(isolateEnabled ? isolateTitle : LOC(kIsolateLeadOnReferenceFirst));
     isolateLeadButton_.setToolbarLabel(LOC(kIsolateLeadToolbarLabel));
-    isolateLeadButton_.setToggleState(useIsolatedLead_, juce::dontSendNotification);
-    isolateLeadButton_.setEnabled(leadRun_ == nullptr || isolatingLead_);
+    isolateLeadButton_.setToggleState(onReference ? hasIsolated : useIsolatedLead_, juce::dontSendNotification);
+    isolateLeadButton_.setEnabled(isolateEnabled);
+    isolateLeadButton_.setAlpha(isolateEnabled ? 1.0f : 0.55f);
     if (isolatingLead_ || useIsolatedLead_) {
         if (!isTimerRunning())
             startTimerHz(5);
@@ -720,7 +728,6 @@ void ReferenceEditor::syncOverlay(const juce::ARARegionSequence* focusedTrack, C
     const auto* dc = processorRef_.getDocumentController();
     std::vector<PitchReferenceSnapshot> references;
     std::vector<ReferenceLeadIsolation::Input> unknown;
-    std::vector<ReferenceLeadIsolation::Input> pendingIsolation;
     std::set<ContentKey> currentContents;
     std::set<ReferenceLeadIsolation::CacheKey> seen;
     bool waitingForOriginalPitch = false;
@@ -759,8 +766,6 @@ void ReferenceEditor::syncOverlay(const juce::ARARegionSequence* focusedTrack, C
                     if (entry.harmony.value_or(false))
                     {
                         harmonyInputs_.push_back(input);
-                        if (useIsolatedLead_ && entry.isolatedPitch == nullptr)
-                            pendingIsolation.push_back(input);
                     }
                     else if (!entry.harmony.has_value())
                         unknown.push_back(input);
@@ -787,8 +792,6 @@ void ReferenceEditor::syncOverlay(const juce::ARARegionSequence* focusedTrack, C
         cancelLeadAnalysis();
     if (!unknown.empty() && leadRun_ == nullptr)
         startLeadAnalysis(std::move(unknown), false);
-    else if (!pendingIsolation.empty() && leadRun_ == nullptr)
-        startLeadAnalysis(std::move(pendingIsolation), true);
     else if (leadRun_ == nullptr && useIsolatedLead_ && !waitingForOriginalPitch && !hasUsableIsolatedLead())
         useIsolatedLead_ = false;
     refreshControls();
@@ -807,9 +810,19 @@ bool ReferenceEditor::LeadCacheEntry::hasUsablePitch() const
 
 bool ReferenceEditor::hasUsableIsolatedLead() const
 {
-    return std::any_of(harmonyInputs_.begin(), harmonyInputs_.end(), [this](const auto& input) {
-        return leadCache_.at(input.cacheKey()).hasUsablePitch();
-    });
+    // Every harmony region must be isolated, so the switch never mixes isolated and original curves.
+    const auto isolated = [this](const auto& input) {
+        return leadCache_.at(input.cacheKey()).isolatedPitch != nullptr;
+    };
+    return std::all_of(harmonyInputs_.begin(), harmonyInputs_.end(), isolated)
+        && std::any_of(harmonyInputs_.begin(), harmonyInputs_.end(), [this](const auto& input) {
+               return leadCache_.at(input.cacheKey()).hasUsablePitch();
+           });
+}
+
+bool ReferenceEditor::focusedOnReferenceTrack() const
+{
+    return pitchReferenceTrack_ != nullptr && lastFocusedTrack_ == pitchReferenceTrack_;
 }
 
 bool ReferenceEditor::refreshLeadModelVersion()
@@ -872,7 +885,7 @@ void ReferenceEditor::chooseLeadModel()
                 safe->leadModelPath_ = selected;
                 safe->syncOverlay(safe->lastFocusedTrack_, safe->lastActiveContent_);
             }
-            if (!safe->useIsolatedLead_)
+            if (safe->focusedOnReferenceTrack())
                 safe->toggleLeadIsolation();
         });
 }
@@ -884,38 +897,41 @@ void ReferenceEditor::toggleLeadIsolation()
     if (isolatingLead_)
     {
         cancelLeadAnalysis();
-        useIsolatedLead_ = false;
         syncOverlay(lastFocusedTrack_, lastActiveContent_);
         return;
     }
     if (leadRun_ != nullptr)
         return;
+    // A model changed in Preferences drops the old isolation results before either branch uses them.
     if (const auto resolved = readLeadModelPath(); resolved != leadModelPath_)
         leadModelPath_ = resolved;
     if (refreshLeadModelVersion())
         syncOverlay(lastFocusedTrack_, lastActiveContent_);
     if (harmonyInputs_.empty() || leadRun_ != nullptr)
         return;
-    if (!useIsolatedLead_ && leadModelVersion_.bytes <= 0)
+    if (!focusedOnReferenceTrack())
+    {
+        // Switch only: the isolation itself runs on the reference track.
+        if (!useIsolatedLead_ && !hasUsableIsolatedLead())
+            return;
+        useIsolatedLead_ = !useIsolatedLead_;
+        syncOverlay(lastFocusedTrack_, lastActiveContent_);
+        return;
+    }
+    if (leadModelVersion_.bytes <= 0)
     {
         promptForLeadModel(leadModelPath_ == juce::File{} ? LOC(kLeadIsolationModelInstructions)
                                                        : LOC(kLeadIsolationModelMissing));
         return;
     }
     std::vector<ReferenceLeadIsolation::Input> pending;
-    if (!useIsolatedLead_)
-        for (const auto& input : harmonyInputs_)
-            if (leadCache_.at(input.cacheKey()).isolatedPitch == nullptr)
-                pending.push_back(input);
+    for (const auto& input : harmonyInputs_)
+        if (leadCache_.at(input.cacheKey()).isolatedPitch == nullptr)
+            pending.push_back(input);
     if (pending.empty())
     {
-        if (!useIsolatedLead_ && !hasUsableIsolatedLead())
-        {
-            ConfirmDialogContent::showMessage(&contentRoot_, LOC(kIsolateLead), LOC(kLeadIsolationFailed));
-            return;
-        }
-        useIsolatedLead_ = !useIsolatedLead_;
-        syncOverlay(lastFocusedTrack_, lastActiveContent_);
+        ConfirmDialogContent::showMessage(&contentRoot_, LOC(kIsolateLead),
+            hasUsableIsolatedLead() ? LOC(kLeadAlreadyIsolated) : LOC(kLeadIsolationFailed));
         return;
     }
     startLeadAnalysis(std::move(pending), true);
@@ -992,12 +1008,10 @@ void ReferenceEditor::startLeadAnalysis(std::vector<ReferenceLeadIsolation::Inpu
                 if (!isolate)
                     it->second.harmony = detections[i].value_or(false);
             }
-            if (isolate)
-                safe->useIsolatedLead_ = !failed && (safe->useIsolatedLead_ || safe->hasUsableIsolatedLead());
             safe->syncOverlay(safe->lastFocusedTrack_, safe->lastActiveContent_);
             if (isolate && modelLoadFailed)
                 safe->promptForLeadModel(LOC(kLeadIsolationModelInvalid));
-            else if (isolate && !safe->useIsolatedLead_)
+            else if (isolate && (failed || !safe->hasUsableIsolatedLead()))
                 ConfirmDialogContent::showMessage(&safe->contentRoot_, LOC(kIsolateLead), LOC(kLeadIsolationFailed));
         });
     });

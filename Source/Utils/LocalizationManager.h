@@ -227,6 +227,9 @@ constexpr const char* kIsolateLead = "Isolate lead";
 constexpr const char* kIsolateLeadToolbarLabel = "Lead";
 constexpr const char* kCancelLeadIsolation = "Cancel lead isolation";
 constexpr const char* kUseOriginalReferencePitch = "Use original reference pitch";
+constexpr const char* kUseIsolatedLead = "Use isolated lead";
+constexpr const char* kIsolateLeadOnReferenceFirst = "Run Isolate lead on the reference track first.";
+constexpr const char* kLeadAlreadyIsolated = "The lead on this track is already isolated. Switch to it on the track you are tuning.";
 constexpr const char* kDownloadLeadModel = "Download KARA 2";
 constexpr const char* kChooseLeadModel = "Choose KARA 2 Model File…";
 constexpr const char* kLeadIsolationModelInstructions = "Isolate lead needs the KARA 2 model (UVR_MDXNET_KARA_2.onnx), which OpenTune does not include. Download it from the official UVR release, then put it in the models folder or choose the file.";
@@ -623,6 +626,9 @@ inline juce::String get(Language lang, const char* key)
         { Keys::kIsolateLeadToolbarLabel, "Lead", "分离主唱", "リード", "Вокал", "Voz" },
         { Keys::kCancelLeadIsolation, "Cancel lead isolation", "取消分离主唱", "リードの分離を中止", "Отменить выделение вокала", "Cancelar el aislamiento" },
         { Keys::kUseOriginalReferencePitch, "Use original reference pitch", "使用原参考音高", "元の参照ピッチを使用", "Использовать исходную высоту", "Usar tono de referencia original" },
+        { Keys::kUseIsolatedLead, "Use isolated lead", "使用分离出的主唱", "分離したリードを使用", "Использовать выделенный вокал", "Usar voz principal aislada" },
+        { Keys::kIsolateLeadOnReferenceFirst, "Run Isolate lead on the reference track first.", "请先在参考轨上分离主唱。", "先に参照トラックでリードを分離してください。", "Сначала выделите вокал на опорной дорожке.", "Primero aísla la voz principal en la pista de referencia." },
+        { Keys::kLeadAlreadyIsolated, "The lead on this track is already isolated. Switch to it on the track you are tuning.", "此轨的主唱已分离。请在正在调音的轨上切换使用。", "このトラックのリードは分離済みです。調整中のトラックで切り替えてください。", "Вокал на этой дорожке уже выделен. Переключитесь на него на настраиваемой дорожке.", "La voz principal de esta pista ya está aislada. Cámbiala en la pista que estás afinando." },
         { Keys::kDownloadLeadModel, "Download KARA 2", "下载 KARA 2", "KARA 2 をダウンロード", "Скачать KARA 2", "Descargar KARA 2" },
         { Keys::kChooseLeadModel, "Choose KARA 2 Model File…", "选择 KARA 2 模型文件…", "モデルファイルを選択…", "Выбрать файл модели…", "Elegir archivo del modelo…" },
         { Keys::kLeadIsolationModelInstructions, Keys::kLeadIsolationModelInstructions, "分离主唱需要 KARA 2 模型（UVR_MDXNET_KARA_2.onnx），OpenTune 不附带。请从 UVR 官方发布页下载，然后放进模型文件夹或选择该文件。", "UVR の公式モデルリリースから UVR_MDXNET_KARA_2.onnx をダウンロードし、ファイルを選択してください。このモデルは OpenTune に同梱されていません。", "Скачайте UVR_MDXNET_KARA_2.onnx из официального релиза UVR и выберите файл. Модель не входит в OpenTune.", "Descarga UVR_MDXNET_KARA_2.onnx de la publicación oficial de UVR y selecciona el archivo. OpenTune no incluye este modelo." },
