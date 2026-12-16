@@ -56,6 +56,7 @@ struct PlayHeadPresentationProjection
 
     std::atomic<double>   anchorPositionSeconds{0.0};
     std::atomic<double>   anchorClockSeconds{0.0};
+    std::atomic<double>   blockStartPositionSeconds{0.0};
     std::atomic<double>   horizonPositionSeconds{0.0};
     std::atomic<uint64_t> anchorEpoch{0};
 
@@ -66,6 +67,7 @@ struct PlayHeadPresentationProjection
         double horizon        = 0.0;
         uint64_t epoch        = 0;
         bool     valid        = false;
+        double   blockStart   = 0.0;
 
         double projectUncappedAt(double nowClockSeconds) const
         {
@@ -99,6 +101,7 @@ struct PlayHeadPresentationProjection
             Snapshot snap;
             snap.anchorPosition = anchorPositionSeconds.load(std::memory_order_relaxed);
             snap.anchorClock    = anchorClockSeconds.load(std::memory_order_relaxed);
+            snap.blockStart     = blockStartPositionSeconds.load(std::memory_order_relaxed);
             snap.horizon        = horizonPositionSeconds.load(std::memory_order_relaxed);
             snap.epoch          = anchorEpoch.load(std::memory_order_relaxed);
 
@@ -119,11 +122,12 @@ struct PlayHeadPresentationProjection
     // Use only from codepaths that guarantee a single writer.
     void publish(double positionSec, double nowClockSec, double horizonSec, uint64_t epoch)
     {
+        const double blockStart = positionSec;
         const auto previous = load();
         retainAnchor(previous, positionSec, nowClockSec, horizonSec);
         sequence.fetch_add(1, std::memory_order_acq_rel);  // enter write (odd)
         std::atomic_thread_fence(std::memory_order_release);  // odd 对读者可见后才写字段
-        writeAnchorFields(positionSec, nowClockSec, horizonSec, epoch);
+        writeAnchorFields(positionSec, nowClockSec, blockStart, horizonSec, epoch);
         sequence.fetch_add(1, std::memory_order_release);  // commit (even)
     }
 
@@ -159,10 +163,11 @@ struct PlayHeadPresentationProjection
             sequence.fetch_add(1, std::memory_order_release);
             return false;
         }
+        const double blockStart = positionSec;
         retainAnchor(previous, positionSec, nowClockSec, horizonSec);
 
         std::atomic_thread_fence(std::memory_order_release);  // odd 对读者可见后才写字段
-        writeAnchorFields(positionSec, nowClockSec, horizonSec, epoch);
+        writeAnchorFields(positionSec, nowClockSec, blockStart, horizonSec, epoch);
 
         sequence.fetch_add(1, std::memory_order_release);  // commit (even)
         return true;
@@ -192,10 +197,12 @@ private:
 private:
     // The single implementation of the anchor field stores, shared by both
     // publish eligibilities above. Order is fixed: epoch last.
-    void writeAnchorFields(double positionSec, double nowClockSec, double horizonSec, uint64_t epoch) noexcept
+    void writeAnchorFields(double positionSec, double nowClockSec, double blockStart,
+                           double horizonSec, uint64_t epoch) noexcept
     {
         anchorPositionSeconds.store(positionSec, std::memory_order_relaxed);
         anchorClockSeconds.store(nowClockSec, std::memory_order_relaxed);
+        blockStartPositionSeconds.store(blockStart, std::memory_order_relaxed);
         horizonPositionSeconds.store(horizonSec, std::memory_order_relaxed);
         anchorEpoch.store(epoch, std::memory_order_relaxed);
     }
@@ -417,7 +424,7 @@ struct PlayHeadState
         }
 
         presented.positionSeconds = snap.projectAt(nowClockSeconds);
-        presented.blockStartSeconds = snap.anchorPosition;
+        presented.blockStartSeconds = snap.blockStart;
         presented.fromProjection = true;
         return presented;
     }
