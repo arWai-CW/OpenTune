@@ -668,6 +668,8 @@ public:
     ContentRenderService* getContentRenderService() noexcept { return contentRenderService_.get(); }
     const ContentRenderService* getContentRenderService() const noexcept { return contentRenderService_.get(); }
     RenderCache::ChunkStats getReadableContentChunkStats(ContentKey key) const noexcept;
+    // True while the time-stretch (Stage2) rebuild for key is queued or running.
+    bool isReadableContentTimingRendering(ContentKey key) const noexcept;
 
     // ── 编辑器离散状态置脏（唯一形态，A2/F1） ────────────────────────────────
     // owner 在其既有状态变更点 markEditorDiscreteDirty(位)；编辑器心跳一次

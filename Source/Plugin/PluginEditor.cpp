@@ -733,6 +733,7 @@ void OpenTuneAudioProcessorEditor::timerCallback()
             overviewSampleRates.reserve(capturePlacementSnapshots_.size());
             for (const auto& snapshot : capturePlacementSnapshots_)
                 overviewSampleRates.push_back(snapshot != nullptr ? snapshot->audioSampleRate : 0.0);
+            overviewStrip_.setPlayhead(pianoRoll_.displayedPlayheadSeconds(), pianoRoll_.playheadColour());
             overviewStrip_.onHeartbeatTickRegular(sync.placements,
                                                   sync.timelineViewStartSeconds,
                                                   sync.timelineViewEndSeconds,
@@ -743,6 +744,7 @@ void OpenTuneAudioProcessorEditor::timerCallback()
         showOriginalF0Failures(processorRef_.takeOriginalF0FailureEvents());
 #if JucePlugin_Enable_ARA
     } else if (pianoRoll_.isShowing() && araPresentation_.hasPlacements()) {
+        overviewStrip_.setPlayhead(pianoRoll_.displayedPlayheadSeconds(), pianoRoll_.playheadColour());
         overviewStrip_.onHeartbeatTickRegular(araPresentation_.placements,
                                               araPresentation_.timelineViewStartSeconds,
                                               araPresentation_.timelineViewEndSeconds,
@@ -751,6 +753,7 @@ void OpenTuneAudioProcessorEditor::timerCallback()
                                               araOverviewSampleRates_);
 #endif
     } else if (pianoRoll_.isShowing()) {
+        overviewStrip_.setPlayhead(pianoRoll_.displayedPlayheadSeconds(), pianoRoll_.playheadColour());
         overviewStrip_.onHeartbeatTick(pianoRoll_.editedContentKey(),
                                       pianoRoll_.activeContentProjection(),
                                       pianoRoll_.timelineCamera(),
@@ -827,6 +830,9 @@ void OpenTuneAudioProcessorEditor::updateRenderBadgeFromDiscreteState()
     if (chunkStats.hasActiveWork()) {
         renderBadge_.setMessageText(LOC_RAW("Rendering (")
             + juce::String(chunkStats.idle + chunkStats.blank) + "/" + juce::String(chunkStats.total()) + ")");
+        shouldShowBadge = true;
+    } else if (processorRef_.isReadableContentTimingRendering(activeKey)) {
+        renderBadge_.setMessageText(LOC_RAW("Rendering timing…"));
         shouldShowBadge = true;
     }
 

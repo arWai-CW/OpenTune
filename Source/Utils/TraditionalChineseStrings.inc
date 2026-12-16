@@ -414,6 +414,7 @@
     { "The tools at the top edit pitch and notes. Long-press any tool to see its name and how to use it.", "頂部是修音工具。長按任意工具，即可查看它的名稱和用法。" },
     { "Skip Tour", "跳過引導" },
     { "Rendering (", "渲染中 (" },
+    { "Rendering timing…", "時間渲染中…" },
     { "Failed to start OriginalF0 analysis.", "未能啓動原始音高分析。" },
     { Keys::kRenderFailure, "渲染失敗" },
     { Keys::kRenderFailureDetail, "內容 {0}（域 {1}）渲染失敗，可能使用幹聲。原因：{2}" },

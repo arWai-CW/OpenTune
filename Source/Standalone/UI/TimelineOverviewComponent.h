@@ -2,6 +2,7 @@
 
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 #include "../../Content/ContentKey.h"
@@ -47,6 +48,9 @@ public:
                                 int viewportWidthPx,
                                 std::vector<double> audioSampleRates = {});
 
+    /// Timeline seconds of the playhead drawn over the strip; repaints only when it moves.
+    void setPlayhead(double timelineSeconds, juce::Colour colour);
+
     void addListener(Listener* listener);
     void removeListener(Listener* listener);
 
@@ -77,6 +81,7 @@ private:
     Geometry calculateGeometry() const;
     Geometry calculateRegularGeometry() const;
     void requestNavigation(double visibleStartSeconds);
+    void paintPlayhead(juce::Graphics& g, const Geometry& geometry, double originSeconds) const;
     void updateMouseCursor(juce::Point<float> position);
 
     WaveformMipmapCache& waveformMipmapCache_;
@@ -99,6 +104,9 @@ private:
     double regularTimelineStart_ = 0.0;
     double regularTimelineEnd_ = 0.0;
     uint64_t lastRegularSignature_ = 0;
+
+    double playheadSeconds_ = std::numeric_limits<double>::quiet_NaN();
+    juce::Colour playheadColour_;
 
     bool isDragging_ = false;
     double dragPointerOffsetSeconds_ = 0.0;

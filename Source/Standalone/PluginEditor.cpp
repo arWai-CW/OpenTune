@@ -2038,6 +2038,7 @@ void OpenTuneAudioProcessorEditor::timerCallback()
     pianoRoll_.onHeartbeatTick();
 
     if (pianoRoll_.isShowing()) {
+        overviewStrip_.setPlayhead(pianoRoll_.displayedPlayheadSeconds(), pianoRoll_.playheadColour());
         overviewStrip_.onHeartbeatTick(pianoRoll_.editedContentKey(),
                                        pianoRoll_.activeContentProjection(),
                                        pianoRoll_.timelineCamera(),
@@ -2157,33 +2158,32 @@ void OpenTuneAudioProcessorEditor::updateAutoRenderOverlayFromDiscreteState()
 // 活动内容 chunk stats 各读一次；Debug 诊断快照同属该消费点。
 void OpenTuneAudioProcessorEditor::updateRenderBadgeFromDiscreteState()
 {
-    // ============================================================================
-    // Render badge logic — Stage 2 (time-stretch) is synchronous inside CRS,
-    // so there is no async "in-flight" state to display. Badge reflects Stage 1 only.
-    // ============================================================================
+    // Render badge: Stage 1 chunk progress, then the queued/running Stage 2 time-stretch rebuild.
+    const int activeTrack = getStandaloneActiveTrack(processorRef_);
+    const int activePlacementIndex = getStandaloneSelectedPlacementIndex(processorRef_, activeTrack);
+    const ContentKey activeContentKey = (activeTrack >= 0 && activePlacementIndex >= 0)
+        ? getStandaloneContentKey(processorRef_, activeTrack, activePlacementIndex)
+        : ContentKey{};
 
     // Stage 1 — meaningful only when vocoder loaded
     bool stage1HasWork = false;
     int  stage1Done = 0;
     int  stage1Total = 0;
     if (processorRef_.isVocoderReady()) {
-        const int activeTrack = getStandaloneActiveTrack(processorRef_);
-        const int activePlacementIndex = getStandaloneSelectedPlacementIndex(processorRef_, activeTrack);
-
-        const ContentKey activeContentKey = (activeTrack >= 0 && activePlacementIndex >= 0)
-            ? getStandaloneContentKey(processorRef_, activeTrack, activePlacementIndex)
-            : ContentKey{};
         const auto chunkStats = processorRef_.getReadableContentChunkStats(activeContentKey);
         stage1HasWork = chunkStats.hasActiveWork();
         stage1Done    = chunkStats.idle + chunkStats.blank;
         stage1Total   = chunkStats.total();
     }
 
-    // Combined badge visibility — Stage 1 only (Stage 2 is synchronous in CRS).
-    bool shouldShowBadge = stage1HasWork;
-    if (shouldShowBadge) {
+    const bool stage2HasWork = !stage1HasWork && processorRef_.isReadableContentTimingRendering(activeContentKey);
+
+    bool shouldShowBadge = stage1HasWork || stage2HasWork;
+    if (stage1HasWork) {
         renderBadge_.setMessageText(LOC_RAW("Rendering (")
             + juce::String(stage1Done) + "/" + juce::String(stage1Total) + ")");
+    } else if (stage2HasWork) {
+        renderBadge_.setMessageText(LOC_RAW("Rendering timing…"));
     }
     // 引导讲解渲染时徽标保持可见；渲染已结束则显示 0/0。
     if (demoTourStep_ == DemoTourStep::Rendering && !shouldShowBadge) {

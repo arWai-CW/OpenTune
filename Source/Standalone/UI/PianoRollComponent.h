@@ -314,6 +314,9 @@ public:
 
     void setPitchReferences(std::vector<PitchReferenceSnapshot> references);
 
+    double displayedPlayheadSeconds() const noexcept { return playheadPresentation_.displayedSeconds(); }
+    juce::Colour playheadColour() const noexcept { return playheadColour_; }
+
     void setPlayheadColour(juce::Colour colour) {
         playheadColour_ = colour;
         repaint();
