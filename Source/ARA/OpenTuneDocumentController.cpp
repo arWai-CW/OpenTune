@@ -2212,6 +2212,11 @@ void OpenTuneDocumentController::installDocumentRenderExecution()
             controller->invalidateAllModificationCaches();
     };
 
+    // ARA editors learn about render work only through RenderSignal; Stage2 rebuilds
+    // (timing edits) relay their queued and finished states the same way for the badge.
+    contentRenderService_->setStage2StateCallback([reception, renderTerminalRelay](ContentKey key) {
+        dispatchRenderSignal(reception, renderTerminalRelay, key, RenderSignal::WorkChanged);
+    });
     contentRenderService_->attachExecutionLease(std::move(lease));
 }
 

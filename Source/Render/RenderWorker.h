@@ -59,6 +59,8 @@ public:
 
     void attachExecutionLease(RenderExecutionLease lease);
     void setStateChangedCallback(std::function<void()> callback);
+    // Called with the content key when a Stage2 rebuild is queued and after it finishes.
+    void setStage2StateCallback(std::function<void(ContentKey)> callback);
     void notifyStateChanged() const;
     /**
      * revokeExecutionLease — 撤销执行准入：清空 lease 与排队 job（按未 claim 身份
@@ -132,6 +134,7 @@ private:
     int inFlight_{0};
     std::optional<ContentKey> runningStage2Key_;
     std::function<void()> stateChangedCallback_;
+    std::function<void(ContentKey)> stage2StateCallback_;
 };
 
 } // namespace OpenTune
