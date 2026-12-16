@@ -515,6 +515,39 @@ void testPlayheadPresentationHold()
     expect(hold.step(paused(4.8, 4.8)) == 4.8, group, "explicit landing cancels the stop hold");
 }
 
+void testResumeAfterAheadOfPlayheadBlocks()
+{
+    constexpr auto group = "resume-after-ahead-blocks";
+    static constexpr double block = 0.03125;
+    OpenTune::PlayHeadState state;
+    OpenTune::PlayheadPresentationHold hold;
+    OpenTune::PendingSeekState pending;
+    const auto publishBlock = [&](double seconds, double clock) {
+        const auto update = state.update(OptionalPosition{positionInfo(seconds, true)});
+        expect(state.presentationProjection.tryPublish(seconds, clock, seconds + block, update.epoch),
+               group, "publish editor renderer block");
+    };
+    const auto paintFrame = [&](double clock) {
+        return OpenTune::stepPlayheadPresentation(hold, pending, state.getPresentedSnapshot(clock), false);
+    };
+
+    // REAPER can process ahead on a track and send no blocks during pause.
+    publishBlock(1.0, 10.0);
+    publishBlock(1.0 + block, 10.0 + block / 2);
+    publishBlock(1.0 + 2 * block, 10.0 + block);
+    expectNear(state.presentationProjection.load().anchorPosition, 1.0,
+               group, "ahead-of-playhead blocks retain the original projection anchor");
+    expectNear(paintFrame(11.0), 1.0 + 3 * block, group, "during the pause, cap at the last host block");
+
+    // Resume from the unchanged audible cursor, behind the old render horizon.
+    publishBlock(1.0 + block, 12.0);
+    publishBlock(1.0 + 2 * block, 12.0 + block / 2);
+    expectNear(paintFrame(12.0 + block / 2), 1.0 + 1.5 * block,
+               group, "first resumed frame follows the new projection instead of holding the stale horizon");
+    expectNear(paintFrame(12.0 + 0.75 * block), 1.0 + 1.75 * block,
+               group, "the playhead advances before reaching the old horizon");
+}
+
 void testStartupPreRollSnapshot()
 {
     constexpr auto group = "startup-snapshot";
@@ -970,6 +1003,7 @@ int main()
     testResolvePlayingPlayheadSeconds();
     testResolvePausedPlayheadSeconds();
     testPlayheadPresentationHold();
+    testResumeAfterAheadOfPlayheadBlocks();
     testStartupPreRollSnapshot();
     testCubaseStartupVBlanks();
     testStartupPreRollHold();
