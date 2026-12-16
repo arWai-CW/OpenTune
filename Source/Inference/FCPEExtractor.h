@@ -29,8 +29,7 @@ public:
         size_t length,
         int sampleRate,
         Ort::RunOptions& runOptions,
-        std::function<void(float)> progressCallback = nullptr,
-        std::function<void(const std::vector<float>&, int)> partialCallback = nullptr
+        std::function<void(float)> progressCallback = nullptr
     ) override;
 
     int getHopSize() const override { return HOP; }

@@ -258,8 +258,7 @@ std::vector<float> FCPEExtractor::extractF0(
     size_t length,
     int sampleRate,
     Ort::RunOptions& runOptions,
-    std::function<void(float)> progressCallback,
-    std::function<void(const std::vector<float>&, int)> partialCallback)
+    std::function<void(float)> progressCallback)
 {
     if (!audio || length == 0)
         throw std::invalid_argument("[FCPE] audio is null or empty");
@@ -445,8 +444,6 @@ std::vector<float> FCPEExtractor::extractF0(
             if (v > f0Max_) v = f0Max_;
     }
 
-    if (partialCallback && !f0.empty())
-        partialCallback(f0, 0);
     if (progressCallback) progressCallback(1.0f);
 
     return f0;

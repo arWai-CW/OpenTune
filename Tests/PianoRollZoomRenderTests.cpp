@@ -1540,14 +1540,23 @@ bool verifyResizeWithDisjointTransition()
     UndoManager undo;
     PianoRollComponent roll(playhead, undo, {}, false);
     auto ctx = Probe::toolContext(roll);
-    auto snapshot = std::make_shared<EditableContentSnapshot>();
-    PitchCurve curve;
-    curve.replaceOriginalAnalysis(std::vector<float>(100, 220.0f), {}, 1, 100.0);
-    snapshot->pitchCurve = curve.getSnapshot();
-    const auto timeline = F0Timeline::forCurve(*snapshot->pitchCurve);
-    snapshot->notes.resize(3);
-    auto& left = snapshot->notes[0];
-    auto& right = snapshot->notes[1];
+    OpenTuneAudioProcessor processor;
+    processor.prepareToPlay(44100.0, 512);
+    auto& repository = *processor.getStandaloneContentRepository();
+    const auto key = repository.createClip();
+    auto* clip = repository.findClip(key);
+    auto curve = std::make_shared<PitchCurve>();
+    curve->replaceOriginalAnalysis(std::vector<float>(100, 220.0f), {}, 1, 100.0);
+    const int transitionFrame = 25;
+    const int gapFrame = 46;
+    const int resizedNoteFrame = 52;
+    const float stalePitch = 900.0f;
+    for (const int frame : {transitionFrame, gapFrame, resizedNoteFrame})
+        curve->setManualCorrectionRange(frame, frame + 1, {stalePitch}, PitchCorrectionSegment::Source::NoteBased);
+    clip->applyPitchCurve(std::move(curve));
+    std::vector<Note> notes(3);
+    auto& left = notes[0];
+    auto& right = notes[1];
     left.endTime = 0.1;
     left.pitch = left.originalPitch = 220.0f;
     left.outgoingTransitionSeconds = 0.49;
@@ -1556,40 +1565,63 @@ bool verifyResizeWithDisjointTransition()
     right.pitch = 330.0f;
     right.originalPitch = 220.0f;
     right.outgoingTransitionSeconds = 0.0;
-    snapshot->notes[2].startTime = 0.55;
-    snapshot->notes[2].endTime = 0.95;
+    notes[2].startTime = 0.55;
+    notes[2].endTime = 0.95;
+    clip->applyNotes(std::move(notes));
+    const auto grid = TimeGridSnapshot::makeIdentity(1.0);
+    clip->applyTimeGrid(grid);
+    auto snapshot = processor.getContentSnapshot(key);
+    if (snapshot == nullptr || snapshot->pitchCurve == nullptr)
+        return false;
+    const auto timeline = F0Timeline::forCurve(*snapshot->pitchCurve);
     InteractionState state;
     state.noteSelection.setSingle(1, 3);
     const ContentTimelineProjection placement{0.0, 1.0, 0.0, 1.0};
-    const auto grid = TimeGridSnapshot::makeIdentity(1.0);
     ctx.getState = [&]() -> InteractionState& { return state; };
     ctx.getCommittedNotes = [&]() -> const std::vector<Note>& { return snapshot->notes; };
     ctx.getEditableContentSnapshot = [&] { return snapshot; };
+    ctx.getNotesRevision = [&] { return snapshot->notesRevision; };
     ctx.getContentProjection = [&] { return placement; };
     ctx.getActiveContentTimeGrid = [&] { return grid; };
     ctx.getF0Timeline = [&] { return timeline; };
     ctx.accessibilityModeEnabled = [] { return true; };
-    // 上游重構後 planNoteCorrection 改收 NoteRangeSeconds（業務真實變動秒區），
-    // planner 簽名以 followGlobalRetuneSpeed(float) 取代 NoteGeneratorParams。
-    ctx.planNoteCorrection = [&](const auto& notes, const auto& ranges, const auto& noteRanges) {
-        return ContentEditCommands::planNoteCorrectionInRanges(
-            *snapshot, notes, ranges, noteRanges, 0.0f);
+    const auto correctionAt = [](const PitchCurveSnapshot& committed, int frame) {
+        float value = 0.0f;
+        committed.forEachCorrectionF0Span(frame, frame + 1, [&](int, const float* data, int) {
+            if (data != nullptr)
+                value = *data;
+        });
+        return value;
     };
-    int commits = 0;
-    // 上游事務化重構（transact note resize edits）後 commitNoteResize 不再攜帶
-    // correction writes：不相交寫區的計算與合併提交全部封進 processor 端的
-    // resizePianoRollNote 事務，UI 端可觀測的約束是一次 resize = 一次原子提交。
-    ctx.commitNoteResize = [&](uint64_t, int, NoteResizeEdge, double, double, juce::String) {
-        ++commits;
+    for (const int frame : {transitionFrame, gapFrame, resizedNoteFrame}) {
+        if (correctionAt(*snapshot->pitchCurve, frame) != stalePitch)
+            return false;
+    }
+    const auto undoCount = processor.getUndoManager().size();
+    ctx.commitNoteResize = [&](uint64_t revision, int index, NoteResizeEdge edge, double time,
+                               double minDuration, juce::String description) {
+        const auto edit = processor.resizePianoRollNote(
+            key, index, edge, time, minDuration, revision, {}, std::move(description));
+        if (edit.status != OpenTuneAudioProcessor::NoteResizeCommitStatus::Applied || !edit.pitchCurveEdited)
+            return false;
+        snapshot = processor.getContentSnapshot(key);
         return true;
     };
     PianoRollToolHandler handler(std::move(ctx));
     handler.keyPressed({juce::KeyPress::leftKey, juce::ModifierKeys::ctrlModifier, 0}, nullptr);
-    if (commits != 1) {
+    if (processor.getUndoManager().size() != undoCount + 1 || snapshot == nullptr || snapshot->pitchCurve == nullptr) {
         std::fputs("Resize note was not committed as a single transaction\n", stderr);
         return false;
     }
-    std::puts("Resize note commits through a single atomic resize transaction.");
+    const auto transitionPitch = correctionAt(*snapshot->pitchCurve, transitionFrame);
+    const auto resizedPitch = correctionAt(*snapshot->pitchCurve, resizedNoteFrame);
+    if (transitionPitch <= 0.0f || transitionPitch == stalePitch
+        || resizedPitch <= 0.0f || resizedPitch == stalePitch
+        || correctionAt(*snapshot->pitchCurve, gapFrame) != stalePitch) {
+        std::fputs("Resize note did not rewrite both disjoint ranges and preserve the gap\n", stderr);
+        return false;
+    }
+    std::puts("Resize note commits both disjoint correction ranges together.");
     return true;
 }
 
