@@ -70,6 +70,8 @@
     { Keys::kUseOriginalReferencePitch, "用返原本參考音高" },
     { Keys::kUseIsolatedLead, "用分離咗嘅主唱" },
     { Keys::kIsolateLeadOnReferenceFirst, "要先喺參考軌做分離主唱。" },
+    { Keys::kLeadIsolationAnalyzingReference, "檢查緊參考軌有冇和聲…" },
+    { Keys::kLeadIsolationNoHarmonyDetected, "未有喺參考軌搵到和聲。" },
     { Keys::kLeadAlreadyIsolated, "呢條軌嘅主唱已經分離咗，喺你調緊嗰條軌切換就得。" },
     { Keys::kDownloadLeadModel, "下載 KARA 2" },
     { Keys::kChooseLeadModel, "揀 KARA 2 模型檔案…" },

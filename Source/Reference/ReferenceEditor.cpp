@@ -111,7 +111,7 @@ void ReferenceEditor::extendTransportMenu(int menuIndex, juce::PopupMenu& menu)
             if (safeEditor != nullptr)
                 safeEditor->alignTimingToPitchReference();
         });
-        if (!harmonyInputs_.empty()) {
+        if (!harmonyInputs_.empty() || focusedOnReferenceTrack()) {
             menu.addItem(isolateLeadButton_.getTitle(), isolateLeadButton_.isEnabled(),
                          isolateLeadButton_.getToggleState(), [safeEditor] {
                 if (safeEditor != nullptr)
@@ -202,22 +202,28 @@ void ReferenceEditor::refreshControls()
 {
     const bool visible = processorRef_.getDocumentController() != nullptr;
     topBar_.setToolActionsVisible(visible);
-    const bool showIsolate = visible && !harmonyInputs_.empty();
+    // On the reference track the button runs the isolation; on other tracks it switches the
+    // reference curve between the isolated lead and the original pitch.
+    const bool onReference = focusedOnReferenceTrack();
+    const bool showIsolate = visible && (!harmonyInputs_.empty() || onReference);
     if (isolateLeadButton_.isVisible() != showIsolate)
     {
         isolateLeadButton_.setVisible(showIsolate);
         topBar_.resized();
     }
-    // On the reference track the button runs the isolation; on other tracks it switches the
-    // reference curve between the isolated lead and the original pitch.
-    const bool onReference = focusedOnReferenceTrack();
     const bool hasIsolated = hasUsableIsolatedLead();
     const auto isolateTitle = isolatingLead_ ? LOC(kCancelLeadIsolation)
         : onReference ? LOC(kIsolateLead)
         : useIsolatedLead_ ? LOC(kUseOriginalReferencePitch) : LOC(kUseIsolatedLead);
-    const bool isolateEnabled = isolatingLead_ || (leadRun_ == nullptr && (onReference || hasIsolated || useIsolatedLead_));
+    const bool canIsolateOnReference = onReference && leadAvailability_ == LeadAvailability::ready;
+    const bool isolateEnabled = isolatingLead_
+        || (leadRun_ == nullptr && (canIsolateOnReference || hasIsolated || useIsolatedLead_));
+    const auto unavailableReason = !onReference ? LOC(kIsolateLeadOnReferenceFirst)
+        : leadAvailability_ == LeadAvailability::analyzing ? LOC(kLeadIsolationAnalyzingReference)
+        : leadAvailability_ == LeadAvailability::noHarmony ? LOC(kLeadIsolationNoHarmonyDetected)
+        : LOC(kIsolateLeadOnReferenceFirst);
     isolateLeadButton_.setTitle(isolateTitle);
-    isolateLeadButton_.setTooltip(isolateEnabled ? isolateTitle : LOC(kIsolateLeadOnReferenceFirst));
+    isolateLeadButton_.setTooltip(isolateEnabled ? isolateTitle : unavailableReason);
     isolateLeadButton_.setToolbarLabel(LOC(kIsolateLeadToolbarLabel));
     isolateLeadButton_.setToggleState(onReference ? hasIsolated : useIsolatedLead_, juce::dontSendNotification);
     isolateLeadButton_.setEnabled(isolateEnabled);
@@ -272,6 +278,7 @@ void ReferenceEditor::setPitchReferenceTrack(juce::ARARegionSequence* track)
     cancelLeadAnalysis();
     harmonyInputs_.clear();
     useIsolatedLead_ = false;
+    leadAvailability_ = track != nullptr ? LeadAvailability::analyzing : LeadAvailability::noReference;
     pitchReferenceTrack_ = track;
     if (pitchReferenceTrack_ != nullptr)
         pitchReferenceTrack_->addListener(this);
@@ -725,7 +732,7 @@ void ReferenceEditor::syncOverlay(const juce::ARARegionSequence* focusedTrack, C
     lastFocusedTrack_ = focusedTrack;
     lastActiveContent_ = activeContent;
     refreshLeadModelVersion();
-    const auto* dc = processorRef_.getDocumentController();
+    auto* dc = processorRef_.getDocumentController();
     std::vector<PitchReferenceSnapshot> references;
     std::vector<ReferenceLeadIsolation::Input> unknown;
     std::set<ContentKey> currentContents;
@@ -742,6 +749,8 @@ void ReferenceEditor::syncOverlay(const juce::ARARegionSequence* focusedTrack, C
                 continue;
             const auto content = dc->readContentSnapshot(region.contentKey);
             currentContents.insert(region.contentKey);
+            if (content != nullptr && content->originalF0State == OriginalF0State::NotRequested)
+                dc->requestReadAudioForPlaybackRegion(region.playbackRegion);
             if (content != nullptr && (content->originalF0State == OriginalF0State::NotRequested
                                        || content->originalF0State == OriginalF0State::Extracting))
                 waitingForOriginalPitch = true;
@@ -785,6 +794,11 @@ void ReferenceEditor::syncOverlay(const juce::ARARegionSequence* focusedTrack, C
         else
             ++it;
     pianoRoll_.setPitchReferences(std::move(references));
+    leadAvailability_ = pitchReferenceTrack_ == nullptr ? LeadAvailability::noReference
+        : (waitingForOriginalPitch || !unknown.empty() || (leadRun_ != nullptr && !isolatingLead_))
+            ? LeadAvailability::analyzing
+        : !harmonyInputs_.empty() ? LeadAvailability::ready
+        : LeadAvailability::noHarmony;
     if (harmonyInputs_.empty() && !waitingForOriginalPitch && isolatingLead_)
         cancelLeadAnalysis();
     if (!unknown.empty() && leadRun_ == nullptr)
