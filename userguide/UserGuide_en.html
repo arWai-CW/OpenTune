@@ -119,7 +119,7 @@
     <tr><td><strong>Recent Projects</strong></td><td>The File menu remembers recently opened projects; open one or clear the list with a single click.</td></tr>
     <tr><td><strong>Two Batch Import Modes</strong></td><td>When you choose several audio files at once, you can Import Sequentially To Current Track or Import To Separate Tracks.</td></tr>
     <tr><td><strong>Time Tool (Experimental)</strong></td><td>The Time Tool is now experimental and appears in the tool area only after you turn on Enable Experimental Features in Preferences → Audio.</td></tr>
-    <tr><td><strong>Light Pitch Mode</strong></td><td>Light Pitch Mode in Preferences → Audio is on by default: small offsets keep the timbre, large offsets keep the formants.</td></tr>
+    <tr><td><strong>Light Pitch Mode</strong></td><td>Light Pitch Mode in Preferences → Audio is off by default. When enabled, a render chunk with a large correction still uses AI resynthesis throughout.</td></tr>
     <tr><td><strong>Read Audio in the Plugin</strong></td><td>In the plugin, audio is read through the red round button at the top: ARA hosts read the currently selected region, and other hosts record it with a start/end capture.</td></tr>
     <tr><td><strong>External Edit</strong></td><td>Inside the plugin you can hand the current pitch curve to the standalone app for detailed work, then save and return it to the plugin automatically.</td></tr>
     <tr><td><strong>macOS 12 or Later</strong></td><td>The minimum macOS version is 12.0, and both Intel and Apple silicon run it; macOS also gets an AU component.</td></tr>
@@ -160,7 +160,7 @@
     <tr><td><strong>AI Resynthesis</strong></td><td>Large changes: hand drawing, anchors, whole-clip pitch shift, and corrections beyond about 75 cents</td><td>Regenerates the vocal with consistent quality and a short render wait</td></tr>
 </table>
 
-<p>With Light Pitch Mode enabled in Preferences → Audio (it is on by default), the software picks between these two methods based on offset size: small offsets keep the timbre, large offsets keep the formants. With it off, all corrections use AI resynthesis.</p>
+<p>With Light Pitch Mode enabled in Preferences → Audio, chunks with small corrections can use lightweight correction. A chunk containing a large correction uses AI resynthesis throughout. With the mode off (the default), all corrections use AI resynthesis.</p>
 
 <h3>Core Advantages</h3>
 <table>
@@ -599,7 +599,7 @@
     <tr><td>Rendering Priority</td><td>GPU First or CPU First, which decides whether pitch analysis and resynthesis use the GPU or the CPU</td><td>GPU First</td></tr>
     <tr><td>Pitch Detection Model</td><td>Selects the pitch analysis model; currently FCPE</td><td>FCPE</td></tr>
     <tr><td>Enable Experimental Features (Time Stretch Tool)</td><td>Shows the Time Tool in the tool area. Standalone only</td><td>Off</td></tr>
-    <tr><td>Light Pitch Mode</td><td>Small offsets use lightweight correction to keep the timbre, large offsets use AI resynthesis to keep the formants</td><td>On</td></tr>
+    <tr><td>Light Pitch Mode</td><td>Uses lightweight correction for small offsets; a chunk with a large correction uses AI resynthesis throughout</td><td>Off</td></tr>
 </table>
 
 <h3>10.2 Theme</h3>

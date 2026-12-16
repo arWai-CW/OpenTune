@@ -909,6 +909,47 @@ bool testAltShiftWheelZoomShortcut()
     return migrated;
 }
 
+bool testLightPitchDefaultsToOptIn()
+{
+    const auto directory = juce::File::getCurrentWorkingDirectory()
+        .getChildFile("OpenTuneLightPitchPreference-" + juce::Uuid().toString());
+    OpenTune::AppPreferences::StorageOptions storage;
+    storage.settingsDirectory = directory;
+    directory.createDirectory();
+    const auto settingsFile = directory.getChildFile(storage.fileName);
+    bool passed = false;
+    {
+        OpenTune::AppPreferences fresh(storage);
+        passed = !fresh.getState().shared.lightPitchCorrectionEnabled;
+    }
+    {
+        juce::PropertiesFile::Options legacy;
+        legacy.applicationName = settingsFile.getFileNameWithoutExtension();
+        legacy.filenameSuffix = settingsFile.getFileExtension();
+        legacy.folderName = directory.getFullPathName();
+        legacy.storageFormat = juce::PropertiesFile::storeAsXML;
+        juce::PropertiesFile properties(legacy);
+        properties.setValue("shared.rendering.lightPitchCorrection", true);
+        passed = properties.save() && settingsFile.existsAsFile() && passed;
+    }
+    {
+        OpenTune::AppPreferences upgraded(storage);
+        passed = passed && !upgraded.getState().shared.lightPitchCorrectionEnabled;
+        upgraded.setLightPitchCorrectionEnabled(true);
+    }
+    {
+        OpenTune::AppPreferences reopened(storage);
+        passed = passed && reopened.getState().shared.lightPitchCorrectionEnabled;
+        reopened.setLightPitchCorrectionEnabled(false);
+    }
+    {
+        OpenTune::AppPreferences reopened(storage);
+        passed = passed && !reopened.getState().shared.lightPitchCorrectionEnabled;
+    }
+    directory.deleteRecursively();
+    return passed;
+}
+
 // 轻量修音开关只走缓存失效这一条路径：必须恰好调用一次 invalidateAllContentCaches
 // （它自己负责丢 PCM 并排队整段重算），且不重置推理后端（切换开关不是后端切换）。
 bool testLightPitchPatchQueuesFullReRender()
@@ -1020,6 +1061,11 @@ int main()
 
     if (!testMacShortcutDefaultMigration()) {
         std::fputs("FAIL: targeted shortcut default migration\n", stderr);
+        return 1;
+    }
+
+    if (!testLightPitchDefaultsToOptIn()) {
+        std::fputs("FAIL: light pitch opt-in default and persistence\n", stderr);
         return 1;
     }
 

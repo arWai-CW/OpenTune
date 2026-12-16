@@ -1,3 +1,4 @@
+#include "Formant/ChunkRenderPolicy.h"
 #include "Utils/NoteGenerator.h"
 #include "Utils/PitchCurve.h"
 #include "Utils/TimeCoordinate.h"
@@ -38,6 +39,28 @@ double endpoint(int frame, double origin)
 {
     return TimeCoordinate::framesToSeconds(frame, kHop, kSampleRate, origin);
 }
+
+void testLargeCorrectionRequiresFullChunkVocoder()
+{
+    const PitchCurveSnapshot curve(std::vector<float>(5, 220.0f), std::vector<float>{},
+        {PitchCorrectionSegment(0, 5, {225.0f, 220.0f, 110.0f, 220.0f, 440.0f},
+                                PitchCorrectionSegment::Source::NoteBased)},
+        kHop, kSampleRate);
+    const PitchShiftSettings identity;
+
+    expect(Formant::allowsLightChunk(true, identity, curve, 0, 2, false),
+           "a small-only chunk can still use light rendering");
+    expect(!Formant::allowsLightChunk(true, identity, curve, 0, 3, false),
+           "one large downward correction sends the whole chunk through the vocoder");
+    expect(!Formant::allowsLightChunk(true, identity, curve, 3, 5, false),
+           "a large upward correction also sends the whole chunk through the vocoder");
+    expect(!Formant::allowsLightChunk(false, identity, curve, 0, 2, false),
+           "disabled Light Pitch Mode sends even a small correction to the vocoder");
+    expect(!Formant::allowsLightChunk(true, PitchShiftSettings{-12, 0}, curve, 0, 2, false),
+           "clip transposition bypasses light rendering regardless of the mask");
+    expect(!Formant::allowsLightChunk(true, identity, curve, 0, 2, true),
+           "manual correction still bypasses light rendering");
+}
 } // namespace
 
 int main()
@@ -73,6 +96,7 @@ int main()
         expect(baseline.front().endTime == endpoint(6, 0), "zero-origin end equals frame 6");
     }
 
+    testLargeCorrectionRequiresFullChunkVocoder();
     std::printf("NoteGeneratorTests: %d failures\n", g_failures);
     return g_failures;
 }
