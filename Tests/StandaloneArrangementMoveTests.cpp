@@ -1702,9 +1702,7 @@ bool testProjectSwitchDropsQueuedF0Completion()
                     && chunks.back().endSampleExclusive == restored->audioBuffer->getNumSamples(),
                 "Ready restore must request both chunks covering the full content")) return false;
 
-    // Stop only after the already-posted completion has been dispatched.
-    // macOS 上 runDispatchLoop/stopDispatchLoop 只能用一次且 quitMessagePosted 永久鎖存：
-    // testImportFileErrors 已用過，此處必須以有限次數 runDispatchLoopUntil 轮询代替。
+    // Pump through the already-posted completion without shutting down the message queue.
     auto* messages = juce::MessageManager::getInstance();
     bool drained = false;
     if (!expect(messages->callAsync([&] { drained = true; }),
@@ -1772,10 +1770,7 @@ bool testImportFileErrors()
     request.files = {missing.getFile(), multichannel.getFile()};
     ImportOperation operation(fixture.processor, std::move(request));
     auto* messages = juce::MessageManager::getInstance();
-    operation.setWakeCallback([&] {
-        operation.step();
-        if (operation.finished()) messages->stopDispatchLoop();
-    });
+    operation.setWakeCallback([&operation] { operation.step(); });
     operation.start();
     // JUCE 的 runDispatchLoop/stopDispatchLoop 只可用一次且會鎖存 quit 狀態：本進程內
     // 其他測試（或之後的測試）一旦投過 quit 訊息，之後的 runDispatchLoop 會立即退出，
@@ -1785,7 +1780,9 @@ bool testImportFileErrors()
         ++pumps;
         messages->runDispatchLoopUntil(50);
     }
-    expect(operation.finished(), "import operation must finish within the pump budget");
+    if (!expect(operation.finished(), "import operation must finish within the pump budget")
+        || !expect(juce::MessageManager::callAsync([] {}), "import must leave the message queue open"))
+        return false;
 
     const auto& items = operation.items();
     auto state = std::make_shared<LocalizationManager::LanguageState>();

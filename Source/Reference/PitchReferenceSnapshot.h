@@ -16,6 +16,17 @@ struct PitchReferenceSnapshot
     std::vector<Note> notes;
     bool leadPitchPending = false;
 
+    static bool hasUsableLeadPitch(const std::shared_ptr<const PitchCurveSnapshot>& isolatedPitch)
+    {
+        return isolatedPitch != nullptr && !isolatedPitch->isEmpty();
+    }
+
+    void useIsolatedLeadPitch(const std::shared_ptr<const PitchCurveSnapshot>& isolatedPitch)
+    {
+        leadPitchPending = !hasUsableLeadPitch(isolatedPitch);
+        curve = leadPitchPending ? nullptr : isolatedPitch;
+    }
+
     bool operator==(const PitchReferenceSnapshot& other) const noexcept
     {
         if (!(timeGrid == other.timeGrid && curve == other.curve

@@ -1,5 +1,6 @@
 #include "../Source/PluginProcessor.h"
 
+#include <algorithm>
 #include <iostream>
 
 namespace {
@@ -229,10 +230,24 @@ bool runMixAutoSnapScope()
     // 上游 6c6ce7e3 刻意移除了 no-op 短路：覆盖段的存在不证明 F0 等于目标，
     // Snap 一律 Commit 重算（对齐上游 testSnapRecomputesEvenWhenStoredFieldsMatch）。
     // 关键是写区语义：snap 目标之间的手绘段不被重算波及，snap 目标上的手绘段被替换。
-    return expect(snapOuterNotes.status == SnapStatus::Commit,
-                  "Snapping aligned notes still commits (coverage does not prove correctness)")
-        && expect(snapDrawnNote.status == SnapStatus::Commit,
-                  "A drawing on the selected note must be replaced by Snap");
+    if (!expect(snapOuterNotes.status == SnapStatus::Commit && snapOuterNotes.correction.curve,
+                "Snapping aligned notes still commits (coverage does not prove correctness)")
+        || !expect(snapDrawnNote.status == SnapStatus::Commit && snapDrawnNote.correction.curve,
+                   "Snapping the drawn note must commit"))
+        return false;
+
+    const auto& outerSegments = snapOuterNotes.correction.curve->getCorrectionSegments();
+    const auto& drawnSegments = snapDrawnNote.correction.curve->getCorrectionSegments();
+    return expect(std::any_of(outerSegments.begin(), outerSegments.end(), [](const auto& segment) {
+                      return segment.source == Source::LineAnchor && segment.startFrame == 20
+                          && segment.endFrame == 40 && segment.f0Data == std::vector<float>(20, 350.0f);
+                  }), "Snapping the outer notes must preserve the drawing between them")
+        && expect(std::none_of(drawnSegments.begin(), drawnSegments.end(), [](const auto& segment) {
+                      return segment.source == Source::LineAnchor && segment.startFrame < 40 && segment.endFrame > 20;
+                  })
+                  && std::any_of(drawnSegments.begin(), drawnSegments.end(), [](const auto& segment) {
+                      return segment.source == Source::NoteBased && segment.startFrame == 20 && segment.endFrame == 40;
+                  }), "A drawing on the selected note must be replaced by Snap");
 }
 
 bool runMixParameterUndoRestoresLineBase()

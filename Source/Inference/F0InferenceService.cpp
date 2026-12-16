@@ -66,7 +66,6 @@ public:
         int sampleRate,
         std::shared_ptr<F0RunOwnerState> ownerState,
         std::function<void(float)> progressCallback,
-        std::function<void(const std::vector<float>&, int)> partialCallback,
         const F0ExtractionConfigSnapshot* requestedConfig = nullptr,
         const F0ModelVersion* requestedModel = nullptr,
         int* actualHopSize = nullptr,
@@ -230,7 +229,7 @@ public:
                     }
 
                     auto f0 = extractor->extractF0(audio, length, sampleRate,
-                                                    runOptions_, progressCallback, partialCallback);
+                                                    runOptions_, progressCallback);
                     updateActualBackend();
                     result = Result<std::vector<float>>::success(f0);
                 } catch (const FCPEExtractor::RetryCancelled&) {
@@ -378,7 +377,7 @@ Result<std::vector<float>> F0InferenceService::extractF0(
     int sampleRate,
     std::shared_ptr<F0RunOwnerState> ownerState)
 {
-    return pImpl_->extractF0(audio, length, sampleRate, std::move(ownerState), {}, {});
+    return pImpl_->extractF0(audio, length, sampleRate, std::move(ownerState), {});
 }
 
 F0ExtractionConfigSnapshot F0InferenceService::snapshotExtractionConfig() const
@@ -400,7 +399,7 @@ Result<std::vector<float>> F0InferenceService::extractF0ForAnalysis(
     bool* referenceHarmony)
 {
     return pImpl_->extractF0(audio, length, sampleRate, std::move(ownerState),
-                             std::move(progressCallback), {},
+                             std::move(progressCallback),
                              &config, &model, &actualHopSize, &actualSampleRate, &actualBackend, referenceHarmony);
 }
 

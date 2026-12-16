@@ -215,7 +215,7 @@ void ReferenceEditor::refreshControls()
     const auto isolateTitle = isolatingLead_ ? LOC(kCancelLeadIsolation)
         : onReference ? LOC(kIsolateLead)
         : useIsolatedLead_ ? LOC(kUseOriginalReferencePitch) : LOC(kUseIsolatedLead);
-    const bool isolateEnabled = isolatingLead_ || (leadRun_ == nullptr && (onReference || hasIsolated));
+    const bool isolateEnabled = isolatingLead_ || (leadRun_ == nullptr && (onReference || hasIsolated || useIsolatedLead_));
     isolateLeadButton_.setTitle(isolateTitle);
     isolateLeadButton_.setTooltip(isolateEnabled ? isolateTitle : LOC(kIsolateLeadOnReferenceFirst));
     isolateLeadButton_.setToolbarLabel(LOC(kIsolateLeadToolbarLabel));
@@ -749,8 +749,8 @@ void ReferenceEditor::syncOverlay(const juce::ARARegionSequence* focusedTrack, C
                 || content->pitchCurve == nullptr || content->pitchCurve->isEmpty())
                 continue;
 
-            auto curve = content->pitchCurve;
-            bool leadPitchPending = false;
+            PitchReferenceSnapshot reference{region.contentProjection, content->timeGrid, content->pitchCurve,
+                static_cast<float>(content->pitchShiftSettings.getPitchRatio()), {}};
             const auto input = ReferenceLeadIsolation::makeInput(region.contentKey, *content, region.contentProjection);
             if (input.buffer != nullptr && content->originalF0State == OriginalF0State::Ready)
             {
@@ -770,15 +770,12 @@ void ReferenceEditor::syncOverlay(const juce::ARARegionSequence* focusedTrack, C
                     else if (!entry.harmony.has_value())
                         unknown.push_back(input);
                 }
-                if (useIsolatedLead_ && entry.harmony.value_or(false) && entry.hasUsablePitch())
-                    curve = entry.isolatedPitch;
-                leadPitchPending = useIsolatedLead_ && entry.harmony.value_or(true)
-                    && entry.isolatedPitch == nullptr;
+                if (useIsolatedLead_ && entry.harmony.value_or(true))
+                    reference.useIsolatedLeadPitch(entry.isolatedPitch);
             }
             if (showReferences && region.contentKey != activeContent
                 && std::find(scope.begin(), scope.end(), region.playbackRegion) == scope.end())
-                references.push_back({region.contentProjection, content->timeGrid, std::move(curve),
-                    static_cast<float>(content->pitchShiftSettings.getPitchRatio()), {}, leadPitchPending});
+                references.push_back(std::move(reference));
         }
     }
     for (auto it = leadCache_.begin(); it != leadCache_.end();)
@@ -792,7 +789,7 @@ void ReferenceEditor::syncOverlay(const juce::ARARegionSequence* focusedTrack, C
         cancelLeadAnalysis();
     if (!unknown.empty() && leadRun_ == nullptr)
         startLeadAnalysis(std::move(unknown), false);
-    else if (leadRun_ == nullptr && useIsolatedLead_ && !waitingForOriginalPitch && !hasUsableIsolatedLead())
+    else if (leadRun_ == nullptr && !waitingForOriginalPitch && harmonyInputs_.empty())
         useIsolatedLead_ = false;
     refreshControls();
 }
@@ -803,21 +800,12 @@ bool ReferenceEditor::LeadCacheEntry::matches(const ReferenceLeadIsolation::Inpu
         && rate == input.sampleRate && pitchOriginSeconds == input.range.pitchOriginSeconds;
 }
 
-bool ReferenceEditor::LeadCacheEntry::hasUsablePitch() const
-{
-    return isolatedPitch != nullptr && !isolatedPitch->isEmpty();
-}
-
 bool ReferenceEditor::hasUsableIsolatedLead() const
 {
-    // Every harmony region must be isolated, so the switch never mixes isolated and original curves.
-    const auto isolated = [this](const auto& input) {
-        return leadCache_.at(input.cacheKey()).isolatedPitch != nullptr;
-    };
-    return std::all_of(harmonyInputs_.begin(), harmonyInputs_.end(), isolated)
-        && std::any_of(harmonyInputs_.begin(), harmonyInputs_.end(), [this](const auto& input) {
-               return leadCache_.at(input.cacheKey()).hasUsablePitch();
-           });
+    return !harmonyInputs_.empty()
+        && std::all_of(harmonyInputs_.begin(), harmonyInputs_.end(), [this](const auto& input) {
+            return PitchReferenceSnapshot::hasUsableLeadPitch(leadCache_.at(input.cacheKey()).isolatedPitch);
+        });
 }
 
 bool ReferenceEditor::focusedOnReferenceTrack() const
@@ -926,12 +914,11 @@ void ReferenceEditor::toggleLeadIsolation()
     }
     std::vector<ReferenceLeadIsolation::Input> pending;
     for (const auto& input : harmonyInputs_)
-        if (leadCache_.at(input.cacheKey()).isolatedPitch == nullptr)
+        if (!PitchReferenceSnapshot::hasUsableLeadPitch(leadCache_.at(input.cacheKey()).isolatedPitch))
             pending.push_back(input);
     if (pending.empty())
     {
-        ConfirmDialogContent::showMessage(&contentRoot_, LOC(kIsolateLead),
-            hasUsableIsolatedLead() ? LOC(kLeadAlreadyIsolated) : LOC(kLeadIsolationFailed));
+        ConfirmDialogContent::showMessage(&contentRoot_, LOC(kIsolateLead), LOC(kLeadAlreadyIsolated));
         return;
     }
     startLeadAnalysis(std::move(pending), true);

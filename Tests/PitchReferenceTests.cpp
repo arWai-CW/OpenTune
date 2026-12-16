@@ -179,16 +179,23 @@ bool testTuneSkipsReferenceWhileLeadPitchIsPending()
 {
     const auto grid = TimeGridSnapshot::makeIdentity(1.0);
     const PitchReferenceSnapshot target{{0.0, 1.0, 0.0, 1.0}, grid, makeCurve({200, 200, 200, 200})};
-    const PitchReferenceSnapshot pending{
-        {0.0, 1.0, 0.0, 1.0}, grid, makeCurve({225, 225, 225, 225}), 1.0f, {}, true};
+    const PitchReferenceSnapshot original{
+        {0.0, 1.0, 0.0, 1.0}, grid, makeCurve({225, 225, 225, 225})};
+    auto pending = original;
+    pending.useIsolatedLeadPitch(makeCurve({}));
     const auto blocked = planPitchReferenceCorrection(target, {pending}, {{0, 4}});
-    auto ready = pending;
-    ready.leadPitchPending = false;
-    const auto fallback = planPitchReferenceCorrection(target, {ready}, {{0, 4}});
+    auto mixedWhilePending = original;
+    mixedWhilePending.leadPitchPending = true;
+    const auto mixedBlocked = planPitchReferenceCorrection(target, {mixedWhilePending}, {{0, 4}});
+    const auto fallback = planPitchReferenceCorrection(target, {original}, {{0, 4}});
 
-    ready.curve = makeCurve({250, 250, 250, 250});
+    auto ready = original;
+    ready.useIsolatedLeadPitch(makeCurve({250, 250, 250, 250}));
     const auto completed = planPitchReferenceCorrection(target, {pending, ready}, {{0, 4}});
-    return blocked.segments.empty() && !blocked.hasVoicedOverlap
+    return pending.leadPitchPending && pending.curve == nullptr
+        && !ready.leadPitchPending
+        && blocked.segments.empty() && !blocked.hasVoicedOverlap
+        && mixedBlocked.segments.empty() && !mixedBlocked.hasVoicedOverlap
         && fallback.segments.size() == 1
         && segmentNearPitch(fallback.segments.front(), {225, 225, 225, 225}, 0.1)
         && completed.segments.size() == 1
