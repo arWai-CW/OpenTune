@@ -184,25 +184,37 @@ bool testReferenceBlobSegmentationUsesEffectivePitchAndOrigin()
     return !(reference == edited);
 }
 
-bool testReferenceBlobsDoNotReuseNotesForManualPitchCorrections()
+bool testReferenceBlobsPreserveStoredTopologyForManualPitchCorrections()
 {
-    const std::vector<float> original(30, 220.0f);
+    std::vector<float> original(90, 220.0f);
+    std::fill(original.begin() + 30, original.begin() + 60, 440.0f);
+    Note corrected;
+    corrected.endTime = 0.3;
+    corrected.pitch = 220.0f;
+    corrected.pitchOffset = 1.0f;
+    Note unaffected;
+    unaffected.startTime = 0.6;
+    unaffected.endTime = 0.9;
+    unaffected.pitch = 220.0f;
+    unaffected.pitchOffset = -1.0f;
+    const std::vector<Note> stored{corrected, unaffected};
     using Source = PitchCorrectionSegment::Source;
     const auto curveWith = [&](Source source) {
-        return makeCurve(original, {{0, 30, std::vector<float>(30, 330.0f), source}}, 160, 16000.0);
+        return makeCurve(original, {{10, 20, std::vector<float>(10, 330.0f), source}}, 160, 16000.0);
     };
-    if (!canReusePitchReferenceNotes(*makeCurve(original))
-        || !canReusePitchReferenceNotes(*curveWith(Source::NoteBased)))
-        return false;
     for (const auto source : {Source::HandDraw, Source::LineAnchor}) {
         const auto curve = curveWith(source);
-        if (canReusePitchReferenceNotes(*curve))
-            return false;
-        const auto notes = segmentPitchReferenceNotes(*curve, 1.0f);
-        if (notes.size() != 1 || !nearPitch(notes.front().getAdjustedPitch(), 330.0f))
+        const auto notes = projectStoredPitchReferenceNotes(*curve, stored);
+        if (notes.size() != 2 || !nearPitch(notes[0].getAdjustedPitch(), 330.0f)
+            || notes[0].startTime != corrected.startTime || notes[0].endTime != corrected.endTime
+            || notes[1].startTime != unaffected.startTime || notes[1].endTime != unaffected.endTime
+            || notes[1].pitch != unaffected.pitch || notes[1].pitchOffset != unaffected.pitchOffset
+            || !projectStoredPitchReferenceNotes(*curve, {}).empty())
             return false;
     }
-    return true;
+    const auto noteBased = projectStoredPitchReferenceNotes(*curveWith(Source::NoteBased), stored);
+    return noteBased.size() == 2 && noteBased[0].pitch == corrected.pitch
+        && noteBased[0].pitchOffset == corrected.pitchOffset;
 }
 
 bool testTuneUsesCroppedReferencePitchOrigin()
@@ -1568,8 +1580,8 @@ int main()
         std::fputs("FAIL: Reference blobs must follow effective pitch and the source-time origin\n", stderr);
         return 1;
     }
-    if (!testReferenceBlobsDoNotReuseNotesForManualPitchCorrections()) {
-        std::fputs("FAIL: Reference blobs must not reuse stale notes for manual pitch corrections\n", stderr);
+    if (!testReferenceBlobsPreserveStoredTopologyForManualPitchCorrections()) {
+        std::fputs("FAIL: Manual pitch corrections must update blobs without restoring deleted reference notes\n", stderr);
         return 1;
     }
     if (!testSoloTrimDoesNotInheritWholeSourceHarmony()) {

@@ -1,4 +1,5 @@
 #include "PitchReferenceSnapshot.h"
+#include "Content/ContentPatchGeometry.h"
 #include "Utils/NoteGenerator.h"
 
 #include <algorithm>
@@ -56,12 +57,44 @@ float effectivePitch(const PitchReferenceSnapshot& region, int frame)
 
 } // namespace
 
-bool canReusePitchReferenceNotes(const PitchCurveSnapshot& curve)
+std::vector<Note> projectStoredPitchReferenceNotes(const PitchCurveSnapshot& curve,
+                                                 const std::vector<Note>& storedNotes)
 {
+    auto notes = storedNotes;
+    const auto timeline = F0Timeline::forCurve(curve);
     const auto& segments = curve.getCorrectionSegments();
-    return std::none_of(segments.begin(), segments.end(), [](const auto& segment) {
-        return isManualCorrectionSource(segment.source);
-    });
+    if (timeline.isEmpty() || std::none_of(segments.begin(), segments.end(), [](const auto& segment) {
+            return isManualCorrectionSource(segment.source);
+        }))
+        return notes;
+
+    std::vector<float> manualPitches;
+    for (auto& note : notes) {
+        const auto body = noteFrameBody(note, timeline);
+        if (body.isEmpty())
+            continue;
+        auto segment = std::lower_bound(segments.begin(), segments.end(), body.startFrame,
+            [](const auto& candidate, int frame) { return candidate.endFrame <= frame; });
+        manualPitches.clear();
+        for (; segment != segments.end() && segment->startFrame < body.endFrameExclusive; ++segment) {
+            if (!isManualCorrectionSource(segment->source))
+                continue;
+            const int first = std::max(body.startFrame, segment->startFrame);
+            const int end = std::min(body.endFrameExclusive, segment->endFrame);
+            for (int frame = first; frame < end; ++frame) {
+                const auto offset = static_cast<size_t>(frame - segment->startFrame);
+                if (offset < segment->f0Data.size() && isVoiced(segment->f0Data[offset]))
+                    manualPitches.push_back(segment->f0Data[offset]);
+            }
+        }
+        if (!manualPitches.empty()) {
+            const auto median = manualPitches.begin() + manualPitches.size() / 2;
+            std::nth_element(manualPitches.begin(), median, manualPitches.end());
+            note.pitch = *median;
+            note.pitchOffset = 0.0f;
+        }
+    }
+    return notes;
 }
 
 std::vector<Note> segmentPitchReferenceNotes(const PitchCurveSnapshot& curve, float originalPitchRatio)

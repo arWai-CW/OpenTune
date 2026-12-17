@@ -49,7 +49,8 @@ struct PitchReferenceSnapshot
     }
 };
 
-bool canReusePitchReferenceNotes(const PitchCurveSnapshot& curve);
+std::vector<Note> projectStoredPitchReferenceNotes(const PitchCurveSnapshot& curve,
+                                                 const std::vector<Note>& storedNotes);
 std::vector<Note> segmentPitchReferenceNotes(const PitchCurveSnapshot& curve, float originalPitchRatio);
 
 struct PitchReferenceCorrection

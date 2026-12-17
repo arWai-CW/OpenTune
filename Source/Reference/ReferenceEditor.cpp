@@ -788,9 +788,8 @@ void ReferenceEditor::syncOverlay(const juce::ARARegionSequence* focusedTrack, C
                 && std::find(scope.begin(), scope.end(), region.playbackRegion) == scope.end())
             {
                 if (reference.curve == content->pitchCurve
-                    && (content->noteTopologyInitialized || !content->notes.empty())
-                    && canReusePitchReferenceNotes(*reference.curve))
-                    reference.notes = content->notes;
+                    && (content->noteTopologyInitialized || !content->notes.empty()))
+                    reference.notes = projectStoredPitchReferenceNotes(*reference.curve, content->notes);
                 else if (reference.curve != nullptr)
                 {
                     const auto key = std::make_pair(reference.curve, reference.originalPitchRatio);
