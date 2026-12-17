@@ -4013,11 +4013,13 @@ bool PianoRollToolHandler::findF0ContiguousStretch(int frame, int& outStart, int
 
 uint64_t PianoRollToolHandler::hitTestTimeGridHandle(const juce::MouseEvent& e) const
 {
-    if (!ctx_.getActiveContentTimeGrid) return 0;
+    if (!ctx_.getActiveContentTimeGrid || !isInPlaybackRegion(e.x)) return 0;
     auto snap = ctx_.getActiveContentTimeGrid();
     if (snap == nullptr) return 0;
 
     constexpr int kHitToleranceX = 5;  // pixels
+    const auto projection = ctx_.getContentProjection();
+    const auto mapper = ctx_.getViewMapper();
 
     // Use uint64_t throughout; handle ids are stable opaque values.
     uint64_t closestId = 0;
@@ -4025,13 +4027,9 @@ uint64_t PianoRollToolHandler::hitTestTimeGridHandle(const juce::MouseEvent& e) 
     for (const auto& h : snap->handles()) {
         if (h.isEndpoint()) continue;   // endpoints not selectable
 
-        // output_seconds → timeline via projectContentTimeToTimeline → screen X via timeToX.
-        // Uses the same active projection as drawTimeGridHandles for consistent hit-testing.
-        const auto projection = ctx_.getContentProjection();
-        if (!projection.isValid()) continue;
-        const int handleX = ctx_.getViewMapper().timeToX(
-            projection.projectContentTimeToTimeline(h.output_seconds));
-        const int dx = std::abs(e.x - handleX);
+        const auto handleX = timeGridHandleX(projection, mapper, h);
+        if (!handleX) continue;
+        const int dx = std::abs(e.x - *handleX);
         if (dx <= kHitToleranceX && dx < closestDistance) {
             closestId = h.id;
             closestDistance = dx;
@@ -4322,7 +4320,7 @@ void PianoRollToolHandler::handleTimeToolMouseUp(const juce::MouseEvent& /*e*/)
 // ============================================================================
 void PianoRollToolHandler::handleTimeToolMouseDoubleClick(const juce::MouseEvent& e)
 {
-    if (!ctx_.getActiveContentTimeGrid || !ctx_.commitTimeGrid) return;
+    if (!ctx_.getActiveContentTimeGrid || !ctx_.commitTimeGrid || !isInPlaybackRegion(e.x)) return;
     auto snap = ctx_.getActiveContentTimeGrid();
     if (snap == nullptr) return;
     const uint64_t hitId = hitTestTimeGridHandle(e);

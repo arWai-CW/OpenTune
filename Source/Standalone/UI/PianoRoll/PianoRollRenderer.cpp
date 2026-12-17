@@ -39,17 +39,23 @@ private:
     bool dimmed_;
 };
 
-bool clipToPlaybackRegion(juce::Graphics& g, const PianoRollRenderer::RenderContext& ctx,
-                          const TimelineContentPlacement& placement)
+bool clipToProjection(juce::Graphics& g, const PianoRollRenderer::RenderContext& ctx,
+                      const ContentTimelineProjection& projection)
 {
-    if (placement.contentKey.domainKind != DomainKind::ARAAudioModification)
-        return true;
-
-    const auto span = playbackRegionPixels(placement.projection, ctx.coords);
+    if (!projection.isValid())
+        return false;
+    const auto span = playbackRegionPixels(projection, ctx.coords);
     const int left = std::max(ctx.contentStartX, span.getStart());
     const int right = std::min(ctx.width, span.getEnd());
     return right > left
         && g.reduceClipRegion(left, ctx.rulerHeight, right - left, ctx.height - ctx.rulerHeight);
+}
+
+bool clipToPlaybackRegion(juce::Graphics& g, const PianoRollRenderer::RenderContext& ctx,
+                          const TimelineContentPlacement& placement)
+{
+    return placement.contentKey.domainKind != DomainKind::ARAAudioModification
+        || clipToProjection(g, ctx, placement.projection);
 }
 
 struct VisibleTimeWindow {
@@ -1284,10 +1290,14 @@ void PianoRollRenderer::drawTimeGridAnchors(juce::Graphics& g, const RenderConte
     const int contentBottom = ctx.height;
     if (contentBottom <= contentTop) return;
 
+    juce::Graphics::ScopedSaveState clip(g);
+    if (!clipToProjection(g, ctx, item.placement.projection)) return;
+
     const auto& grid = *item.content.committedSnapshot->timeGrid;
     for (const auto& h : grid.handles()) {
-        const double timelineTime = item.placement.projection.projectContentTimeToTimeline(h.output_seconds);
-        const int x = ctx.coords.timeToX(timelineTime);
+        const auto handleX = timeGridHandleX(item.placement.projection, ctx.coords, h);
+        if (!handleX) continue;
+        const int x = *handleX;
         if (x < ctx.contentStartX || x >= ctx.width) continue;
 
         const float alpha = h.isEndpoint() ? 0.3f : 0.4f;
@@ -1313,6 +1323,9 @@ void PianoRollRenderer::drawTimeGridHandles(juce::Graphics& g, const RenderConte
     const int contentBottom = ctx.height;
     if (contentBottom <= contentTop) return;
 
+    juce::Graphics::ScopedSaveState clip(g);
+    if (!clipToProjection(g, ctx, projection)) return;
+
     auto colorForKind = [](HandleKind k) -> juce::Colour {
         switch (k) {
             case HandleKind::ClipStart:     return juce::Colours::lightgrey;
@@ -1335,8 +1348,9 @@ void PianoRollRenderer::drawTimeGridHandles(juce::Graphics& g, const RenderConte
         const bool isAdditional = std::find(ctx.additionalSelectedHandleIds.begin(), ctx.additionalSelectedHandleIds.end(), h.id) != ctx.additionalSelectedHandleIds.end();
         if (!selected && !hovered && !isAdditional) continue;
 
-        const double timelineTime = projection.projectContentTimeToTimeline(h.output_seconds);
-        const int x = ctx.coords.timeToX(timelineTime);
+        const auto handleX = timeGridHandleX(projection, ctx.coords, h);
+        if (!handleX) continue;
+        const int x = *handleX;
         if (x < ctx.contentStartX || x >= ctx.width) continue;
 
         juce::Colour col = colorForKind(h.kind);

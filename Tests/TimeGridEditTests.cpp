@@ -1,6 +1,7 @@
 #include "Content/ContentEditCommands.h"
 #include "Content/EditableContentSnapshot.h"
 #include "Services/ImportedClipF0Extraction.h"
+#include "Standalone/UI/PianoRoll/PianoRollTimeMap.h"
 #include "Utils/F0Timeline.h"
 #include "Utils/TimeGridEdit.h"
 #include "Utils/TimeGridEditAction.h"
@@ -1006,6 +1007,36 @@ bool checkBatchDeleteOnlyEndpointsOrUnknownIsNotApplied()
         && nullGrid.snapshot == nullptr;
 }
 
+bool checkTimeGridHandleProjectionIsPlacementScoped()
+{
+    const auto sharedGrid = grid({
+        handle(1, 0.0, 0.0, HandleKind::ClipStart),
+        handle(2, 0.5, 0.5, HandleKind::InternalOnset),
+        handle(3, 1.0, 1.25, HandleKind::InternalOnset),
+        handle(4, 1.5, 1.5, HandleKind::NoteBoundary),
+        handle(5, 2.0, 2.0, HandleKind::ClipEnd)
+    });
+    if (!sharedGrid)
+        return false;
+
+    const ContentTimelineProjection left{0.0, 1.25, 0.0, 1.25};
+    const ContentTimelineProjection right{1.25, 0.625, 1.375, 0.625};
+    ViewMapper coords;
+    coords.pixelsPerSecond = 100.0;
+    const auto& handles = sharedGrid->handles();
+
+    return coords.timeToX(right.projectContentTimeToTimeline(handles[1].output_seconds)) == 38
+        && timeGridHandleX(left, coords, handles[0]) == 0
+        && timeGridHandleX(left, coords, handles[1]) == 50
+        && timeGridHandleX(left, coords, handles[2]) == 125
+        && !timeGridHandleX(left, coords, handles[3])
+        && !timeGridHandleX(right, coords, handles[1])
+        && !timeGridHandleX(right, coords, handles[2])
+        && timeGridHandleX(right, coords, handles[3]) == 138
+        && timeGridHandleX(right, coords, handles[4]) == 188
+        && !timeGridHandleX({}, coords, handles[1]);
+}
+
 bool checkDeleteAllTimeGridHandles()
 {
     const auto original = grid({
@@ -1371,6 +1402,11 @@ int main()
         return 1;
     }
     std::cout << "TimeGrid batch delete removes multiple non-endpoint handles in one validated snapshot.\n";
+    if (!checkTimeGridHandleProjectionIsPlacementScoped()) {
+        std::cerr << "TimeGrid handle projection leaked outside its playback placement\n";
+        return 1;
+    }
+    std::cout << "TimeGrid handles project only within their playback placement on a shared grid.\n";
     if (!checkDeleteAllTimeGridHandles() || !checkDeleteAllTimeGridHandlesInClipRange()
         || !checkDeleteAllTimeGridUndoRedo()) {
         std::cerr << "TimeGrid delete all, clip scoping, or undo/redo failed\n";
