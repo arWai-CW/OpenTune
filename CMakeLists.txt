@@ -2139,6 +2139,7 @@ if(OPENTUNE_BUILD_TESTS)
         Tests/PitchReferenceTests.cpp
         Source/Reference/PitchReferenceSnapshot.cpp
         Source/Utils/AppLogger.cpp
+        Source/Utils/NoteGenerator.cpp
         Source/Utils/PitchCurve.cpp
         Source/Utils/TimeGrid.cpp
     )

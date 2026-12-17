@@ -161,6 +161,29 @@ auto makeCurve(std::vector<float> original, std::vector<PitchCorrectionSegment> 
                                                       std::move(segments), hopSize, sampleRate);
 }
 
+bool testReferenceBlobSegmentationUsesEffectivePitchAndOrigin()
+{
+    const double origin = 1.25;
+    const auto curve = std::make_shared<const PitchCurveSnapshot>(
+        std::vector<float>(30, 220.0f), std::vector<float>{},
+        std::vector<PitchCorrectionSegment>{{10, 20, std::vector<float>(10, 330.0f)},
+                                            {20, 30, std::vector<float>(10, 0.0f)}},
+        160, 16000.0, 0, std::vector<F0FrameRange>{}, origin);
+    PitchReferenceSnapshot reference{{0.0, 1.0, 1.0, 1.0}, TimeGridSnapshot::makeIdentity(2.0),
+                                     curve, 2.0f};
+    reference.notes = segmentPitchReferenceNotes(*curve, reference.originalPitchRatio);
+    if (reference.notes.size() != 2 || !nearPitch(reference.notes[0].getAdjustedPitch(), 440.0f)
+        || !nearPitch(reference.notes[1].getAdjustedPitch(), 330.0f)
+        || std::abs(reference.notes[0].startTime - origin) > 1.0e-9
+        || std::abs(reference.notes[1].startTime - (origin + 0.1)) > 1.0e-9
+        || reference.notes[1].endTime >= origin + 0.3)
+        return false;
+
+    auto edited = reference;
+    edited.notes[0].pitchOffset += 1.0f;
+    return !(reference == edited);
+}
+
 bool testTuneUsesCroppedReferencePitchOrigin()
 {
     const auto targetGrid = TimeGridSnapshot::makeIdentity(1.0);
@@ -1520,6 +1543,10 @@ bool testMoveTuneOctaveContinuityAcrossNotes()
 
 int main()
 {
+    if (!testReferenceBlobSegmentationUsesEffectivePitchAndOrigin()) {
+        std::fputs("FAIL: Reference blobs must follow effective pitch and the source-time origin\n", stderr);
+        return 1;
+    }
     if (!testSoloTrimDoesNotInheritWholeSourceHarmony()) {
         std::fputs("FAIL: A solo reference trim must not inherit whole-source harmony\n", stderr);
         return 1;

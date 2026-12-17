@@ -1,4 +1,5 @@
 #include "PitchReferenceSnapshot.h"
+#include "Utils/NoteGenerator.h"
 
 #include <algorithm>
 #include <cmath>
@@ -54,6 +55,23 @@ float effectivePitch(const PitchReferenceSnapshot& region, int frame)
 }
 
 } // namespace
+
+std::vector<Note> segmentPitchReferenceNotes(const PitchCurveSnapshot& curve, float originalPitchRatio)
+{
+    const auto count = static_cast<int>(curve.size());
+    if (originalPitchRatio == 1.0f && !curve.hasCorrectionLayer())
+        return NoteGenerator::generate(curve, 0, count);
+
+    std::vector<float> effectivePitch(curve.size());
+    curve.forEachEffectiveF0Span(0, count, originalPitchRatio,
+        [&](int start, const float* values, int length, float ratio) {
+            std::transform(values, values + length, effectivePitch.begin() + start,
+                [ratio](float hz) { return hz * ratio; });
+        });
+    const PitchCurveSnapshot effectiveCurve(std::move(effectivePitch), curve.getOriginalEnergyRef(),
+        {}, curve.getHopSize(), curve.getSampleRate(), 0, {}, curve.getOriginSeconds());
+    return NoteGenerator::generate(effectiveCurve, 0, count);
+}
 
 PitchReferenceCorrection planPitchReferenceCorrection(
     const PitchReferenceSnapshot& target,

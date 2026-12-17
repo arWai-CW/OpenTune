@@ -40,12 +40,16 @@ struct PitchReferenceSnapshot
             return false;
         for (size_t i = 0; i < notes.size(); ++i) {
             if (notes[i].startTime != other.notes[i].startTime
-                || notes[i].endTime != other.notes[i].endTime)
+                || notes[i].endTime != other.notes[i].endTime
+                || notes[i].pitch != other.notes[i].pitch
+                || notes[i].pitchOffset != other.notes[i].pitchOffset)
                 return false;
         }
         return true;
     }
 };
+
+std::vector<Note> segmentPitchReferenceNotes(const PitchCurveSnapshot& curve, float originalPitchRatio);
 
 struct PitchReferenceCorrection
 {
