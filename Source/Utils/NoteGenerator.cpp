@@ -1,6 +1,7 @@
 #include "NoteGenerator.h"
 #include "PitchCurve.h"
 #include "TimeCoordinate.h"
+#include "../Reference/ConservativeNoteSegmentation.h"
 
 #include <algorithm>
 #include <cmath>
@@ -78,13 +79,15 @@ std::vector<Note> NoteGenerator::generate(
         static_cast<int>(std::ceil(
             TimeCoordinate::millisecondsToSeconds(params.policy.gapBridgeMs) / secondsPerFrame)));
 
+    const auto splits = ConservativeNoteSegmentation::findSplits(
+        f0, startFrame, endFrameExclusive, secondsPerFrame, gapBridgeFrames,
+        params.policy.transitionThresholdCents);
+
     Note               current;
     bool               inNote            = false;
     int                trailingUnvoiced  = 0;
     int                lastVoicedFrame   = -1;
     int                noteStartFrame    = 0;
-    double             segmentPitchSum   = 0.0;
-    int                segmentPitchCount = 0;
     std::vector<float> pitches;
     pitches.reserve(512);
 
@@ -93,6 +96,14 @@ std::vector<Note> NoteGenerator::generate(
         const bool  voiced = (f0val > 0.0f);
 
         if (voiced) {
+            if (inNote && splits[i - startFrame]) {
+                commitNote(out, current, pitches,
+                           (i - noteStartFrame) * secondsPerFrame,
+                           secondsAtFrame(i),
+                           minNoteDuration, tailExtendDuration);
+                inNote = false;
+            }
+
             if (!inNote) {
                 current                 = Note{};
                 noteStartFrame          = i;
@@ -102,42 +113,11 @@ std::vector<Note> NoteGenerator::generate(
                 current.vibratoDepth    = params.vibratoDepth;
                 current.vibratoRate     = params.vibratoRate;
                 current.pitchDriftScale = params.pitchDriftScale;
-                pitches.clear();
-                inNote            = true;
-                trailingUnvoiced  = 0;
-                segmentPitchSum   = 0.0;
-                segmentPitchCount = 0;
-            } else {
-                trailingUnvoiced = 0;
+                inNote = true;
             }
 
-            if (segmentPitchCount > 0) {
-                const float avgPitch = static_cast<float>(segmentPitchSum / static_cast<double>(segmentPitchCount));
-                const float diffFromAvg = (avgPitch > 0.0f)
-                    ? std::abs(1200.0f * std::log2(f0val / avgPitch)) : 0.0f;
-
-                if (diffFromAvg >= params.policy.transitionThresholdCents) {
-                    commitNote(out, current, pitches,
-                               (i - noteStartFrame) * secondsPerFrame,
-                               secondsAtFrame(i),
-                               minNoteDuration, tailExtendDuration);
-
-                    current                 = Note{};
-                    noteStartFrame          = i;
-                    current.startTime       = secondsAtFrame(i);
-                    current.isVoiced        = true;
-                    current.retuneSpeed     = params.retuneSpeed;
-                    current.vibratoDepth    = params.vibratoDepth;
-                    current.vibratoRate     = params.vibratoRate;
-                    current.pitchDriftScale = params.pitchDriftScale;
-                    segmentPitchSum         = 0.0;
-                    segmentPitchCount       = 0;
-                }
-            }
-
+            trailingUnvoiced = 0;
             pitches.push_back(f0val);
-            segmentPitchSum += static_cast<double>(f0val);
-            ++segmentPitchCount;
             lastVoicedFrame = i;
         } else {
             if (inNote) {
@@ -150,8 +130,6 @@ std::vector<Note> NoteGenerator::generate(
                     inNote            = false;
                     trailingUnvoiced  = 0;
                     lastVoicedFrame   = -1;
-                    segmentPitchSum   = 0.0;
-                    segmentPitchCount = 0;
                 }
             }
         }

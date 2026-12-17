@@ -3,7 +3,11 @@
 #include "Utils/PitchCurve.h"
 #include "Utils/TimeCoordinate.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
+#include <initializer_list>
+#include <utility>
 
 namespace {
 using namespace OpenTune;
@@ -38,6 +42,119 @@ std::vector<Note> generate(double origin, float minimumMs, float tailMs, int voi
 double endpoint(int frame, double origin)
 {
     return TimeCoordinate::framesToSeconds(frame, kHop, kSampleRate, origin);
+}
+
+constexpr float kSilence = -10000.0f;
+constexpr double kPi = 3.14159265358979323846;
+
+template <typename Contour>
+void expectSegmentation(const char* name, int frames, Contour centsAt,
+                        std::initializer_list<std::pair<int, int>> notesMs,
+                        float threshold = 80.0f, int first = 0, int last = -1)
+{
+    std::vector<float> f0;
+    for (int i = 0; i < frames; ++i) {
+        const auto cents = centsAt(i);
+        f0.push_back(cents == kSilence ? 0.0f : static_cast<float>(220.0 * std::exp2(cents / 1200.0)));
+    }
+    const PitchCurveSnapshot curve(f0, {}, {}, kHop, kSampleRate);
+    NoteGeneratorParams params;
+    params.policy.transitionThresholdCents = threshold;
+    auto notes = NoteGenerator::generate(curve, first, last < 0 ? frames : last, params);
+    bool matches = notes.size() == notesMs.size();
+    if (matches) {
+        auto actual = notes.begin();
+        for (const auto& [start, end] : notesMs) {
+            matches = matches && std::abs(actual->startTime * 1000.0 - start) < 1e-6
+                              && std::abs(actual->endTime * 1000.0 - end) < 1e-6;
+            ++actual;
+        }
+    }
+    expect(matches, name);
+}
+
+double vibrato(double frame, double depth, double frequency)
+{
+    return depth * std::sin(frame * 0.010 * frequency * 2.0 * kPi);
+}
+
+void testConservativeSegmentation()
+{
+    expectSegmentation("onset scoop is one blob before sustain", 54,
+        [](int i) { return i < 4 ? kSilence : std::min(0, (i - 14) * 65); },
+        {{40, 140}, {140, 555}});
+    expectSegmentation("release fall is one blob after sustain", 54,
+        [](int i) { return i >= 50 ? kSilence : std::min(0, (40 - i) * 65); },
+        {{0, 410}, {410, 515}});
+    expectSegmentation("30 ms onset scoop stays separate", 44,
+        [](int i) { return std::min(0, (i - 3) * 75); }, {{0, 30}, {30, 455}});
+    expectSegmentation("a gentle scoop into a steady plateau stays separate", 54,
+        [](int i) { return std::min(0, (i - 12) * 25); }, {{0, 120}, {120, 555}});
+    expectSegmentation("onset scoop stays separate when sustain has vibrato", 70,
+        [](int i) { return i < 10 ? (i - 10) * 65 : vibrato(i - 10, 80, 5.5); },
+        {{0, 100}, {100, 715}});
+    expectSegmentation("a flat sustain with a scoop and fall keeps both glide boundaries", 21,
+        [](int i) { return std::max(0, std::min({i - 2, 4, 18 - i})) * 75; },
+        {{0, 60}, {60, 150}, {150, 225}});
+
+    for (const auto& [depth, rate] : {std::pair{50, 6.0}, {80, 5.5}, {100, 5.0}, {100, 7.0}}) {
+        expectSegmentation("sustained vibrato is one blob", 65,
+            [&](int i) { return vibrato(i, depth, rate); }, {{0, 665}});
+    }
+    expectSegmentation("a vibrato peak at release is not a fall", 65,
+        [](int i) { return vibrato(i + 0.2, 80, 5.0); }, {{0, 665}});
+    expectSegmentation("wide vibrato slopes at both edges are not glides", 65,
+        [](int i) { return vibrato(i, 120, 4.0); }, {{0, 665}});
+    expectSegmentation("a step within vibrato has one boundary at the jump", 64,
+        [](int i) { return (i < 30 ? 0 : 150) + vibrato(i, 80, 5.5); },
+        {{0, 300}, {300, 655}});
+    for (double rate : {5.0, 5.5}) {
+        expectSegmentation("a semitone step is kept even when vibrato curves into the cut", 65,
+            [rate](int i) { return (i < 30 ? 0 : 100) + vibrato(i, 80, rate); },
+            {{0, 300}, {300, 665}});
+    }
+
+    auto step = [](int i) { return i < 29 ? 0 : 100; };
+    expectSegmentation("semitone legato keeps its step", 60, step, {{0, 290}, {290, 615}});
+    expectSegmentation("a short dip that does not return to the first pitch preserves the step", 65,
+        [](int i) { return i < 30 ? 0 : i == 31 ? 55 : 100; }, {{0, 300}, {300, 665}});
+    expectSegmentation("subrange segmentation uses only the requested contour", 60, step,
+        {{200, 290}, {290, 415}}, 80, 20, 40);
+    auto smallStep = [](int i) { return i < 29 ? 0 : 60; };
+    expectSegmentation("small step stays merged at 80 cents", 60, smallStep, {{0, 615}});
+    expectSegmentation("lowering Note Split reveals the small step", 60, smallStep,
+        {{0, 290}, {290, 615}}, 50);
+    expectSegmentation("slow interior slide does not count as an abrupt legato step", 60,
+        [](int i) { return i <= 28 ? 0 : i >= 32 ? 100 : (i - 28) * 25; }, {{0, 615}});
+
+    for (int duration : {3, 4, 6, 10}) {
+        expectSegmentation("a jump, short plateau, and return make three blobs", 45,
+            [&](int i) { return i >= 20 && i < 20 + duration ? 200 : 0; },
+            {{0, 200}, {200, (20 + duration) * 10}, {(20 + duration) * 10, 465}});
+    }
+    expectSegmentation("a quick grace on vibrato retains both edges", 65,
+        [](int i) { return (i >= 20 && i < 24 ? 200 : 0) + vibrato(i, 80, 5.5); },
+        {{0, 200}, {200, 240}, {240, 665}});
+    expectSegmentation("two steps in the same direction keep a 40 ms passing note", 60,
+        [](int i) { return i < 25 ? 0 : i < 29 ? 100 : 200; },
+        {{0, 250}, {250, 290}, {290, 615}});
+    expectSegmentation("consecutive short passing notes can share a boundary", 70,
+        [](int i) { return i < 25 ? 0 : i < 29 ? 100 : i < 33 ? 200 : 300; },
+        {{0, 250}, {250, 290}, {290, 330}, {330, 715}});
+    expectSegmentation("a grace and its preceding passing note can share a boundary", 70,
+        [](int i) { return i < 25 ? 0 : i < 29 ? 100 : i < 33 ? 300 : 100; },
+        {{0, 250}, {250, 290}, {290, 330}, {330, 715}});
+    expectSegmentation("a one-frame octave tracking error is not a grace", 45,
+        [](int i) { return i == 22 ? 1200 : 0; }, {{0, 465}});
+    expectSegmentation("an immediate one-frame return cannot inflate a sub-threshold hop", 60,
+        [](int i) { return i == 25 ? 65 : 0; }, {{0, 615}});
+
+    expectSegmentation("bridges a one-frame dropout at the same pitch", 55,
+        [](int i) { return i == 24 ? kSilence : 0.0f; }, {{0, 565}});
+    expectSegmentation("keeps the legato boundary across a one-frame dropout", 60,
+        [](int i) { return i == 28 ? kSilence : i < 29 ? 0 : 100; }, {{0, 290}, {290, 615}});
+    expectSegmentation("does not merge across silence beyond the bridge", 55,
+        [](int i) { return i >= 24 && i < 26 ? kSilence : 0.0f; }, {{0, 255}, {260, 565}});
 }
 
 void testLargeCorrectionRequiresFullChunkVocoder()
@@ -96,6 +213,7 @@ int main()
         expect(baseline.front().endTime == endpoint(6, 0), "zero-origin end equals frame 6");
     }
 
+    testConservativeSegmentation();
     testLargeCorrectionRequiresFullChunkVocoder();
     std::printf("NoteGeneratorTests: %d failures\n", g_failures);
     return g_failures;
