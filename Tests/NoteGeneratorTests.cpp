@@ -135,6 +135,8 @@ void testConservativeSegmentation()
         {{0, 250}, {250, 290}, {290, 615}});
     expectSegmentation("a one-frame octave tracking error is not a grace", 45,
         [](int i) { return i == 22 ? 1200 : 0; }, {{0, 465}});
+    expectSegmentation("an immediate one-frame return cannot inflate a sub-threshold hop", 60,
+        [](int i) { return i == 25 ? 65 : 0; }, {{0, 615}});
 
     expectSegmentation("bridges a one-frame dropout at the same pitch", 55,
         [](int i) { return i == 24 ? kSilence : 0.0f; }, {{0, 565}});

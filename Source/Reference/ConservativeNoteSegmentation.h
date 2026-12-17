@@ -38,6 +38,18 @@ inline std::vector<bool> findSplits(const std::vector<float>& f0, int start, int
         return innovation * jump > 0.0 ? innovation : 0.0;
     };
 
+    const auto reversesWithinFrame = [&](int cut, double jump) {
+        if (support < 3)
+            return false;
+        const auto isReturn = [&](double adjacentHop, double outwardHop) {
+            const double reversal = adjacentHop - outwardHop;
+            return adjacentHop * jump < 0.0 && reversal * jump < 0.0
+                && std::abs(reversal) >= std::abs(jump) * 0.6;
+        };
+        return (voiced(cut + 2) && isReturn(at(cut + 1) - at(cut), at(cut + 2) - at(cut + 1)))
+            || (voiced(cut - 3) && isReturn(at(cut - 1) - at(cut - 2), at(cut - 2) - at(cut - 3)));
+    };
+
     const auto fitsLine = [&](int first, int last, double intercept, double slope, double tolerance) {
         for (int i = first; i < last; ++i)
             if (!voiced(i) || std::abs(at(i) - (intercept + slope * (i - first))) > tolerance)
@@ -152,7 +164,7 @@ inline std::vector<bool> findSplits(const std::vector<float>& f0, int start, int
                 && left.back() - left.front() <= spread && right.back() - right.front() <= spread;
             if (!split) {
                 const double jump = jumpAt(cut);
-                if (std::abs(jump) >= std::max(15.0, threshold * 0.7)) {
+                if (std::abs(jump) >= std::max(15.0, threshold * 0.7) && !reversesWithinFrame(cut, jump)) {
                     const double shift = fitAtCut(cut, cut + support, cut)
                                        - fitAtCut(cut - support, cut, cut);
                     split = shift * jump > 0.0
