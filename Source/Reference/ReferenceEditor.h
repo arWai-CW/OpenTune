@@ -95,6 +95,8 @@ private:
     };
 
     std::map<ReferenceLeadIsolation::CacheKey, LeadCacheEntry> leadCache_;
+    using ReferenceNoteCache = std::map<std::pair<std::shared_ptr<const PitchCurveSnapshot>, float>, std::vector<Note>>;
+    ReferenceNoteCache referenceNoteCache_;
     std::vector<ReferenceLeadIsolation::Input> harmonyInputs_;
     LeadAvailability leadAvailability_ = LeadAvailability::noReference;
     std::unique_ptr<juce::ThreadPool> leadWorker_;

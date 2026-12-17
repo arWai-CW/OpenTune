@@ -234,17 +234,17 @@ juce::Rectangle<float> noteRectangle(int x1, int x2, float centerY, float height
 static bool buildNoteBlobPath(
     const Note& note,
     const PianoRollRenderer::RenderContext& ctx,
-    PianoRollRenderer::PlacedContent item,
+    const PitchCurveSnapshot& pitch,
+    const F0Timeline& timeline,
+    const PianoRollTimeMap& map,
+    const AutomationLane* volumeEnvelope,
     float centerY,
     int x1,
     int x2,
     juce::Path& outPath)
 {
-    const auto& pitch = *item.content.ownerSnapshot->pitchCurve;
     const auto& energy = pitch.getOriginalEnergy();
-    const auto& timeline = item.content.f0Timeline;
     const float clipRefMag = pitch.getClipRefMag();
-    const auto* volumeEnvelope = item.content.volumeEnvelope;
     const float halfH = noteBlobHalfHeight(ctx);
     const auto range = timeline.rangeForTimes(note.startTime, note.endTime);
     if (range.isEmpty())
@@ -252,7 +252,7 @@ static bool buildNoteBlobPath(
 
     // F0 与 energy 是两条独立发布的数组（ARA 恢复分别解码、分别发布）：
     // 帧范围先与 energy 长度求交集，短 energy 不得越界采样。
-    if (range.startFrame >= static_cast<int>(energy.size()))
+    if (clipRefMag <= 0.0f || range.startFrame >= static_cast<int>(energy.size()))
         return false;
     const int frameCount = std::min(range.endFrameExclusive,
                                     static_cast<int>(energy.size())) - range.startFrame;
@@ -264,7 +264,7 @@ static bool buildNoteBlobPath(
     {
         const int frame = range.startFrame + i;
         const double sourceTime = timeline.timeAtFrame(frame);
-        frameX[static_cast<size_t>(i)] = juce::jlimit(x1, x2, sourceTimeToScreenX(sourceTime, ctx, item));
+        frameX[static_cast<size_t>(i)] = juce::jlimit(x1, x2, map.sourceToX(sourceTime));
         const float gainDb = volumeEnvelope ? volumeEnvelope->evalAt(sourceTime) : 0.0f;
         // 视觉范围 -14dB ~ +8dB：0dB=1.0 原始大小，超出后饱和（防遮挡/防消失）
         const float gainFactor = juce::jlimit(0.2f, 2.5f, std::pow(10.0f, gainDb / 20.0f));
@@ -307,6 +307,22 @@ static bool buildNoteBlobPath(
 
     outPath = std::move(blob);
     return true;
+}
+
+static bool buildNoteBlobPath(
+    const Note& note,
+    const PianoRollRenderer::RenderContext& ctx,
+    PianoRollRenderer::PlacedContent item,
+    float centerY,
+    int x1,
+    int x2,
+    juce::Path& outPath)
+{
+    const PianoRollTimeMap map(item.placement.projection,
+                              *item.content.committedSnapshot->timeGrid, ctx.coords);
+    return buildNoteBlobPath(note, ctx, *item.content.ownerSnapshot->pitchCurve,
+                             item.content.f0Timeline, map, item.content.volumeEnvelope,
+                             centerY, x1, x2, outPath);
 }
 
 } // namespace
@@ -1513,6 +1529,40 @@ void PianoRollRenderer::drawPitchReference(juce::Graphics& g, const RenderContex
         return;
 
     const PianoRollTimeMap map(placement, *reference.timeGrid, ctx.coords);
+    juce::Graphics::ScopedSaveState saved(g);
+    if (!g.reduceClipRegion(left, 0, right - left, ctx.height))
+        return;
+
+    const auto clip = g.getClipBounds();
+    const double sourceLeft = map.xToSource(clip.getX() - 1);
+    const double sourceRight = map.xToSource(clip.getRight() + 1);
+    auto note = std::lower_bound(reference.notes.begin(), reference.notes.end(), sourceLeft,
+        [](const Note& candidate, double time) { return candidate.startTime < time; });
+    if (note != reference.notes.begin())
+        --note;
+
+    const auto blobColour = juce::Colour(0xff58c9d8);
+    for (; note != reference.notes.end() && note->startTime < sourceRight; ++note)
+    {
+        const float pitch = note->getAdjustedPitch();
+        if (!(pitch > 0.0f) || !std::isfinite(pitch) || note->endTime <= sourceLeft)
+            continue;
+        const auto span = notePixels(map.sourceToX(note->startTime), map.sourceToX(note->endTime));
+        const float centerY = ctx.coords.freqToY(pitch);
+        juce::Path blob;
+        if (!buildNoteBlobPath(*note, ctx, curve, timeline, map, nullptr, centerY,
+                               span.getStart(), span.getEnd(), blob))
+        {
+            const float halfHeight = ctx.pixelsPerSemitone * 0.38f;
+            blob.addRoundedRectangle(noteRectangle(span.getStart(), span.getEnd(), centerY,
+                                                   2.0f * halfHeight), halfHeight);
+        }
+        g.setColour(blobColour.withAlpha(0.25f));
+        g.fillPath(blob);
+        g.setColour(blobColour.withAlpha(0.62f));
+        g.strokePath(blob, juce::PathStrokeType(0.9f));
+    }
+
     const auto frames = timeline.rangeForTimesWithMargin(map.xToSource(left), map.xToSource(right), 2);
     const auto segments = buildF0VisualSegments(nullptr, frames.endFrameExclusive,
         [&](int frame) { return static_cast<float>(map.sourceToXExact(timeline.timeAtFrame(frame))); },
@@ -1522,8 +1572,6 @@ void PianoRollRenderer::drawPitchReference(juce::Graphics& g, const RenderContex
                                           reference.originalPitchRatio, sink);
         }, static_cast<float>(left), static_cast<float>(right));
 
-    juce::Graphics::ScopedSaveState saved(g);
-    g.reduceClipRegion(left, 0, right - left, ctx.height);
     // On Neutral Gray the default light gray blends into the UI, so the reference gets its own hue.
     const bool neutralGray = UIColors::currentThemeId() == ThemeId::NeutralGray;
     g.setColour(neutralGray ? juce::Colour(0xFF9BD67A).withAlpha(0.9f)

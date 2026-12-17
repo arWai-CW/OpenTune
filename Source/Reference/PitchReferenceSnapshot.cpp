@@ -1,4 +1,6 @@
 #include "PitchReferenceSnapshot.h"
+#include "Content/ContentPatchGeometry.h"
+#include "Utils/NoteGenerator.h"
 
 #include <algorithm>
 #include <cmath>
@@ -54,6 +56,75 @@ float effectivePitch(const PitchReferenceSnapshot& region, int frame)
 }
 
 } // namespace
+
+std::vector<Note> projectStoredPitchReferenceNotes(const PitchReferenceSnapshot& reference,
+                                                 const std::vector<Note>& storedNotes)
+{
+    auto notes = storedNotes;
+    if (!canSample(reference) || notes.empty())
+        return notes;
+
+    const auto& curve = *reference.curve;
+    const auto timeline = F0Timeline::forCurve(curve);
+    const auto& segments = curve.getCorrectionSegments();
+    if (std::none_of(segments.begin(), segments.end(), [](const auto& segment) {
+            return isManualCorrectionSource(segment.source);
+        }))
+        return notes;
+
+    const auto& projection = reference.projection;
+    const auto& grid = *reference.timeGrid;
+    const int clipStart = timeline.exclusiveFrameAt(grid.tauInverse(projection.contentStartSeconds));
+    const int clipEnd = timeline.exclusiveFrameAt(
+        grid.tauInverse(projection.contentStartSeconds + projection.contentDurationSeconds));
+
+    std::vector<float> manualPitches;
+    for (auto& note : notes) {
+        auto body = noteFrameBody(note, timeline);
+        body.startFrame = std::max(body.startFrame, clipStart);
+        body.endFrameExclusive = std::min(body.endFrameExclusive, clipEnd);
+        if (body.isEmpty())
+            continue;
+        auto segment = std::lower_bound(segments.begin(), segments.end(), body.startFrame,
+            [](const auto& candidate, int frame) { return candidate.endFrame <= frame; });
+        manualPitches.clear();
+        for (; segment != segments.end() && segment->startFrame < body.endFrameExclusive; ++segment) {
+            if (!isManualCorrectionSource(segment->source))
+                continue;
+            const int first = std::max(body.startFrame, segment->startFrame);
+            const int end = std::min(body.endFrameExclusive, segment->endFrame);
+            for (int frame = first; frame < end; ++frame) {
+                const auto offset = static_cast<size_t>(frame - segment->startFrame);
+                if (offset < segment->f0Data.size() && isVoiced(segment->f0Data[offset]))
+                    manualPitches.push_back(segment->f0Data[offset]);
+            }
+        }
+        if (!manualPitches.empty()) {
+            const auto median = manualPitches.begin() + manualPitches.size() / 2;
+            std::nth_element(manualPitches.begin(), median, manualPitches.end());
+            note.pitch = *median;
+            note.pitchOffset = 0.0f;
+        }
+    }
+    return notes;
+}
+
+std::vector<Note> segmentPitchReferenceNotes(const PitchCurveSnapshot& curve, float originalPitchRatio)
+{
+    const auto count = static_cast<int>(curve.size());
+    if (originalPitchRatio == 1.0f && !curve.hasCorrectionLayer())
+        return NoteGenerator::generate(curve, 0, count);
+
+    std::vector<float> effectivePitch(curve.size());
+    curve.forEachEffectiveF0Span(0, count, originalPitchRatio,
+        [&](int start, const float* values, int length, float ratio) {
+            std::transform(values, values + length, effectivePitch.begin() + start,
+                [ratio](float hz) { return hz * ratio; });
+        });
+    const PitchCurveSnapshot effectiveCurve(std::move(effectivePitch), curve.getOriginalEnergyRef(),
+        {}, curve.getHopSize(), curve.getSampleRate(), 0, {}, curve.getOriginSeconds());
+    return NoteGenerator::generate(effectiveCurve, 0, count);
+}
 
 PitchReferenceCorrection planPitchReferenceCorrection(
     const PitchReferenceSnapshot& target,

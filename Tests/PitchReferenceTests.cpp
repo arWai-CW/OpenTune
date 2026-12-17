@@ -161,6 +161,93 @@ auto makeCurve(std::vector<float> original, std::vector<PitchCorrectionSegment> 
                                                       std::move(segments), hopSize, sampleRate);
 }
 
+bool testReferenceBlobSegmentationUsesEffectivePitchAndOrigin()
+{
+    const double origin = 1.25;
+    const auto curve = std::make_shared<const PitchCurveSnapshot>(
+        std::vector<float>(30, 220.0f), std::vector<float>{},
+        std::vector<PitchCorrectionSegment>{{10, 20, std::vector<float>(10, 330.0f)},
+                                            {20, 30, std::vector<float>(10, 0.0f)}},
+        160, 16000.0, 0, std::vector<F0FrameRange>{}, origin);
+    PitchReferenceSnapshot reference{{0.0, 1.0, 1.0, 1.0}, TimeGridSnapshot::makeIdentity(2.0),
+                                     curve, 2.0f};
+    reference.notes = segmentPitchReferenceNotes(*curve, reference.originalPitchRatio);
+    if (reference.notes.size() != 2 || !nearPitch(reference.notes[0].getAdjustedPitch(), 440.0f)
+        || !nearPitch(reference.notes[1].getAdjustedPitch(), 330.0f)
+        || std::abs(reference.notes[0].startTime - origin) > 1.0e-9
+        || std::abs(reference.notes[1].startTime - (origin + 0.1)) > 1.0e-9
+        || reference.notes[1].endTime >= origin + 0.3)
+        return false;
+
+    auto edited = reference;
+    edited.notes[0].pitchOffset += 1.0f;
+    return !(reference == edited);
+}
+
+bool testReferenceBlobsPreserveStoredTopologyForManualPitchCorrections()
+{
+    std::vector<float> original(90, 220.0f);
+    std::fill(original.begin() + 30, original.begin() + 60, 440.0f);
+    Note corrected;
+    corrected.endTime = 0.3;
+    corrected.pitch = 220.0f;
+    corrected.pitchOffset = 1.0f;
+    Note unaffected;
+    unaffected.startTime = 0.6;
+    unaffected.endTime = 0.9;
+    unaffected.pitch = 220.0f;
+    unaffected.pitchOffset = -1.0f;
+    const std::vector<Note> stored{corrected, unaffected};
+    using Source = PitchCorrectionSegment::Source;
+    const auto curveWith = [&](Source source) {
+        return makeCurve(original, {{10, 20, std::vector<float>(10, 330.0f), source}}, 160, 16000.0);
+    };
+    const auto grid = TimeGridSnapshot::makeIdentity(0.9);
+    for (const auto source : {Source::HandDraw, Source::LineAnchor}) {
+        const PitchReferenceSnapshot reference{{0.0, 0.9, 0.0, 0.9}, grid, curveWith(source)};
+        const auto notes = projectStoredPitchReferenceNotes(reference, stored);
+        if (notes.size() != 2 || !nearPitch(notes[0].getAdjustedPitch(), 330.0f)
+            || notes[0].startTime != corrected.startTime || notes[0].endTime != corrected.endTime
+            || notes[1].startTime != unaffected.startTime || notes[1].endTime != unaffected.endTime
+            || notes[1].pitch != unaffected.pitch || notes[1].pitchOffset != unaffected.pitchOffset
+            || !projectStoredPitchReferenceNotes(reference, {}).empty())
+            return false;
+    }
+    const PitchReferenceSnapshot reference{{0.0, 0.9, 0.0, 0.9}, grid, curveWith(Source::NoteBased)};
+    const auto noteBased = projectStoredPitchReferenceNotes(reference, stored);
+    return noteBased.size() == 2 && noteBased[0].pitch == corrected.pitch
+        && noteBased[0].pitchOffset == corrected.pitchOffset;
+}
+
+bool testReferenceBlobPitchIgnoresManualFramesOutsideWarpedTrim()
+{
+    const auto grid = TimeGridSnapshot::makeFromHandles({
+        {1, 0.0, 0.0, HandleKind::ClipStart},
+        {2, 0.2, 0.4, HandleKind::UserAdded},
+        {3, 0.4, 0.5, HandleKind::UserAdded},
+        {4, 0.9, 0.9, HandleKind::ClipEnd},
+    });
+    if (!grid)
+        return false;
+
+    std::vector<float> correction(15, 330.0f);
+    std::fill(correction.begin() + 10, correction.end(), 440.0f);
+    const auto curve = makeCurve(std::vector<float>(90, 220.0f),
+        {{10, 25, correction, PitchCorrectionSegment::Source::HandDraw}}, 160, 16000.0);
+    Note note;
+    note.endTime = 0.6;
+    note.pitch = 220.0f;
+    const std::vector<Note> stored{note};
+    PitchReferenceSnapshot reference{{4.0, 0.5, 0.4, 0.5}, grid, curve};
+    const auto partiallyCropped = projectStoredPitchReferenceNotes(reference, stored);
+    if (partiallyCropped.size() != 1 || !nearPitch(partiallyCropped[0].getAdjustedPitch(), 440.0f))
+        return false;
+
+    reference.projection = {4.0, 0.4, 0.5, 0.4};
+    const auto fullyCropped = projectStoredPitchReferenceNotes(reference, stored);
+    return fullyCropped.size() == 1 && nearPitch(fullyCropped[0].getAdjustedPitch(), note.pitch);
+}
+
 bool testTuneUsesCroppedReferencePitchOrigin()
 {
     const auto targetGrid = TimeGridSnapshot::makeIdentity(1.0);
@@ -1520,6 +1607,18 @@ bool testMoveTuneOctaveContinuityAcrossNotes()
 
 int main()
 {
+    if (!testReferenceBlobSegmentationUsesEffectivePitchAndOrigin()) {
+        std::fputs("FAIL: Reference blobs must follow effective pitch and the source-time origin\n", stderr);
+        return 1;
+    }
+    if (!testReferenceBlobsPreserveStoredTopologyForManualPitchCorrections()) {
+        std::fputs("FAIL: Manual pitch corrections must update blobs without restoring deleted reference notes\n", stderr);
+        return 1;
+    }
+    if (!testReferenceBlobPitchIgnoresManualFramesOutsideWarpedTrim()) {
+        std::fputs("FAIL: Reference blobs must ignore manual pitch outside the warped host trim\n", stderr);
+        return 1;
+    }
     if (!testSoloTrimDoesNotInheritWholeSourceHarmony()) {
         std::fputs("FAIL: A solo reference trim must not inherit whole-source harmony\n", stderr);
         return 1;

@@ -282,6 +282,7 @@ void ReferenceEditor::setPitchReferenceTrack(juce::ARARegionSequence* track)
     pitchReferenceTrack_ = track;
     if (pitchReferenceTrack_ != nullptr)
         pitchReferenceTrack_->addListener(this);
+    referenceNoteCache_.clear();
     pianoRoll_.setPitchReferences({});
     // 使用者選了參考軌就是希望看到它的音高參考線：若軌上 clip 尚未分析
     // （從未 Read、或文件 rebind 丟失分析後只被物化），此處主動觸發分析。
@@ -734,6 +735,7 @@ void ReferenceEditor::syncOverlay(const juce::ARARegionSequence* focusedTrack, C
     refreshLeadModelVersion();
     auto* dc = processorRef_.getDocumentController();
     std::vector<PitchReferenceSnapshot> references;
+    ReferenceNoteCache nextNoteCache;
     std::vector<ReferenceLeadIsolation::Input> unknown;
     std::set<ContentKey> currentContents;
     std::set<ReferenceLeadIsolation::CacheKey> seen;
@@ -784,7 +786,24 @@ void ReferenceEditor::syncOverlay(const juce::ARARegionSequence* focusedTrack, C
             }
             if (showReferences && region.contentKey != activeContent
                 && std::find(scope.begin(), scope.end(), region.playbackRegion) == scope.end())
+            {
+                if (reference.curve == content->pitchCurve
+                    && (content->noteTopologyInitialized || !content->notes.empty()))
+                    reference.notes = projectStoredPitchReferenceNotes(reference, content->notes);
+                else if (reference.curve != nullptr)
+                {
+                    const auto key = std::make_pair(reference.curve, reference.originalPitchRatio);
+                    auto [it, inserted] = nextNoteCache.try_emplace(key);
+                    if (inserted)
+                    {
+                        const auto cached = referenceNoteCache_.find(key);
+                        it->second = cached != referenceNoteCache_.end() ? std::move(cached->second)
+                            : segmentPitchReferenceNotes(*reference.curve, reference.originalPitchRatio);
+                    }
+                    reference.notes = it->second;
+                }
                 references.push_back(std::move(reference));
+            }
         }
     }
     for (auto it = leadCache_.begin(); it != leadCache_.end();)
@@ -793,6 +812,7 @@ void ReferenceEditor::syncOverlay(const juce::ARARegionSequence* focusedTrack, C
             it = leadCache_.erase(it);
         else
             ++it;
+    referenceNoteCache_ = std::move(nextNoteCache);
     pianoRoll_.setPitchReferences(std::move(references));
     leadAvailability_ = pitchReferenceTrack_ == nullptr ? LeadAvailability::noReference
         : (waitingForOriginalPitch || !unknown.empty() || (leadRun_ != nullptr && !isolatingLead_))

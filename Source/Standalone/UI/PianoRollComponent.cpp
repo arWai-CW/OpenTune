@@ -3600,11 +3600,11 @@ void PianoRollComponent::drawContent(juce::Graphics& g, const ViewportState& vie
     for (const auto& placedContent : placed)
         renderer_->drawUnvoicedFrameBands(g, renderCtx, placedContent);
 
-    for (const auto& placedContent : placed)
-        renderer_->drawNotes(g, renderCtx, placedContent);
-
     for (const auto& reference : pitchReferences_)
         renderer_->drawPitchReference(g, renderCtx, reference);
+
+    for (const auto& placedContent : placed)
+        renderer_->drawNotes(g, renderCtx, placedContent);
 
     // F0 投影点列缓存：解析在 drawF0Curve 的绘制开关判定之后（两条 F0 线都隐藏
     // 时不构建投影），pass 末尾清除未命中条目。
