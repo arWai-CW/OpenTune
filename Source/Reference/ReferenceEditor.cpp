@@ -789,7 +789,7 @@ void ReferenceEditor::syncOverlay(const juce::ARARegionSequence* focusedTrack, C
             {
                 if (reference.curve == content->pitchCurve
                     && (content->noteTopologyInitialized || !content->notes.empty()))
-                    reference.notes = projectStoredPitchReferenceNotes(*reference.curve, content->notes);
+                    reference.notes = projectStoredPitchReferenceNotes(reference, content->notes);
                 else if (reference.curve != nullptr)
                 {
                     const auto key = std::make_pair(reference.curve, reference.originalPitchRatio);

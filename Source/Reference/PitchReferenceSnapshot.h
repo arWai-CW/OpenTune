@@ -49,7 +49,7 @@ struct PitchReferenceSnapshot
     }
 };
 
-std::vector<Note> projectStoredPitchReferenceNotes(const PitchCurveSnapshot& curve,
+std::vector<Note> projectStoredPitchReferenceNotes(const PitchReferenceSnapshot& reference,
                                                  const std::vector<Note>& storedNotes);
 std::vector<Note> segmentPitchReferenceNotes(const PitchCurveSnapshot& curve, float originalPitchRatio);
 

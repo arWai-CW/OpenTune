@@ -57,20 +57,32 @@ float effectivePitch(const PitchReferenceSnapshot& region, int frame)
 
 } // namespace
 
-std::vector<Note> projectStoredPitchReferenceNotes(const PitchCurveSnapshot& curve,
+std::vector<Note> projectStoredPitchReferenceNotes(const PitchReferenceSnapshot& reference,
                                                  const std::vector<Note>& storedNotes)
 {
     auto notes = storedNotes;
+    if (!canSample(reference) || notes.empty())
+        return notes;
+
+    const auto& curve = *reference.curve;
     const auto timeline = F0Timeline::forCurve(curve);
     const auto& segments = curve.getCorrectionSegments();
-    if (timeline.isEmpty() || std::none_of(segments.begin(), segments.end(), [](const auto& segment) {
+    if (std::none_of(segments.begin(), segments.end(), [](const auto& segment) {
             return isManualCorrectionSource(segment.source);
         }))
         return notes;
 
+    const auto& projection = reference.projection;
+    const auto& grid = *reference.timeGrid;
+    const int clipStart = timeline.exclusiveFrameAt(grid.tauInverse(projection.contentStartSeconds));
+    const int clipEnd = timeline.exclusiveFrameAt(
+        grid.tauInverse(projection.contentStartSeconds + projection.contentDurationSeconds));
+
     std::vector<float> manualPitches;
     for (auto& note : notes) {
-        const auto body = noteFrameBody(note, timeline);
+        auto body = noteFrameBody(note, timeline);
+        body.startFrame = std::max(body.startFrame, clipStart);
+        body.endFrameExclusive = std::min(body.endFrameExclusive, clipEnd);
         if (body.isEmpty())
             continue;
         auto segment = std::lower_bound(segments.begin(), segments.end(), body.startFrame,
