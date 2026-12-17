@@ -155,7 +155,8 @@ inline std::vector<bool> findSplits(const std::vector<float>& f0, int start, int
                 if (std::abs(jump) >= std::max(15.0, threshold * 0.7)) {
                     const double shift = fitAtCut(cut, cut + support, cut)
                                        - fitAtCut(cut - support, cut, cut);
-                    split = std::abs(shift) >= threshold && shift * jump > 0.0;
+                    split = shift * jump > 0.0
+                        && std::max(std::abs(shift), std::abs(jump)) >= threshold;
                 }
             }
             if (split) {

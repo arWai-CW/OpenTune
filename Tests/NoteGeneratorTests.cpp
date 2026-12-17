@@ -105,6 +105,11 @@ void testConservativeSegmentation()
     expectSegmentation("a step within vibrato has one boundary at the jump", 64,
         [](int i) { return (i < 30 ? 0 : 150) + vibrato(i, 80, 5.5); },
         {{0, 300}, {300, 655}});
+    for (double rate : {5.0, 5.5}) {
+        expectSegmentation("a semitone step is kept even when vibrato curves into the cut", 65,
+            [rate](int i) { return (i < 30 ? 0 : 100) + vibrato(i, 80, rate); },
+            {{0, 300}, {300, 665}});
+    }
 
     auto step = [](int i) { return i < 29 ? 0 : 100; };
     expectSegmentation("semitone legato keeps its step", 60, step, {{0, 290}, {290, 615}});
