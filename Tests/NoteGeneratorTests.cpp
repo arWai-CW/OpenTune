@@ -93,6 +93,9 @@ void testConservativeSegmentation()
     expectSegmentation("onset scoop stays separate when sustain has vibrato", 70,
         [](int i) { return i < 10 ? (i - 10) * 65 : vibrato(i - 10, 80, 5.5); },
         {{0, 100}, {100, 715}});
+    expectSegmentation("a flat sustain with a scoop and fall keeps both glide boundaries", 21,
+        [](int i) { return std::max(0, std::min({i - 2, 4, 18 - i})) * 75; },
+        {{0, 60}, {60, 150}, {150, 225}});
 
     for (const auto& [depth, rate] : {std::pair{50, 6.0}, {80, 5.5}, {100, 5.0}, {100, 7.0}}) {
         expectSegmentation("sustained vibrato is one blob", 65,

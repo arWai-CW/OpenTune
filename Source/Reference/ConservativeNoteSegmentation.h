@@ -96,6 +96,9 @@ inline std::vector<bool> findSplits(const std::vector<float>& f0, int start, int
                 || clearance < std::max(40.0, threshold * 0.5))
                 continue;
 
+            if (farthest - clearance <= 8.0)
+                return landing;
+
             const int lookAheadEnd = std::min(remaining - 2, landing + framesFor(0.250));
             bool returnsToEdge = false;
             for (int i = landing + support; i < lookAheadEnd; ++i) {
