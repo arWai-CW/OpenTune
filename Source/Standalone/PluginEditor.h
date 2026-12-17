@@ -205,6 +205,8 @@ private:
     void applyResolvedScaleForPlacementContent(int trackId, int placementIndex);
     void syncPianoRollFromPlacementSelection(int trackId, int placementIndex);
     void syncActiveContentFromProcessor(int trackId, int placementIndex, bool initializeSelection);
+    void rememberPianoRollViewport();
+    bool restorePianoRollVerticalViewport();
     void syncActiveSelectionFromProcessor();
     void applyPlacementSelectionContext(int trackId, uint64_t placementId);
     std::optional<StandaloneUiControl::SelectionPlan> planPlacementSelectionContext(
@@ -331,6 +333,7 @@ private:
     ProjectSession projectSession_;
 
     bool isWorkspaceView_ = true;
+    std::optional<PianoRollPlacementIdentity> pianoRollPlacementIdentity_;
     bool externalEditActive_ = false;
     juce::File externalEditSessionDir_;
     std::optional<ExternalEditDocument> externalEditDocument_;

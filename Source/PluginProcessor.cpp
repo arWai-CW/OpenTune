@@ -4773,6 +4773,7 @@ void OpenTuneAudioProcessor::clearContentTransientState()
     JUCE_ASSERT_MESSAGE_THREAD
     // A new project can reuse both content keys and revisions.
     ++contentTransientEpoch_;
+    pianoRollSession_.remembered.clear();
     f0ExtractionService_->cancelAllProcessorRequests();
     pendingTimeToolSeedKeys_.clear();
     lastCompletedRenderGeneration_.clear();

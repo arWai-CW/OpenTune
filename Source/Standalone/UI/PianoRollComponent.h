@@ -21,6 +21,7 @@
 #include <juce_audio_basics/juce_audio_basics.h>
 #include "Utils/PlayHeadPresentation.h"
 #include "ViewMapper.h"
+#include "PianoRoll/PitchOverview.h"
 #include "ToolIds.h"
 #include "UIColors.h"
 #include "Utils/F0Timeline.h"
@@ -73,8 +74,7 @@ struct PianoRollComponentTestProbe;
 // PianoRollComponent — piano roll editor with retained-image rendering.
 // ============================================================================
 
-class PianoRollComponent : public juce::Component,
-                           public juce::ScrollBar::Listener {
+class PianoRollComponent : public juce::Component {
 public:
     /** 钢琴卷帘完整镜头状态：横向 camera + 纵向缩放 + 纵向偏移。 */
     struct ViewportState
@@ -381,7 +381,6 @@ public:
      *  ToolHandler 唯一判定并经 toolCtx.openEqPreview 直通。 */
     void openEqPopupForSelection(int primaryIndex, bool fromKeyboard = false);
 
-    void scrollBarMoved(juce::ScrollBar* scrollBar, double newRangeStart) override;
     void updateScrollBars();
     bool handleViewportShortcut(const juce::KeyPress& key);
 
@@ -421,6 +420,7 @@ private:
     // 唯一构建点在 paint：全量/条带栅格与 overlay 消费同一集合
     using Item  = PianoRollRenderer::ContentRenderItem;
     using Items = PianoRollRenderer::ContentRenderItems;   // std::map<ContentKey, Item>
+    void drawPitchOverview(juce::Graphics& g, const Items* items) const;
     Items buildContentRenderItems();
     std::optional<Item> buildContentRenderItem(ContentKey key) const;
     void rasterizeContentSurfaces(const Items& items);
@@ -501,7 +501,7 @@ private:
 
     bool tryConsumeInitialF0View(ContentKey contentKey);
 
-    juce::ScrollBar verticalScrollBar_{ true };
+    PitchOverview pitchOverview_;
     SmallButton scrollModeToggleButton_;
     SmallButton timeUnitToggleButton_;
 
@@ -924,9 +924,6 @@ private:
     int pressedPianoKey_ = -1;
 
     std::unique_ptr<juce::VBlankAttachment> scrollVBlankAttachment_;
-
-    // OpenDyne：双击滚动条 → 缩放到全部音符
-    std::unique_ptr<juce::MouseListener> fitToAllNotesOnDoubleClick_;
 
     // per-note EQ 预览弹窗：PianoRollComponent 唯一持有，不经过任何中间转发层
     std::unique_ptr<EqPopupComponent> eqPopup_;

@@ -7,6 +7,7 @@
 #include "Standalone/UI/PianoRoll/EqPopupComponent.h"
 #include "Standalone/UI/PianoRoll/PianoRollTimeMap.h"
 #include "Standalone/UI/PianoRoll/PianoRollToolHandler.h"
+#include "Standalone/UI/PianoRoll/PitchOverviewNotes.h"
 #include "Standalone/UI/PianoRoll/WaveformPreheatPlanner.h"
 #include "Utils/LocalizationManager.h"
 #include "Utils/PlayHeadState.h"
@@ -2936,9 +2937,47 @@ static bool verifyEraserAtMovedRegionEdge()
     return true;
 }
 
+static bool verifyPitchOverviewNotes()
+{
+    const auto grid = OpenTune::TimeGridSnapshot::makeFromHandles({
+        {1, 0.0, 0.0, OpenTune::HandleKind::ClipStart},
+        {2, 2.0, 3.0, OpenTune::HandleKind::UserAdded},
+        {3, 6.0, 6.0, OpenTune::HandleKind::ClipEnd}
+    });
+    if (!grid)
+        return false;
+
+    const OpenTune::ViewMapper coords;
+    const OpenTune::PianoRollTimeMap map({10.0, 3.0, 2.0, 3.0}, *grid, coords);
+    std::vector<OpenTune::Note> notes(5);
+    notes[0].startTime = 0.5; notes[0].endTime = 1.0; notes[0].pitch = 330.0f;
+    notes[1].startTime = 1.0; notes[1].endTime = 3.0; notes[1].pitch = 220.0f;
+    notes[2].startTime = 2.0; notes[2].endTime = 2.5; notes[2].pitch = 440.0f;
+    notes[2].pitchOffset = 12.0f;
+    notes[3].startTime = 3.0; notes[3].endTime = 4.0; notes[3].pitch = 550.0f;
+    notes[4].startTime = 4.7; notes[4].endTime = 5.0; notes[4].pitch = 660.0f;
+
+    std::vector<float> pitches;
+    const auto collect = [&](float pitch) { pitches.push_back(pitch); };
+    OpenTune::visitOverviewNotePitches(notes, map, 11.0, 11.5, collect);
+    if (pitches != std::vector<float>{coords.freqToMidi(220.0f), coords.freqToMidi(880.0f)}) {
+        std::fputs("Pitch overview did not use stretched time and adjusted pitch\n", stderr);
+        return false;
+    }
+    pitches.clear();
+    OpenTune::visitOverviewNotePitches(notes, map, 9.0, 14.0, collect);
+    if (pitches.size() != 3) {
+        std::fputs("Pitch overview included notes outside the trimmed placement\n", stderr);
+        return false;
+    }
+    return true;
+}
+
 int main()
 {
     juce::ScopedJuceInitialiser_GUI gui;
+    if (!verifyPitchOverviewNotes())
+        return 1;
     if (!verifyMixedPitchControlReset())
         return 1;
     if (!verifyTimeToolNoteEdgeDrag())
