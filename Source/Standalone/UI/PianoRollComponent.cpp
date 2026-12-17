@@ -38,26 +38,9 @@
 #include "PianoRoll/PianoRollTimeMap.h"
 #include "PianoRoll/PianoRollInteractionPolicy.h"
 #include "PianoRoll/WaveformPreheatPlanner.h"
+#include "PianoRoll/PitchOverviewNotes.h"
 #include "../../PluginProcessor.h"
 namespace OpenTune {
-
-namespace {
-
-/// OpenDyne：双击滚动条 → 缩放到全部音符
-class FitToAllNotesOnDoubleClick : public juce::MouseListener
-{
-public:
-    explicit FitToAllNotesOnDoubleClick(PianoRollComponent& owner) : owner_(owner) {}
-    void mouseDoubleClick(const juce::MouseEvent&) override
-    {
-        if (owner_.isOpenDyne())
-            owner_.fitToAllNotes();
-    }
-private:
-    PianoRollComponent& owner_;
-};
-
-} // namespace
 
 // Per-note UIA child. It is a transparent component so that AccessibilityHandler's
 // component hierarchy exposes each note as a list item when accessibility mode is on.
@@ -116,16 +99,17 @@ private:
 
 void PianoRollComponent::initializeUIComponents() {
     setWantsKeyboardFocus(true);
-    addAndMakeVisible(verticalScrollBar_);
-    verticalScrollBar_.addListener(this);
-    verticalScrollBar_.setAutoHide(false);
-    // 滚动条像素由 owner paint 在原层位手动绘制（paintEntireComponent）；
-    // 零 alpha 让 JUCE 跳过子组件自身的绘制，bounds/输入/listener 不变
-    verticalScrollBar_.setAlpha(0.0f);
-
-    // OpenDyne：双击滚动条 = 缩放到全部音符
-    fitToAllNotesOnDoubleClick_ = std::make_unique<FitToAllNotesOnDoubleClick>(*this);
-    verticalScrollBar_.addMouseListener(fitToAllNotesOnDoubleClick_.get(), false);
+    addAndMakeVisible(pitchOverview_);
+    pitchOverview_.onNavigate = [this](float offset) {
+        if (offset != verticalScrollOffset_) {
+            verticalScrollOffset_ = offset;
+            applyVerticalPan();
+        }
+    };
+    pitchOverview_.onFit = [this] {
+        if (isOpenDyne())
+            fitToAllNotes();
+    };
 
     scrollModeToggleButton_.setButtonText(scrollMode_ == ScrollMode::Continuous ? LOC(kScrollContinuous) : LOC(kScrollPage));
     scrollModeToggleButton_.setFontHeight(11.0f);
@@ -1846,8 +1830,6 @@ PianoRollComponent::PianoRollComponent(const PlayHeadState& playHeadState,
     initializeUIComponents();
     initializeRenderer();
     initializeToolHandler();
-    // The vertical scroll bar is mouse-only; NVDA read it as "scroll bar 0".
-    verticalScrollBar_.setAccessible(false);
 }
 
 PianoRollComponent::~PianoRollComponent() {
@@ -1858,7 +1840,6 @@ PianoRollComponent::~PianoRollComponent() {
         noteAudition_->stop();
     stopNotePitchAudition();
     scrollVBlankAttachment_.reset();
-    verticalScrollBar_.removeListener(this);
 }
 
 void PianoRollComponent::setProcessor(OpenTuneAudioProcessor* processor)
@@ -2385,6 +2366,7 @@ juce::Rectangle<int> PianoRollComponent::getLineAnchorPreviewBounds() const
 
 void PianoRollComponent::invalidateLiveNotes(const std::vector<Note>& beforeNotes, const std::vector<Note>& afterNotes)
 {
+    repaint(pitchOverview_.getBounds());
     // 一次活动读取：旧/新音符矩形经各活动 placement 自己的映射投影（同 key 多
     // placement 逐一覆盖），端点裁剪与 F0 选区派生共用同一 committed 快照
     const double buildT0 = OpenTune::TimeCoordinate::monotonicMilliseconds();
@@ -3152,15 +3134,7 @@ void PianoRollComponent::paint(juce::Graphics& g)
         }
     }
 
-    // 滚动条：组件 alpha=0 已从 JUCE 子组件绘制路径跳过，owner 在原层位（底图之后、overlay 之前）手动绘制
-    {
-        juce::Graphics::ScopedSaveState scrollbarSave(g);
-        if (g.reduceClipRegion(verticalScrollBar_.getBounds()))
-        {
-            g.setOrigin(verticalScrollBar_.getPosition());
-            verticalScrollBar_.paintEntireComponent(g, true);
-        }
-    }
+    drawPitchOverview(g, paintItems ? &*paintItems : nullptr);
 
     // overlay 七项：本轮确曾构建集合时共享之（含合法空集合）；
     // 干净 blit 路径 shared 为空，activeContent 惰性按需构建
@@ -4172,7 +4146,7 @@ void PianoRollComponent::resized() {
 
     auto bounds = getLocalBounds();
 
-    verticalScrollBar_.setBounds(bounds.removeFromRight(UIColors::scrollBarThickness));
+    pitchOverview_.setBounds(bounds.removeFromRight(UIColors::scrollBarThickness).withTrimmedTop(rulerHeight_));
 
     const float maxVerticalScroll = juce::jmax(0.0f, getTotalHeight() - static_cast<float>(getTimelineContentViewportHeight()));
     verticalScrollOffset_ = juce::jlimit(0.0f, maxVerticalScroll, verticalScrollOffset_);
@@ -4703,7 +4677,7 @@ void PianoRollComponent::requestThemeRedraw() {
 juce::Rectangle<int> PianoRollComponent::getTimelineViewportBounds() const
 {
     // 水平滚动条已由 TimelineOverview 永久替代；垂直滚动条在右侧占位。
-    const int viewportWidth = juce::jmax(0, getWidth() - verticalScrollBar_.getWidth());
+    const int viewportWidth = juce::jmax(0, getWidth() - pitchOverview_.getWidth());
     return { 0, 0, viewportWidth, getHeight() };
 }
 
@@ -4822,35 +4796,22 @@ bool PianoRollComponent::tryConsumeInitialF0View(ContentKey contentKey)
     const PianoRollTimeMap timeMap(projection, *snapshot->timeGrid, mapper);
     float highestMidi = -std::numeric_limits<float>::infinity();
     float lowestMidi = std::numeric_limits<float>::infinity();
-    for (const auto& note : getCommittedNotes()) {
-        const float adjustedPitch = note.getAdjustedPitch();
-        if (!(std::isfinite(adjustedPitch) && adjustedPitch > 0.0f))
-            continue;
+    visitOverviewNotePitches(getCommittedNotes(), timeMap, resolvedCamera.visibleStartSeconds,
+                             visibleEndSeconds, [&](float midi) {
+        highestMidi = std::max(highestMidi, midi);
+        lowestMidi = std::min(lowestMidi, midi);
+    });
 
-        const double noteTimelineStart = timeMap.sourceToTimeline(note.startTime);
-        const double noteTimelineEnd = timeMap.sourceToTimeline(note.endTime);
-        if (!std::isfinite(noteTimelineStart) || !std::isfinite(noteTimelineEnd)
-            || noteTimelineEnd <= resolvedCamera.visibleStartSeconds
-            || noteTimelineStart >= visibleEndSeconds) {
-            continue;
-        }
-
-        const float noteMidi = mapper.freqToMidi(adjustedPitch);
-        if (!std::isfinite(noteMidi))
-            continue;
-        highestMidi = std::max(highestMidi, noteMidi);
-        lowestMidi = std::min(lowestMidi, noteMidi);
-    }
-
-    if (highestMidi > lowestMidi) {
-        if (!zoomMemoryActive_) {
+    if (highestMidi >= lowestMidi) {
+        if (highestMidi > lowestMidi && !zoomMemoryActive_) {
             // 無記憶縮放時：依可見音符範圍自動決定垂直縮放（+2 semitones padding）。
             // 有記憶縮放時絕不可覆蓋 pixelsPerSemitone_，僅置中捲動。
             const float midiSpan = highestMidi - lowestMidi + 2.0f;
             pixelsPerSemitone_ = juce::jlimit(kMinPixelsPerSemitone, kMaxPixelsPerSemitone,
                                               static_cast<float>(contentHeight) / midiSpan);
         }
-        verticalScrollOffset_ = (maxMidi_ - highestMidi - 1.0f) * pixelsPerSemitone_;
+        const float midiCenter = (highestMidi + lowestMidi) * 0.5f;
+        verticalScrollOffset_ = (maxMidi_ - midiCenter) * pixelsPerSemitone_ - contentHeight * 0.5f;
     } else {
         const float startMidi = mapper.freqToMidi(startFrequency);
         verticalScrollOffset_ = (maxMidi_ - startMidi) * pixelsPerSemitone_ - contentHeight * 0.5f;
@@ -7043,26 +7004,45 @@ void PianoRollComponent::setScale(int rootNote, int scaleType)
 }
 
 void PianoRollComponent::fitToScreen() {
+    const int contentViewportHeight = getTimelineContentViewportHeight();
+    if (contentViewportHeight > 0) {
+        const auto mapper = makeViewMapper();
+        auto low = std::numeric_limits<float>::infinity();
+        auto high = -low;
+        if (const auto snap = readEditedSnapshot(); snap && snap->timeGrid) {
+            const auto projection = activeContentProjection();
+            const PianoRollTimeMap map(projection, *snap->timeGrid, mapper);
+            visitOverviewNotePitches(getCommittedNotes(), map, projection.timelineStartSeconds,
+                                     projection.timelineEndSeconds(), [&](float midi) {
+                low = std::min(low, midi);
+                high = std::max(high, midi);
+            });
+        }
+        if (!userHasManuallyZoomed_) {
+            const float range = high > low ? high - low + 2.0f : maxMidi_ - minMidi_ + 1.0f;
+            pixelsPerSemitone_ = std::clamp(static_cast<float>(contentViewportHeight) / range,
+                                            kMinPixelsPerSemitone, kMaxPixelsPerSemitone);
+            staticDirty_ = true;
+            contentDirty_ = true;
+        }
+        if (high >= low) {
+            const float pitchCenter = (high + low) * 0.5f;
+            const float maxScroll = std::max(0.0f, getTotalHeight() - contentViewportHeight);
+            verticalScrollOffset_ = std::clamp(
+                (maxMidi_ - pitchCenter) * pixelsPerSemitone_ - contentViewportHeight * 0.5f,
+                0.0f, maxScroll);
+            staticDirty_ = true;
+            contentDirty_ = true;
+        } else if (!userHasManuallyZoomed_) {
+            verticalScrollOffset_ = 0.0f;
+        }
+        updateScrollBars();
+        repaint();
+    }
+
     // 如果用户已手动调整过缩放，不自动覆盖
     if (userHasManuallyZoomed_) {
         return;
-    }
-
-    // 1. Vertical Fit: Show C1 to C8 (minMidi_ to maxMidi_)
-    // Total range: maxMidi_ - minMidi_
-    // Available height: getTimelineContentViewportHeight()
-    const auto timelineViewportBounds = getTimelineViewportBounds();
-    const int contentViewportHeight = getTimelineContentViewportHeight();
-    float range = maxMidi_ - minMidi_ + 1.0f;
-    if (range > 0 && contentViewportHeight > 0) {
-        pixelsPerSemitone_ = juce::jlimit(kMinPixelsPerSemitone, kMaxPixelsPerSemitone,
-                                          static_cast<float>(contentViewportHeight) / range);
-
-        // Reset scroll to show top
-        verticalScrollOffset_ = 0; 
-        staticDirty_ = true;
-        contentDirty_ = true;
-        // 不在此分支栅格；最终 commitViewportRequest 由下一次 paint 完整提交
     }
 
     // 2. Horizontal Fit: 精确覆盖 activeContentProjection 的
@@ -7344,13 +7324,45 @@ PianoRollComponent::AutoTuneApplyResult PianoRollComponent::applyAutoSnapToAllNo
     return { AutoTuneApplyStatus::Applied };
 }
 
-void PianoRollComponent::scrollBarMoved(juce::ScrollBar* scrollBar, double newRangeStart) {
-    if (scrollBar == &verticalScrollBar_) {
-        verticalScrollOffset_ = static_cast<float>(newRangeStart);
-        // 与滚轮竖移共用增量平移路径（moveImageSection + 条带补绘），
-        // 移除回调内专属的全量标脏与重建
-        applyVerticalPan();
+void PianoRollComponent::drawPitchOverview(juce::Graphics& g, const Items* items) const
+{
+    juce::Graphics::ScopedSaveState save(g);
+    if (!g.reduceClipRegion(pitchOverview_.getBounds()))
+        return;
+    g.setOrigin(pitchOverview_.getPosition());
+
+    juce::Path marks;
+    const auto track = pitchOverview_.track();
+    const auto mapper = makeViewMapper();
+    const double start = camera_.visibleStartSeconds;
+    const double end = TimelineViewportPolicy::visibleEndSeconds(camera_, mapper.contentWidth);
+    const float pitchSpan = maxMidi_ - minMidi_ + 1.0f;
+    for (const auto& placement : timelineContentPlacements_) {
+        if (!placement.isValid() || placement.projection.timelineEndSeconds() <= start
+            || placement.projection.timelineStartSeconds >= end || track.isEmpty())
+            continue;
+
+        std::optional<Item> owned;
+        const Item* item = nullptr;
+        if (items) {
+            const auto it = items->find(placement.contentKey);
+            if (it != items->end())
+                item = &it->second;
+        } else if ((owned = buildContentRenderItem(placement.contentKey))) {
+            item = &*owned;
+        }
+        if (!item || !item->committedSnapshot->timeGrid)
+            continue;
+
+        const PianoRollTimeMap map(placement.projection, *item->committedSnapshot->timeGrid, mapper);
+        visitOverviewNotePitches(*item->displayNotes, map, start, end, [&](float midi) {
+            const float fraction = std::clamp((maxMidi_ - midi) / pitchSpan, 0.0f, 1.0f);
+            const float y = track.getY() + track.getHeight() * fraction;
+            marks.startNewSubPath(track.getX(), y);
+            marks.lineTo(track.getRight(), y);
+        });
     }
+    pitchOverview_.draw(g, marks);
 }
 
 std::vector<Note> PianoRollComponent::getEditedContentNotesCopy() const {
@@ -7361,13 +7373,8 @@ void PianoRollComponent::updateScrollBars() {
     // 唯一滑杆同步挂点：所有相机 / pixelsPerSemitone_ 变更路径最终都经过这里
     syncZoomControls();
     syncNoteAccessibilityItems();
-    // Vertical（水平滚动条已由 TimelineOverview 永久替代）
-    float totalHeight = getTotalHeight();
-    int visibleHeight = getTimelineContentViewportHeight();
-    visibleHeight = juce::jmax(1, visibleHeight);
-
-    verticalScrollBar_.setRangeLimits(0.0, totalHeight, juce::dontSendNotification);
-    verticalScrollBar_.setCurrentRange(verticalScrollOffset_, visibleHeight, juce::dontSendNotification);
+    pitchOverview_.setView(getTotalHeight(), static_cast<float>(getTimelineContentViewportHeight()),
+                           verticalScrollOffset_);
 }
 
 // ============================================================================

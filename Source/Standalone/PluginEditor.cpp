@@ -1037,6 +1037,8 @@ OpenTuneAudioProcessorEditor::OpenTuneAudioProcessorEditor(OpenTuneAudioProcesso
 
 OpenTuneAudioProcessorEditor::~OpenTuneAudioProcessorEditor()
 {
+    if (!isWorkspaceView_)
+        rememberPianoRollViewport();
     vocalAlignment_.reset();
     // Withdraw the editor's side of the control API before releasing editor state.
     uiControlBridge_.reset();
@@ -2318,6 +2320,33 @@ void OpenTuneAudioProcessorEditor::syncPianoRollFromPlacementSelection(int track
     syncActiveContentFromProcessor(trackId, placementIndex, true);
 }
 
+void OpenTuneAudioProcessorEditor::rememberPianoRollViewport()
+{
+    if (!pianoRollPlacementIdentity_)
+        return;
+
+    const auto view = pianoRoll_.viewportState();
+    processorRef_.rememberPianoRollViewport(*pianoRollPlacementIdentity_,
+        {view.camera.visibleStartSeconds, view.camera.pixelsPerSecond,
+         view.pixelsPerSemitone, view.verticalScrollOffset});
+}
+
+bool OpenTuneAudioProcessorEditor::restorePianoRollVerticalViewport()
+{
+    if (!pianoRollPlacementIdentity_)
+        return false;
+
+    const auto saved = processorRef_.readPianoRollViewport(*pianoRollPlacementIdentity_);
+    if (!saved)
+        return false;
+
+    auto view = pianoRoll_.viewportState();
+    view.pixelsPerSemitone = saved->pixelsPerSemitone;
+    view.verticalScrollOffset = saved->verticalScrollOffset;
+    pianoRoll_.restoreViewportState(view);
+    return true;
+}
+
 void OpenTuneAudioProcessorEditor::syncActiveContentFromProcessor(int trackId,
                                                                   int placementIndex,
                                                                   bool initializeSelection)
@@ -2326,6 +2355,14 @@ void OpenTuneAudioProcessorEditor::syncActiveContentFromProcessor(int trackId,
     const bool hasPlacement = (placementIndex >= 0)
         && getStandalonePlacementByIndex(processorRef_, trackId, placementIndex, placement);
     const ContentKey contentKey = hasPlacement ? placement.contentKey : ContentKey{};
+    const auto projection = hasPlacement ? makePianoRollProjection(placement, processorRef_)
+                                         : ContentTimelineProjection{};
+    const std::optional<PianoRollPlacementIdentity> identity = hasPlacement
+        ? std::optional<PianoRollPlacementIdentity>{{contentKey, projection}} : std::nullopt;
+    const bool placementChanged = !(pianoRollPlacementIdentity_ == identity);
+    if (placementChanged && !isWorkspaceView_)
+        rememberPianoRollViewport();
+    pianoRollPlacementIdentity_ = identity;
 
     if (pianoRoll_.isOpenDyne() && contentKey.isValid())
         processorRef_.initializeLocalNoteTopology(contentKey, pianoRoll_.getCurrentAutoTuneParams());
@@ -2336,9 +2373,7 @@ void OpenTuneAudioProcessorEditor::syncActiveContentFromProcessor(int trackId,
     auto curve = snap ? snap->pitchCurve : nullptr;
     const bool contentChanged = contentKey != pianoRoll_.editedContentKey();
     const bool projectionChanged = pianoRoll_.setEditedContentAndProjection(
-        contentKey, curve, contentBuffer, sr,
-        hasPlacement ? makePianoRollProjection(placement, processorRef_)
-                     : ContentTimelineProjection{});
+        contentKey, curve, contentBuffer, sr, projection);
 
     if (trackId >= 0 && trackId < OpenTuneAudioProcessor::MAX_TRACKS)
         pianoRoll_.setTrackDisplayColour(getStandaloneTrackColour(processorRef_, trackId));
@@ -2347,7 +2382,8 @@ void OpenTuneAudioProcessorEditor::syncActiveContentFromProcessor(int trackId,
     pianoRoll_.onTimeGridRevisionChanged();
     pianoRoll_.onPitchRevisionChanged();
 
-    if (hasPlacement
+    const bool restoredViewport = placementChanged && !isWorkspaceView_ && restorePianoRollVerticalViewport();
+    if (hasPlacement && !restoredViewport
         && (contentChanged || projectionChanged || pianoRoll_.hasPendingInitialF0View()))
         pianoRoll_.requestInitialF0View(contentKey);
 
@@ -3795,6 +3831,8 @@ void OpenTuneAudioProcessorEditor::viewToggled(bool workspaceView)
 {
     if (externalEditActive_)
         workspaceView = false;
+    if (workspaceView && !isWorkspaceView_)
+        rememberPianoRollViewport();
     transportBar_.setWorkspaceView(workspaceView);
     // Capture the timeline camera from the outgoing view before toggling visibility.
     const TimelineViewportCamera camera = isWorkspaceView_
@@ -3810,7 +3848,8 @@ void OpenTuneAudioProcessorEditor::viewToggled(bool workspaceView)
     // visibilityChanged → tryConsumeInitialF0View 中消费并定位到 F0 首帧（经当前投影
     // 映射到位移后的时间轴位置）。若此时存在未消费请求，跳过编排相机覆盖，保留
     // F0 定位结果；否则维持"切换保持时间轴位置"行为。
-    const bool preserveInitialF0View = !workspaceView && pianoRoll_.hasPendingInitialF0View();
+    const bool restoredViewport = !workspaceView && isWorkspaceView_ && restorePianoRollVerticalViewport();
+    const bool preserveInitialF0View = !workspaceView && !restoredViewport && pianoRoll_.hasPendingInitialF0View();
 
     isWorkspaceView_ = workspaceView;
     // 视图切换改变遮罩可见性判定（workspace 视图不显示遮罩）：置 Analysis 位。
@@ -4385,6 +4424,8 @@ void OpenTuneAudioProcessorEditor::openSelectedPlacementInPianoRoll()
     viewToggled(false);
     if (centerNote && !pianoRoll_.centerNoteNearestPlayhead(pianoPixelsPerSecond))
         pianoRoll_.requestInitialF0View(pianoRoll_.editedContentKey());
+    if (centerNote)
+        restorePianoRollVerticalViewport();
 }
 
 
@@ -4670,6 +4711,7 @@ void OpenTuneAudioProcessorEditor::refreshAllUIFromProject()
 
     cancelPendingUpdate();
     pendingContentChangedKey_ = {};
+    pianoRollPlacementIdentity_.reset();
     pianoRoll_.setEditedContentAndProjection(ContentKey{}, nullptr, nullptr, 0.0, {});
 
     // Sync track panel with restored arrangement
