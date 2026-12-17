@@ -133,6 +133,12 @@ void testConservativeSegmentation()
     expectSegmentation("two steps in the same direction keep a 40 ms passing note", 60,
         [](int i) { return i < 25 ? 0 : i < 29 ? 100 : 200; },
         {{0, 250}, {250, 290}, {290, 615}});
+    expectSegmentation("consecutive short passing notes can share a boundary", 70,
+        [](int i) { return i < 25 ? 0 : i < 29 ? 100 : i < 33 ? 200 : 300; },
+        {{0, 250}, {250, 290}, {290, 330}, {330, 715}});
+    expectSegmentation("a grace and its preceding passing note can share a boundary", 70,
+        [](int i) { return i < 25 ? 0 : i < 29 ? 100 : i < 33 ? 300 : 100; },
+        {{0, 250}, {250, 290}, {290, 330}, {330, 715}});
     expectSegmentation("a one-frame octave tracking error is not a grace", 45,
         [](int i) { return i == 22 ? 1200 : 0; }, {{0, 465}});
     expectSegmentation("an immediate one-frame return cannot inflate a sub-threshold hop", 60,

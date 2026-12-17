@@ -225,7 +225,7 @@ inline std::vector<bool> findSplits(const std::vector<float>& f0, int start, int
                 splits[enter - start] = true;
                 splits[exit - start] = true;
                 first = exit;
-                enter = exit + 1;
+                enter = exit - 1;
                 break;
             }
         }
