@@ -56,6 +56,14 @@ float effectivePitch(const PitchReferenceSnapshot& region, int frame)
 
 } // namespace
 
+bool canReusePitchReferenceNotes(const PitchCurveSnapshot& curve)
+{
+    const auto& segments = curve.getCorrectionSegments();
+    return std::none_of(segments.begin(), segments.end(), [](const auto& segment) {
+        return isManualCorrectionSource(segment.source);
+    });
+}
+
 std::vector<Note> segmentPitchReferenceNotes(const PitchCurveSnapshot& curve, float originalPitchRatio)
 {
     const auto count = static_cast<int>(curve.size());

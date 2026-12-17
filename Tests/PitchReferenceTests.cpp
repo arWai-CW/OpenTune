@@ -184,6 +184,27 @@ bool testReferenceBlobSegmentationUsesEffectivePitchAndOrigin()
     return !(reference == edited);
 }
 
+bool testReferenceBlobsDoNotReuseNotesForManualPitchCorrections()
+{
+    const std::vector<float> original(30, 220.0f);
+    using Source = PitchCorrectionSegment::Source;
+    const auto curveWith = [&](Source source) {
+        return makeCurve(original, {{0, 30, std::vector<float>(30, 330.0f), source}}, 160, 16000.0);
+    };
+    if (!canReusePitchReferenceNotes(*makeCurve(original))
+        || !canReusePitchReferenceNotes(*curveWith(Source::NoteBased)))
+        return false;
+    for (const auto source : {Source::HandDraw, Source::LineAnchor}) {
+        const auto curve = curveWith(source);
+        if (canReusePitchReferenceNotes(*curve))
+            return false;
+        const auto notes = segmentPitchReferenceNotes(*curve, 1.0f);
+        if (notes.size() != 1 || !nearPitch(notes.front().getAdjustedPitch(), 330.0f))
+            return false;
+    }
+    return true;
+}
+
 bool testTuneUsesCroppedReferencePitchOrigin()
 {
     const auto targetGrid = TimeGridSnapshot::makeIdentity(1.0);
@@ -1545,6 +1566,10 @@ int main()
 {
     if (!testReferenceBlobSegmentationUsesEffectivePitchAndOrigin()) {
         std::fputs("FAIL: Reference blobs must follow effective pitch and the source-time origin\n", stderr);
+        return 1;
+    }
+    if (!testReferenceBlobsDoNotReuseNotesForManualPitchCorrections()) {
+        std::fputs("FAIL: Reference blobs must not reuse stale notes for manual pitch corrections\n", stderr);
         return 1;
     }
     if (!testSoloTrimDoesNotInheritWholeSourceHarmony()) {
