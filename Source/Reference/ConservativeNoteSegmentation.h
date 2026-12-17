@@ -79,9 +79,23 @@ inline std::vector<bool> findSplits(const std::vector<float>& f0, int start, int
                     ++sustainFrames;
                 }
             }
-            if (sustainFrames >= std::max(2, support - gapFrames)
-                && (!requirePlateau || farthest - clearance <= 30.0)
-                && clearance >= std::max(40.0, threshold * 0.5))
+            if (sustainFrames < std::max(2, support - gapFrames)
+                || (requirePlateau && farthest - clearance > 30.0)
+                || clearance < std::max(40.0, threshold * 0.5))
+                continue;
+
+            const int lookAheadEnd = std::min(remaining - 2, landing + framesFor(0.250));
+            bool returnsToEdge = false;
+            for (int i = landing + support; i < lookAheadEnd; ++i) {
+                const int cut = std::max(frameAt(i), frameAt(i - 1));
+                if (std::abs(jumpAt(cut)) >= std::max(45.0f, threshold))
+                    break;
+                if (voiced(frameAt(i)) && sign * (pitchAt(i) - pitchAt(0)) <= 20.0) {
+                    returnsToEdge = true;
+                    break;
+                }
+            }
+            if (!returnsToEdge)
                 return landing;
         }
         return 0;

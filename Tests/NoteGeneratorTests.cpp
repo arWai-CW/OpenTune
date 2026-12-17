@@ -73,7 +73,7 @@ void expectSegmentation(const char* name, int frames, Contour centsAt,
     expect(matches, name);
 }
 
-double vibrato(int frame, double depth, double frequency)
+double vibrato(double frame, double depth, double frequency)
 {
     return depth * std::sin(frame * 0.010 * frequency * 2.0 * kPi);
 }
@@ -98,6 +98,10 @@ void testConservativeSegmentation()
         expectSegmentation("sustained vibrato is one blob", 65,
             [&](int i) { return vibrato(i, depth, rate); }, {{0, 665}});
     }
+    expectSegmentation("a vibrato peak at release is not a fall", 65,
+        [](int i) { return vibrato(i + 0.2, 80, 5.0); }, {{0, 665}});
+    expectSegmentation("wide vibrato slopes at both edges are not glides", 65,
+        [](int i) { return vibrato(i, 120, 4.0); }, {{0, 665}});
     expectSegmentation("a step within vibrato has one boundary at the jump", 64,
         [](int i) { return (i < 30 ? 0 : 150) + vibrato(i, 80, 5.5); },
         {{0, 300}, {300, 655}});
