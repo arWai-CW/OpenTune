@@ -2,7 +2,8 @@
 
 #include "Utils/ContentTimelineProjection.h"
 #include "Utils/TimeGrid.h"
-#include "UI/ViewMapper.h"
+#include "../ViewMapper.h"
+#include <optional>
 
 namespace OpenTune {
 
@@ -16,6 +17,17 @@ inline juce::Range<int> playbackRegionPixels(const ContentTimelineProjection& pr
 inline juce::Range<int> notePixels(int start, int end)
 {
     return { start, std::max(start + 1, end) };
+}
+
+inline std::optional<int> timeGridHandleX(const ContentTimelineProjection& projection,
+                                          const ViewMapper& coords, const TimeHandle& handle)
+{
+    const double contentEnd = projection.contentStartSeconds + projection.contentDurationSeconds;
+    if (!projection.isValid()
+        || !(handle.output_seconds >= projection.contentStartSeconds && handle.output_seconds <= contentEnd))
+        return std::nullopt;
+
+    return coords.timeToX(projection.projectContentTimeToTimeline(handle.output_seconds));
 }
 
 /**
