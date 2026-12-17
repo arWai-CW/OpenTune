@@ -121,6 +121,9 @@ void testConservativeSegmentation()
     expectSegmentation("a quick grace on vibrato retains both edges", 65,
         [](int i) { return (i >= 20 && i < 24 ? 200 : 0) + vibrato(i, 80, 5.5); },
         {{0, 200}, {200, 240}, {240, 665}});
+    expectSegmentation("two steps in the same direction keep a 40 ms passing note", 60,
+        [](int i) { return i < 25 ? 0 : i < 29 ? 100 : 200; },
+        {{0, 250}, {250, 290}, {290, 615}});
     expectSegmentation("a one-frame octave tracking error is not a grace", 45,
         [](int i) { return i == 22 ? 1200 : 0; }, {{0, 465}});
 

@@ -18,8 +18,8 @@ inline std::vector<bool> findSplits(const std::vector<float>& f0, int start, int
         return static_cast<int>(std::ceil(seconds / secondsPerFrame - 1e-9));
     };
     const int support = std::max(2, framesFor(0.060));
-    const int minGrace = std::max(3, framesFor(0.030));
-    const int maxGrace = std::max(minGrace, framesFor(0.100));
+    const int minShortNote = std::max(3, framesFor(0.030));
+    const int maxShortNote = std::max(minShortNote, framesFor(0.100));
     const double maxVibratoSlope = 4500.0 * secondsPerFrame;
 
     const auto voiced = [&](int i) { return f0[i] > 0.0f; };
@@ -49,7 +49,7 @@ inline std::vector<bool> findSplits(const std::vector<float>& f0, int start, int
                                   bool requirePlateau) {
         const auto frameAt = [&](int offset) { return edge + direction * offset; };
         const auto pitchAt = [&](int offset) { return at(frameAt(offset)); };
-        if (remaining < support + minGrace)
+        if (remaining < support + minShortNote)
             return 0;
 
         const int edgeSearch = framesFor(0.020);
@@ -64,7 +64,7 @@ inline std::vector<bool> findSplits(const std::vector<float>& f0, int start, int
             while (landing + 1 < remaining && voiced(frameAt(landing + 1))
                    && sign * (pitchAt(landing + 1) - pitchAt(landing)) > minSlope)
                 ++landing;
-            if (landing < minGrace || landing - begin < 2 || remaining - landing < support
+            if (landing < minShortNote || landing - begin < 2 || remaining - landing < support
                 || sign * (pitchAt(landing) - pitchAt(begin)) < std::max(80.0f, threshold))
                 continue;
 
@@ -174,15 +174,16 @@ inline std::vector<bool> findSplits(const std::vector<float>& f0, int start, int
             splits[last - start] = true;
         }
 
-        for (int enter = first + 2; enter + minGrace + 1 < last; ++enter) {
+        for (int enter = first + 2; enter + minShortNote + 1 < last; ++enter) {
             const double entry = jumpAt(enter);
             if (std::abs(entry) < std::max(35.0f, threshold))
                 continue;
             const double approachSlope = at(enter - 1) - at(enter - 2);
-            for (int exit = enter + minGrace; exit - enter <= maxGrace && exit + 1 < last; ++exit) {
+            for (int exit = enter + minShortNote; exit - enter <= maxShortNote && exit + 1 < last; ++exit) {
                 const double departure = jumpAt(exit);
-                if (entry * departure >= 0.0 || std::abs(departure) < std::max(35.0f, threshold)
-                    || std::abs(entry + departure) > std::max(35.0, std::abs(entry) * 0.35))
+                if (std::abs(departure) < std::max(35.0f, threshold)
+                    || (entry * departure < 0.0
+                        && std::abs(entry + departure) > std::max(35.0, std::abs(entry) * 0.35)))
                     continue;
 
                 const double plateauSlope = (at(exit - 1) - at(enter)) / (exit - enter - 1);
