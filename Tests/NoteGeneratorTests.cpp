@@ -116,6 +116,8 @@ void testConservativeSegmentation()
 
     auto step = [](int i) { return i < 29 ? 0 : 100; };
     expectSegmentation("semitone legato keeps its step", 60, step, {{0, 290}, {290, 615}});
+    expectSegmentation("a short dip that does not return to the first pitch preserves the step", 65,
+        [](int i) { return i < 30 ? 0 : i == 31 ? 55 : 100; }, {{0, 300}, {300, 665}});
     expectSegmentation("subrange segmentation uses only the requested contour", 60, step,
         {{200, 290}, {290, 415}}, 80, 20, 40);
     auto smallStep = [](int i) { return i < 29 ? 0 : 60; };

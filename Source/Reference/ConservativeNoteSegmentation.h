@@ -39,15 +39,13 @@ inline std::vector<bool> findSplits(const std::vector<float>& f0, int start, int
     };
 
     const auto reversesWithinFrame = [&](int cut, double jump) {
-        if (support < 3)
-            return false;
-        const auto isReturn = [&](double adjacentHop, double outwardHop) {
-            const double reversal = adjacentHop - outwardHop;
-            return adjacentHop * jump < 0.0 && reversal * jump < 0.0
-                && std::abs(reversal) >= std::abs(jump) * 0.6;
-        };
-        return (voiced(cut + 2) && isReturn(at(cut + 1) - at(cut), at(cut + 2) - at(cut + 1)))
-            || (voiced(cut - 3) && isReturn(at(cut - 1) - at(cut - 2), at(cut - 2) - at(cut - 3)));
+        const double beforeSlope = at(cut - 1) - at(cut - 2);
+        const double afterSlope = at(cut + 1) - at(cut);
+        const double across = at(cut + 1) - at(cut - 1);
+        const double returnTolerance = std::abs(jump) * 0.25;
+        return (afterSlope * jump < 0.0 && std::abs(across - 2.0 * beforeSlope) <= returnTolerance)
+            || (beforeSlope * jump < 0.0
+                && std::abs(at(cut) - at(cut - 2) - 2.0 * afterSlope) <= returnTolerance);
     };
 
     const auto fitsLine = [&](int first, int last, double intercept, double slope, double tolerance) {
