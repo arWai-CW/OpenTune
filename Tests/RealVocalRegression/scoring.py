@@ -120,7 +120,7 @@ def distance(a, b, mask):
     return np.linalg.norm(a[mask] - b[mask], axis=1) / np.sqrt(a.shape[1])
 
 
-def summarize(rows):
+def summarize(rows, *, require_coverage=True):
     counts = np.array([row["note"] for row in rows]).sum(axis=0)
     onset_tp = sum(row["onset"] for row in rows)
     result = dict(note_f1=f1(*counts[:3]), onset_f1=f1(onset_tp, *counts[1:3]),
@@ -129,14 +129,15 @@ def summarize(rows):
     for kind in ("raw", "tuned", "original"):
         stats = [row[kind] for row in rows]
         jointly_voiced = np.concatenate([s[0] for s in stats])
-        if not len(jointly_voiced):
+        if require_coverage and not len(jointly_voiced):
             raise ValueError(f"No jointly voiced frames for {kind}")
         for label, q in (("median", .5), ("p95", .95)):
-            result[f"{kind}_cents_{label}"] = float(np.quantile(jointly_voiced, q))
+            result[f"{kind}_cents_{label}"] = float(np.quantile(jointly_voiced, q)) if len(jointly_voiced) else None
         result[f"{kind}_voiced_f1"] = f1(len(jointly_voiced), sum(s[1] for s in stats), sum(s[2] for s in stats))
         result[f"{kind}_joint_frames"] = len(jointly_voiced)
     for kind in ("raw_mix", "tuned_mix", "tuned_raw", "original_mix", "original_raw"):
-        result[f"{kind}_timbre"] = float(np.mean(np.concatenate([row[kind] for row in rows])))
+        distances = np.concatenate([row[kind] for row in rows])
+        result[f"{kind}_timbre"] = float(np.mean(distances)) if len(distances) else None
     return result
 
 
@@ -217,7 +218,7 @@ def measure(args, manifest, files, identity):
     return {
         "identity": dict(ref_identity, reference=sha256(ref_path), models=verify(args.model_dir)),
         "aggregate": summarize([rows[p["id"]] for p in phrases if not p.get("diagnostic", False)]),
-        "phrases": {pid: summarize([r]) for pid, r in rows.items()},
+        "phrases": {pid: summarize([r], require_coverage=False) for pid, r in rows.items()},
     }
 
 

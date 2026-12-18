@@ -7,7 +7,7 @@ import numpy as np
 
 from models import sha256
 from prepare_audio import prepare
-from scoring import f1, gates, note_counts, pitch_stats, proxy_notes, regressions
+from scoring import f1, gates, note_counts, pitch_stats, proxy_notes, regressions, summarize
 
 
 class ScoringTest(unittest.TestCase):
@@ -49,6 +49,19 @@ class ScoringTest(unittest.TestCase):
         cents, ref, est = pitch_stats(np.array([220., 0., 440.]), np.array([440., 220., 0.]))
         self.assertEqual(cents.tolist(), [1200.])
         self.assertEqual(f1(len(cents), ref, est), .5)
+
+    def test_phrase_without_voiced_coverage(self):
+        empty = np.array([])
+        row = {"note": (0, 1, 0, 0, 0), "onset": 0,
+               **dict.fromkeys(("raw", "tuned", "original"), (empty, 1, 0)),
+               **dict.fromkeys(("raw_mix", "tuned_mix", "tuned_raw", "original_mix", "original_raw"), empty)}
+        summary = summarize([row], require_coverage=False)
+        self.assertEqual(summary["tuned_joint_frames"], 0)
+        self.assertIsNone(summary["tuned_cents_median"])
+        self.assertIsNone(summary["tuned_cents_p95"])
+        self.assertIsNone(summary["tuned_mix_timbre"])
+        with self.assertRaisesRegex(ValueError, "No jointly voiced frames"):
+            summarize([row])
 
     def test_repeated_baseline_detects_changes_in_both_directions(self):
         run = {"identity": {"schema": 1}, "aggregate": {"note_f1": .8, "tuned_cents_p95": 30., "splits": 1}}
