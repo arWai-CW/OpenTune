@@ -40,12 +40,22 @@ public:
     {
         enabled_.setButtonText(LOC_RAW("Enable local MCP server"));
         enabled_.onClick = [this] { service_.setEnabled(enabled_.getToggleState()); refresh(); };
+        portLabel_.setText(LOC_RAW("Port"), juce::dontSendNotification);
+        port_.setTitle(LOC_RAW("Port"));
+        port_.setText(juce::String(service_.port()), false);
+        port_.onReturnKey = [this] { applyPort(); };
+        applyPort_.setButtonText(LOC_RAW("Apply port"));
+        applyPort_.onClick = [this] { applyPort(); };
         address_.setReadOnly(true);
         address_.setTitle(LOC_RAW("MCP endpoint"));
         info_.setText(LOC_RAW("Read-only access for local AI clients. The server stops when this editor closes."),
                       juce::dontSendNotification);
         info_.setJustificationType(juce::Justification::centredLeft);
         addAndMakeVisible(enabled_);
+        addAndMakeVisible(portLabel_);
+        addAndMakeVisible(port_);
+        addAndMakeVisible(applyPort_);
+        addAndMakeVisible(portError_);
         addAndMakeVisible(address_);
         addAndMakeVisible(info_);
         refresh();
@@ -57,14 +67,39 @@ public:
         auto area = getLocalBounds().reduced(16);
         enabled_.setBounds(area.removeFromTop(32));
         area.removeFromTop(6);
+        auto portRow = area.removeFromTop(28);
+        portLabel_.setBounds(portRow.removeFromLeft(44));
+        port_.setBounds(portRow.removeFromLeft(80));
+        portRow.removeFromLeft(8);
+        applyPort_.setBounds(portRow.removeFromLeft(112));
+        portError_.setBounds(area.removeFromTop(24));
         address_.setBounds(area.removeFromTop(28));
         info_.setBounds(area.removeFromTop(60));
     }
 
 private:
+    void applyPort()
+    {
+        if (service_.activeElsewhere())
+            return;
+        const auto port = AppPreferences::parseLocalMcpPort(port_.getText());
+        if (!port || !service_.setPort(*port)) {
+            portError_.setText(LOC_RAW("Enter a port from 1024 to 65535."), juce::dontSendNotification);
+            return;
+        }
+        port_.setText(juce::String(*port), false);
+        portError_.setText({}, juce::dontSendNotification);
+        refresh();
+    }
+
     void refresh()
     {
-        enabled_.setEnabled(!service_.activeElsewhere());
+        const bool editable = !service_.activeElsewhere();
+        if (editable && !port_.isEnabled())
+            port_.setText(juce::String(service_.port()), false);
+        enabled_.setEnabled(editable);
+        port_.setEnabled(editable);
+        applyPort_.setEnabled(editable);
         enabled_.setToggleState(service_.enabled(), juce::dontSendNotification);
         const auto address = service_.endpoint();
         if (address_.getText() != address)
@@ -75,6 +110,9 @@ private:
 
     EditorService& service_;
     juce::ToggleButton enabled_;
+    juce::Label portLabel_, portError_;
+    juce::TextEditor port_;
+    juce::TextButton applyPort_;
     juce::TextEditor address_;
     juce::Label info_;
 };
@@ -90,50 +128,67 @@ EditorService::EditorService(AppPreferences& preferences, CatalogProvider provid
 
 EditorService::~EditorService()
 {
-    requestCatalog_.reset();
-    server_.reset();
-    if (activeEditor == this)
+    stopListener();
+    if (enabled())
         activeEditor = nullptr;
 }
 
 void EditorService::setEnabled(bool enable)
 {
-    if (activeElsewhere())
+    if (activeElsewhere() || enable == enabled())
         return;
-    startFailed_ = false;
-    if (enable && !server_) {
-        requestCatalog_ = std::make_shared<CatalogProvider>(readCatalog_);
-        auto server = std::make_unique<LocalServer>(onMessageThread(requestCatalog_));
-        if (!server->start()) {
-            startFailed_ = true;
-            requestCatalog_.reset();
-            return;
-        }
-        server_ = std::move(server);
+    if (enable) {
         activeEditor = this;
-    } else if (!enable && server_) {
-        requestCatalog_.reset();
-        server_.reset();
+        restartListener(port());
+    } else {
+        stopListener();
         activeEditor = nullptr;
     }
     preferences_.setLocalMcpEnabled(enable);
 }
 
-bool EditorService::enabled() const { return server_ != nullptr; }
+void EditorService::restartListener(int port)
+{
+    stopListener();
+    requestCatalog_ = std::make_shared<CatalogProvider>(readCatalog_);
+    auto server = std::make_unique<LocalServer>(onMessageThread(requestCatalog_));
+    if (server->start(port))
+        server_ = std::move(server);
+    else
+        requestCatalog_.reset();
+}
+
+void EditorService::stopListener()
+{
+    requestCatalog_.reset();
+    server_.reset();
+}
+
+bool EditorService::enabled() const { return activeEditor == this; }
 bool EditorService::activeElsewhere() const { return activeEditor != nullptr && activeEditor != this; }
+int EditorService::port() const { return preferences_.getLocalMcpPort(); }
+
+bool EditorService::setPort(int port)
+{
+    if (activeElsewhere() || !preferences_.setLocalMcpPort(port))
+        return false;
+    if (enabled() && (!server_ || server_->port() != port))
+        restartListener(port);
+    return true;
+}
 
 juce::String EditorService::endpoint() const
 {
     if (server_)
         return "http://127.0.0.1:" + juce::String(server_->port()) + "/mcp";
     if (activeElsewhere())
-        return LOC_RAW("Active in another OpenTune editor");
-    return startFailed_ ? LOC_RAW("Could not start the local MCP server") : LOC(kOff);
+        return LOC_RAW("Enabled in another OpenTune editor");
+    return enabled() ? LOC_RAW("Could not listen on this port. Try a different port.") : LOC(kOff);
 }
 
 TabbedPreferencesDialog::PageSpec EditorService::preferencePage()
 {
-    return {"MCP", std::make_unique<PreferencesPage>(*this), 160};
+    return {"MCP", std::make_unique<PreferencesPage>(*this), 212};
 }
 
 } // namespace OpenTune::MCP

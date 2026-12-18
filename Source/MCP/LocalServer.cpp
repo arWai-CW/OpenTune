@@ -59,9 +59,9 @@ LocalServer::~LocalServer()
     waitForThreadToExit(-1);
 }
 
-bool LocalServer::start()
+bool LocalServer::start(int port)
 {
-    if (!listener_.createListener(0, "127.0.0.1"))
+    if (port < 1024 || port > 65535 || !listener_.createListener(port, "127.0.0.1"))
         return false;
     if (setNonBlocking(listener_) && startThread())
         return true;

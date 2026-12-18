@@ -119,6 +119,34 @@ bool testMixModePreferenceMigrationAndTools()
     return passed;
 }
 
+bool testLocalMcpPortPreference()
+{
+    using Preferences = OpenTune::AppPreferences;
+    Preferences::StorageOptions options;
+    options.settingsDirectory = juce::File::getCurrentWorkingDirectory()
+        .getChildFile("OpenTuneAppPreferences-" + juce::Uuid().toString());
+    bool passed = false;
+    {
+        Preferences first(options);
+        const auto defaultPort = first.getLocalMcpPort();
+        const bool wrotePort = first.setLocalMcpPort(1024);
+        Preferences reopened(options);
+        const auto persistedPort = reopened.getLocalMcpPort();
+        reopened.setLocalMcpEnabled(true);
+        passed = defaultPort == Preferences::defaultLocalMcpPort && defaultPort >= 49152 && defaultPort <= 65535
+            && wrotePort && persistedPort == 1024 && first.getLocalMcpPort() == 1024
+            && first.setLocalMcpPort(65535) && reopened.getLocalMcpEnabled()
+            && !first.setLocalMcpPort(0) && !first.setLocalMcpPort(1023) && !first.setLocalMcpPort(65536)
+            && reopened.getLocalMcpPort() == 65535;
+    }
+    options.settingsDirectory.deleteRecursively();
+    return passed && Preferences::parseLocalMcpPort("1024") == 1024
+        && Preferences::parseLocalMcpPort("65535") == 65535
+        && !Preferences::parseLocalMcpPort("1023") && !Preferences::parseLocalMcpPort("65536")
+        && !Preferences::parseLocalMcpPort("1024x") && !Preferences::parseLocalMcpPort("")
+        && !Preferences::parseLocalMcpPort("4294968320");
+}
+
 bool testOutOfScaleDragPreference()
 {
     const auto directory = juce::File::getCurrentWorkingDirectory()
@@ -1016,6 +1044,10 @@ int main()
 {
     if (!testLocalMcpPreference()) {
         std::fputs("FAIL: local MCP preference default or persistence\n", stderr);
+        return 1;
+    }
+    if (!testLocalMcpPortPreference()) {
+        std::fputs("FAIL: local MCP port preference validation or persistence\n", stderr);
         return 1;
     }
     if (!testMixModePreferenceMigrationAndTools()) {

@@ -4,6 +4,7 @@
 #endif
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <limits>
 #include <utility>
@@ -1061,6 +1062,35 @@ void AppPreferences::setLocalMcpEnabled(bool enabled)
     localMcpProperties_->reload();
     localMcpProperties_->setValue("enabled", enabled);
     localMcpProperties_->saveIfNeeded();
+}
+
+std::optional<int> AppPreferences::parseLocalMcpPort(const juce::String& text)
+{
+    const auto value = text.trim().toStdString();
+    int port = 0;
+    const auto end = value.data() + value.size();
+    const auto parsed = std::from_chars(value.data(), end, port);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || port < 1024 || port > 65535)
+        return std::nullopt;
+    return port;
+}
+
+int AppPreferences::getLocalMcpPort()
+{
+    const std::lock_guard<std::mutex> lock(mutex_);
+    localMcpProperties_->reload();
+    return parseLocalMcpPort(localMcpProperties_->getValue("port")).value_or(defaultLocalMcpPort);
+}
+
+bool AppPreferences::setLocalMcpPort(int port)
+{
+    if (port < 1024 || port > 65535)
+        return false;
+    const std::lock_guard<std::mutex> lock(mutex_);
+    localMcpProperties_->reload();
+    localMcpProperties_->setValue("port", port);
+    localMcpProperties_->saveIfNeeded();
+    return true;
 }
 
 void AppPreferences::saveLocked()

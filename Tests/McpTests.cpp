@@ -126,13 +126,29 @@ String post(int port, String body, const String& headers = {}, const String& hos
     return response.toString();
 }
 
+int findAvailablePort()
+{
+    juce::StreamingSocket reservation;
+    return reservation.createListener(0, "127.0.0.1") ? reservation.getBoundPort() : -1;
+}
+
+bool testOccupiedPort()
+{
+    juce::StreamingSocket reservation;
+    if (!reservation.createListener(0, "127.0.0.1"))
+        return false;
+    const auto port = reservation.getBoundPort();
+    LocalServer server({});
+    return !server.start(0) && !server.start(port) && server.port() == -1;
+}
+
 bool testProtocol(const Catalog& catalog)
 {
     std::atomic<int> calls{0};
     LocalServer server([&] { ++calls; return catalog; });
-    if (!server.start() || server.port() <= 0)
+    const auto port = findAvailablePort();
+    if (!server.start(port) || server.port() != port)
         return false;
-    const auto port = server.port();
     const auto request = [port](const String& body) {
         const auto response = post(port, body);
         return juce::JSON::parse(response.fromFirstOccurrenceOf("\r\n\r\n", false, false));
@@ -156,7 +172,7 @@ bool testProtocol(const Catalog& catalog)
 bool testProtocolBatch(const Catalog& catalog)
 {
     LocalServer server([&] { return catalog; });
-    if (!server.start())
+    if (!server.start(findAvailablePort()))
         return false;
     const auto request = [&server](const String& body) {
         return post(server.port(), body, "MCP-Protocol-Version: 2025-03-26\r\n");
@@ -207,6 +223,10 @@ bool runMcpTests()
     }
     if (!testProtocolBatch(catalog)) {
         std::fputs("FAIL: MCP JSON-RPC batch handling\n", stderr);
+        return false;
+    }
+    if (!testOccupiedPort()) {
+        std::fputs("FAIL: MCP must not fall back to another port\n", stderr);
         return false;
     }
     return true;

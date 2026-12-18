@@ -10,7 +10,7 @@ public:
     explicit LocalServer(CatalogProvider);
     ~LocalServer() override;
 
-    bool start();
+    bool start(int port);
     int port() const { return listener_.getBoundPort(); }
 
 private:

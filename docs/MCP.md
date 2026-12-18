@@ -1,6 +1,6 @@
 # Local MCP tuning analysis
 
-Open **Preferences → MCP**, turn on **Enable local MCP server**, and copy the URL shown there. OpenTune remembers the opt-in, but the server runs only while the editor that owns it is open. If you reopen that editor, check the URL again: the loopback port is assigned by the OS and may change. If another OpenTune editor in the same app/plugin is serving, turn it off there before enabling this one.
+Open **Preferences → MCP**, turn on **Enable local MCP server**, and copy the URL shown there. OpenTune remembers the opt-in and port, but the server runs only while the editor that owns it is open. The default port is **57349**. To change it, enter a port from **1024 to 65535** and select **Apply port**. This restarts the listener if MCP is enabled. If the port is unavailable, OpenTune keeps your setting and shows an error instead of switching ports. If MCP is enabled in another OpenTune editor in the same app/plugin, turn it off there before enabling it here.
 
 This is a read-only, stateless Streamable HTTP endpoint on `127.0.0.1`, using JSON responses to POST requests. For clients that accept JSON MCP configuration (the exact syntax varies by client):
 
@@ -9,13 +9,13 @@ This is a read-only, stateless Streamable HTTP endpoint on `127.0.0.1`, using JS
   "mcpServers": {
     "opentune": {
       "type": "http",
-      "url": "http://127.0.0.1:12345/mcp"
+      "url": "http://127.0.0.1:57349/mcp"
     }
   }
 }
 ```
 
-Replace the example URL with the one in Preferences. Use a client on the same computer. Browser requests are not accepted; the endpoint requires the exact loopback Host and rejects Origin headers. Any local application that can reach the endpoint can read the listed project metadata and analysis. Turn the server off when not using it. OpenTune does not send this data to the internet, but your MCP client may do so if it uses a cloud model.
+If you change the port, update your client with the URL in Preferences. Use a client on the same computer. Browser requests are not accepted; the endpoint requires the exact loopback Host and rejects Origin headers. Any local application that can reach the endpoint can read the listed project metadata and analysis. Turn the server off when not using it. OpenTune does not send this data to the internet, but your MCP client may do so if it uses a cloud model.
 
 ## Provide musical context
 
