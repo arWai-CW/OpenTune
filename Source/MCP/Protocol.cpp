@@ -65,18 +65,8 @@ var toolResult(const var& data, bool failed = false)
                   : object({{"content", content}, {"structuredContent", data}});
 }
 
-} // namespace
-
-bool supportsProtocolVersion(const String& version)
+std::optional<var> dispatchRequest(const var& request, const CatalogProvider& provider)
 {
-    return version == currentVersion || version == "2025-06-18" || version == "2025-03-26";
-}
-
-std::optional<var> dispatch(const String& json, const CatalogProvider& provider)
-{
-    var request;
-    if (!boundedJsonEnvelope(json) || juce::JSON::parse(json, request).failed())
-        return error({}, -32700, "Parse error");
     const auto* fields = request.getDynamicObject();
     const auto methodValue = request.getProperty("method", {});
     const auto version = request.getProperty("jsonrpc", {});
@@ -124,6 +114,32 @@ std::optional<var> dispatch(const String& json, const CatalogProvider& provider)
     } catch (...) {
         return error(id, -32603, "Internal error");
     }
+}
+
+} // namespace
+
+bool supportsProtocolVersion(const String& version)
+{
+    return version == currentVersion || version == "2025-06-18" || version == "2025-03-26";
+}
+
+std::optional<var> dispatch(const String& json, const CatalogProvider& provider)
+{
+    var request;
+    if (!boundedJsonEnvelope(json) || juce::JSON::parse(json, request).failed())
+        return error({}, -32700, "Parse error");
+    if (const auto* batch = request.getArray()) {
+        if (batch->isEmpty())
+            return error({}, -32600, "Invalid Request");
+        juce::Array<var> responses;
+        for (const auto& item : *batch)
+            if (const auto response = dispatchRequest(item, provider))
+                responses.add(*response);
+        if (responses.isEmpty())
+            return std::nullopt;
+        return var(std::move(responses));
+    }
+    return dispatchRequest(request, provider);
 }
 
 } // namespace OpenTune::MCP

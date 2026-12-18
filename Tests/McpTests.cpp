@@ -152,6 +152,38 @@ bool testProtocol(const Catalog& catalog)
         && int(malformed["error"]["code"]) == -32700 && notification.startsWith("HTTP/1.1 202")
         && origin.startsWith("HTTP/1.1 403") && badHost.startsWith("HTTP/1.1 403") && calls == 2;
 }
+
+bool testProtocolBatch(const Catalog& catalog)
+{
+    LocalServer server([&] { return catalog; });
+    if (!server.start())
+        return false;
+    const auto request = [&server](const String& body) {
+        return post(server.port(), body, "MCP-Protocol-Version: 2025-03-26\r\n");
+    };
+    const auto mixed = request(R"([
+        {"jsonrpc":"2.0","method":"ping","id":11},
+        {"jsonrpc":"2.0","method":"notifications/initialized"},
+        12,
+        {"jsonrpc":"2.0","method":"ping","id":"last"}
+    ])");
+    const auto empty = request("[]");
+    const auto notifications = request(R"([
+        {"jsonrpc":"2.0","method":"notifications/initialized"},
+        {"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":11}}
+    ])");
+    const auto body = [](const String& response) {
+        return response.fromFirstOccurrenceOf("\r\n\r\n", false, false);
+    };
+    const auto responses = juce::JSON::parse(body(mixed));
+    const auto error = juce::JSON::parse(body(empty));
+    return mixed.startsWith("HTTP/1.1 200") && responses.isArray() && responses.size() == 3
+        && int(responses[0]["id"]) == 11 && responses[0]["result"].isObject()
+        && int(responses[1]["error"]["code"]) == -32600 && responses[1]["id"].isVoid()
+        && responses[2]["id"] == "last" && responses[2]["result"].isObject()
+        && empty.startsWith("HTTP/1.1 200") && error.isObject() && int(error["error"]["code"]) == -32600
+        && notifications.startsWith("HTTP/1.1 202") && body(notifications).isEmpty();
+}
 } // namespace
 
 bool runMcpTests()
@@ -171,6 +203,10 @@ bool runMcpTests()
     }
     if (!testProtocol(catalog)) {
         std::fputs("FAIL: MCP localhost transport or JSON-RPC\n", stderr);
+        return false;
+    }
+    if (!testProtocolBatch(catalog)) {
+        std::fputs("FAIL: MCP JSON-RPC batch handling\n", stderr);
         return false;
     }
     return true;
