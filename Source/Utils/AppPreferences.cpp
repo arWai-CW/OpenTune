@@ -1041,6 +1041,26 @@ void AppPreferences::initialiseStorage()
     editorSizeStorageOptions.fileName = resolveSettingsFile(storageOptions_).getFileName() + ".editor-size";
     pluginEditorSizeProperties_ = std::make_unique<juce::PropertiesFile>(
         makePropertiesOptions(editorSizeStorageOptions, processLock_.get()));
+
+    auto mcpStorageOptions = storageOptions_;
+    mcpStorageOptions.fileName = resolveSettingsFile(storageOptions_).getFileName() + ".mcp";
+    localMcpProperties_ = std::make_unique<juce::PropertiesFile>(
+        makePropertiesOptions(mcpStorageOptions, processLock_.get()));
+}
+
+bool AppPreferences::getLocalMcpEnabled()
+{
+    const std::lock_guard<std::mutex> lock(mutex_);
+    localMcpProperties_->reload();
+    return localMcpProperties_->getBoolValue("enabled", false);
+}
+
+void AppPreferences::setLocalMcpEnabled(bool enabled)
+{
+    const std::lock_guard<std::mutex> lock(mutex_);
+    localMcpProperties_->reload();
+    localMcpProperties_->setValue("enabled", enabled);
+    localMcpProperties_->saveIfNeeded();
 }
 
 void AppPreferences::saveLocked()

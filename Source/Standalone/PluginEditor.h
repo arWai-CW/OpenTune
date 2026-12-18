@@ -57,6 +57,7 @@ class OnboardingModalWatcher;
 class ProjectSession;
 class StandaloneVocalAlignment;
 namespace Harmony { class StandaloneHarmonyHumanize; }
+namespace MCP { class EditorService; }
 
 // ============================================================================
 // Import Drop Target — resolved by the Standalone editor from drag-drop geometry
@@ -299,6 +300,7 @@ private:
 
     OpenTuneAudioProcessor& processorRef_;
     AppPreferences& appPreferences_;
+    std::unique_ptr<MCP::EditorService> mcp_;
     std::unique_ptr<juce::DialogWindow> preferencesDialog_;
     std::shared_ptr<LocalizationManager::LanguageState> languageState_;
     LocalizationManager::ScopedLanguageBinding languageBinding_;

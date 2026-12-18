@@ -47,6 +47,8 @@
 namespace OpenTune::ProjectBackup { class ProjectFileEditor; }
 #endif
 
+namespace OpenTune::MCP { class EditorService; }
+
 namespace OpenTune::PluginUI {
 
 #if JucePlugin_Enable_ARA
@@ -224,6 +226,7 @@ private:
     std::shared_ptr<ContentEditCommands> getContentCommandsShared() const { return contentCommands_; }
 
     AppPreferences& appPreferences_;
+    std::unique_ptr<MCP::EditorService> mcp_;
     std::unique_ptr<juce::DialogWindow> preferencesDialog_;
     std::shared_ptr<LocalizationManager::LanguageState> languageState_;
     LocalizationManager::ScopedLanguageBinding languageBinding_;

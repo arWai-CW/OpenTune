@@ -9,6 +9,7 @@
 #include "Editor/Preferences/SharedPreferencePages.h"
 #include "Editor/Preferences/TabbedPreferencesDialog.h"
 #include "Editor/PitchShiftDialogContent.h"
+#include "MCP/EditorService.h"
 #include "Plugin/Capture/CaptureSession.h"
 #include "Utils/AppLogger.h"
 #include "Utils/LocalizationManager.h"
@@ -354,6 +355,13 @@ OpenTuneAudioProcessorEditor::OpenTuneAudioProcessorEditor(OpenTuneAudioProcesso
     refreshCaptureProjectionCache();
     syncParameterPanelFromSelection(true);
 
+    mcp_ = std::make_unique<MCP::EditorService>(appPreferences_, [this] {
+#if JucePlugin_Enable_ARA
+        return MCP::pluginCatalog(processorRef_, referenceEditor_.get());
+#else
+        return MCP::pluginCatalog(processorRef_, nullptr);
+#endif
+    });
     startTimerHz(kHeartbeatHz);
     // Host transport metadata (BPM/time signature): applied on demand from the
     // heartbeat when the processor's RT-safe generation counter moves; also
@@ -398,6 +406,8 @@ OpenTuneAudioProcessorEditor::OpenTuneAudioProcessorEditor(OpenTuneAudioProcesso
 
 OpenTuneAudioProcessorEditor::~OpenTuneAudioProcessorEditor()
 {
+    preferencesDialog_.reset();
+    mcp_.reset();
 #if JucePlugin_Enable_ARA
     referenceEditor_.reset();
     if (auto* dc = processorRef_.getDocumentController(); araPresentationAttached_ && dc != nullptr) {
@@ -410,7 +420,6 @@ OpenTuneAudioProcessorEditor::~OpenTuneAudioProcessorEditor()
     // 結清未發送的縮放記憶通知：析构前最後一次寫入，避免尾值遺失。
     pianoRoll_.flushZoomMemoryNotification();
     pianoRoll_.onZoomMemoryChanged = nullptr;
-    preferencesDialog_.reset();
     onboardingOverlay_.reset();
     // Save current viewport state before teardown — unconditionally,
     // because the host removes the editor from the hierarchy before
@@ -1614,6 +1623,7 @@ void OpenTuneAudioProcessorEditor::showPreferencesDialog()
 
     auto pages = SharedPreferencePages::create(
         appPreferences_, [this] { syncSharedAppPreferences(); }, true);
+    pages.push_back(mcp_->preferencePage());
 
     // Insert Audio page (with rendering priority) at the beginning
     auto onF0ModelChangeFailed = [this](const juce::String& reason) {

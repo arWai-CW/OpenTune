@@ -1,0 +1,54 @@
+# Local MCP tuning analysis
+
+Open **Preferences → MCP**, turn on **Enable local MCP server**, and copy the URL shown there. OpenTune remembers the opt-in, but the server runs only while the editor that owns it is open. If you reopen that editor, check the URL again: the loopback port is assigned by the OS and may change. If another OpenTune editor in the same app/plugin is serving, turn it off there before enabling this one.
+
+This is a read-only, stateless Streamable HTTP endpoint on `127.0.0.1`, using JSON responses to POST requests. For clients that accept JSON MCP configuration (the exact syntax varies by client):
+
+```json
+{
+  "mcpServers": {
+    "opentune": {
+      "type": "http",
+      "url": "http://127.0.0.1:12345/mcp"
+    }
+  }
+}
+```
+
+Replace the example URL with the one in Preferences. Use a client on the same computer. Browser requests are not accepted; the endpoint requires the exact loopback Host and rejects Origin headers. Any local application that can reach the endpoint can read the listed project metadata and analysis. Turn the server off when not using it. OpenTune does not send this data to the internet, but your MCP client may do so if it uses a cloud model.
+
+## Provide musical context
+
+- **Vocal:** Open the project or DAW session and read/analyze the vocal in OpenTune as usual. Only analysis already available in OpenTune is exposed.
+- **Instrumental:** Import your backing mix onto its own track in standalone (like choosing a backing track for Harmony), or put it on a DAW track visible to the ARA document. Use the instrumental's `trackId` from `list_tracks` with `get_inst`. This gives the AI clip names and timeline positions, not raw audio or inferred chords. For a non-ARA plugin instance, only its own capture track is visible.
+- **Reference vocal:** In the ARA editor, choose the reference with the existing **Reference Track** selector. If using the isolated lead, wait for its analysis to finish. Reference F0 and reference comparisons use the selected lead or original, as configured in that editor. A reference should be the same melody on the same timeline; mismatches are not necessarily errors if it is a different performance. There is no pitch-reference selector in standalone.
+
+## Tools
+
+| Tool | What it reads |
+| --- | --- |
+| `list_tracks` | Tracks and placed clips, IDs, times, and F0 availability |
+| `get_inst` | Clip metadata for an existing track, by `trackId` |
+| `get_notes` | Placed note bounds, target pitch, original pitch anchor, and pitch correction parameters |
+| `get_original_f0` | Original analyzed contour, before pitch shift or correction |
+| `get_corrected_f0` | Effective contour after correction and global pitch shift |
+| `get_reference` | Selected ARA reference track and clips; pass `clipId` to read a reference contour |
+| `check` | One measurement record per voiced note, including flags and reference deltas where available |
+
+Times are in timeline seconds, including trim, placement, and timing edits. Contours return `[time, Hz]` pairs; `null` frequency means unvoiced. Supply `startSeconds`, `endSeconds`, and `frameHop` (in analysis frames, default 5) to select a contour window and resolution. Contour pages use `limit` (default 400, max 1000) and return `nextStartSeconds` when more frames remain. For tracks, clips and notes, `limit` defaults to 100 (max 200); continue using `trackOffset`, `clipOffset`, or note `offset`. Refresh the track/clip list after changing the arrangement. IDs belong to this session.
+
+`check` compares the body of each placed note with its target, compares the onset and tail to the body, and detects large losses of variation compared with the original F0. If a reference note overlaps or starts nearby, OpenTune also compares the body pitch and onset/offset times. Signed reference deltas are **vocal minus reference**; missing values are `null`. Its thresholds are optional:
+
+| Argument | Default |
+| --- | ---: |
+| `offPitchCents` | 25 |
+| `edgeCents` | 65 |
+| `edgeMs` (unvoiced onset/tail gap) | 35 |
+| `edgeWindowMs` (capped at one quarter of the note) | 60 |
+| `minOriginalVariationCents` | 18 |
+| `maxRetainedVariationRatio` | 0.25 |
+| `referenceCents` | 35 |
+| `referenceMs` | 45 |
+| `referenceMatchMs` (fallback onset proximity) | 180 |
+
+Flags are suggestions for what to listen to, not automatic edits. Intentional scoops, release falls, vibrato, or different phrasing may be flagged.

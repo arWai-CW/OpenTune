@@ -728,6 +728,25 @@ void ReferenceEditor::willDestroyRegionSequence(juce::ARARegionSequence* track)
         setPitchReferenceTrack(nullptr);
 }
 
+std::shared_ptr<const PitchCurveSnapshot> ReferenceEditor::readMcpReferenceCurve(
+    ContentKey key, const EditableContentSnapshot& content, const ContentTimelineProjection& projection) const
+{
+    if (!projection.isValid() || !content.hasUsableOriginalF0())
+        return {};
+    if (useIsolatedLead_) {
+        const auto input = ReferenceLeadIsolation::makeInput(key, content, projection);
+        if (input.buffer && content.originalF0State == OriginalF0State::Ready) {
+            const auto entry = leadCache_.find(input.cacheKey());
+            if (entry == leadCache_.end() || !entry->second.matches(input))
+                return {};
+            if (entry->second.harmony.value_or(true))
+                return PitchReferenceSnapshot::hasUsableLeadPitch(entry->second.isolatedPitch)
+                    ? entry->second.isolatedPitch : nullptr;
+        }
+    }
+    return content.pitchCurve;
+}
+
 void ReferenceEditor::syncOverlay(const juce::ARARegionSequence* focusedTrack, ContentKey activeContent)
 {
     lastFocusedTrack_ = focusedTrack;

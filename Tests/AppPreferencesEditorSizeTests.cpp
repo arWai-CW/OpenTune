@@ -144,6 +144,26 @@ bool testOutOfScaleDragPreference()
     return passed;
 }
 
+bool testLocalMcpPreference()
+{
+    OpenTune::AppPreferences::StorageOptions options;
+    options.settingsDirectory = juce::File::getCurrentWorkingDirectory()
+        .getChildFile("OpenTuneAppPreferences-" + juce::Uuid().toString());
+    bool passed = false;
+    {
+        OpenTune::AppPreferences first(options), second(options);
+        const bool defaultOff = !first.getLocalMcpEnabled();
+        first.setLocalMcpEnabled(true);
+        second.setOutOfScaleDragEnabled(true);
+        OpenTune::AppPreferences reopened(options);
+        const bool persistedOn = reopened.getLocalMcpEnabled();
+        second.setLocalMcpEnabled(false);
+        passed = defaultOff && persistedOn && !first.getLocalMcpEnabled();
+    }
+    options.settingsDirectory.deleteRecursively();
+    return passed;
+}
+
 bool nearlyEqualFloat(float a, float b)
 {
     return std::abs(a - b) < 1.0e-4f;
@@ -994,6 +1014,10 @@ bool testLightPitchPatchQueuesFullReRender()
 
 int main()
 {
+    if (!testLocalMcpPreference()) {
+        std::fputs("FAIL: local MCP preference default or persistence\n", stderr);
+        return 1;
+    }
     if (!testMixModePreferenceMigrationAndTools()) {
         std::fputs("FAIL: Mix mode preference migration and tool availability\n", stderr);
         return 1;
