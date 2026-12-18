@@ -68,6 +68,23 @@ bool testCheck(const Catalog& catalog)
         && !bool(item["reference"]["pitchMismatch"]) && !bool(item["reference"]["timingMismatch"]);
 }
 
+bool testWindowedReferenceMatch(Catalog catalog)
+{
+    auto reference = std::make_shared<EditableContentSnapshot>(*catalog.clips[1].content);
+    reference->notes.front().endTime = 0.4;
+    auto later = reference->notes.front();
+    later.startTime = 0.53;
+    later.endTime = 0.63;
+    reference->notes.push_back(later);
+    catalog.clips[1].content = std::move(reference);
+    const auto full = callTool(catalog, "check", juce::JSON::parse(
+        R"({"clipId":"vocal-clip","referenceMatchMs":20})"));
+    const auto windowed = callTool(catalog, "check", juce::JSON::parse(
+        R"({"clipId":"vocal-clip","referenceMatchMs":20,"startSeconds":4.58,"endSeconds":4.59})"));
+    return closeTo(full["notes"][0]["reference"]["onsetDeltaMs"], 60)
+        && closeTo(windowed["notes"][0]["reference"]["onsetDeltaMs"], 60);
+}
+
 bool testTools(const Catalog& catalog)
 {
     const auto list = callTool(catalog, "list_tracks", juce::JSON::parse("{}"));
@@ -142,6 +159,10 @@ bool runMcpTests()
     const auto catalog = session();
     if (!testCheck(catalog)) {
         std::fputs("FAIL: MCP check cent and time deviations or thresholds\n", stderr);
+        return false;
+    }
+    if (!testWindowedReferenceMatch(catalog)) {
+        std::fputs("FAIL: MCP windowed analysis must keep the full note's reference match\n", stderr);
         return false;
     }
     if (!testTools(catalog)) {

@@ -226,9 +226,12 @@ struct ReferenceNote {
 std::vector<ReferenceNote> referenceNotes(const Catalog& catalog, const Clip& target, Range range)
 {
     std::vector<ReferenceNote> result;
+    const auto canOverlap = [range](Range candidate) {
+        return candidate.valid() && candidate.end >= range.start && candidate.start <= range.end;
+    };
     for (const auto& clip : catalog.clips) {
         if (clip.trackId == target.trackId || !clip.referenceCurve || !clip.content || !clip.content->timeGrid
-            || !intersect(clipRange(clip), range).valid())
+            || !canOverlap(clipRange(clip)))
             continue;
         const auto& stored = clip.content->notes;
         const bool shouldSegment = clip.referenceCurve != clip.content->pitchCurve
@@ -238,7 +241,7 @@ std::vector<ReferenceNote> referenceNotes(const Catalog& catalog, const Clip& ta
                 static_cast<float>(clip.content->pitchShiftSettings.getPitchRatio())) : std::vector<Note>{};
         for (const auto& note : shouldSegment ? generated : stored) {
             const auto visible = noteRange(clip, note);
-            if (note.isVoiced && intersect(visible, range).valid())
+            if (note.isVoiced && canOverlap(visible))
                 result.push_back({&clip, visible});
         }
     }
@@ -261,7 +264,7 @@ var check(const Catalog& catalog, const Clip& clip, const var& args, Range range
     bool more = false;
     const bool available = clip.content && clip.content->timeGrid && clip.content->hasUsableOriginalF0();
     if (available) {
-        const auto refs = referenceNotes(catalog, clip, {range.start - matchSeconds, range.end + matchSeconds});
+        std::vector<std::pair<Range, float>> selectedNotes;
         for (const auto& note : clip.content->notes) {
             const auto target = note.getAdjustedPitch();
             const auto body = noteRange(clip, note);
@@ -271,10 +274,22 @@ var check(const Catalog& catalog, const Clip& clip, const var& args, Range range
                 --offset;
                 continue;
             }
-            if (findings.size() == limit) {
+            if (selectedNotes.size() == static_cast<size_t>(limit)) {
                 more = true;
                 break;
             }
+            selectedNotes.emplace_back(body, target);
+        }
+        std::vector<ReferenceNote> refs;
+        if (!selectedNotes.empty()) {
+            auto bounds = selectedNotes.front().first;
+            for (const auto& selected : selectedNotes) {
+                bounds.start = std::min(bounds.start, selected.first.start);
+                bounds.end = std::max(bounds.end, selected.first.end);
+            }
+            refs = referenceNotes(catalog, clip, {bounds.start - matchSeconds, bounds.end + matchSeconds});
+        }
+        for (const auto& [body, target] : selectedNotes) {
             const auto measured = measure(clip, *clip.content->pitchCurve, body, target, edgeSeconds);
             const bool hasBody = measured.body.count > 0;
             const auto firstGap = (measured.firstVoiced - body.start) * 1000;
