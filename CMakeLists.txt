@@ -922,6 +922,11 @@ set(OPENTUNE_COMMON_SOURCES
         Source/Utils/ChannelLayoutLogger.h
         Source/Utils/AppPreferences.cpp
         Source/Utils/AppPreferences.h
+        Source/MCP/EditorCatalog.cpp
+        Source/MCP/EditorService.cpp
+        Source/MCP/LocalServer.cpp
+        Source/MCP/Protocol.cpp
+        Source/MCP/TuningTools.cpp
         Source/Utils/PianoRollVisualPreferences.h
         Source/Utils/PitchUtils.h
         Source/Utils/PlayHeadState.h
@@ -2137,6 +2142,10 @@ if(OPENTUNE_BUILD_TESTS)
 
     add_executable(OpenTunePitchReferenceTests
         Tests/PitchReferenceTests.cpp
+        Tests/McpTests.cpp
+        Source/MCP/LocalServer.cpp
+        Source/MCP/Protocol.cpp
+        Source/MCP/TuningTools.cpp
         Source/Reference/PitchReferenceSnapshot.cpp
         Source/Utils/AppLogger.cpp
         Source/Utils/NoteGenerator.cpp
@@ -2144,7 +2153,7 @@ if(OPENTUNE_BUILD_TESTS)
         Source/Utils/TimeGrid.cpp
     )
     target_include_directories(OpenTunePitchReferenceTests PRIVATE Source Source/Standalone)
-    target_link_libraries(OpenTunePitchReferenceTests PRIVATE juce::juce_core)
+    target_link_libraries(OpenTunePitchReferenceTests PRIVATE juce::juce_audio_basics)
     if(MSVC)
         target_compile_options(OpenTunePitchReferenceTests PRIVATE /utf-8 /EHsc)
     endif()

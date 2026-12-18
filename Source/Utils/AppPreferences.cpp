@@ -4,6 +4,7 @@
 #endif
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <limits>
 #include <utility>
@@ -28,6 +29,8 @@ constexpr const char* kSharedZoomVerticalFactorKey = "shared.zoom.verticalFactor
 constexpr const char* kSharedScrollSpeedKey = "shared.scroll.speed";
 constexpr const char* kStandaloneMouseTrailThemeKey = "standalone.mouseTrail.theme";
 constexpr const char* kStandaloneCursorStyleKey = "standalone.cursorStyle";
+constexpr const char* kStandaloneMcpPortKey = "standalone.port";
+constexpr const char* kPluginMcpPortKey = "plugin.port";
 constexpr const char* kSharedRenderingPriorityKey = "shared.rendering.priority";
 constexpr const char* kLegacySharedVocoderWeightKey = "shared.rendering.vocoderWeight";
 constexpr const char* kSharedExperimentalFeaturesEnabledKey = "shared.features.experimentalEnabled";
@@ -1041,6 +1044,80 @@ void AppPreferences::initialiseStorage()
     editorSizeStorageOptions.fileName = resolveSettingsFile(storageOptions_).getFileName() + ".editor-size";
     pluginEditorSizeProperties_ = std::make_unique<juce::PropertiesFile>(
         makePropertiesOptions(editorSizeStorageOptions, processLock_.get()));
+
+    auto mcpStorageOptions = storageOptions_;
+    mcpStorageOptions.fileName = resolveSettingsFile(storageOptions_).getFileName() + ".mcp";
+    localMcpProperties_ = std::make_unique<juce::PropertiesFile>(
+        makePropertiesOptions(mcpStorageOptions, processLock_.get()));
+}
+
+bool AppPreferences::getLocalMcpEnabled()
+{
+    const std::lock_guard<std::mutex> lock(mutex_);
+    localMcpProperties_->reload();
+    return localMcpProperties_->getBoolValue("enabled", false);
+}
+
+void AppPreferences::setLocalMcpEnabled(bool enabled)
+{
+    const std::lock_guard<std::mutex> lock(mutex_);
+    localMcpProperties_->reload();
+    localMcpProperties_->setValue("enabled", enabled);
+    localMcpProperties_->saveIfNeeded();
+}
+
+std::optional<int> AppPreferences::parseLocalMcpPort(const juce::String& text)
+{
+    const auto value = text.trim().toStdString();
+    int port = 0;
+    const auto end = value.data() + value.size();
+    const auto parsed = std::from_chars(value.data(), end, port);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || port < 1024 || port > 65535)
+        return std::nullopt;
+    return port;
+}
+
+namespace {
+
+const char* localMcpPortKey(AppPreferences::LocalMcpHost host)
+{
+    return host == AppPreferences::LocalMcpHost::standalone ? kStandaloneMcpPortKey : kPluginMcpPortKey;
+}
+
+bool migrateLocalMcpPort(juce::PropertiesFile& properties)
+{
+    if (!properties.containsKey("port"))
+        return false;
+    if (!properties.containsKey(kStandaloneMcpPortKey)) {
+        if (const auto legacyPort = AppPreferences::parseLocalMcpPort(properties.getValue("port")))
+            properties.setValue(kStandaloneMcpPortKey, *legacyPort);
+    }
+    properties.removeValue("port");
+    return true;
+}
+
+} // namespace
+
+int AppPreferences::getLocalMcpPort(LocalMcpHost host)
+{
+    const std::lock_guard<std::mutex> lock(mutex_);
+    localMcpProperties_->reload();
+    if (migrateLocalMcpPort(*localMcpProperties_))
+        localMcpProperties_->saveIfNeeded();
+    const auto defaultPort = host == LocalMcpHost::standalone ? defaultStandaloneMcpPort : defaultPluginMcpPort;
+    return parseLocalMcpPort(localMcpProperties_->getValue(localMcpPortKey(host))).value_or(defaultPort);
+}
+
+bool AppPreferences::setLocalMcpPort(LocalMcpHost host, int port)
+{
+    if (port < 1024 || port > 65535)
+        return false;
+    const std::lock_guard<std::mutex> lock(mutex_);
+    localMcpProperties_->reload();
+    migrateLocalMcpPort(*localMcpProperties_);
+    localMcpProperties_->setValue(localMcpPortKey(host), port);
+    localMcpProperties_->saveIfNeeded();
+    return true;
 }
 
 void AppPreferences::saveLocked()

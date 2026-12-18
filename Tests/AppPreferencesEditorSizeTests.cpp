@@ -119,6 +119,76 @@ bool testMixModePreferenceMigrationAndTools()
     return passed;
 }
 
+bool testLocalMcpPortPreference()
+{
+    using Preferences = OpenTune::AppPreferences;
+    using Host = Preferences::LocalMcpHost;
+    Preferences::StorageOptions options;
+    options.settingsDirectory = juce::File::getCurrentWorkingDirectory()
+        .getChildFile("OpenTuneAppPreferences-" + juce::Uuid().toString());
+    bool passed = false;
+    {
+        Preferences first(options);
+        const auto standaloneDefault = first.getLocalMcpPort(Host::standalone);
+        const auto pluginDefault = first.getLocalMcpPort(Host::plugin);
+        const bool wrotePort = first.setLocalMcpPort(Host::standalone, 1024);
+        Preferences reopened(options);
+        const auto persistedPort = reopened.getLocalMcpPort(Host::standalone);
+        reopened.setLocalMcpEnabled(true);
+        passed = standaloneDefault == Preferences::defaultStandaloneMcpPort
+            && pluginDefault == Preferences::defaultPluginMcpPort && standaloneDefault != pluginDefault
+            && standaloneDefault >= 49152 && standaloneDefault <= 65535
+            && pluginDefault >= 49152 && pluginDefault <= 65535
+            && wrotePort && persistedPort == 1024 && first.getLocalMcpPort(Host::standalone) == 1024
+            && reopened.getLocalMcpPort(Host::plugin) == pluginDefault
+            && first.setLocalMcpPort(Host::plugin, 65535) && reopened.getLocalMcpEnabled()
+            && !first.setLocalMcpPort(Host::plugin, 0) && !first.setLocalMcpPort(Host::plugin, 1023)
+            && !first.setLocalMcpPort(Host::plugin, 65536)
+            && reopened.getLocalMcpPort(Host::plugin) == 65535 && reopened.getLocalMcpPort(Host::standalone) == 1024;
+    }
+    options.settingsDirectory.deleteRecursively();
+    return passed && Preferences::parseLocalMcpPort("1024") == 1024
+        && Preferences::parseLocalMcpPort("65535") == 65535
+        && !Preferences::parseLocalMcpPort("1023") && !Preferences::parseLocalMcpPort("65536")
+        && !Preferences::parseLocalMcpPort("1024x") && !Preferences::parseLocalMcpPort("")
+        && !Preferences::parseLocalMcpPort("4294968320");
+}
+
+bool testLegacyLocalMcpPortMigration()
+{
+    using Preferences = OpenTune::AppPreferences;
+    using Host = Preferences::LocalMcpHost;
+    Preferences::StorageOptions options;
+    options.settingsDirectory = juce::File::getCurrentWorkingDirectory()
+        .getChildFile("OpenTuneAppPreferences-" + juce::Uuid().toString());
+    juce::PropertiesFile::Options legacyOptions;
+    legacyOptions.applicationName = options.fileName;
+    legacyOptions.filenameSuffix = ".mcp";
+    legacyOptions.folderName = options.settingsDirectory.getFullPathName();
+    legacyOptions.storageFormat = juce::PropertiesFile::storeAsXML;
+    bool wroteLegacy = false;
+    {
+        juce::PropertiesFile legacy(legacyOptions);
+        legacy.setValue("port", 58201);
+        legacy.setValue("enabled", true);
+        wroteLegacy = legacy.saveIfNeeded();
+    }
+    bool passed = false;
+    {
+        Preferences plugin(options);
+        passed = wroteLegacy && plugin.getLocalMcpEnabled()
+            && plugin.getLocalMcpPort(Host::plugin) == Preferences::defaultPluginMcpPort
+            && plugin.setLocalMcpPort(Host::plugin, 58202);
+        Preferences reopened(options);
+        juce::PropertiesFile migrated(legacyOptions);
+        passed = passed && reopened.getLocalMcpPort(Host::standalone) == 58201
+            && reopened.getLocalMcpPort(Host::plugin) == 58202
+            && migrated.getIntValue("standalone.port") == 58201 && !migrated.containsKey("port");
+    }
+    options.settingsDirectory.deleteRecursively();
+    return passed;
+}
+
 bool testOutOfScaleDragPreference()
 {
     const auto directory = juce::File::getCurrentWorkingDirectory()
@@ -141,6 +211,26 @@ bool testOutOfScaleDragPreference()
         passed = passed && !preferences.getOutOfScaleDragEnabled();
     }
     directory.deleteRecursively();
+    return passed;
+}
+
+bool testLocalMcpPreference()
+{
+    OpenTune::AppPreferences::StorageOptions options;
+    options.settingsDirectory = juce::File::getCurrentWorkingDirectory()
+        .getChildFile("OpenTuneAppPreferences-" + juce::Uuid().toString());
+    bool passed = false;
+    {
+        OpenTune::AppPreferences first(options), second(options);
+        const bool defaultOff = !first.getLocalMcpEnabled();
+        first.setLocalMcpEnabled(true);
+        second.setOutOfScaleDragEnabled(true);
+        OpenTune::AppPreferences reopened(options);
+        const bool persistedOn = reopened.getLocalMcpEnabled();
+        second.setLocalMcpEnabled(false);
+        passed = defaultOff && persistedOn && !first.getLocalMcpEnabled();
+    }
+    options.settingsDirectory.deleteRecursively();
     return passed;
 }
 
@@ -994,6 +1084,18 @@ bool testLightPitchPatchQueuesFullReRender()
 
 int main()
 {
+    if (!testLocalMcpPreference()) {
+        std::fputs("FAIL: local MCP preference default or persistence\n", stderr);
+        return 1;
+    }
+    if (!testLocalMcpPortPreference()) {
+        std::fputs("FAIL: local MCP port preference validation or persistence\n", stderr);
+        return 1;
+    }
+    if (!testLegacyLocalMcpPortMigration()) {
+        std::fputs("FAIL: legacy local MCP port did not migrate to standalone\n", stderr);
+        return 1;
+    }
     if (!testMixModePreferenceMigrationAndTools()) {
         std::fputs("FAIL: Mix mode preference migration and tool availability\n", stderr);
         return 1;

@@ -1605,8 +1605,12 @@ bool testMoveTuneOctaveContinuityAcrossNotes()
 }
 } // namespace
 
+bool runMcpTests();
+
 int main()
 {
+    if (!runMcpTests())
+        return 1;
     if (!testReferenceBlobSegmentationUsesEffectivePitchAndOrigin()) {
         std::fputs("FAIL: Reference blobs must follow effective pitch and the source-time origin\n", stderr);
         return 1;

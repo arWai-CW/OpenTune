@@ -38,6 +38,9 @@ public:
     void extendTransportMenu(int menuIndex, juce::PopupMenu&);
     void refreshControls();
     void syncOverlay(const juce::ARARegionSequence* focusedTrack, ContentKey activeContent);
+    const juce::ARARegionSequence* selectedPitchReferenceTrack() const { return pitchReferenceTrack_; }
+    std::shared_ptr<const PitchCurveSnapshot> readMcpReferenceCurve(
+        ContentKey, const EditableContentSnapshot&, const ContentTimelineProjection&) const;
 
 private:
     juce::PopupMenu createPitchReferenceMenu();

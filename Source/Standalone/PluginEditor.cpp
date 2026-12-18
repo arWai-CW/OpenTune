@@ -19,6 +19,7 @@
 #include "StandaloneArrangementHelpers.h"
 #include "Harmony/StandaloneHarmony.h"
 #include "Harmony/StandaloneHarmonyHumanize.h"
+#include "MCP/EditorService.h"
 #include "Reference/StandaloneVocalAlignment.h"
 #include "Utils/ProjectSession.h"
 #include "Utils/PlatformFileDialogs.h"
@@ -969,6 +970,10 @@ OpenTuneAudioProcessorEditor::OpenTuneAudioProcessorEditor(OpenTuneAudioProcesso
     // Apply the purple theme to the window
     getLookAndFeel().setColour(juce::ResizableWindow::backgroundColourId, UIColors::backgroundDark);
 
+    mcp_ = std::make_unique<MCP::EditorService>(appPreferences_, [this] {
+        return MCP::standaloneCatalog(processorRef_);
+    });
+
 // Playhead render via VBlank overlay; main editor heartbeat reduced to 30Hz to ease message thread pressure
     startTimerHz(kHeartbeatHzIdle);
 
@@ -1037,6 +1042,8 @@ OpenTuneAudioProcessorEditor::OpenTuneAudioProcessorEditor(OpenTuneAudioProcesso
 
 OpenTuneAudioProcessorEditor::~OpenTuneAudioProcessorEditor()
 {
+    preferencesDialog_.reset();
+    mcp_.reset();
     if (!isWorkspaceView_)
         rememberPianoRollViewport();
     vocalAlignment_.reset();
@@ -1058,7 +1065,6 @@ OpenTuneAudioProcessorEditor::~OpenTuneAudioProcessorEditor()
 
     onboardingVisibilityWatcher_.reset();
     onboardingModalWatcher_.reset();
-    preferencesDialog_.reset();
     onboardingOverlay_.reset();
     // 退出保存外层窗口实际 width/height（§5.1）：此刻默认 StandaloneFilterWindow 仍存活，
     // windowX/windowY 由该窗口析构函数继续写入同一 OpenTune.settings。
@@ -3348,6 +3354,7 @@ void OpenTuneAudioProcessorEditor::showPreferencesDialog()
     pages.insert(pages.end(),
                  std::make_move_iterator(standalonePages.begin()),
                  std::make_move_iterator(standalonePages.end()));
+    pages.push_back(mcp_->preferencePage());
 
     auto* dialogContent = new TabbedPreferencesDialog(std::move(pages));
 
