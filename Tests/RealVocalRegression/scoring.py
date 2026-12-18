@@ -23,6 +23,7 @@ HOP = 240
 STEP = HOP / METRIC_SR
 PAD = 0.4
 SCHEMA = 1
+TIME_EPSILON = 1e-9
 
 
 def read_json(path):
@@ -86,7 +87,8 @@ def proxy_notes(hz):
 
 
 def notes_in_span(notes, begin, end):
-    return [(max(a, begin), min(b, end), hz) for a, b, hz in notes if min(b, end) - max(a, begin) >= 0.03]
+    return [(max(a, begin), min(b, end), hz) for a, b, hz in notes
+            if min(b, end) - max(a, begin) >= 0.030 - TIME_EPSILON]
 
 
 def note_counts(ref, est, offset_mode=True):
@@ -101,8 +103,8 @@ def note_counts(ref, est, offset_mode=True):
         allowed &= offset <= np.maximum(0.050, 0.20 * (b - a)) + 1e-9
     r, s = linear_sum_assignment(np.where(allowed, (onset + offset + cents / 1000) /
                                           (10 * (len(ref) + len(est) + 1)), 1.))
-    overlap = np.minimum(b, d) - np.maximum(a, c) + 1e-9 >= .5 * np.minimum(b - a, d - c)
-    overlap &= np.minimum(b, d) - np.maximum(a, c) >= .025
+    overlap_duration = np.minimum(b, d) - np.maximum(a, c)
+    overlap = overlap_duration + TIME_EPSILON >= np.maximum(.025, .5 * np.minimum(b - a, d - c))
     return (int(allowed[r, s].sum()), len(ref), len(est),
             int((overlap.sum(axis=1) > 1).sum()), int((overlap.sum(axis=0) > 1).sum()))
 

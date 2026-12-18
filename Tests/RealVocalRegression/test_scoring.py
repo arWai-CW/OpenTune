@@ -7,7 +7,9 @@ import numpy as np
 
 from models import sha256
 from prepare_audio import prepare
-from scoring import SOURCE_SR, f1, gates, note_counts, phrase_audio, pitch_stats, proxy_notes, regressions, summarize
+from scoring import (
+    SOURCE_SR, f1, gates, note_counts, notes_in_span, phrase_audio, pitch_stats, proxy_notes, regressions, summarize,
+)
 
 
 class ScoringTest(unittest.TestCase):
@@ -43,6 +45,13 @@ class ScoringTest(unittest.TestCase):
         self.assertEqual(note_counts(ref, [(0.050, .45, 220)])[:3], (1, 1, 1))
         self.assertEqual(note_counts(ref, [(0, .4, 440)])[0], 0)
         self.assertEqual(note_counts(ref, []), (0, 1, 0, 0, 0))
+
+    def test_duration_cutoffs_include_exact_boundaries(self):
+        self.assertEqual(notes_in_span([(.2, .5, 220)], .27, .3), [(.27, .3, 220)])
+        self.assertEqual(notes_in_span([(.2, .5, 220)], .271, .3), [])
+        ref = [(.1, .15, 220)]
+        self.assertEqual(note_counts(ref, [(.1, .125, 220), (.125, .15, 220)])[3], 1)
+        self.assertEqual(note_counts(ref, [(.1, .124, 220), (.125, .15, 220)])[3], 0)
 
     def test_note_and_pitch_proxies(self):
         self.assertEqual(len(proxy_notes(np.r_[np.full(12, 220.), 0, np.full(10, 220.)])), 1)
