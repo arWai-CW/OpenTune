@@ -40,11 +40,18 @@ def decode(path):
     ]), dtype="<f4")
 
 
-def slice_audio(audio, start, duration):
-    first, size = round(start * SOURCE_SR), round(duration * SOURCE_SR)
-    if first < 0 or first + size > len(audio):
-        raise ValueError("Phrase or its context is outside the source")
-    return audio[first:first + size]
+def phrase_audio(raw, mix, start, end, offset):
+    pad_left = min(PAD, start, start + offset)
+    if pad_left < 0 or end <= start:
+        raise ValueError("Invalid phrase bounds")
+    raw_first = round((start - pad_left) * SOURCE_SR)
+    mix_first = round((start - pad_left + offset) * SOURCE_SR)
+    scored_end = pad_left + end - start
+    available = min(len(raw) - raw_first, len(mix) - mix_first)
+    if available < round(scored_end * SOURCE_SR):
+        raise ValueError("Scored phrase is outside the source")
+    size = min(available, round((scored_end + PAD) * SOURCE_SR))
+    return raw[raw_first:raw_first + size], mix[mix_first:mix_first + size], pad_left, scored_end
 
 
 def to_metric_rate(pcm, sr):
@@ -172,13 +179,8 @@ def measure(args, manifest, files, identity):
         audio = {}
         for p in phrases:
             pid, start, end = p["id"], p["start"], p["end"]
-            pad_left = min(PAD, start, start + p["mixOffsetMs"] / 1000)
-            if pad_left < 0 or end <= start:
-                raise ValueError(f"Invalid phrase: {pid}")
-            duration = end - start + pad_left + PAD
-            raw = slice_audio(pcm[p["take"]], start - pad_left, duration)
-            mix = slice_audio(pcm[manifest["referenceAudio"]],
-                              start - pad_left + p["mixOffsetMs"] / 1000, duration)
+            raw, mix, begin, scored_end = phrase_audio(
+                pcm[p["take"]], pcm[manifest["referenceAudio"]], start, end, p["mixOffsetMs"] / 1000)
             if args.prepare_reference:
                 hz = estimate_f0(to_metric_rate(mix, SOURCE_SR))
                 ref_phrases[pid] = {"f0Hz": hz.tolist(), "notes": proxy_notes(hz)}
@@ -186,7 +188,7 @@ def measure(args, manifest, files, identity):
                 path = work / f"{pid}.f32"
                 raw.tofile(path)
                 cmd.extend([str(path), str(work / pid)])
-                audio[pid] = raw, mix, pad_left, pad_left + end - start
+                audio[pid] = raw, mix, begin, scored_end
         if args.prepare_reference:
             write_json(ref_path, {"identity": ref_identity, "hopSeconds": STEP, "phrases": ref_phrases})
             print(f"Wrote reference.json: {len(phrases)} pYIN phrases")

@@ -7,7 +7,7 @@ import numpy as np
 
 from models import sha256
 from prepare_audio import prepare
-from scoring import f1, gates, note_counts, pitch_stats, proxy_notes, regressions, summarize
+from scoring import SOURCE_SR, f1, gates, note_counts, phrase_audio, pitch_stats, proxy_notes, regressions, summarize
 
 
 class ScoringTest(unittest.TestCase):
@@ -62,6 +62,18 @@ class ScoringTest(unittest.TestCase):
         self.assertIsNone(summary["tuned_mix_timbre"])
         with self.assertRaisesRegex(ValueError, "No jointly voiced frames"):
             summarize([row])
+
+    def test_phrase_tail_clamped_to_either_source(self):
+        short = np.arange(SOURCE_SR)
+        long = np.arange(2 * SOURCE_SR)
+        for raw, mix, expected_duration in ((short, long, .8), (long, short, .75)):
+            a, b, start, end = phrase_audio(raw, mix, .6, .95, .05)
+            self.assertEqual((len(a), len(b)), (round(expected_duration * SOURCE_SR),) * 2)
+            self.assertEqual((a[0], b[0]), (9600, 12000))
+            self.assertAlmostEqual(start, .4)
+            self.assertAlmostEqual(end, .75)
+        with self.assertRaisesRegex(ValueError, "Scored phrase is outside"):
+            phrase_audio(long, short, .6, .96, .05)
 
     def test_repeated_baseline_detects_changes_in_both_directions(self):
         run = {"identity": {"schema": 1}, "aggregate": {"note_f1": .8, "tuned_cents_p95": 30., "splits": 1}}
