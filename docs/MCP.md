@@ -1,8 +1,10 @@
 # Local MCP tuning analysis
 
-Open **Preferences → MCP**, turn on **Enable local MCP server**, and copy the URL shown there. OpenTune remembers the opt-in and port, but the server runs only while the editor that owns it is open. The default port is **57349**. To change it, enter a port from **1024 to 65535** and select **Apply port**. This restarts the listener if MCP is enabled. If the port is unavailable, OpenTune keeps your setting and shows an error instead of switching ports. If MCP is enabled in another OpenTune editor in the same app/plugin, turn it off there before enabling it here.
+Open **Preferences → MCP**, turn on **Enable local MCP server**, and copy the URL shown there. OpenTune remembers the opt-in, but the server runs only while the editor that owns it is open. Standalone defaults to **57349**, and the DAW plugin defaults to **57350**. OpenTune saves each port separately. A port saved by an earlier version that used one shared setting becomes the standalone port.
 
-This is a read-only, stateless Streamable HTTP endpoint on `127.0.0.1`, using JSON responses to POST requests. For clients that accept JSON MCP configuration (the exact syntax varies by client):
+To change the port, enter a number from **1024 to 65535** and select **Apply port**. This restarts the listener if MCP is enabled. If the port is unavailable, OpenTune keeps your setting and shows an error instead of switching ports. If MCP is enabled in another OpenTune editor in the same app/plugin, turn it off there before enabling it here.
+
+This is a read-only, stateless Streamable HTTP endpoint on `127.0.0.1`, using JSON responses to POST requests. For clients that accept JSON MCP configuration (the exact syntax varies by client), this example uses the standalone default:
 
 ```json
 {
@@ -15,7 +17,7 @@ This is a read-only, stateless Streamable HTTP endpoint on `127.0.0.1`, using JS
 }
 ```
 
-If you change the port, update your client with the URL in Preferences. Use a client on the same computer. Browser requests are not accepted; the endpoint requires the exact loopback Host and rejects Origin headers. Any local application that can reach the endpoint can read the listed project metadata and analysis. Turn the server off when not using it. OpenTune does not send this data to the internet, but your MCP client may do so if it uses a cloud model.
+For the DAW plugin, use `http://127.0.0.1:57350/mcp` by default. If you change either port, update your client with the URL in Preferences. Use a client on the same computer. Browser requests are not accepted; the endpoint requires the exact loopback Host and rejects Origin headers. Any local application that can reach the endpoint can read the listed project metadata and analysis. Turn the server off when not using it. OpenTune does not send this data to the internet, but your MCP client may do so if it uses a cloud model.
 
 ## Provide musical context
 

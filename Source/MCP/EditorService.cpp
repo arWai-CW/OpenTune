@@ -6,6 +6,11 @@ namespace OpenTune::MCP {
 namespace {
 
 EditorService* activeEditor = nullptr;
+#if JucePlugin_Build_Standalone
+constexpr auto localMcpHost = AppPreferences::LocalMcpHost::standalone;
+#else
+constexpr auto localMcpHost = AppPreferences::LocalMcpHost::plugin;
+#endif
 
 CatalogProvider onMessageThread(const std::shared_ptr<CatalogProvider>& provider)
 {
@@ -166,11 +171,11 @@ void EditorService::stopListener()
 
 bool EditorService::enabled() const { return activeEditor == this; }
 bool EditorService::activeElsewhere() const { return activeEditor != nullptr && activeEditor != this; }
-int EditorService::port() const { return preferences_.getLocalMcpPort(); }
+int EditorService::port() const { return preferences_.getLocalMcpPort(localMcpHost); }
 
 bool EditorService::setPort(int port)
 {
-    if (activeElsewhere() || !preferences_.setLocalMcpPort(port))
+    if (activeElsewhere() || !preferences_.setLocalMcpPort(localMcpHost, port))
         return false;
     if (enabled() && (!server_ || server_->port() != port))
         restartListener(port);

@@ -180,12 +180,14 @@ public:
 
     PluginEditorSize getDefaultPluginEditorSize();
     void setDefaultPluginEditorSize(PluginEditorSize size);
-    static constexpr int defaultLocalMcpPort = 57349;
+    enum class LocalMcpHost { standalone, plugin };
+    static constexpr int defaultStandaloneMcpPort = 57349;
+    static constexpr int defaultPluginMcpPort = 57350;
     static std::optional<int> parseLocalMcpPort(const juce::String&);
     bool getLocalMcpEnabled();
     void setLocalMcpEnabled(bool enabled);
-    int getLocalMcpPort();
-    bool setLocalMcpPort(int port);
+    int getLocalMcpPort(LocalMcpHost host);
+    bool setLocalMcpPort(LocalMcpHost host, int port);
 
     /** 記憶的 PianoRoll 縮放倍率（水平 px/sec + 垂直 px/semitone）。寫入時會
      *  clamp 到有效範圍；呼叫端應防抖（連續滾輪/pinch 不宜每次落盤）。 */
