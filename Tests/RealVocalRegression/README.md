@@ -27,9 +27,6 @@ cmake -S "$T" -B "$HOME/.cache/opentune-vocal-build" -DCMAKE_BUILD_TYPE=Release 
   -DPython3_EXECUTABLE="$(command -v python)"
 cmake --build "$HOME/.cache/opentune-vocal-build" -j3
 ctest --test-dir "$HOME/.cache/opentune-vocal-build" --output-on-failure
-export OPENTUNE_REGRESSION_DATA=/private/path/to/fixture-bundle
-OPENBLAS_NUM_THREADS=1 python -B "$T/scoring.py" \
-  --probe "$HOME/.cache/opentune-vocal-build/vocal_probe"
 ```
 
 The downloader verifies the pinned SHA-256 of each ONNX file, including the
@@ -39,9 +36,31 @@ Use `--model-dir` on both scripts for a different path. The gate exits nonzero
 on regressions, missing data, or fingerprint mismatch. `--output /private/run.json`
 writes per-phrase and aggregate metrics; `--measure-only` explicitly skips the gate.
 
-## Private bundle
+## Private data setup
 
-- `audio/`: original-rate raw FLACs and the supplied Melodyne vocal-only MP3.
+Copy the synced metadata bundle to a private working directory **outside bot
+memory and Git**. Fetch the auth-gated originals listed in its `sources.json`
+with Devin's `download_attachment` tool. Put them in that directory under the
+exact `filename` values (the tool may normalize spaces in the saved names).
+Then point `OPENTUNE_REGRESSION_DATA` at the working directory:
+
+```sh
+export OPENTUNE_REGRESSION_DATA=/private/path/to/fixture-bundle
+python -B "$T/prepare_audio.py"
+OPENBLAS_NUM_THREADS=1 python -B "$T/scoring.py" \
+  --probe "$HOME/.cache/opentune-vocal-build/vocal_probe"
+```
+
+Preparation verifies each original SHA-256, converts the WAVs to lossless FLAC
+at their original sample rates and copies the MP3 byte for byte. It verifies all
+prepared hashes against `reference.json` before writing `audio/`; it does not
+rebuild the reference or baseline. Use FFmpeg 4.4.2 if another version emits
+different FLAC bytes for the existing baseline. Use `--downloads /private/dir`
+if the originals live separately. Only sync the metadata, not the originals
+or generated `audio/`.
+
+- `sources.json`: schema 1, `sources` entries with the private attachment `url`,
+  original `filename`, original `sha256`, and target `fixture` basename.
 - `manifest.json`: schema 1, `referenceAudio` basename, and `phrases` with unique
   alphanumeric `id`, raw `take` basename, `start` and `end` in raw seconds,
   and `mixOffsetMs` (added to the raw timestamp to read Melodyne).

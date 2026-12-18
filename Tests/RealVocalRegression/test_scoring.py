@@ -1,11 +1,39 @@
+import json
+from pathlib import Path
+import tempfile
 import unittest
 
 import numpy as np
 
+from models import sha256
+from prepare_audio import prepare
 from scoring import f1, gates, note_counts, pitch_stats, proxy_notes, regressions
 
 
 class ScoringTest(unittest.TestCase):
+    def test_prepare_preserves_reference_and_checks_source_and_fixture_hashes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data = Path(directory)
+            source = data / "original vocal.mp3"
+            source.write_bytes(b"synthetic MP3 payload")
+            item = {"filename": source.name, "fixture": "melodyne.mp3", "sha256": sha256(source)}
+            (data / "sources.json").write_text(json.dumps({"schema": 1, "sources": [item]}))
+            reference = data / "reference.json"
+            expected = {"identity": {"audio": {item["fixture"]: item["sha256"]}}}
+            reference.write_text(json.dumps(expected))
+            self.assertEqual(prepare(data, data), 1)
+            fixture = data / "audio" / item["fixture"]
+            self.assertEqual(fixture.read_bytes(), source.read_bytes())
+            self.assertEqual(json.loads(reference.read_text()), expected)
+
+            expected["identity"]["audio"][item["fixture"]] = "wrong fixture hash"
+            reference.write_text(json.dumps(expected))
+            with self.assertRaisesRegex(ValueError, "does not match the reference hash"):
+                prepare(data, data)
+            source.write_bytes(b"wrong original")
+            with self.assertRaisesRegex(ValueError, "Missing original or SHA-256 mismatch"):
+                prepare(data, data)
+
     def test_one_to_one_matching_and_split(self):
         ref = [(0.0, .4, 220)]
         est = [(0.0, .2, 220), (.2, .4, 220)]
