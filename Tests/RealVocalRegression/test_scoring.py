@@ -1,0 +1,38 @@
+import unittest
+
+import numpy as np
+
+from scoring import f1, gates, note_counts, pitch_stats, proxy_notes, regressions
+
+
+class ScoringTest(unittest.TestCase):
+    def test_one_to_one_matching_and_split(self):
+        ref = [(0.0, .4, 220)]
+        est = [(0.0, .2, 220), (.2, .4, 220)]
+        self.assertEqual(note_counts(ref, est), (0, 1, 2, 1, 0))
+        self.assertEqual(note_counts(ref, est, offset_mode=False), (1, 1, 2, 1, 0))
+        self.assertEqual(note_counts(est, ref), (0, 2, 1, 0, 1))
+        self.assertEqual(note_counts(ref, [(0.050, .45, 220)])[:3], (1, 1, 1))
+        self.assertEqual(note_counts(ref, [(0, .4, 440)])[0], 0)
+        self.assertEqual(note_counts(ref, []), (0, 1, 0, 0, 0))
+
+    def test_note_and_pitch_proxies(self):
+        self.assertEqual(len(proxy_notes(np.r_[np.full(12, 220.), 0, np.full(10, 220.)])), 1)
+        cents, ref, est = pitch_stats(np.array([220., 0., 440.]), np.array([440., 220., 0.]))
+        self.assertEqual(cents.tolist(), [1200.])
+        self.assertEqual(f1(len(cents), ref, est), .5)
+
+    def test_repeated_baseline_detects_changes_in_both_directions(self):
+        run = {"identity": {"schema": 1}, "aggregate": {"note_f1": .8, "tuned_cents_p95": 30., "splits": 1}}
+        repeat = dict(run, aggregate=dict(run["aggregate"], tuned_cents_p95=31.))
+        baseline = dict(run, gates=gates(run, repeat))
+        self.assertEqual(baseline["gates"]["tuned_cents_p95"]["limit"], 34.)
+        self.assertFalse(regressions(baseline, repeat))
+        candidate = dict(run, aggregate={"note_f1": .78, "tuned_cents_p95": 35., "splits": 2})
+        self.assertEqual(len(regressions(baseline, candidate)), 3)
+        with self.assertRaises(ValueError):
+            regressions(baseline, dict(run, identity={}))
+
+
+if __name__ == "__main__":
+    unittest.main()
