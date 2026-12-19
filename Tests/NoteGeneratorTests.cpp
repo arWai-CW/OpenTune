@@ -113,6 +113,13 @@ void testConservativeSegmentation()
     expectSegmentation("energy troughs at flat vibrato peaks do not split the note", 65,
         [&](int i) { return 80 * std::clamp(3 * vibratoPhase(i), -1.0, 1.0); },
         {{0, 665}}, 80, 0, -1, vibratoEnergy);
+    const auto laggedVibratoPhase = [](double i) { return std::cos((i + 0.6) * 0.010 * 5.5 * 2.0 * kPi); };
+    std::vector<float> laggedVibratoEnergy;
+    for (int i = 0; i < 100; ++i)
+        laggedVibratoEnergy.push_back(static_cast<float>(0.01 + 0.13 * (1 - std::pow(laggedVibratoPhase(i - 2), 20))));
+    expectSegmentation("energy troughs delayed from flat vibrato peaks do not split the note", 100,
+        [&](int i) { return 80 * std::clamp(2.5 * laggedVibratoPhase(i), -1.0, 1.0); },
+        {{0, 1015}}, 80, 0, -1, laggedVibratoEnergy);
     std::vector<float> reattackEnergy(65, 0.1f);
     std::fill(reattackEnergy.begin() + 30, reattackEnergy.begin() + 33, 0.012f);
     expectSegmentation("pitch impulse one frame after an energy rebound preserves the reattack", 65,

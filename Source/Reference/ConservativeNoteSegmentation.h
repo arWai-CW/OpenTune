@@ -212,6 +212,24 @@ inline std::vector<bool> findSplits(const std::vector<float>& f0, const std::vec
         const int flank = framesFor(0.080);
         const int dipRadius = framesFor(0.025);
         const int reattack = framesFor(0.050);
+        const int minVibratoPeriod = framesFor(0.140);
+        const int maxVibratoPeriod = framesFor(0.250);
+        const auto repeatsJump = [&](int cut, double jump) {
+            for (int period = minVibratoPeriod; period <= maxVibratoPeriod; ++period) {
+                for (const int other : {cut - period, cut + period}) {
+                    if (other < first + 2 || other >= last - 1
+                        || jumpAt(other) * jump < jump * jump * 0.5)
+                        continue;
+                    bool matches = true;
+                    for (int i = -2; i <= 1; ++i)
+                        if (std::abs(at(cut + i) - at(other + i)) > 25.0)
+                            matches = false;
+                    if (matches)
+                        return true;
+                }
+            }
+            return false;
+        };
         for (int dip = first + flank; dip + flank < last; ++dip) {
             const double low = energy[dip];
             if (low <= 0.0 || !voiced(dip))
@@ -244,10 +262,15 @@ inline std::vector<bool> findSplits(const std::vector<float>& f0, const std::vec
             }
             if (attack > dip + reattack || !voiced(attack))
                 continue;
-            for (int i = std::max(first + 2, dip); i <= std::min(last - 2, attack + 1); ++i)
-                innovation = std::max(innovation, std::abs(jumpAt(i)));
-            if (maxPitch - minPitch > 45.0 && innovation < 25.0)
-                continue;
+            if (maxPitch - minPitch > 45.0) {
+                for (int i = std::max(first + 2, dip); i <= std::min(last - 2, attack); ++i)
+                    innovation = std::max(innovation, std::abs(jumpAt(i)));
+                if (innovation < 25.0) {
+                    const double lateJump = attack + 1 < last - 1 ? jumpAt(attack + 1) : 0.0;
+                    if (std::abs(lateJump) < 25.0 || repeatsJump(attack + 1, lateJump))
+                        continue;
+                }
+            }
             splits[attack - start] = true;
             dip = attack + flank - 1;
         }
