@@ -62,6 +62,8 @@ GPU 加速推理：Windows DirectML / macOS CoreML
 
 通过 OpenCode、Claude Code 和 Codex CLI 操作本机 OpenTune，见 [MCP 服务安装与配置](Integrations/opentune-mcp/README.md)。
 
+使用内置只读 MCP 分析修音，见 [廣東話設定指南](docs/MCP.zh-HK.md) 或 [English guide](docs/MCP.md)。
+
 
 ## 💻 支持的 CPU 与 GPU
 
