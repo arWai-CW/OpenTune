@@ -655,7 +655,8 @@ void TrackPanelComponent::showTrackMenu(int trackIndex, const juce::PopupMenu::O
     menu.addItem(5, LOC(kDeleteTrack));
 
     menu.showMenuAsync(options,
-        [safeThis = juce::Component::SafePointer<TrackPanelComponent>(this), trackIndex](int result) {
+        [safeThis = juce::Component::SafePointer<TrackPanelComponent>(this), trackIndex,
+         humanize, resetHumanize, alignmentBase, restoreTiming, melodyOnly, backingBase](int result) {
             if (safeThis == nullptr)
                 return;
             if (result == humanize || result == resetHumanize) {
