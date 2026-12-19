@@ -428,6 +428,20 @@ TimingCorrespondences analyzeVocalAlignment(const VocalAlignmentInput& target,
 
     // Keep a successful full pass. Otherwise look for local matches without moving audio between them.
     if (matched.empty()) {
+        const auto keepCrossingStretch = [&](double timeline, bool start) {
+            const double output = target.placement.projectTimelineTimeToContent(timeline);
+            const auto& handles = target.grid.handles();
+            const auto right = std::lower_bound(handles.begin(), handles.end(), output,
+                [](const auto& handle, double time) { return handle.output_seconds < time; });
+            constexpr double epsilon = 1.0e-9;
+            if (right == handles.begin() || right == handles.end() || right->output_seconds - output <= epsilon)
+                return timeline;
+            const auto left = right - 1;
+            if (output - left->output_seconds <= epsilon
+                || (left->source_seconds == left->output_seconds && right->source_seconds == right->output_seconds))
+                return timeline;
+            return target.placement.projectContentTimeToTimeline((start ? right : left)->output_seconds);
+        };
         const auto lockBoundary = [&](double timeline) {
             const auto source = target.grid.tauInverse(target.placement.projectTimelineTimeToContent(timeline));
             unmatched.push_back({{source, false}, std::nullopt, 0.0f});
@@ -445,9 +459,20 @@ TimingCorrespondences analyzeVocalAlignment(const VocalAlignmentInput& target,
                 coveredUntil = phraseEnd;
                 if (phrase.rejection != nullptr)
                     continue;
+                const double safeBegin = keepCrossingStretch(phraseBegin, true);
+                const double safeEnd = keepCrossingStretch(phraseEnd, false);
+                if (safeBegin >= safeEnd)
+                    continue;
+                phrase.landmarks.erase(std::remove_if(phrase.landmarks.begin(), phrase.landmarks.end(),
+                    [&](const auto& landmark) {
+                        const double time = target.placement.projectContentTimeToTimeline(
+                            target.grid.tauForward(landmark.target.sourceSeconds));
+                        const double reference = landmark.referenceTimelineSeconds.value_or(time);
+                        return time <= safeBegin || time >= safeEnd || reference <= safeBegin || reference >= safeEnd;
+                    }), phrase.landmarks.end());
                 mergeLandmarks(phrase);
-                lockBoundary(phraseBegin);
-                lockBoundary(phraseEnd);
+                lockBoundary(safeBegin);
+                lockBoundary(safeEnd);
             }
         }
     }

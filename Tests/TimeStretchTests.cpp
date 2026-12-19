@@ -504,10 +504,13 @@ bool testVocalAlignmentTrimAndGuideResolution()
         && projection.timelineStartSeconds == 8.0 && projection.timelineDurationSeconds == 2.8;
 }
 
-bool testSplitVocalAlignmentRecoversSharedPhrase()
+bool testSplitVocalAlignmentRecoversSharedPhrase(bool withExistingStretch = false)
 {
     constexpr double duration = 24.0;
-    const auto grid = TimeGridSnapshot::makeIdentity(duration);
+    const auto grid = withExistingStretch ? TimeGridSnapshot::makeFromHandles({
+        {1, 0.0, 0.0, HandleKind::ClipStart}, {2, 9.8, 9.8, HandleKind::UserAdded},
+        {3, 10.5, 10.7, HandleKind::UserAdded}, {4, 11.5, 11.5, HandleKind::UserAdded},
+        {5, duration, duration, HandleKind::ClipEnd}}) : TimeGridSnapshot::makeIdentity(duration);
     const ContentTimelineProjection targetPlacement{165.08, 18.0, 4.0, 18.0};
     const ContentTimelineProjection guidePlacement{161.08, duration, 0.0, duration};
     std::vector<Syllable> targetSyllables{
@@ -530,6 +533,18 @@ bool testSplitVocalAlignmentRecoversSharedPhrase()
     const auto analysis = analyzeVocalAlignment({target, sampleRate, *grid, targetPlacement},
                                                 {guide, sampleRate, *grid, guidePlacement});
     const auto result = planVocalAlignment(analysis, *grid, targetPlacement, 1.0, {{0.0, 4.0}, {22.0, duration}});
+    if (withExistingStretch && result.grid) {
+        SoundTouchStretcher stretcher(sampleRate, 1);
+        const auto before = stretcher.stretch(target, *grid);
+        const auto after = stretcher.stretch(target, *result.grid);
+        const int begin = static_cast<int>(10.0 * sampleRate);
+        const int end = static_cast<int>(11.5 * sampleRate);
+        if (!std::equal(before.getReadPointer(0) + begin, before.getReadPointer(0) + end,
+                        after.getReadPointer(0) + begin)) {
+            std::fputs("FAIL: fallback changed rendered audio in the unmatched stretch span\n", stderr);
+            return false;
+        }
+    }
     return result.grid && result.matchedAttacks >= 2
         && std::abs(result.grid->tauForward(4.6) - 4.72) < 0.06
         && preservesTimingAudioInRange(*grid, *result.grid, {0.0, 4.0})
@@ -1204,6 +1219,10 @@ int main()
     }
     if (!testSplitVocalAlignmentRecoversSharedPhrase()) {
         std::fputs("FAIL: overlapping unrelated vocals hid a shared phrase in a split clip\n", stderr);
+        return 1;
+    }
+    if (!testSplitVocalAlignmentRecoversSharedPhrase(true)) {
+        std::fputs("FAIL: split clip fallback did not preserve existing unmatched stretch\n", stderr);
         return 1;
     }
     if (!testStereoRenderCache()) {
