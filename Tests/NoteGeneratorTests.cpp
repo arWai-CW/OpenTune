@@ -113,6 +113,11 @@ void testConservativeSegmentation()
     expectSegmentation("energy troughs at flat vibrato peaks do not split the note", 65,
         [&](int i) { return 80 * std::clamp(3 * vibratoPhase(i), -1.0, 1.0); },
         {{0, 665}}, 80, 0, -1, vibratoEnergy);
+    std::vector<float> reattackEnergy(65, 0.1f);
+    std::fill(reattackEnergy.begin() + 30, reattackEnergy.begin() + 33, 0.012f);
+    expectSegmentation("pitch impulse one frame after an energy rebound preserves the reattack", 65,
+        [](int i) { return i == 34 ? 90 : 0; },
+        {{0, 330}, {330, 665}}, 80, 0, -1, reattackEnergy);
     expectSegmentation("a step within vibrato has one boundary at the jump", 64,
         [](int i) { return (i < 30 ? 0 : 150) + vibrato(i, 80, 5.5); },
         {{0, 300}, {300, 655}});

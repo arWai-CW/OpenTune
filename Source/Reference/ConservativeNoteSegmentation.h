@@ -244,7 +244,7 @@ inline std::vector<bool> findSplits(const std::vector<float>& f0, const std::vec
             }
             if (attack > dip + reattack || !voiced(attack))
                 continue;
-            for (int i = std::max(first + 2, dip); i <= std::min(last - 2, attack); ++i)
+            for (int i = std::max(first + 2, dip); i <= std::min(last - 2, attack + 1); ++i)
                 innovation = std::max(innovation, std::abs(jumpAt(i)));
             if (maxPitch - minPitch > 45.0 && innovation < 25.0)
                 continue;
