@@ -126,6 +126,8 @@ void testConservativeSegmentation()
         {{0, 290}, {290, 615}}, 50);
     expectSegmentation("slow interior slide does not count as an abrupt legato step", 60,
         [](int i) { return i <= 28 ? 0 : i >= 32 ? 100 : (i - 28) * 25; }, {{0, 615}});
+    expectSegmentation("continuous glide has no rounded note transitions", 50,
+        [](int i) { return i * 10; }, {{0, 515}});
 
     for (int duration : {3, 4, 6, 10}) {
         expectSegmentation("a jump, short plateau, and return make three blobs", 45,

@@ -175,7 +175,12 @@ inline std::vector<bool> findSplits(const std::vector<float>& f0, const std::vec
                     continue;
                 const double direction = delta > 0.0 ? 1.0 : -1.0;
                 const double midpoint = leftPitch + delta * 0.5;
-                if (direction * (at(b) - at(a - 1)) < std::abs(delta) * 0.65)
+                const double movement = direction * (at(b) - at(a - 1));
+                if (movement < std::abs(delta) * 0.65)
+                    continue;
+                const double flankDrift = std::min(direction * (at(a - 1) - at(a - flank)),
+                                                   direction * (at(b + flank - 1) - at(b)));
+                if (flankDrift / (flank - 1) >= 0.6 * movement / (b - a + 1))
                     continue;
                 bool transition = true;
                 int cut = b;
