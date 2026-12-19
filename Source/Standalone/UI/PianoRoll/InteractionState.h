@@ -11,7 +11,7 @@
 #include "../../../Utils/NoteResizeEdit.h"
 #include "UI/ToolIds.h"
 #include "Utils/TimeGrid.h"   // vocal-time-stretch §8.3 — Time tool
-#include "../../../Content/EditableContentSnapshot.h"   // NoteDragState::previewSnapshot
+#include "Utils/PitchCurve.h"
 
 namespace OpenTune {
 
@@ -78,10 +78,8 @@ struct NoteDragState
     // 最近一次 pitch 试听的目标频率；0 = 无活动试听。
     float lastAuditionTargetHz = 0.0f;
 
-    // 拖拽预览：buildNoteBasedCorrectionState 构建的临时 EditableContentSnapshot
-    // （scratch 后经 applyCorrectionToRange 烘焙的 pitchCurve + working notes）。
-    // 非拖拽期间为 nullptr，active render item 回退已提交 snapshot。
-    std::shared_ptr<const EditableContentSnapshot> previewSnapshot;
+    // 只持有规划得到的修正曲线，音符由 noteDraft.workingNotes 提供。
+    std::shared_ptr<const PitchCurveSnapshot> previewCurve;
 
     void clear();
 };
@@ -262,6 +260,14 @@ public:
     NoteInteractionDraft noteDraft;
     NoteDragState noteDrag;
     std::optional<juce::Point<float>> pitchTransitionHover;
+
+    // 修音预览的音符与曲线成对使用；无曲线的普通草稿仍可独立显示。
+    bool displaysNoteDraft(uint64_t notesRevision, const PitchCurveSnapshot* curve) const noexcept
+    {
+        const auto& preview = noteDrag.previewCurve;
+        return noteDraft.active && (!preview || (noteDraft.expectedNotesRevision == notesRevision
+            && curve && preview->getOriginalF0Ref() == curve->getOriginalF0Ref()));
+    }
     NoteResizeState noteResize;
     DrawingState drawing;
     EraserState eraser;

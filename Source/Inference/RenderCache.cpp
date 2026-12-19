@@ -285,13 +285,11 @@ std::atomic<size_t>& RenderCache::renderCacheCurrentBytes() {
 }
 
 RenderCache::RenderCache() {
-    std::shared_ptr<const PublishedRenderSnapshot> emptySnapshot = std::make_shared<PublishedRenderSnapshot>();
-    publishedSnapshot_.publish(std::move(emptySnapshot));
+    publishedSnapshot_.publish(std::make_shared<PlaybackSnapshot>(PlaybackSnapshot{
+        std::make_shared<PublishedRenderSnapshot>(), std::make_shared<PublishedPreparedSnapshot>(), {}}));
 }
 
-RenderCache::~RenderCache() {
-    clear();
-}
+RenderCache::~RenderCache() = default;
 
 bool RenderCache::markFailureNotificationForContentRevision(uint64_t contentRevision)
 {
@@ -304,17 +302,17 @@ bool RenderCache::markFailureNotificationForContentRevision(uint64_t contentRevi
     return true;
 }
 
-void RenderCache::publishLocked(CanonicalOwner snapshot) noexcept {
-    publishedSnapshot_.publishNoReclaim(std::move(snapshot));
+RenderCache::SnapshotOwner RenderCache::playbackOwner() {
+    const std::lock_guard<std::mutex> guard(snapshotTransactionMutex_);
+    publishedSnapshot_.collect();
+    return publishedSnapshot_.latestOwner();
 }
 
 RenderCache::CanonicalOwner RenderCache::buildCanonicalSnapshotFor(const Chunk* projected) const {
     auto snapshot = std::make_shared<PublishedRenderSnapshot>();
     snapshot->chunks.reserve(chunks_.size());
     for (const auto& [key, chunk] : chunks_) {
-        juce::ignoreUnused(key);
-        const Chunk& candidate = projected != nullptr && projected->startSample == key
-            ? *projected : chunk;
+        const Chunk& candidate = projected->startSample == key ? *projected : chunk;
         if (candidate.publishedRevision == 0 || candidate.audio == nullptr
             || candidate.audio->empty())
             continue;
@@ -330,10 +328,6 @@ RenderCache::CanonicalOwner RenderCache::buildCanonicalSnapshotFor(const Chunk* 
     }
     return snapshot;
 }
-
-// ============================================================================
-// Prepared range SRC — non-audio thread, preparedBuildMutex_ already held.
-// ============================================================================
 
 bool RenderCache::PreparedDependencies::operator==(const PreparedDependencies& other) const noexcept
 {
@@ -361,17 +355,25 @@ void RenderCache::setCanonicalSource(
     int64_t firstCanonicalSample,
     NativePcmSource nativeSource)
 {
-    std::lock_guard<std::mutex> transactionGuard(snapshotTransactionMutex_);
-    {
-        std::lock_guard<std::mutex> lg(preparedBuildMutex_);
-        if (canonicalBuffer_ == canonicalBuffer && firstCanonicalSample_ == firstCanonicalSample
-            && nativeSource_ == nativeSource)
+    const PreparedDependencies source{std::move(canonicalBuffer), firstCanonicalSample,
+                                      std::move(nativeSource), {}};
+    for (;;) {
+        const auto base = playbackOwner();
+        if (base->source.canonicalBuffer == source.canonicalBuffer
+            && base->source.firstCanonicalSample == source.firstCanonicalSample
+            && base->source.nativeSource == source.nativeSource)
             return;
-        canonicalBuffer_ = std::move(canonicalBuffer);
-        firstCanonicalSample_ = firstCanonicalSample;
-        nativeSource_ = std::move(nativeSource);
+        auto prepared = buildPrepared(base->canonical, base->prepared, source, base->prepared->sampleRate);
+        // Source installation also applies to future completions when this rebuild
+        // runs out of budget. In that case keep the previous audible pair intact.
+        auto next = std::make_shared<PlaybackSnapshot>(PlaybackSnapshot{
+            base->canonical, prepared ? std::move(prepared) : base->prepared, source});
+        const std::lock_guard<std::mutex> guard(snapshotTransactionMutex_);
+        if (publishedSnapshot_.latestOwner() != base)
+            continue;
+        publishedSnapshot_.publish(std::move(next));
+        return;
     }
-    rebuildPrepared();
 }
 
 // Fetches canonical-rate PCM for a global canonical range that lies outside the
@@ -379,13 +381,14 @@ void RenderCache::setCanonicalSource(
 // actual native source boundaries zero-extend; the canonical crop boundary
 // itself is filled with real PCM.
 bool RenderCache::appendCanonicalContextFromNative(std::vector<float>& context,
+                                                   const NativePcmSource& nativeSource,
                                                    int64_t globalBegin,
                                                    int64_t globalEnd,
                                                     int channel)
 {
-    const auto* nativeBuffer = nativeSource_.buffer.get();
+    const auto* nativeBuffer = nativeSource.buffer.get();
     if (nativeBuffer == nullptr
-        || !(nativeSource_.sampleRate > 0.0)
+        || !(nativeSource.sampleRate > 0.0)
         || nativeBuffer->getNumChannels() <= 0
         || nativeBuffer->getNumSamples() <= 0) {
         AppLogger::error("RenderCache: missing or invalid native PCM for prepared SRC halo");
@@ -400,8 +403,8 @@ bool RenderCache::appendCanonicalContextFromNative(std::vector<float>& context,
 
     const auto halo = preparedResampler_.resampleRange(
         nativeBuffer->getReadPointer(channelOrFirst(channel, nativeBuffer->getNumChannels())), nativeBuffer->getNumSamples(),
-        nativeSource_.sampleRate, kSampleRate,
-        nativeSource_.firstSourceSample, globalBegin, static_cast<int>(outputLength));
+        nativeSource.sampleRate, kSampleRate,
+        nativeSource.firstSourceSample, globalBegin, static_cast<int>(outputLength));
     context.insert(context.end(), halo.begin(), halo.end());
     return true;
 }
@@ -416,24 +419,25 @@ void recordRenderCommitCandidatePcmHook(const float* pcm) noexcept;
 // boundaries, then every intersecting published edited chunk overlaid.
 std::vector<float> RenderCache::resampleCanonicalRange(
     const PublishedRenderSnapshot& canonicalSnapshot,
+    const PreparedDependencies& source,
     const PlaybackSampleGeometry::SampleSpan& support,
     int64_t targetBegin,
     int outputLength,
     double targetSampleRate,
     int channel)
 {
-    const auto* canonicalBuffer = canonicalBuffer_.get();
+    const auto* canonicalBuffer = source.canonicalBuffer.get();
     const int64_t canonicalSamples = canonicalBuffer != nullptr ? canonicalBuffer->getNumSamples() : 0;
-    const int64_t canonicalGlobalEnd = firstCanonicalSample_ + canonicalSamples;
-    const int64_t copyBegin = std::max(support.begin, firstCanonicalSample_);
+    const int64_t canonicalGlobalEnd = source.firstCanonicalSample + canonicalSamples;
+    const int64_t copyBegin = std::max(support.begin, source.firstCanonicalSample);
     const int64_t copyEnd = std::min(support.end, canonicalGlobalEnd);
 
     const auto inputLength = static_cast<size_t>(support.end - support.begin);
     std::vector<float> context;
     context.reserve(inputLength);
-    if (support.begin < firstCanonicalSample_
-        && !appendCanonicalContextFromNative(context, support.begin,
-            std::min(support.end, firstCanonicalSample_), channel))
+    if (support.begin < source.firstCanonicalSample
+        && !appendCanonicalContextFromNative(context, source.nativeSource, support.begin,
+            std::min(support.end, source.firstCanonicalSample), channel))
         return {};
 
     if (copyEnd > copyBegin) {
@@ -442,13 +446,13 @@ std::vector<float> RenderCache::resampleCanonicalRange(
             return {};
         }
         const auto* canonical = canonicalBuffer->getReadPointer(channelOrFirst(channel, canonicalBuffer->getNumChannels()));
-        context.insert(context.end(), canonical + (copyBegin - firstCanonicalSample_),
-                       canonical + (copyEnd - firstCanonicalSample_));
+        context.insert(context.end(), canonical + (copyBegin - source.firstCanonicalSample),
+                       canonical + (copyEnd - source.firstCanonicalSample));
     }
 
     if (support.end > canonicalGlobalEnd
-        && !appendCanonicalContextFromNative(context, std::max(support.begin, canonicalGlobalEnd),
-            support.end, channel))
+        && !appendCanonicalContextFromNative(context, source.nativeSource,
+            std::max(support.begin, canonicalGlobalEnd), support.end, channel))
         return {};
 
     jassertquiet(context.size() == inputLength);
@@ -462,8 +466,8 @@ std::vector<float> RenderCache::resampleCanonicalRange(
     for (const auto& edit : canonicalSnapshot.chunks) {
         if (!edit.audio || edit.audio->empty())
             continue;
-        const int64_t editGlobalBegin = firstCanonicalSample_ + edit.startSample;
-        const int64_t editGlobalEnd = firstCanonicalSample_ + edit.endSampleExclusive;
+        const int64_t editGlobalBegin = source.firstCanonicalSample + edit.startSample;
+        const int64_t editGlobalEnd = source.firstCanonicalSample + edit.endSampleExclusive;
         const int64_t editExtBegin = editGlobalBegin - edit.padLead;
         const int64_t editExtEnd = editGlobalEnd + edit.padTrail;
         const int64_t overlapBegin = std::max(editExtBegin, support.begin);
@@ -476,8 +480,8 @@ std::vector<float> RenderCache::resampleCanonicalRange(
         const float* srcChannel = planarChannel(*edit.audio, sourceFrames, channel);
         for (int64_t pos = overlapBegin; pos < overlapEnd; ++pos)
         {
-            // chunk 位置以内容局部坐标表示：减去 firstCanonicalSample_ 偏移
-            const int64_t localPos = pos - firstCanonicalSample_;
+            // chunk 位置以内容局部坐标表示：减去 source.firstCanonicalSample 偏移
+            const int64_t localPos = pos - source.firstCanonicalSample;
             const float w = chunkBoundaryWeight(edit, localPos, kBoundaryCrossfadeHalfWindowSamples);
             if (w <= 0.0f)
                 continue;
@@ -506,38 +510,28 @@ std::vector<float> RenderCache::resampleCanonicalRange(
         support.begin, targetBegin, outputLength);
 }
 
-// ============================================================================
-// rebuildPrepared — non-audio thread, serialized by preparedBuildMutex_
-// ============================================================================
-
-bool RenderCache::rebuildPrepared(double requestedSampleRate)
+RenderCache::PreparedOwner RenderCache::buildPrepared(
+    const CanonicalOwner& canonicalSnapshot, const PreparedOwner& oldPrepared,
+    const PreparedDependencies& source, double targetSr)
 {
-    std::lock_guard<std::mutex> lg(preparedBuildMutex_);
-
-    const double targetSr = requestedSampleRate > 0.0
-        ? requestedSampleRate : preparedSampleRate_;
-
-    std::shared_ptr<const PublishedRenderSnapshot> canonicalSnapshot;
-    {
-        const juce::SpinLock::ScopedLockType guard(lock_);
-        canonicalSnapshot = publishedSnapshot_.latestOwner();
-    }
-    const auto oldPrepared = preparedSnapshot_.latestOwner();
-
-    const bool rateUnchanged = oldPrepared != nullptr && oldPrepared->sampleRate == targetSr;
+    // Only a non-alias build can use the resampler. No cache writer lock here.
+    const bool aliasCanonical = targetSr == kSampleRate;
+    std::unique_lock<std::mutex> buildGuard(preparedBuildMutex_, std::defer_lock);
     std::map<std::pair<int64_t, int64_t>, const PublishedPreparedChunk*> previous;
-    if (rateUnchanged) {
-        for (const auto& chunk : oldPrepared->chunks)
-            previous.emplace(std::make_pair(chunk.startSample, chunk.endSampleExclusive), &chunk);
+    if (targetSr > 0.0 && !aliasCanonical && !canonicalSnapshot->chunks.empty()) {
+        buildGuard.lock();
+        if (oldPrepared->sampleRate == targetSr) {
+            for (const auto& chunk : oldPrepared->chunks)
+                previous.emplace(std::make_pair(chunk.startSample, chunk.endSampleExclusive), &chunk);
+        }
     }
 
     auto preparedSnapshot = std::make_shared<PublishedPreparedSnapshot>();
     preparedSnapshot->sampleRate = targetSr;
 
-    if (targetSr > 0.0 && canonicalSnapshot && !canonicalSnapshot->chunks.empty()) {
-        const bool aliasCanonical = targetSr == kSampleRate;
-        const int64_t canonicalEnd = firstCanonicalSample_
-            + (canonicalBuffer_ != nullptr ? canonicalBuffer_->getNumSamples() : 0);
+    if (targetSr > 0.0 && !canonicalSnapshot->chunks.empty()) {
+        const int64_t canonicalEnd = source.firstCanonicalSample
+            + (source.canonicalBuffer != nullptr ? source.canonicalBuffer->getNumSamples() : 0);
         preparedSnapshot->chunks.reserve(canonicalSnapshot->chunks.size());
 
         for (const auto& chunk : canonicalSnapshot->chunks) {
@@ -545,8 +539,8 @@ bool RenderCache::rebuildPrepared(double requestedSampleRate)
 
             // Canonical chunk indices stay content-local; the global canonical
             // origin maps them onto the playback grid with one fixed phase.
-            const int64_t globalBegin = firstCanonicalSample_ + chunk.startSample;
-            const int64_t globalEnd = firstCanonicalSample_ + chunk.endSampleExclusive;
+            const int64_t globalBegin = source.firstCanonicalSample + chunk.startSample;
+            const int64_t globalEnd = source.firstCanonicalSample + chunk.endSampleExclusive;
             // 发布 PCM 覆盖延展区间 [globalBegin - padLead, globalEnd + padTrail)；
             // prepared 输出也覆盖延展区间，使 read-time 边界 mixing 在非 44.1kHz
             // 路径下与 canonical 域语义一致。
@@ -593,10 +587,7 @@ bool RenderCache::rebuildPrepared(double requestedSampleRate)
             if (support.empty())
                 continue;
 
-            PreparedDependencies dependencies;
-            dependencies.canonicalBuffer = canonicalBuffer_;
-            dependencies.firstCanonicalSample = firstCanonicalSample_;
-            dependencies.nativeSource = nativeSource_;
+            PreparedDependencies dependencies = source;
             // A mono edit can still have distinct channel values after SRC
             // if the filter reaches a stereo neighbour or dry source.
             size_t numChannels = 1;
@@ -604,16 +595,16 @@ bool RenderCache::rebuildPrepared(double requestedSampleRate)
             const auto includeDryChannels = [&](int64_t begin, int64_t end) {
                 if (end <= begin)
                     return;
-                if (canonicalBuffer_ != nullptr && begin < canonicalEnd && end > firstCanonicalSample_)
-                    numChannels = std::max(numChannels, static_cast<size_t>(canonicalBuffer_->getNumChannels()));
-                if (nativeSource_.buffer != nullptr && (begin < firstCanonicalSample_ || end > canonicalEnd))
-                    numChannels = std::max(numChannels, static_cast<size_t>(nativeSource_.buffer->getNumChannels()));
+                if (source.canonicalBuffer != nullptr && begin < canonicalEnd && end > source.firstCanonicalSample)
+                    numChannels = std::max(numChannels, static_cast<size_t>(source.canonicalBuffer->getNumChannels()));
+                if (source.nativeSource.buffer != nullptr && (begin < source.firstCanonicalSample || end > canonicalEnd))
+                    numChannels = std::max(numChannels, static_cast<size_t>(source.nativeSource.buffer->getNumChannels()));
             };
             for (const auto& edit : canonicalSnapshot->chunks) {
                 if (!edit.audio || edit.audio->empty())
                     continue;
-                const int64_t editGlobalBegin = firstCanonicalSample_ + edit.startSample;
-                const int64_t editGlobalEnd = firstCanonicalSample_ + edit.endSampleExclusive;
+                const int64_t editGlobalBegin = source.firstCanonicalSample + edit.startSample;
+                const int64_t editGlobalEnd = source.firstCanonicalSample + edit.endSampleExclusive;
                 const int64_t editExtBegin = editGlobalBegin - edit.padLead;
                 const int64_t editExtEnd = editGlobalEnd + edit.padTrail;
                 if (editExtEnd <= support.begin || editExtBegin >= support.end)
@@ -645,20 +636,20 @@ bool RenderCache::rebuildPrepared(double requestedSampleRate)
 
             const size_t channelBytes = static_cast<size_t>(outputLength) * sizeof(float);
             if (numChannels > std::numeric_limits<size_t>::max() / channelBytes)
-                return false;
+                return {};
             const size_t reservedBytes = numChannels * channelBytes;
             if (!reserveRenderCacheBytes(reservedBytes))
-                return false;
+                return {};
 
             std::vector<float> resampled;
             try {
                 resampled.reserve(numChannels * static_cast<size_t>(outputLength));
                 for (size_t channel = 0; channel < numChannels; ++channel) {
-                    auto plane = resampleCanonicalRange(*canonicalSnapshot, support,
+                    auto plane = resampleCanonicalRange(*canonicalSnapshot, source, support,
                         extStart, outputLength, targetSr, static_cast<int>(channel));
                     if (plane.size() != static_cast<size_t>(outputLength)) {
                         releaseRenderCacheBytes(reservedBytes);
-                        return false;
+                        return {};
                     }
                     resampled.insert(resampled.end(), plane.begin(), plane.end());
                 }
@@ -669,7 +660,7 @@ bool RenderCache::rebuildPrepared(double requestedSampleRate)
 
             pc.audio = makeTrackedPcm(std::move(resampled), reservedBytes);
             if (!pc.audio)
-                return false;
+                return {};
             pc.sourceRevision = chunk.contentRevision;
             pc.dependencies = std::move(dependencies);
 
@@ -682,51 +673,31 @@ bool RenderCache::rebuildPrepared(double requestedSampleRate)
                 });
         }
     }
-
-    preparedSnapshot_.publish(std::move(preparedSnapshot));
-    preparedSnapshot_.collect();
-    if (requestedSampleRate > 0.0)
-        preparedSampleRate_ = targetSr;
-    return true;
+    return preparedSnapshot;
 }
 
-// ============================================================================
-// prepareForPlaybackSampleRate — 设置目标率并触发非音频线程 rebuild
-// ============================================================================
+RenderCache::SnapshotOwner RenderCache::buildRateCandidate(const SnapshotOwner& base, double targetSr)
+{
+    auto prepared = buildPrepared(base->canonical, base->prepared, base->source, targetSr);
+    if (!prepared)
+        return {};
+    return std::make_shared<PlaybackSnapshot>(PlaybackSnapshot{
+        base->canonical, std::move(prepared), base->source});
+}
 
 bool RenderCache::prepareForPlaybackSampleRate(double targetSr) {
     if (!(targetSr > 0.0)) return false;
-    std::lock_guard<std::mutex> transactionGuard(snapshotTransactionMutex_);
-    return rebuildPrepared(targetSr);
-}
-
-RenderCache::PreparedSnapshotRollback RenderCache::capturePreparedSnapshot() const
-{
-    std::lock_guard<std::mutex> lg(preparedBuildMutex_);
-    const auto& current = preparedSnapshot_.latestOwner();
-    return {std::shared_ptr<const void>(current),
-            current != nullptr ? current->sampleRate : preparedSampleRate_, true};
-}
-
-bool RenderCache::restorePreparedSnapshot(PreparedSnapshotRollback&& rollback)
-{
-    if (!rollback.valid)
-        return false;
-
-    std::lock_guard<std::mutex> transactionGuard(snapshotTransactionMutex_);
-    std::lock_guard<std::mutex> lg(preparedBuildMutex_);
-    std::shared_ptr<const PublishedPreparedSnapshot> restored;
-    if (rollback.snapshot != nullptr) {
-        restored = std::shared_ptr<const PublishedPreparedSnapshot>(
-            rollback.snapshot,
-            static_cast<const PublishedPreparedSnapshot*>(rollback.snapshot.get()));
+    for (;;) {
+        const auto base = playbackOwner();
+        auto candidate = buildRateCandidate(base, targetSr);
+        const std::lock_guard<std::mutex> guard(snapshotTransactionMutex_);
+        if (publishedSnapshot_.latestOwner() != base)
+            continue;
+        if (!candidate)
+            return false;
+        publishedSnapshot_.publish(std::move(candidate));
+        return true;
     }
-    preparedSnapshot_.publish(restored);
-    preparedSampleRate_ = rollback.sampleRate;
-    preparedSnapshot_.collect();
-    rollback.snapshot.reset();
-    rollback.valid = false;
-    return true;
 }
 
 // ============================================================================
@@ -750,8 +721,8 @@ void RenderCache::overlayPreparedAudio(juce::AudioBuffer<float>& destination,
     const int writableSamples = std::min(numSamples, destinationSamples - destStartSample);
     if (writableSamples <= 0) return;
 
-    auto snap = preparedSnapshot_.read();
-    if (!snap) return;
+    const auto playback = publishedSnapshot_.read();
+    const auto* snap = playback->prepared.get();
     if (snap->sampleRate != targetSampleRate || snap->chunks.empty()) return;
 
     const int64_t requestStart = readStartSample;
@@ -786,8 +757,9 @@ void RenderCache::overlayCanonicalAudio(juce::AudioBuffer<float>& destination,
     const int writableSamples = std::min(numSamples, destinationSamples - destStartSample);
     if (writableSamples <= 0) return;
 
-    auto canonicalSnap = publishedSnapshot_.read();
-    if (!canonicalSnap || canonicalSnap->chunks.empty()) return;
+    const auto playback = publishedSnapshot_.read();
+    const auto* canonicalSnap = playback->canonical.get();
+    if (canonicalSnap->chunks.empty()) return;
 
     const int64_t requestStart = readStartSample;
 
@@ -798,48 +770,31 @@ void RenderCache::overlayCanonicalAudio(juce::AudioBuffer<float>& destination,
 }
 
 void RenderCache::clear() {
-    auto emptySnapshot = std::make_shared<PublishedRenderSnapshot>();
+    auto prepared = std::make_shared<PublishedPreparedSnapshot>();
+    auto empty = std::make_shared<PlaybackSnapshot>(PlaybackSnapshot{
+        std::make_shared<PublishedRenderSnapshot>(), prepared, {}});
     std::map<int64_t, Chunk> chunksToRelease;
-    {
-        std::lock_guard<std::mutex> transactionGuard(snapshotTransactionMutex_);
-        {
-            const juce::SpinLock::ScopedLockType guard(lock_);
-            chunksToRelease = std::move(chunks_);
-            publishedSnapshot_.publish(std::move(emptySnapshot));
-        }
-        {
-            std::lock_guard<std::mutex> lg(preparedBuildMutex_);
-            preparedSnapshot_.clear();
-        }
-    }
-}
-
-bool RenderCache::collectPlaybackSnapshotsLocked_(bool waitForPrepared)
-{
-    bool pending;
+    const std::lock_guard<std::mutex> writer(snapshotTransactionMutex_);
+    const auto& base = publishedSnapshot_.latestOwner();
+    prepared->sampleRate = base->prepared->sampleRate;
+    empty->source = base->source;
+    publishedSnapshot_.ensureFreeSlots(1);
     {
         const juce::SpinLock::ScopedLockType guard(lock_);
-        publishedSnapshot_.collect();
-        pending = publishedSnapshot_.retiredCount() > 0;
+        chunksToRelease.swap(chunks_);
+        publishedSnapshot_.publishNoReclaim(std::move(empty));
     }
-    std::unique_lock<std::mutex> preparedLock(preparedBuildMutex_, std::defer_lock);
-    if (waitForPrepared)
-        preparedLock.lock();
-    else if (!preparedLock.try_lock())
-        return true;
-    preparedSnapshot_.collect();
-    pending |= preparedSnapshot_.retiredCount() > 0;
-    return pending;
+    publishedSnapshot_.collect();
 }
 
 bool RenderCache::collectPlaybackSnapshots(bool waitForPrepared)
 {
-    std::unique_lock<std::mutex> transactionGuard(snapshotTransactionMutex_, std::defer_lock);
+    std::unique_lock<std::mutex> writer(snapshotTransactionMutex_, std::defer_lock);
     if (waitForPrepared)
-        transactionGuard.lock();
-    else if (!transactionGuard.try_lock())
+        writer.lock();
+    else if (!writer.try_lock())
         return true;
-    return collectPlaybackSnapshotsLocked_(waitForPrepared);
+    return !publishedSnapshot_.collect();
 }
 
 // ---------------------------------------------------------------------------
@@ -983,12 +938,8 @@ RenderCache::ReconcileResult RenderCache::reconcileFullPlanAndRequest(
             newChunks.emplace(startSample, std::move(newChunk));
         }
 
-        for (; oldIt != oldChunksToRelease.end(); ++oldIt)
-        {
-            geometryChanged = true;
-            result.stateChanged = true;
-        }
-
+        geometryChanged |= oldIt != oldChunksToRelease.end();
+        result.stateChanged |= geometryChanged;
         chunks_ = std::move(newChunks);
         if (result.stateChanged)
             renderGeneration_ = nextRenderGeneration();
@@ -996,9 +947,6 @@ RenderCache::ReconcileResult RenderCache::reconcileFullPlanAndRequest(
         // initial) stays visible to the audio thread until all chunks are settled.
         // prepareChunkCompletion gates the canonical publish on isCanonicalSettled.
     }
-
-    // Do NOT rebuild prepared on geometry change: the completion transaction
-    // rebuilds only when all chunks are canonical settled.
 
     AppLogger::log("RenderCache::reconcileFullPlanAndRequest"
         " fullPlan=" + juce::String(static_cast<juce::int64>(fullPlan.size()))
@@ -1061,21 +1009,11 @@ ChunkCompletionTransaction RenderCache::prepareChunkCompletion(int64_t startSamp
                                                                int64_t padTrail) {
     ChunkCompletionTransaction tx;
     tx.cache_ = this;
-    tx.writeTransaction_ = std::unique_lock<std::mutex>(snapshotTransactionMutex_);
-    tx.startSample_ = startSample;
-    tx.endSampleExclusive_ = endSampleExclusive;
-    tx.revision_ = revision;
-    tx.audioCompletion_ = audio.has_value();
-    // pad 不得为负，且不得越过 crossfade 半窗（更长的延展只存在于推理内部，无输出语义）
-    tx.padLead_ = (tx.audioCompletion_ && padLead > 0)
+    const int64_t clampedPadLead = (audio && padLead > 0)
         ? std::min(padLead, kBoundaryCrossfadeHalfWindowSamples) : 0;
-    tx.padTrail_ = (tx.audioCompletion_ && padTrail > 0)
+    const int64_t clampedPadTrail = (audio && padTrail > 0)
         ? std::min(padTrail, kBoundaryCrossfadeHalfWindowSamples) : 0;
-
-    // 原入口前置收集：域锁外、写事务内，合并到唯一入口。
-    collectPlaybackSnapshotsLocked_();
-
-    if (tx.audioCompletion_) {
+    if (audio) {
         const auto& samples = *audio;
         if (samples.empty() || revision == 0 || endSampleExclusive <= startSample) {
             jassert(!samples.empty() && revision != 0 && endSampleExclusive > startSample);
@@ -1087,7 +1025,7 @@ ChunkCompletionTransaction RenderCache::prepareChunkCompletion(int64_t startSamp
             return tx;
         }
         const int64_t expectedSamples = endSampleExclusive - startSample
-            + tx.padLead_ + tx.padTrail_;
+            + clampedPadLead + clampedPadTrail;
         const bool validLayout = numChannels > 0
             && samples.size() % static_cast<size_t>(numChannels) == 0
             && samples.size() / static_cast<size_t>(numChannels) == static_cast<size_t>(expectedSamples);
@@ -1101,73 +1039,86 @@ ChunkCompletionTransaction RenderCache::prepareChunkCompletion(int64_t startSamp
         }
     }
 
-    // 资格复核 + 被替代 owner 捕获。写事务已排除其他写者，快照到此稳定。
-    {
-        const juce::SpinLock::ScopedLockType guard(lock_);
+    // Every chunk writer owns snapshotTransactionMutex_. Blank uses the claimed span.
+    const auto claim = [&]() -> const Chunk* {
         const auto it = chunks_.find(startSample);
-        if (it == chunks_.end()) {
-            tx.outcome_ = ChunkRenderResult::Stale;
-            return tx;
-        }
-        const Chunk& chunk = it->second;
-        const bool identity = tx.audioCompletion_
-            ? (chunk.startSample == startSample
-               && chunk.endSampleExclusive == endSampleExclusive
-               && chunk.status == RenderCache::Chunk::Status::Running
-               && chunk.runningRevision == revision)
-            : (chunk.status == RenderCache::Chunk::Status::Running
-               && chunk.runningRevision == revision);
-        if (!identity) {
-            tx.outcome_ = ChunkRenderResult::Stale;
-            return tx;
-        }
-        if (!tx.audioCompletion_)
-            tx.endSampleExclusive_ = chunk.endSampleExclusive;
-        tx.projectedChunk_ = chunk;
-        tx.previousPublishedRevision_ = chunk.publishedRevision;
-        tx.replacedAudio_ = chunk.audio;
-        tx.replacedCanonical_ = publishedSnapshot_.latestOwner();
-        tx.replacedPrepared_ = preparedSnapshot_.latestOwner();
-    }
-
-    // 域外构建候选：预算拒绝发生在写 chunk 之前，claim 仍为 Running。
-    if (tx.audioCompletion_) {
-        tx.newAudio_ = makeTrackedPcm(std::move(*audio));
-        if (!tx.newAudio_) {
-            tx.outcome_ = ChunkRenderResult::MemoryLimitExceeded;
-            return tx;
-        }
-#if defined(OPENTUNE_RENDER_COMMIT_TEST_HOOKS)
-        recordRenderCommitCandidatePcmHook(tx.newAudio_->data());
-#endif
-    }
-
-    // 投影视图判定 settled 并构建 canonical 候选；不写 chunk。
+        if (it == chunks_.end() || it->second.status != Chunk::Status::Running
+            || it->second.runningRevision != revision || it->second.desiredRevision != revision
+            || (audio && it->second.endSampleExclusive != endSampleExclusive))
+            return nullptr;
+        return &it->second;
+    };
+    tx.writeTransaction_ = std::unique_lock<std::mutex>(snapshotTransactionMutex_);
+    publishedSnapshot_.collect();
+    auto& projected = tx.projectedChunk_;
     {
-        const juce::SpinLock::ScopedLockType guard(lock_);
-        Chunk projected = tx.projectedChunk_;
-        if (tx.audioCompletion_) {
-            projected.audio = tx.newAudio_;
-            projected.publishedRevision = revision;
-            projected.status = Chunk::Status::Idle;
-            projected.runningRevision = 0;
-            projected.padLead = tx.padLead_;
-            projected.padTrail = tx.padTrail_;
-        } else {
-            projected.audio = nullptr;
-            projected.publishedRevision = 0;
-            projected.status = Chunk::Status::Blank;
-            projected.runningRevision = 0;
-            projected.padLead = 0;
-            projected.padTrail = 0;
+        const auto* current = claim();
+        if (!current) {
+            tx.writeTransaction_.unlock();
+            return tx;
         }
-        tx.settled_ = isCanonicalSettledLocked_(&projected);
-        if (tx.settled_) {
-            tx.canonicalCandidate_ = buildCanonicalSnapshotFor(&projected);
-            publishedSnapshot_.ensureFreeSlots(2); // commit and possible prepared rollback
-        }
+        projected = *current;
     }
+    projected.audio = audio ? makeTrackedPcm(std::move(*audio)) : nullptr;
+    if (audio && !projected.audio) {
+        tx.writeTransaction_.unlock();
+        tx.outcome_ = ChunkRenderResult::MemoryLimitExceeded;
+        return tx;
+    }
+#if defined(OPENTUNE_RENDER_COMMIT_TEST_HOOKS)
+    if (projected.audio)
+        recordRenderCommitCandidatePcmHook(projected.audio->data());
+#endif
+    projected.publishedRevision = audio ? revision : 0;
+    projected.status = audio ? Chunk::Status::Idle : Chunk::Status::Blank;
+    projected.runningRevision = 0;
+    projected.padLead = clampedPadLead;
+    projected.padTrail = clampedPadTrail;
 
+    while (isCanonicalSettledLocked_(&projected)) {
+        const auto generation = renderGeneration_;
+        auto canonical = buildCanonicalSnapshotFor(&projected);
+        auto base = publishedSnapshot_.latestOwner();
+        tx.writeTransaction_.unlock();
+        auto prepared = buildPrepared(canonical, base->prepared, base->source, base->prepared->sampleRate);
+        if (prepared)
+            tx.candidate_ = std::make_shared<PlaybackSnapshot>(PlaybackSnapshot{
+                std::move(canonical), std::move(prepared), base->source});
+        canonical.reset();
+        tx.writeTransaction_.lock();
+
+        const auto* current = claim();
+        if (!current) {
+            tx.writeTransaction_.unlock();
+            return tx;
+        }
+        if (generation == renderGeneration_ && base == publishedSnapshot_.latestOwner()
+            && current->lastRequestedContentRevision == projected.lastRequestedContentRevision) {
+            if (!tx.candidate_) {
+                tx.writeTransaction_.unlock();
+                tx.outcome_ = ChunkRenderResult::MemoryLimitExceeded;
+                return tx;
+            }
+            // The slot table is writer-only. The matching base is still owned
+            // by the current slot; releasing this local reference cannot reclaim it.
+            publishedSnapshot_.ensureFreeSlots(1);
+            tx.settled_ = true;
+            break;
+        }
+
+        // Discard obsolete owners without the writer lock, then re-check the
+        // claim after that gap. A disjoint edit may only have changed its label.
+        tx.writeTransaction_.unlock();
+        tx.candidate_.reset();
+        base.reset();
+        tx.writeTransaction_.lock();
+        current = claim();
+        if (!current) {
+            tx.writeTransaction_.unlock();
+            return tx;
+        }
+        projected.lastRequestedContentRevision = current->lastRequestedContentRevision;
+    }
     tx.commitReady_ = true;
     return tx;
 }
@@ -1177,98 +1128,51 @@ bool ChunkCompletionTransaction::commit() noexcept
     if (!commitReady_ || !writeTransaction_.owns_lock())
         return false;
 
+    // The writer lock has been held continuously since the final claim check.
+    // Exchange PCM so that even the last old reference survives the domain lock.
     const juce::SpinLock::ScopedLockType guard(cache_->lock_);
-    auto it = cache_->chunks_.find(startSample_);
-    if (it == cache_->chunks_.end())
-        return false;
-    auto& chunk = it->second;
-    const bool identity = audioCompletion_
-        ? (chunk.startSample == startSample_
-           && chunk.endSampleExclusive == endSampleExclusive_
-           && chunk.status == RenderCache::Chunk::Status::Running
-           && chunk.runningRevision == revision_)
-        : (chunk.status == RenderCache::Chunk::Status::Running
-           && chunk.runningRevision == revision_);
-    if (!identity)
-        return false;
-
-    replacedAudio_ = std::move(chunk.audio);
-    if (audioCompletion_) {
-        chunk.audio = std::move(newAudio_);
-        chunk.publishedRevision = revision_;
-        chunk.status = RenderCache::Chunk::Status::Idle;
-        chunk.runningRevision = 0;
-        chunk.padLead = padLead_;
-        chunk.padTrail = padTrail_;
-    } else {
-        chunk.publishedRevision = 0;
-        chunk.status = RenderCache::Chunk::Status::Blank;
-        chunk.runningRevision = 0;
-        chunk.padLead = 0;
-        chunk.padTrail = 0;
+    auto& chunk = cache_->chunks_.find(projectedChunk_.startSample)->second;
+    chunk.audio.swap(projectedChunk_.audio);
+    chunk.publishedRevision = projectedChunk_.publishedRevision;
+    chunk.status = projectedChunk_.status;
+    chunk.runningRevision = 0;
+    chunk.padLead = projectedChunk_.padLead;
+    chunk.padTrail = projectedChunk_.padTrail;
+    if (settled_) {
+        auto next = std::move(candidate_);
+        candidate_ = cache_->publishedSnapshot_.latestOwner();
+        cache_->publishedSnapshot_.publishNoReclaim(std::move(next));
     }
-    if (settled_)
-        cache_->publishLocked(std::move(canonicalCandidate_));
-    committed_ = true;
+    commitReady_ = false;
+    outcome_ = RenderCache::ChunkRenderResult::Published;
     return true;
 }
 
 RenderCache::ChunkRenderResult ChunkCompletionTransaction::finish()
 {
-    if (!committed_)
+    if (outcome_ != RenderCache::ChunkRenderResult::Published)
         return outcome_;
 
-    // Reclaim the previous canonical generation outside the commit's domain lock.
-    if (settled_) {
-        const juce::SpinLock::ScopedLockType guard(cache_->lock_);
+    // Only serialized writers may update the slot table. The transaction pins
+    // the outgoing root through collection, then releases both owners unlocked.
+    if (settled_)
         cache_->publishedSnapshot_.collect();
+    writeTransaction_.unlock();
+    candidate_.reset();
+    projectedChunk_.audio.reset();
+    const auto& chunk = projectedChunk_;
+    if (chunk.status == RenderCache::Chunk::Status::Idle) {
+        AppLogger::log("RenderCache::completeChunkRenderWithAudio "
+            + juce::String(settled_ ? "PUBLISHED" : "SETTLED")
+            + " start=" + juce::String(projectRenderSeconds(chunk.startSample), 3)
+            + " revision=" + juce::String(static_cast<juce::int64>(chunk.desiredRevision)));
+    } else {
+        AppLogger::log("RenderCache::markChunkAsBlank start="
+            + juce::String(projectRenderSeconds(chunk.startSample), 3)
+            + " endSampleExclusive=" + juce::String(chunk.endSampleExclusive)
+            + " revision=" + juce::String(static_cast<juce::int64>(chunk.desiredRevision)));
     }
-
-    RenderCache::ChunkRenderResult result = RenderCache::ChunkRenderResult::Published;
-    if (settled_ && !cache_->rebuildPrepared()) {
-        rollbackPreparedFailure();
-        result = RenderCache::ChunkRenderResult::MemoryLimitExceeded;
-    }
-
-    // 基线日志语义：Audio 完成区分 PUBLISHED/SETTLED，Blank 完成单独一条；
-    // prepared 失败路径保持静默（返回 MemoryLimitExceeded 前不打印）。
-    if (result == RenderCache::ChunkRenderResult::Published) {
-        if (audioCompletion_) {
-            AppLogger::log("RenderCache::completeChunkRenderWithAudio "
-                + juce::String(settled_ ? "PUBLISHED" : "SETTLED")
-                + " start=" + juce::String(projectRenderSeconds(startSample_), 3)
-                + " revision=" + juce::String(static_cast<juce::int64>(revision_)));
-        } else {
-            AppLogger::log("RenderCache::markChunkAsBlank start="
-                + juce::String(projectRenderSeconds(startSample_), 3)
-                + " endSampleExclusive=" + juce::String(endSampleExclusive_)
-                + " revision=" + juce::String(static_cast<juce::int64>(revision_)));
-        }
-    }
-
-    // 尾收集：canonical 后 prepared（与基线 collectPlaybackSnapshots 一致）。
-    cache_->collectPlaybackSnapshotsLocked_();
-    return result;
-}
-
-void ChunkCompletionTransaction::rollbackPreparedFailure() noexcept
-{
-    const juce::SpinLock::ScopedLockType guard(cache_->lock_);
-    // 仅 committed_ 事务可回滚；commit() 已在同一写事务内确认该 chunk 存在。
-    const auto it = cache_->chunks_.find(startSample_);
-    jassert(it != cache_->chunks_.end());
-
-    auto& chunk = it->second;
-    std::shared_ptr<const std::vector<float>> failedAudio = std::move(chunk.audio);
-    chunk.audio = std::move(replacedAudio_);
-    replacedAudio_ = std::move(failedAudio);
-    chunk.status = projectedChunk_.status;
-    chunk.runningRevision = revision_;
-    chunk.padLead = projectedChunk_.padLead;
-    chunk.padTrail = projectedChunk_.padTrail;
-    chunk.publishedRevision = audioCompletion_ ? previousPublishedRevision_ : 0;
-    cache_->publishedSnapshot_.publishNoReclaim(replacedCanonical_);
-    cache_->publishedSnapshot_.collect();
+    return outcome_;
 }
 
 bool RenderCache::completeChunkRenderFailure(int64_t startSample, uint64_t revision,
@@ -1277,7 +1181,7 @@ bool RenderCache::completeChunkRenderFailure(int64_t startSample, uint64_t revis
     std::shared_ptr<const std::vector<float>> oldAudio;
     {
         std::lock_guard<std::mutex> transactionGuard(snapshotTransactionMutex_);
-        collectPlaybackSnapshotsLocked_();
+        publishedSnapshot_.collect();
         {
             const juce::SpinLock::ScopedLockType guard(lock_);
             auto it = chunks_.find(startSample);
@@ -1312,9 +1216,6 @@ bool RenderCache::completeChunkRenderFailure(int64_t startSample, uint64_t revis
                 + " revision=" + juce::String(static_cast<juce::int64>(revision))
                 + " desired=" + juce::String(static_cast<juce::int64>(chunk.desiredRevision)));
         }
-
-        // Failure must NOT trigger rebuildPrepared: the old snapshot stays visible.
-        collectPlaybackSnapshotsLocked_();
     }
     return true;
 }
@@ -1323,7 +1224,6 @@ RenderCache::ChunkStats RenderCache::getChunkStats() const {
     ChunkStats stats;
     {
         const juce::SpinLock::ScopedLockType guard(lock_);
-        publishedSnapshot_.collect();
         for (const auto& [key, chunk] : chunks_) {
             juce::ignoreUnused(key);
             switch (chunk.status) {
@@ -1342,7 +1242,6 @@ RenderCache::StateSnapshot RenderCache::getStateSnapshot() const {
     StateSnapshot snapshot;
     {
         const juce::SpinLock::ScopedLockType guard(lock_);
-        publishedSnapshot_.collect();
         snapshot.renderGeneration = renderGeneration_;
         snapshot.canonicalSettled = isCanonicalSettledLocked_();
         for (const auto& [key, chunk] : chunks_) {
