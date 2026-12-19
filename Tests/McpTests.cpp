@@ -371,6 +371,28 @@ bool testHybridTargetPitch(Catalog catalog)
                 && segment.endFrame == 40 && std::abs(segment.f0Data.front() - hz(100)) < 0.01;
         });
 }
+bool testDisjointBounds(Catalog catalog)
+{
+    auto before = std::make_shared<EditableContentSnapshot>(*catalog.clips.front().content);
+    before->notes[0].endTime = 0.2;
+    before->pitchCurve = std::make_shared<PitchCurveSnapshot>(
+        std::vector<float>(100, 440), std::vector<float>{}, std::vector<PitchCorrectionSegment>{}, 160, 16000);
+    catalog.clips.front().content = before;
+    EditingContent content;
+    content.snapshot = before;
+    bool writesGap = false;
+    const auto result = editTestClip(catalog,
+        R"([{"op":"set_note_bounds","noteIndex":0,"startSeconds":4.7,"endSeconds":4.8}])",
+        false, [&](ContentKey key, auto notes, auto segments, const auto& writes, auto ranges, const String&) {
+            writesGap = std::any_of(writes.begin(), writes.end(), [](F0FrameRange range) {
+                return range.startFrame <= 45 && 45 < range.endFrameExclusive;
+            });
+            return content.commitNotesAndSegmentsInRanges(key, std::move(notes), std::move(segments), writes, std::move(ranges));
+        });
+    return bool(result["changed"]) && !writesGap && content.snapshot->notes.size() == 1
+        && std::abs(content.snapshot->notes[0].startTime - 0.7) < 0.001
+        && std::abs(content.snapshot->notes[0].endTime - 0.8) < 0.001;
+}
 } // namespace
 
 bool runMcpTests()
@@ -410,6 +432,10 @@ bool runMcpTests()
     }
     if (!testHybridTargetPitch(catalog)) {
         std::fputs("FAIL: MCP target pitch must shift hybrid manual curves by the pitch delta\n", stderr);
+        return false;
+    }
+    if (!testDisjointBounds(catalog)) {
+        std::fputs("FAIL: MCP bounds edit must not retune the gap between old and new bounds\n", stderr);
         return false;
     }
     return true;

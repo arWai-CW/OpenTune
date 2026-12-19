@@ -112,16 +112,7 @@ public:
             const auto start = hasStart ? sourceTime(clip_, input, "startSeconds") : note.startTime;
             const auto end = hasEnd ? sourceTime(clip_, input, "endSeconds") : note.endTime;
             require(end >= start + minResizeSeconds - 1.0e-9, "Resized notes must be at least 20 ms in source time");
-            if (hasEnd && start > note.endTime - minResizeSeconds) {
-                resize(index, NoteResizeEdge::Right, end);
-                if (hasStart)
-                    resize(index, NoteResizeEdge::Left, start);
-            } else {
-                if (hasStart)
-                    resize(index, NoteResizeEdge::Left, start);
-                if (hasEnd)
-                    resize(index, NoteResizeEdge::Right, end);
-            }
+            resize(index, hasStart, start, hasEnd, end);
         } else if (action == "split_note") {
             const auto time = sourceTime(clip_, input, "splitSeconds");
             require(time - note.startTime >= minResizeSeconds - 1.0e-9
@@ -228,20 +219,30 @@ private:
         correct(std::move(plan.notes), ranges, shiftManualWithPitchMoves_);
     }
 
-    void resize(std::size_t index, NoteResizeEdge edge, double time)
+    void resize(std::size_t index, bool hasStart, double start, bool hasEnd, double end)
     {
-        auto plan = planNoteResizeEdit(working_.notes, static_cast<int>(index), edge, time, minResizeSeconds);
-        if (sameBounds(working_.notes[index], plan.afterNotes[index]))
-            return;
-        for (std::size_t i = 0; i < plan.afterNotes.size(); ++i) {
-            if (!sameBounds(working_.notes[i], plan.afterNotes[i])) {
-                require(visible(clip_, plan.afterNotes[i]), "Resizing may not move a note outside the clip");
-                mark(i);
-            }
+        auto notes = working_.notes;
+        const auto resizeEdge = [&](NoteResizeEdge edge, double time) {
+            notes = planNoteResizeEdit(notes, static_cast<int>(index), edge, time, minResizeSeconds).afterNotes;
+        };
+        if (hasEnd && start > notes[index].endTime - minResizeSeconds) {
+            resizeEdge(NoteResizeEdge::Right, end);
+            if (hasStart)
+                resizeEdge(NoteResizeEdge::Left, start);
+        } else {
+            if (hasStart)
+                resizeEdge(NoteResizeEdge::Left, start);
+            if (hasEnd)
+                resizeEdge(NoteResizeEdge::Right, end);
         }
-        const auto ranges = affectedNoteFrameBodies(working_.notes, plan.afterNotes,
-            F0Timeline::forCurve(*working_.pitchCurve), plan.dirtyStartTime, plan.dirtyEndTime);
-        correct(std::move(plan.afterNotes), ranges, false);
+        for (std::size_t i = 0; i < notes.size(); ++i) {
+            if (sameBounds(working_.notes[i], notes[i]))
+                continue;
+            require(visible(clip_, notes[i]), "Resizing may not move a note outside the clip");
+            mark(i);
+        }
+        const auto ranges = changedNoteFrameRanges(working_.notes, notes, F0Timeline::forCurve(*working_.pitchCurve));
+        correct(std::move(notes), ranges, false);
     }
 
     const Clip& clip_;
