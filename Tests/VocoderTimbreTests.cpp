@@ -110,13 +110,12 @@ void testUnvoicedSpliceFade()
     const std::vector<float> core(wet.begin() + coreStart, wet.begin() + coreStart + coreLength);
     const auto mixed = OpenTune::spliceVocoderIntoLight(splice, core);
     const auto duplicateDry = OpenTune::spliceVocoderIntoLight(splice, splice.lightAudio);
+    const auto skippedDry = OpenTune::spliceVocoderIntoLight(splice, std::vector<float>(coreLength));
     check(duplicateDry[midpoint] > 1.4f * dryLevel, "equal-power splice boosts duplicate dry audio");
-    check(core[midpoint] == 0.0f && mixed[midpoint] < dryLevel,
-          "unvoiced restoration should not duplicate dry in an AUTO splice fade");
-    check(core[fadeStart] == 0.0f && core[fadeEnd] == 0.0f && mixed[fadeEnd + 353] == dryLevel,
-          "dry should return through its 8 ms ramp once the splice is wholly vocoder");
-    for (int i = fadeStart - 353; i <= fadeEnd + 353; ++i)
-        check(std::abs(core[i] - core[i - 1]) < 0.002f, "splice exclusion should preserve continuous dry ramps");
+    check(skippedDry[midpoint] < 0.71f * dryLevel, "equal-power splice dips with a silent vocoder");
+    check(std::all_of(mixed.begin(), mixed.end(), [dryLevel](float sample) {
+        return std::abs(sample - dryLevel) < 1.0e-6f;
+    }), "complementary unvoiced restoration should keep the dry level throughout the splice");
 }
 
 } // namespace

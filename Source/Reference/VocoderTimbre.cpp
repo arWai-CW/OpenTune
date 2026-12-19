@@ -148,27 +148,14 @@ void restoreUnvoiced(std::vector<float>& wet, const std::vector<float>& dry,
             && (frame + 1 == frames || isUnvoiced(frame + 1));
     };
     const auto ramp = static_cast<size_t>(std::max(1L, std::lround(0.008 * sampleRate)));
-    const auto isSpliceFade = [&](size_t sample) {
-        if (sample < spliceStartSample || sample - spliceStartSample >= spliceWeights->size())
-            return false;
-        const float weight = (*spliceWeights)[sample - spliceStartSample];
-        return weight > 0.0f && weight < 1.0f;
-    };
-    const auto mixDry = [&](size_t start, size_t end) {
-        for (size_t i = start; i < end; ++i)
-        {
-            const size_t left = start == 0 ? ramp : i - start;
-            const size_t right = end == wet.size() ? ramp : end - 1 - i;
-            const size_t edge = std::min(left, right);
-            if (edge >= ramp)
-                wet[i] = dry[i];
-            else
-            {
-                const float t = static_cast<float>(edge) / static_cast<float>(ramp);
-                const float dryWeight = t * t * (3.0f - 2.0f * t);
-                wet[i] += dryWeight * (dry[i] - wet[i]);
-            }
-        }
+    const auto dryGain = [&](size_t sample) {
+        if (spliceWeights == nullptr || sample < spliceStartSample
+            || sample - spliceStartSample >= spliceWeights->size())
+            return 1.0f;
+        const float w = (*spliceWeights)[sample - spliceStartSample];
+        // (1 - lightGain) / w, rationalized to stay stable near w == 0.
+        const float lightGain = std::sqrt((1.0f - w) * (1.0f + w));
+        return w / (1.0f + lightGain);
     };
     for (size_t frame = 0; frame < frames;)
     {
@@ -182,19 +169,20 @@ void restoreUnvoiced(std::vector<float>& wet, const std::vector<float>& dry,
             ++frame;
         const size_t start = first * static_cast<size_t>(hopSize);
         const size_t end = frame * static_cast<size_t>(hopSize);
-        if (spliceWeights == nullptr)
+        for (size_t i = start; i < end; ++i)
         {
-            mixDry(start, end);
-            continue;
-        }
-        for (size_t i = start; i < end;)
-        {
-            while (i < end && isSpliceFade(i))
-                ++i;
-            const size_t restorableStart = i;
-            while (i < end && !isSpliceFade(i))
-                ++i;
-            mixDry(restorableStart, i);
+            const size_t left = first == 0 ? ramp : i - start;
+            const size_t right = frame == frames ? ramp : end - 1 - i;
+            const size_t edge = std::min(left, right);
+            const float restored = dryGain(i) * dry[i];
+            if (edge >= ramp)
+                wet[i] = restored;
+            else
+            {
+                const float t = static_cast<float>(edge) / static_cast<float>(ramp);
+                const float dryWeight = t * t * (3.0f - 2.0f * t);
+                wet[i] += dryWeight * (restored - wet[i]);
+            }
         }
     }
 }
