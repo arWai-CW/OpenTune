@@ -2,6 +2,7 @@
 #include "Content/ContentPatchGeometry.h"
 #include "Utils/NoteDraftEdit.h"
 #include "Utils/NoteResizeEdit.h"
+#include "Utils/PitchUtils.h"
 #include "Utils/ScissorsTopologyEdit.h"
 
 #include <numeric>
@@ -95,6 +96,10 @@ public:
         if (action == "set_target_pitch") {
             ContentNoteValueEdit edit{ContentNoteValueEdit::Kind::TargetPitch, index};
             edit.targetMidi = number(input, "targetMidi", 0, 127);
+            if (shiftManualWithPitchMoves_) {
+                edit.kind = ContentNoteValueEdit::Kind::SetPitchOffset;
+                edit.pitchOffset = edit.targetMidi - PitchUtils::freqToMidi(note.pitch);
+            }
             setValue(edit, false);
         } else if (action == "set_correction_strength") {
             ContentNoteValueEdit edit{ContentNoteValueEdit::Kind::Parameters, index};

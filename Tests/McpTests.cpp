@@ -338,6 +338,39 @@ bool testEditNotes(Catalog catalog)
     const auto merge = call(R"([{"op":"merge_notes","noteIndex":0,"nextNoteIndex":1}])", noteEditRevision(catalog, clip));
     return merge["before"].size() == 2 && merge["after"].size() == 1 && commits == 3;
 }
+var editTestClip(Catalog catalog, const String& operations, bool hybrid, const NoteEditCommit& commit)
+{
+    auto& clip = catalog.clips.front();
+    clip.key = {DomainKind::ARAAudioModification, 1};
+    catalog.sessionId = "test-editor";
+    const auto args = juce::JSON::parse(String(R"({"clipId":"vocal-clip","editRevision":")")
+        + noteEditRevision(catalog, clip) + R"(","operations":)" + operations + "}");
+    return editNotes(std::move(catalog), args, 0.5f, hybrid, commit);
+}
+
+bool testHybridTargetPitch(Catalog catalog)
+{
+    auto before = std::make_shared<EditableContentSnapshot>(*catalog.clips.front().content);
+    before->notes[0].pitchOffset = 2;
+    before->pitchCurve = std::make_shared<PitchCurveSnapshot>(
+        std::vector<float>(100, 440), std::vector<float>{},
+        std::vector<PitchCorrectionSegment>{{30, 40, std::vector<float>(10, 440),
+                                             PitchCorrectionSegment::Source::LineAnchor}}, 160, 16000);
+    catalog.clips.front().content = before;
+    EditingContent content;
+    content.snapshot = before;
+    const auto result = editTestClip(catalog, R"([{"op":"set_target_pitch","noteIndex":0,"targetMidi":72}])",
+        true, [&](ContentKey key, auto notes, auto segments, const auto& writes, auto ranges, const String&) {
+            return content.commitNotesAndSegmentsInRanges(key, std::move(notes), std::move(segments), writes, std::move(ranges));
+        });
+    const auto& note = content.snapshot->notes[0];
+    const auto& segments = content.snapshot->pitchCurve->getCorrectionSegments();
+    return bool(result["changed"]) && note.pitch == 440 && std::abs(note.pitchOffset - 3) < 0.001
+        && std::any_of(segments.begin(), segments.end(), [](const PitchCorrectionSegment& segment) {
+            return segment.source == PitchCorrectionSegment::Source::LineAnchor && segment.startFrame == 30
+                && segment.endFrame == 40 && std::abs(segment.f0Data.front() - hz(100)) < 0.01;
+        });
+}
 } // namespace
 
 bool runMcpTests()
@@ -373,6 +406,10 @@ bool runMcpTests()
     }
     if (!testEditNotes(catalog)) {
         std::fputs("FAIL: MCP edit validation, response, or undo transaction\n", stderr);
+        return false;
+    }
+    if (!testHybridTargetPitch(catalog)) {
+        std::fputs("FAIL: MCP target pitch must shift hybrid manual curves by the pitch delta\n", stderr);
         return false;
     }
     return true;
