@@ -20,7 +20,7 @@ public:
     bool enabled() const;
     bool activeElsewhere() const;
     bool editsAllowed() const;
-    void setEditsAllowed(bool);
+    bool setEditsAllowed(bool);
     int port() const;
     bool setPort(int);
     juce::String endpoint() const;

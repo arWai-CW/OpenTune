@@ -187,7 +187,7 @@ public:
     bool getLocalMcpEnabled();
     void setLocalMcpEnabled(bool enabled);
     bool getLocalMcpEditsAllowed();
-    void setLocalMcpEditsAllowed(bool allowed);
+    bool setLocalMcpEditsAllowed(bool allowed);
     int getLocalMcpPort(LocalMcpHost host);
     bool setLocalMcpPort(LocalMcpHost host, int port);
 

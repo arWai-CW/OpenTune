@@ -90,7 +90,14 @@ public:
         enabled_.setButtonText(LOC_RAW("Enable local MCP server"));
         enabled_.onClick = [this] { service_.setEnabled(enabled_.getToggleState()); refresh(); };
         allowEdits_.setButtonText(LOC_RAW("Allow edits"));
-        allowEdits_.onClick = [this] { service_.setEditsAllowed(allowEdits_.getToggleState()); refresh(); };
+        allowEdits_.onClick = [this] {
+            const bool saved = service_.setEditsAllowed(allowEdits_.getToggleState());
+            editsError_.setText(saved ? juce::String{}
+                : LOC_RAW("Could not save Allow edits. Edits are blocked here, but may still be allowed in other apps."),
+                juce::dontSendNotification);
+            resized();
+            refresh();
+        };
         portLabel_.setText(LOC_RAW("Port"), juce::dontSendNotification);
         port_.setTitle(LOC_RAW("Port"));
         port_.setText(juce::String(service_.port()), false);
@@ -104,6 +111,7 @@ public:
         info_.setJustificationType(juce::Justification::centredLeft);
         addAndMakeVisible(enabled_);
         addAndMakeVisible(allowEdits_);
+        addAndMakeVisible(editsError_);
         addAndMakeVisible(portLabel_);
         addAndMakeVisible(port_);
         addAndMakeVisible(applyPort_);
@@ -119,6 +127,7 @@ public:
         auto area = getLocalBounds().reduced(16);
         enabled_.setBounds(area.removeFromTop(32));
         allowEdits_.setBounds(area.removeFromTop(32));
+        editsError_.setBounds(area.removeFromTop(editsError_.getText().isEmpty() ? 0 : 32));
         area.removeFromTop(6);
         auto portRow = area.removeFromTop(28);
         portLabel_.setBounds(portRow.removeFromLeft(44));
@@ -165,7 +174,7 @@ private:
 
     EditorService& service_;
     juce::ToggleButton enabled_, allowEdits_;
-    juce::Label portLabel_, portError_;
+    juce::Label portLabel_, portError_, editsError_;
     juce::TextEditor port_;
     juce::TextButton applyPort_;
     juce::TextEditor address_;
@@ -247,11 +256,9 @@ bool EditorService::enabled() const { return activeEditor == this; }
 bool EditorService::activeElsewhere() const { return activeEditor != nullptr && activeEditor != this; }
 bool EditorService::editsAllowed() const { return preferences_.getLocalMcpEditsAllowed(); }
 
-void EditorService::setEditsAllowed(bool allow)
+bool EditorService::setEditsAllowed(bool allow)
 {
-    if (activeElsewhere())
-        return;
-    preferences_.setLocalMcpEditsAllowed(allow);
+    return !activeElsewhere() && preferences_.setLocalMcpEditsAllowed(allow);
 }
 
 int EditorService::port() const { return preferences_.getLocalMcpPort(localMcpHost); }
@@ -276,7 +283,7 @@ juce::String EditorService::endpoint() const
 
 TabbedPreferencesDialog::PageSpec EditorService::preferencePage()
 {
-    return {"MCP", std::make_unique<PreferencesPage>(*this), 244};
+    return {"MCP", std::make_unique<PreferencesPage>(*this), 276};
 }
 
 } // namespace OpenTune::MCP
