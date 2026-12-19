@@ -113,7 +113,7 @@ PY
 
 **未實測時間**：用 100 個 batch 的 `s/it`（若顯示 `it/s` 則取倒數）外推；例如實測 0.5–2 s/batch 的話，2000 batch 約 17–67 分鐘，另加 preprocess、validation、Drive I/O，並非 T4 預測。
 
-將 `--work_dir` 放在 SingingVocoders repo 內，不要指向 Drive 或連到 Drive 的 symlink。上游 checkpoint callback 會解開 symlink，並要求 checkpoint 路徑在目前工作目錄下，否則會在儲存時報 `ValueError`。以下在每段正常結束後才把完整 checkpoint 複製到 Drive。
+將 `--work_dir` 放在 SingingVocoders repo 內，不要指向 Drive 或連到 Drive 的 symlink。上游 checkpoint callback 會解開 symlink，並要求 checkpoint 路徑在目前工作目錄下，否則會在儲存時報 `ValueError`。Checkpoint 在 validation 後才儲存：這個 recipe 的段末 `max_updates` 必須是 `2 × val_check_interval` 的倍數。以下會核對最新 checkpoint 的 step 確實等於該段目標，才複製到 Drive；只有較早的 checkpoint 不算成功。
 
 ```bash
 %%bash
@@ -126,10 +126,32 @@ if [ ! -d "$RUN" ] && [ -d "$BACKUP" ]; then
   mkdir -p "$RUN"
   rsync -a "$BACKUP/" "$RUN/"
 fi
+TARGET=$(python - <<'PY'
+from pathlib import Path
+from utils.config_utils import read_full_config
+
+config = read_full_config(Path("configs/local_ft.yaml"))
+steps = config["max_updates"]
+if steps <= 0 or steps % (2 * config["val_check_interval"]):
+    raise SystemExit("max_updates must be a positive multiple of 2 × val_check_interval")
+print(steps)
+PY
+)
 # Only for the verified OpenVPI checkpoint and your own checkpoints.
 TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 python train.py \
   --config configs/local_ft.yaml --exp_name "$EXP" --work_dir "$PWD/experiments"
-compgen -G "$RUN/model_ckpt_steps_*.ckpt" >/dev/null || { echo "No checkpoint saved"; exit 1; }
+python - "$RUN" "$TARGET" <<'PY'
+import re
+import sys
+from pathlib import Path
+from utils.training_utils import get_latest_checkpoint_path
+
+latest = get_latest_checkpoint_path(sys.argv[1])
+target = int(sys.argv[2])
+match = re.search(r"steps_(\d+)", Path(latest).name) if latest else None
+if not match or int(match[1]) != target:
+    raise SystemExit(f"Expected checkpoint at step {target}; found {latest}. Drive backup skipped.")
+PY
 mkdir -p "$BACKUP"
 rsync -a "$RUN/" "$BACKUP/"
 ```
