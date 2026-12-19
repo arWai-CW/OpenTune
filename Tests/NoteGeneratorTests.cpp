@@ -50,14 +50,15 @@ constexpr double kPi = 3.14159265358979323846;
 template <typename Contour>
 void expectSegmentation(const char* name, int frames, Contour centsAt,
                         std::initializer_list<std::pair<int, int>> notesMs,
-                        float threshold = 80.0f, int first = 0, int last = -1)
+                        float threshold = 80.0f, int first = 0, int last = -1,
+                        const std::vector<float>& energy = {})
 {
     std::vector<float> f0;
     for (int i = 0; i < frames; ++i) {
         const auto cents = centsAt(i);
         f0.push_back(cents == kSilence ? 0.0f : static_cast<float>(220.0 * std::exp2(cents / 1200.0)));
     }
-    const PitchCurveSnapshot curve(f0, {}, {}, kHop, kSampleRate);
+    const PitchCurveSnapshot curve(f0, energy, {}, kHop, kSampleRate);
     NoteGeneratorParams params;
     params.policy.transitionThresholdCents = threshold;
     auto notes = NoteGenerator::generate(curve, first, last < 0 ? frames : last, params);
@@ -105,6 +106,13 @@ void testConservativeSegmentation()
         [](int i) { return vibrato(i + 0.2, 80, 5.0); }, {{0, 665}});
     expectSegmentation("wide vibrato slopes at both edges are not glides", 65,
         [](int i) { return vibrato(i, 120, 4.0); }, {{0, 665}});
+    const auto vibratoPhase = [](int i) { return std::cos(i * 0.010 * 5.5 * 2.0 * kPi); };
+    std::vector<float> vibratoEnergy;
+    for (int i = 0; i < 65; ++i)
+        vibratoEnergy.push_back(static_cast<float>(0.01 + 0.13 * (1 - std::pow(vibratoPhase(i), 20))));
+    expectSegmentation("energy troughs at flat vibrato peaks do not split the note", 65,
+        [&](int i) { return 80 * std::clamp(3 * vibratoPhase(i), -1.0, 1.0); },
+        {{0, 665}}, 80, 0, -1, vibratoEnergy);
     expectSegmentation("a step within vibrato has one boundary at the jump", 64,
         [](int i) { return (i < 30 ? 0 : 150) + vibrato(i, 80, 5.5); },
         {{0, 300}, {300, 655}});

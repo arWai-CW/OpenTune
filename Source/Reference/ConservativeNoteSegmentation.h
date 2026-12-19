@@ -231,23 +231,25 @@ inline std::vector<bool> findSplits(const std::vector<float>& f0, const std::vec
             if (level < std::max(0.015, low * 3.16))
                 continue;
             double minPitch = at(dip), maxPitch = at(dip), innovation = 0.0;
-            for (int i = std::max(first + 2, dip - dipRadius);
-                 i < std::min(last - 1, dip + reattack + dipRadius); ++i) {
+            for (int i = dip - flank; i <= dip + flank; ++i) {
                 if (voiced(i)) {
                     minPitch = std::min(minPitch, at(i));
                     maxPitch = std::max(maxPitch, at(i));
-                    innovation = std::max(innovation, std::abs(jumpAt(i)));
                 }
             }
+            int attack = dip + 1;
+            for (; attack <= dip + reattack && voiced(attack); ++attack) {
+                if (energy[attack] >= level * 0.66)
+                    break;
+            }
+            if (attack > dip + reattack || !voiced(attack))
+                continue;
+            for (int i = std::max(first + 2, dip); i <= std::min(last - 2, attack); ++i)
+                innovation = std::max(innovation, std::abs(jumpAt(i)));
             if (maxPitch - minPitch > 45.0 && innovation < 25.0)
                 continue;
-            for (int i = dip + 1; i <= dip + reattack && voiced(i); ++i) {
-                if (energy[i] >= level * 0.66) {
-                    splits[i - start] = true;
-                    dip = i + flank - 1;
-                    break;
-                }
-            }
+            splits[attack - start] = true;
+            dip = attack + flank - 1;
         }
     };
 
