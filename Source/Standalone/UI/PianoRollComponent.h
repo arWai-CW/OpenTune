@@ -20,6 +20,7 @@
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <juce_audio_basics/juce_audio_basics.h>
 #include "Utils/PlayHeadPresentation.h"
+#include "Plugin/ReaperPlayheadPresentation.h"
 #include "ViewMapper.h"
 #include "PianoRoll/PitchOverview.h"
 #include "ToolIds.h"
@@ -288,14 +289,11 @@ public:
     AudioEditingScheme::ParameterEditResult editParameter(AudioEditingScheme::ParameterId id, float value);
     // Accessibility: where the user is in the song while REAPER is paused or stopped
     // (project seconds), and the same in the clip's source seconds. Empty while playing
-    // or in other hosts. See trackReaperTransport.
-    struct SongPosition {
-        enum class Source { Paused, EditCursor };
-        double seconds = 0.0;
-        Source source = Source::EditCursor;
-    };
+    // or in other hosts.
+    using SongPosition = ReaperPlayheadPresentation::SongPosition;
     std::optional<SongPosition> currentSongPosition() const;
     std::optional<double> stoppedEditCursorSourceTime() const;
+    PlayHeadState::PresentedSnapshot samplePlayheadPresentation();
     // Accessibility: what a parameter knob change did, for speech ("Applied to notes: 3").
     juce::String describeParameterEdit(AudioEditingScheme::ParameterId id,
                                        const AudioEditingScheme::ParameterEditResult& result) const;
@@ -825,10 +823,7 @@ private:
     ReadContentSnapshotFn readContentSnapshot_;
     std::shared_ptr<ContentEditCommands> contentCommands_;
     OpenTuneAudioProcessor* processor_ = nullptr;
-    // Accessibility: REAPER transport as last seen (trackReaperTransport) and the last halt.
-    void trackReaperTransport();
-    int lastReaperPlayState_ = 0;
-    std::optional<double> haltEditCursor_;   // edit cursor when playback paused or stopped
+    ReaperPlayheadPresentation reaperPlayheadPresentation_;
 
     std::shared_ptr<const EditableContentSnapshot> readSnapshotFor(ContentKey key) const {
         return readContentSnapshot_ ? readContentSnapshot_(key) : nullptr;

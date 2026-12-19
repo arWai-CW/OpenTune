@@ -9,6 +9,7 @@
 // 读者一致性，以及「提前运行的 playback renderer」以 CAS 覆盖旧时间的现状。
 
 #include "Utils/PlayHeadState.h"
+#include "Plugin/ReaperPlayheadPresentation.h"
 
 #include <atomic>
 #include <cmath>
@@ -548,6 +549,43 @@ void testResumeAfterAheadOfPlayheadBlocks()
                group, "the playhead advances before reaching the old horizon");
 }
 
+void testReaperStopReturnsToEditCursor()
+{
+    constexpr auto group = "REAPER stop return";
+    for (bool deliversStoppedBlock : { false, true })
+    {
+        OpenTune::PlayHeadState state;
+        OpenTune::PlayheadPresentationHold hold;
+        OpenTune::PendingSeekState pending;
+        OpenTune::ReaperPlayheadPresentation reaper;
+        bool wasPlaying = false;
+        const auto frame = [&](double clock, OpenTune::ReaperHostBridge::Transport host) {
+            const auto presented = reaper.resolve(state.getPresentedSnapshot(clock), host);
+            const bool changed = presented.transport.isPlaying != wasPlaying;
+            wasPlaying = presented.transport.isPlaying;
+            return OpenTune::stepPlayheadPresentation(hold, pending, presented, changed);
+        };
+
+        const auto playingAtEnd = state.update(positionInfo(4.0, true));
+        state.presentationProjection.tryPublish(4.0, 10.0, 4.125, playingAtEnd.epoch);
+        expectNear(frame(10.125, {1, 1.0, 4.125}), 4.125, group, "paint the last running frame");
+
+        if (deliversStoppedBlock)
+            state.update(positionInfo(1.0, false));
+        expectNear(frame(11.0, {0, 1.0, 4.125}), 1.0, group, "Space stop paints the returned edit cursor");
+        expect(!wasPlaying, group, "the stopped frame is not playing");
+        expectNear(frame(12.0, {1, 1.0, 1.0}), 1.0, group, "restart before the first audio block stays at the cursor");
+        expect(wasPlaying, group, "restart is playing before the first audio block");
+
+        const auto restarted = state.update(positionInfo(1.0, true));
+        state.presentationProjection.tryPublish(1.0, 12.0, 1.125, restarted.epoch);
+        expectNear(frame(12.0625, {1, 1.0, 1.03125}), 1.0625,
+                   group, "first fresh block resumes audio projection before the old stop");
+        expectNear(frame(12.09375, {1, 1.0, 1.0625}), 1.09375,
+                   group, "playhead continues to advance below the old stop");
+    }
+}
+
 void testStartupPreRollSnapshot()
 {
     constexpr auto group = "startup-snapshot";
@@ -1004,6 +1042,7 @@ int main()
     testResolvePausedPlayheadSeconds();
     testPlayheadPresentationHold();
     testResumeAfterAheadOfPlayheadBlocks();
+    testReaperStopReturnsToEditCursor();
     testStartupPreRollSnapshot();
     testCubaseStartupVBlanks();
     testStartupPreRollHold();
