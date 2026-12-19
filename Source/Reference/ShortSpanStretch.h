@@ -9,6 +9,23 @@ namespace OpenTune {
 inline constexpr double kSafeVoicedDragSpanSeconds = 0.034;
 
 template <typename ReadSample, typename WriteSample>
+void resampleUnvoicedSpan(int channels, int sourceStart, int sourceEnd, int frames,
+                         ReadSample read, WriteSample write)
+{
+    const double step = frames > 1 ? static_cast<double>(sourceEnd - sourceStart - 1) / (frames - 1) : 0.0;
+    for (int n = 0; n < frames; ++n) {
+        const double at = sourceStart + n * step;
+        const int index = static_cast<int>(at);
+        const float fraction = static_cast<float>(at - index);
+        for (int ch = 0; ch < channels; ++ch) {
+            const float a = read(ch, index);
+            write(ch, n, fraction > 0.0f && index + 1 < sourceEnd
+                ? a + fraction * (read(ch, index + 1) - a) : a);
+        }
+    }
+}
+
+template <typename ReadSample, typename WriteSample>
 void stretchShortSpan(int channels, int sourceStart, int sourceEnd, int frames,
                       int fade, ReadSample read, WriteSample write)
 {

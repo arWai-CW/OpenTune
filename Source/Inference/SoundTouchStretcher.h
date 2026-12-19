@@ -7,13 +7,15 @@ namespace soundtouch { class SoundTouch; }
 
 namespace OpenTune {
 
+class PitchCurveSnapshot;
+
 class SoundTouchStretcher {
 public:
     SoundTouchStretcher(double sampleRate, int channels);
     ~SoundTouchStretcher();
 
     juce::AudioBuffer<float> stretch(const juce::AudioBuffer<float>& input,
-                                    const TimeGridSnapshot& grid);
+                                    const TimeGridSnapshot& grid, const PitchCurveSnapshot* pitch = nullptr);
 
 private:
     std::unique_ptr<soundtouch::SoundTouch> impl_;

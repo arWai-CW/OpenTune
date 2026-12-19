@@ -1,5 +1,6 @@
 #include "SoundTouchStretcher.h"
 #include "Reference/ShortSpanStretch.h"
+#include "Reference/TimeSpanVoicing.h"
 
 #include <SoundTouch.h>
 #include <algorithm>
@@ -37,7 +38,7 @@ SoundTouchStretcher::SoundTouchStretcher(double sampleRate, int channels)
 SoundTouchStretcher::~SoundTouchStretcher() = default;
 
 juce::AudioBuffer<float> SoundTouchStretcher::stretch(const juce::AudioBuffer<float>& input,
-                                                    const TimeGridSnapshot& grid)
+                                                    const TimeGridSnapshot& grid, const PitchCurveSnapshot* pitch)
 {
     if (grid.empty() || input.getNumChannels() != channels_ || input.getNumSamples() <= 0)
         return {};
@@ -111,8 +112,12 @@ juce::AudioBuffer<float> SoundTouchStretcher::stretch(const juce::AudioBuffer<fl
         };
 
         if (outputFrames < 4 * fade) {
-            stretchShortSpan(channels_, sourceStart, sourceEnd, outputFrames, fade, inputSample,
-                [&](int ch, int n, float sample) { output.setSample(ch, outputStart + n, sample); });
+            const auto write = [&](int ch, int n, float sample) { output.setSample(ch, outputStart + n, sample); };
+            if (sourceFrames > outputFrames && pitch != nullptr && !pitch->getOriginalF0().empty()
+                && !timeSpanHasVoicedFrames(*pitch, handles[i - 1].source_seconds, handles[i].source_seconds))
+                resampleUnvoicedSpan(channels_, sourceStart, sourceEnd, outputFrames, inputSample, write);
+            else
+                stretchShortSpan(channels_, sourceStart, sourceEnd, outputFrames, fade, inputSample, write);
             continue;
         }
 
