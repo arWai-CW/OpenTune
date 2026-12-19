@@ -62,6 +62,8 @@ Choose **Edit → Tune to Pitch Reference** to align the target's pitch center w
 
 To control local OpenTune from OpenCode, Claude Code, or Codex CLI, see the [MCP setup guide (Chinese)](Integrations/opentune-mcp/README.md).
 
+To analyze tuning with the built-in read-only MCP server, see the setup guide in [English](docs/MCP.md) or [Cantonese](docs/MCP.zh-HK.md).
+
 
 ## 💻 Supported CPUs and GPUs
 

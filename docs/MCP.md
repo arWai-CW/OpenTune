@@ -1,10 +1,22 @@
 # Local MCP tuning analysis
 
+[廣東話設定指南](MCP.zh-HK.md)
+
 Open **Preferences → MCP**, turn on **Enable local MCP server**, and copy the URL shown there. OpenTune remembers the opt-in, but the server runs only while the editor that owns it is open. Standalone defaults to **57349**, and the DAW plugin defaults to **57350**. OpenTune saves each port separately. A port saved by an earlier version that used one shared setting becomes the standalone port.
 
 To change the port, enter a number from **1024 to 65535** and select **Apply port**. This restarts the listener if MCP is enabled. If the port is unavailable, OpenTune keeps your setting and shows an error instead of switching ports. If MCP is enabled in another OpenTune editor in the same app/plugin, turn it off there before enabling it here.
 
-This is a read-only, stateless Streamable HTTP endpoint on `127.0.0.1`, using JSON responses to POST requests. For clients that accept JSON MCP configuration (the exact syntax varies by client), this example uses the standalone default:
+## Connect an AI client
+
+This is a read-only, stateless Streamable HTTP endpoint on `127.0.0.1`. The examples use the standalone default. Use `http://127.0.0.1:57350/mcp` for the DAW plugin by default, or copy the URL in Preferences if you changed the port.
+
+**Claude Code**
+
+```sh
+claude mcp add --transport http opentune http://127.0.0.1:57349/mcp
+```
+
+**Cursor** — add this to `~/.cursor/mcp.json`:
 
 ```json
 {
@@ -17,13 +29,26 @@ This is a read-only, stateless Streamable HTTP endpoint on `127.0.0.1`, using JS
 }
 ```
 
-For the DAW plugin, use `http://127.0.0.1:57350/mcp` by default. If you change either port, update your client with the URL in Preferences. Use a client on the same computer. Browser requests are not accepted; the endpoint requires the exact loopback Host and rejects Origin headers. Any local application that can reach the endpoint can read the listed project metadata and analysis. Turn the server off when not using it. OpenTune does not send this data to the internet, but your MCP client may do so if it uses a cloud model.
+**Claude Desktop** — install Node.js and add this to the local `claude_desktop_config.json` file (Settings → Developer → Edit Config). [`mcp-remote`](https://github.com/geelen/mcp-remote) bridges Claude Desktop's local MCP connection to OpenTune's HTTP endpoint. Restart Claude Desktop after saving.
+
+```json
+{
+  "mcpServers": {
+    "opentune": {
+      "command": "npx",
+      "args": ["-y", "mcp-remote", "http://127.0.0.1:57349/mcp"]
+    }
+  }
+}
+```
+
+Use a client on the same computer. Browser requests are not accepted; the endpoint requires the exact loopback Host and rejects Origin headers. Any local application that can reach the endpoint can read the listed project metadata and analysis. Turn the server off when not using it. OpenTune does not send this data to the internet, but your MCP client may do so if it uses a cloud model.
 
 ## Provide musical context
 
 - **Vocal:** Open the project or DAW session and read/analyze the vocal in OpenTune as usual. Only analysis already available in OpenTune is exposed.
 - **Instrumental:** Import your backing mix onto its own track in standalone (like choosing a backing track for Harmony), or put it on a DAW track visible to the ARA document. Use the instrumental's `trackId` from `list_tracks` with `get_inst`. This gives the AI clip names and timeline positions, not raw audio or inferred chords. For a non-ARA plugin instance, only its own capture track is visible.
-- **Reference vocal:** In the ARA editor, choose the reference with the existing **Reference Track** selector. If using the isolated lead, wait for its analysis to finish. Reference F0 and reference comparisons use the selected lead or original, as configured in that editor. A reference should be the same melody on the same timeline; mismatches are not necessarily errors if it is a different performance. There is no pitch-reference selector in standalone.
+- **Reference vocal:** In the ARA editor, choose the reference with the existing **Pitch Reference Track** selector. If using the isolated lead, wait for its analysis to finish. Reference F0 and reference comparisons use the selected lead or original, as configured in that editor. A reference should be the same melody on the same timeline; mismatches are not necessarily errors if it is a different performance. There is no pitch-reference selector in standalone.
 
 ## Tools
 
