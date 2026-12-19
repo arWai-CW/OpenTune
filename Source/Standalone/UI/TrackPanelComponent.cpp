@@ -792,7 +792,7 @@ void TrackPanelComponent::setVerticalScrollOffset(int offset)
 
 void TrackPanelComponent::setTrackColour(int trackId, juce::Colour colour)
 {
-    if (trackId >= 0 && trackId < MAX_TRACKS)
+    if (trackId >= 0 && trackId < MAX_TRACKS && trackColors_[trackId] != colour)
     {
         trackColors_[trackId] = colour;
         repaint();
@@ -820,7 +820,7 @@ void TrackPanelComponent::removeListener(Listener* listener)
 
 void TrackPanelComponent::setActiveTrack(int trackId)
 {
-    if (trackId < 0 || trackId >= MAX_TRACKS)
+    if (trackId < 0 || trackId >= MAX_TRACKS || tracks_[trackId].isActive)
         return;
 
     activeTrackId_ = trackId;
