@@ -2,7 +2,6 @@
 
 #include "Editor/Preferences/TabbedPreferencesDialog.h"
 #include "LocalServer.h"
-#include <atomic>
 
 namespace OpenTune {
 class AppPreferences;
@@ -34,7 +33,6 @@ private:
     CatalogProvider readCatalog_;
     OpenTuneAudioProcessor& processor_;
     std::function<float()> defaultRetuneSpeed_;
-    std::atomic<bool> editsAllowed_{false};
     std::shared_ptr<CatalogProvider> requestCatalog_;
     std::shared_ptr<std::function<juce::var(const juce::var&)>> requestEdit_;
     std::unique_ptr<LocalServer> server_;

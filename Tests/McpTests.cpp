@@ -229,9 +229,12 @@ bool testEditAccess(const Catalog& catalog)
         return false;
     allowed = true;
     const auto tools = list();
-    return tools.size() == readCount + 1 && tools[readCount]["name"] == "edit_notes"
+    if (!(tools.size() == readCount + 1 && tools[readCount]["name"] == "edit_notes"
         && juce::JSON::toString(tools[readCount]).contains("Retune Speed")
-        && bool(call("edit_notes")["structuredContent"]["changed"]) && calls == 1;
+        && bool(call("edit_notes")["structuredContent"]["changed"]) && calls == 1))
+        return false;
+    allowed = false;
+    return list().size() == readCount && bool(call("edit_notes")["isError"]) && calls == 1;
 }
 
 class EditingContent final : public TestSupport::ContentEditCommandsStub {

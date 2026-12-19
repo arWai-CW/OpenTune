@@ -1069,8 +1069,7 @@ void AppPreferences::setLocalMcpEnabled(bool enabled)
 bool AppPreferences::getLocalMcpEditsAllowed()
 {
     const std::lock_guard<std::mutex> lock(mutex_);
-    localMcpProperties_->reload();
-    return localMcpProperties_->getBoolValue("allowEdits", false);
+    return localMcpProperties_->reload() && localMcpProperties_->getBoolValue("allowEdits", false);
 }
 
 void AppPreferences::setLocalMcpEditsAllowed(bool allowed)

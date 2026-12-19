@@ -231,10 +231,12 @@ bool testLocalMcpPreference()
         OpenTune::AppPreferences reopened(options);
         const bool persistedOn = reopened.getLocalMcpEnabled();
         const bool editsPersistedOn = reopened.getLocalMcpEditsAllowed();
+        const bool otherInstanceSeesOptIn = second.getLocalMcpEditsAllowed();
         second.setLocalMcpEditsAllowed(false);
         second.setLocalMcpEnabled(false);
         passed = defaultOff && persistedOn && !first.getLocalMcpEnabled()
-            && editsDefaultOff && enableDidNotAllowEdits && editsPersistedOn && !first.getLocalMcpEditsAllowed();
+            && editsDefaultOff && enableDidNotAllowEdits && editsPersistedOn && otherInstanceSeesOptIn
+            && !first.getLocalMcpEditsAllowed() && !reopened.getLocalMcpEditsAllowed();
     }
     options.settingsDirectory.deleteRecursively();
     return passed;

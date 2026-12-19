@@ -2,6 +2,7 @@
 #include "Utils/AppPreferences.h"
 #include "Utils/LocalizationManager.h"
 
+#include <atomic>
 #include <exception>
 #include <stdexcept>
 
@@ -176,7 +177,7 @@ private:
 EditorService::EditorService(AppPreferences& preferences, CatalogProvider provider,
                              OpenTuneAudioProcessor& processor, std::function<float()> defaultRetuneSpeed)
     : preferences_(preferences), readCatalog_(std::move(provider)), processor_(processor),
-      defaultRetuneSpeed_(std::move(defaultRetuneSpeed)), editsAllowed_(preferences.getLocalMcpEditsAllowed())
+      defaultRetuneSpeed_(std::move(defaultRetuneSpeed))
 {
     if (!activeElsewhere() && preferences_.getLocalMcpEnabled())
         setEnabled(true);
@@ -195,7 +196,6 @@ void EditorService::setEnabled(bool enable)
         return;
     if (enable) {
         activeEditor = this;
-        editsAllowed_.store(preferences_.getLocalMcpEditsAllowed());
         restartListener(port());
     } else {
         stopListener();
@@ -245,13 +245,12 @@ void EditorService::stopListener()
 
 bool EditorService::enabled() const { return activeEditor == this; }
 bool EditorService::activeElsewhere() const { return activeEditor != nullptr && activeEditor != this; }
-bool EditorService::editsAllowed() const { return editsAllowed_.load(); }
+bool EditorService::editsAllowed() const { return preferences_.getLocalMcpEditsAllowed(); }
 
 void EditorService::setEditsAllowed(bool allow)
 {
     if (activeElsewhere())
         return;
-    editsAllowed_.store(allow);
     preferences_.setLocalMcpEditsAllowed(allow);
 }
 
