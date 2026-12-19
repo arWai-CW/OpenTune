@@ -5,6 +5,7 @@
 #include "Inference/FCPEExtractor.h"
 #include "Inference/PCNSFHifiGANVocoder.h"
 #include "Inference/VocoderPitchConditioning.h"
+#include "Reference/VocoderTimbre.h"
 #include "Services/ImportedClipF0Extraction.h"
 #include "Utils/NoteGenerator.h"
 #include "Utils/ScaleSnap.h"
@@ -12,11 +13,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -40,11 +43,15 @@ std::vector<float> readPcm(const fs::path& path)
 
 void render(VocoderInterface& vocoder, const fs::path& path, const std::vector<float>& mel,
             const PitchCurveSnapshot& curve, const std::vector<float>& f0,
-            const MelSpectrogramConfig& config, int frames, Ort::RunOptions& options)
+            const MelSpectrogramConfig& config, int frames, Ort::RunOptions& options,
+            const std::vector<float>& dry, bool preserveTimbre)
 {
     const auto conditioning = makeVocoderPitchConditioning(F0Timeline::forCurve(curve), f0,
         curve.getErasedRanges(), 0.0, double(config.hopLength) / config.sampleRate, frames);
-    const auto audio = vocoder.synthesize(conditioning.f0, conditioning.voiced, mel.data(), mel.size(), options);
+    auto audio = vocoder.synthesize(conditioning.f0, conditioning.voiced, mel.data(), mel.size(), options);
+    if (preserveTimbre)
+        preserveVocoderTimbre(audio, dry, conditioning.f0, conditioning.voiced,
+                             config.sampleRate, config.hopLength, 0);
     if (audio.size() != static_cast<size_t>(frames * config.hopLength)
         || !std::all_of(audio.begin(), audio.end(), [](float x) { return std::isfinite(x); }))
         throw std::runtime_error("Invalid vocoder output");
@@ -69,6 +76,8 @@ try
     auto resampler = std::make_shared<OpenTune::ResamplingManager>();
     OpenTune::FCPEExtractor extractor(std::make_unique<Ort::Session>(env, argv[1], sessions), resampler);
     OpenTune::PCNSFHifiGANVocoder vocoder(std::make_unique<Ort::Session>(env, argv[2], sessions));
+    const char* timbre = std::getenv("OPENTUNE_REGRESSION_VOCODER_TIMBRE");
+    const bool preserveTimbre = timbre != nullptr && std::string_view(timbre) == "1";
     OpenTune::TuningConfig::setCurrentTuningHz(440.0f);
     for (int arg = 3; arg < argc; arg += 2) {
         const auto input = readPcm(argv[arg]);
@@ -110,8 +119,10 @@ try
         if (!mel.ok())
             throw std::runtime_error(mel.error().fullMessage());
         fs::create_directories(output);
-        render(vocoder, output / "original.f32", mel.value(), *snap.pitchCurve, f0, config, frames, run);
-        render(vocoder, output / "tuned.f32", mel.value(), *snap.pitchCurve, corrected, config, frames, run);
+        render(vocoder, output / "original.f32", mel.value(), *snap.pitchCurve, f0, config, frames, run,
+               pcm, preserveTimbre);
+        render(vocoder, output / "tuned.f32", mel.value(), *snap.pitchCurve, corrected, config, frames, run,
+               pcm, preserveTimbre);
         std::ofstream csv(output / "notes.csv");
         csv << std::setprecision(10) << "start,end,hz\n";
         for (const auto& note : notes)

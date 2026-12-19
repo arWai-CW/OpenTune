@@ -51,6 +51,12 @@ OPENBLAS_NUM_THREADS=1 python -B "$T/scoring.py" \
   --probe "$HOME/.cache/opentune-vocal-build/vocal_probe"
 ```
 
+Set `OPENTUNE_REGRESSION_VOCODER_TIMBRE=1` for a candidate run using the
+shipping vocoder timbre post-process on both renders. Leave it unset for
+pure-vocoder comparisons and when recording a pure-vocoder baseline. This
+opt-in uses the same DSP as the product, but does not exercise chunk routing,
+splice crossfades, or per-note EQ.
+
 Preparation verifies each original SHA-256, converts the WAVs to lossless FLAC
 at their original sample rates and copies the MP3 byte for byte. It verifies all
 prepared hashes against `reference.json` before writing `audio/`; it does not

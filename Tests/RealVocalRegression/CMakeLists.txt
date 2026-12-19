@@ -21,7 +21,7 @@ add_executable(vocal_probe probe.cpp Logger.cpp ${notes}
     "${src}/Content/ContentEditCommands.cpp"
     "${src}/DSP/ResamplingManager.cpp" ${mel}
     "${src}/Inference/FCPEExtractor.cpp" "${src}/Inference/OnnxVocoderBase.cpp"
-    "${src}/Inference/PCNSFHifiGANVocoder.cpp")
+    "${src}/Inference/PCNSFHifiGANVocoder.cpp" "${src}/Reference/VocoderTimbre.cpp")
 target_include_directories(vocal_probe PRIVATE "${src}" "${ORT_INCLUDE_DIR}"
     "${src}/../ThirdParty/r8brain-free-src-master")
 target_compile_definitions(vocal_probe PRIVATE JUCE_USE_CURL=0 JUCE_USE_FLAC=0 JUCE_USE_OGGVORBIS=0)
@@ -42,6 +42,12 @@ if(BUILD_TESTING)
         JUCE_USE_CURL=0 JUCE_USE_FLAC=0 JUCE_USE_OGGVORBIS=0)
     target_link_libraries(mel_spectrogram_tests PRIVATE juce::juce_dsp)
     add_test(NAME MelSpectrogramTests COMMAND mel_spectrogram_tests)
+    add_executable(vocoder_timbre_tests ../VocoderTimbreTests.cpp "${src}/Reference/VocoderTimbre.cpp")
+    target_include_directories(vocoder_timbre_tests PRIVATE "${src}")
+    target_compile_definitions(vocoder_timbre_tests PRIVATE
+        JUCE_USE_CURL=0 JUCE_USE_FLAC=0 JUCE_USE_OGGVORBIS=0)
+    target_link_libraries(vocoder_timbre_tests PRIVATE juce::juce_dsp)
+    add_test(NAME VocoderTimbreTests COMMAND vocoder_timbre_tests)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
     add_test(NAME RealVocalScoringSmoke COMMAND "${Python3_EXECUTABLE}"
         -B "${CMAKE_CURRENT_SOURCE_DIR}/test_scoring.py")
