@@ -7,7 +7,7 @@ namespace OpenTune::MCP {
 
 class LocalServer final : private juce::Thread {
 public:
-    explicit LocalServer(CatalogProvider);
+    explicit LocalServer(CatalogProvider, EditAccess = {});
     ~LocalServer() override;
 
     bool start(int port);
@@ -19,6 +19,7 @@ private:
 
     juce::StreamingSocket listener_;
     CatalogProvider provider_;
+    EditAccess edits_;
 };
 
 } // namespace OpenTune::MCP

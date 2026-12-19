@@ -49,8 +49,8 @@ int writeSocket(juce::StreamingSocket& socket, const char* data, int length)
 
 } // namespace
 
-LocalServer::LocalServer(CatalogProvider provider)
-    : juce::Thread("OpenTune MCP"), provider_(std::move(provider))
+LocalServer::LocalServer(CatalogProvider provider, EditAccess edits)
+    : juce::Thread("OpenTune MCP"), provider_(std::move(provider)), edits_(std::move(edits))
 {}
 
 LocalServer::~LocalServer()
@@ -189,7 +189,7 @@ void LocalServer::serve(juce::StreamingSocket& socket)
         return send("400 Bad Request");
 
     const auto body = juce::String::fromUTF8(data.data() + bodyStart, static_cast<int>(contentLength));
-    if (const auto response = dispatch(body, provider_))
+    if (const auto response = dispatch(body, provider_, edits_))
         send("200 OK", juce::JSON::toString(*response, true));
     else
         send("202 Accepted");

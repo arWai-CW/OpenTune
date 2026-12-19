@@ -1066,6 +1066,21 @@ void AppPreferences::setLocalMcpEnabled(bool enabled)
     localMcpProperties_->saveIfNeeded();
 }
 
+bool AppPreferences::getLocalMcpEditsAllowed()
+{
+    const std::lock_guard<std::mutex> lock(mutex_);
+    localMcpProperties_->reload();
+    return localMcpProperties_->getBoolValue("allowEdits", false);
+}
+
+void AppPreferences::setLocalMcpEditsAllowed(bool allowed)
+{
+    const std::lock_guard<std::mutex> lock(mutex_);
+    localMcpProperties_->reload();
+    localMcpProperties_->setValue("allowEdits", allowed);
+    localMcpProperties_->saveIfNeeded();
+}
+
 std::optional<int> AppPreferences::parseLocalMcpPort(const juce::String& text)
 {
     const auto value = text.trim().toStdString();

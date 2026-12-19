@@ -361,7 +361,7 @@ OpenTuneAudioProcessorEditor::OpenTuneAudioProcessorEditor(OpenTuneAudioProcesso
 #else
         return MCP::pluginCatalog(processorRef_, nullptr);
 #endif
-    });
+    }, processorRef_, [this] { return pianoRoll_.getCurrentAutoTuneParams().retuneSpeed; });
     startTimerHz(kHeartbeatHz);
     // Host transport metadata (BPM/time signature): applied on demand from the
     // heartbeat when the processor's RT-safe generation counter moves; also

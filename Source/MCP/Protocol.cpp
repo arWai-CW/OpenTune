@@ -1,4 +1,5 @@
 #include "Protocol.h"
+#include "EditTools.h"
 
 #include <stdexcept>
 
@@ -65,7 +66,7 @@ var toolResult(const var& data, bool failed = false)
                   : object({{"content", content}, {"structuredContent", data}});
 }
 
-std::optional<var> dispatchRequest(const var& request, const CatalogProvider& provider)
+std::optional<var> dispatchRequest(const var& request, const CatalogProvider& provider, const EditAccess& edits)
 {
     const auto* fields = request.getDynamicObject();
     const auto methodValue = request.getProperty("method", {});
@@ -89,12 +90,16 @@ std::optional<var> dispatchRequest(const var& request, const CatalogProvider& pr
             {"protocolVersion", supportsProtocolVersion(requested.toString()) ? requested : var(currentVersion)},
             {"capabilities", object({{"tools", object({{"listChanged", false}})}})},
             {"serverInfo", object({{"name", "OpenTune"}, {"version", "1.0.0"}})},
-            {"instructions", "Read-only. Call list_tracks first. All musical times are on the editor timeline."}}));
+            {"instructions", "Call list_tracks first. All musical times are on the editor timeline. Edit tools require explicit opt-in in OpenTune."}}));
     }
     if (method == "ping")
         return result(id, object({}));
-    if (method == "tools/list")
-        return result(id, listTools());
+    if (method == "tools/list") {
+        auto tools = listTools();
+        if (edits.allowed && edits.allowed() && edits.run)
+            tools.getDynamicObject()->getProperty("tools").getArray()->add(noteEditTool());
+        return result(id, tools);
+    }
     if (method != "tools/call")
         return error(id, -32601, "Method not found");
 
@@ -102,10 +107,18 @@ std::optional<var> dispatchRequest(const var& request, const CatalogProvider& pr
     const auto arguments = params.getProperty("arguments", object({}));
     if (!name.isString() || !arguments.isObject())
         return error(id, -32602, "tools/call requires a name and optional arguments object");
+    const bool isEdit = name == editNotesToolName;
+    if (isEdit && (!edits.allowed || !edits.allowed() || !edits.run))
+        return result(id, toolResult("MCP edits are off. Enable Allow edits in OpenTune Preferences → MCP.", true));
     if (!(name == "list_tracks" || name == "get_notes" || name == "get_original_f0"
-          || name == "get_corrected_f0" || name == "get_reference" || name == "get_inst" || name == "check"))
+          || name == "get_corrected_f0" || name == "get_reference" || name == "get_inst" || name == "check" || isEdit))
         return error(id, -32602, "Unknown tool");
     try {
+        if (isEdit) {
+            if (const auto changed = edits.run(arguments))
+                return result(id, toolResult(*changed));
+            return result(id, toolResult("The OpenTune editor is unavailable. Read get_notes before retrying.", true));
+        }
         if (const auto catalog = provider())
             return result(id, toolResult(callTool(*catalog, name.toString(), arguments)));
         return result(id, toolResult("The OpenTune editor snapshot is unavailable. Try again.", true));
@@ -123,7 +136,7 @@ bool supportsProtocolVersion(const String& version)
     return version == currentVersion || version == "2025-06-18" || version == "2025-03-26";
 }
 
-std::optional<var> dispatch(const String& json, const CatalogProvider& provider)
+std::optional<var> dispatch(const String& json, const CatalogProvider& provider, const EditAccess& edits)
 {
     var request;
     if (!boundedJsonEnvelope(json) || juce::JSON::parse(json, request).failed())
@@ -133,13 +146,13 @@ std::optional<var> dispatch(const String& json, const CatalogProvider& provider)
             return error({}, -32600, "Invalid Request");
         juce::Array<var> responses;
         for (const auto& item : *batch)
-            if (const auto response = dispatchRequest(item, provider))
+            if (const auto response = dispatchRequest(item, provider, edits))
                 responses.add(*response);
         if (responses.isEmpty())
             return std::nullopt;
         return var(std::move(responses));
     }
-    return dispatchRequest(request, provider);
+    return dispatchRequest(request, provider, edits);
 }
 
 } // namespace OpenTune::MCP

@@ -3,6 +3,7 @@
 
 #include <initializer_list>
 #include <stdexcept>
+#include <tuple>
 
 namespace OpenTune::MCP {
 namespace {
@@ -113,12 +114,13 @@ const Clip& findClip(const Catalog& catalog, const var& args)
     throw std::invalid_argument("Unknown clipId; call list_tracks first");
 }
 
-var listNotes(const Clip& clip, Range range, int offset, int limit)
+var listNotes(const Catalog& catalog, const Clip& clip, Range range, int offset, int limit)
 {
     Array out;
     bool more = false;
     if (clip.content != nullptr && clip.content->timeGrid != nullptr)
-        for (const auto& note : clip.content->notes) {
+        for (std::size_t index = 0; index < clip.content->notes.size(); ++index) {
+            const auto& note = clip.content->notes[index];
             const auto visible = noteRange(clip, note);
             if (!intersect(range, visible).valid())
                 continue;
@@ -130,15 +132,10 @@ var listNotes(const Clip& clip, Range range, int offset, int limit)
                 more = true;
                 break;
             }
-            out.add(object({{"startSeconds", visible.start}, {"endSeconds", visible.end},
-                            {"pitchHz", hzOrNull(note.pitch)}, {"targetHz", hzOrNull(note.getAdjustedPitch())},
-                            {"originalPitchHz", hzOrNull(note.originalPitch)}, {"voiced", note.isVoiced},
-                            {"pitchOffsetSemitones", note.pitchOffset}, {"retuneSpeed", note.retuneSpeed},
-                            {"vibratoDepth", note.vibratoDepth}, {"vibratoRateHz", note.vibratoRate},
-                            {"pitchDriftScale", note.pitchDriftScale}, {"flexTuneCents", note.flexTuneCents},
-                            {"humanize", note.humanize}, {"outgoingTransitionSeconds", note.outgoingTransitionSeconds}}));
+            out.add(describeNote(clip, index));
         }
-    return object({{"clipId", clip.id}, {"notes", out}, {"hasMore", more}});
+    return object({{"clipId", clip.id}, {"notes", out}, {"hasMore", more},
+                   {"editRevision", noteEditRevision(catalog, clip)}});
 }
 
 enum class CurveKind { original, corrected, reference };
@@ -248,7 +245,8 @@ std::vector<ReferenceNote> referenceNotes(const Catalog& catalog, const Clip& ta
     return result;
 }
 
-var check(const Catalog& catalog, const Clip& clip, const var& args, Range range, int offset, int limit)
+var check(const Catalog& catalog, const Clip& clip, const var& args, Range range, int offset, int limit,
+          const std::vector<std::size_t>* indices = nullptr)
 {
     const auto pitchThreshold = number(args, "offPitchCents", 25, 0, 1200);
     const auto edgePitchThreshold = number(args, "edgeCents", 65, 0, 1200);
@@ -264,8 +262,11 @@ var check(const Catalog& catalog, const Clip& clip, const var& args, Range range
     bool more = false;
     const bool available = clip.content && clip.content->timeGrid && clip.content->hasUsableOriginalF0();
     if (available) {
-        std::vector<std::pair<Range, float>> selectedNotes;
-        for (const auto& note : clip.content->notes) {
+        std::vector<std::tuple<Range, float, std::size_t>> selectedNotes;
+        for (std::size_t index = 0; index < clip.content->notes.size(); ++index) {
+            if (indices && std::find(indices->begin(), indices->end(), index) == indices->end())
+                continue;
+            const auto& note = clip.content->notes[index];
             const auto target = note.getAdjustedPitch();
             const auto body = noteRange(clip, note);
             if (!note.isVoiced || !voiced(target) || !intersect(body, range).valid())
@@ -278,18 +279,18 @@ var check(const Catalog& catalog, const Clip& clip, const var& args, Range range
                 more = true;
                 break;
             }
-            selectedNotes.emplace_back(body, target);
+            selectedNotes.emplace_back(body, target, index);
         }
         std::vector<ReferenceNote> refs;
         if (!selectedNotes.empty()) {
-            auto bounds = selectedNotes.front().first;
-            for (const auto& selected : selectedNotes) {
-                bounds.start = std::min(bounds.start, selected.first.start);
-                bounds.end = std::max(bounds.end, selected.first.end);
+            auto bounds = std::get<0>(selectedNotes.front());
+            for (const auto& [body, target, index] : selectedNotes) {
+                bounds.start = std::min(bounds.start, body.start);
+                bounds.end = std::max(bounds.end, body.end);
             }
             refs = referenceNotes(catalog, clip, {bounds.start - matchSeconds, bounds.end + matchSeconds});
         }
-        for (const auto& [body, target] : selectedNotes) {
+        for (const auto& [body, target, index] : selectedNotes) {
             const auto measured = measure(clip, *clip.content->pitchCurve, body, target, edgeSeconds);
             const bool hasBody = measured.body.count > 0;
             const auto firstGap = (measured.firstVoiced - body.start) * 1000;
@@ -343,6 +344,9 @@ var check(const Catalog& catalog, const Clip& clip, const var& args, Range range
                 {"oddTail", (hasBody && measured.tail.count && std::abs(tail) > edgePitchThreshold)
                      || (measured.voicedFrames && lastGap > edgeTimeThreshold)},
                 {"reference", reference}}));
+            if (indices)
+                findings.getReference(findings.size() - 1).getDynamicObject()->setProperty(
+                    "noteIndex", static_cast<juce::int64>(index));
         }
     }
     return object({{"clipId", clip.id}, {"available", available}, {"notes", findings}, {"hasMore", more}});
@@ -356,6 +360,50 @@ var tool(const char* name, const char* description, var properties, Array requir
 }
 
 } // namespace
+
+String noteEditRevision(const Catalog& catalog, const Clip& clip)
+{
+    if (!clip.key.isValid() || !clip.content || catalog.sessionId.isEmpty())
+        return {};
+    String geometry = catalog.sessionId;
+    geometry << ':' << static_cast<juce::uint64>(catalog.contentEpoch);
+    for (const auto& placement : catalog.clips) {
+        const auto& p = placement.projection;
+        geometry << '|' << placement.id << ':' << placement.trackId << ':'
+                 << static_cast<int>(placement.key.domainKind) << ':'
+                 << static_cast<juce::uint64>(placement.key.objectId) << ':'
+                 << static_cast<juce::uint64>(placement.key.sourceWindowDiscriminator) << ':'
+                 << String(p.timelineStartSeconds, 17) << ':' << String(p.timelineDurationSeconds, 17) << ':'
+                 << String(p.contentStartSeconds, 17) << ':' << String(p.contentDurationSeconds, 17);
+    }
+    const auto& content = *clip.content;
+    String token;
+    token << String::toHexString(geometry.hashCode64()) << ':' << clip.id << ':'
+          << static_cast<juce::uint64>(content.contentRevision) << ':'
+          << static_cast<juce::uint64>(content.notesRevision) << ':'
+          << static_cast<juce::uint64>(content.pitchRevision) << ':'
+          << static_cast<juce::uint64>(content.timeGridRevision);
+    return token;
+}
+
+var describeNote(const Clip& clip, std::size_t index)
+{
+    const auto& note = clip.content->notes[index];
+    const auto visible = noteRange(clip, note);
+    return object({{"noteIndex", static_cast<juce::int64>(index)},
+                   {"startSeconds", visible.start}, {"endSeconds", visible.end},
+                   {"pitchHz", hzOrNull(note.pitch)}, {"targetHz", hzOrNull(note.getAdjustedPitch())},
+                   {"originalPitchHz", hzOrNull(note.originalPitch)}, {"voiced", note.isVoiced},
+                   {"pitchOffsetSemitones", note.pitchOffset}, {"retuneSpeed", note.retuneSpeed},
+                   {"vibratoDepth", note.vibratoDepth}, {"vibratoRateHz", note.vibratoRate},
+                   {"pitchDriftScale", note.pitchDriftScale}, {"flexTuneCents", note.flexTuneCents},
+                   {"humanize", note.humanize}, {"outgoingTransitionSeconds", note.outgoingTransitionSeconds}});
+}
+
+var checkEditedNotes(const Catalog& catalog, const Clip& clip, const std::vector<std::size_t>& indices)
+{
+    return check(catalog, clip, object({}), clipRange(clip), 0, static_cast<int>(indices.size()), &indices);
+}
 
 var listTools()
 {
@@ -447,7 +495,7 @@ var callTool(const Catalog& catalog, const String& name, const var& args)
     const auto offset = integer(args, "offset", 0, 0, 1000000);
     const auto limit = integer(args, "limit", 100, 1, 200);
     if (name == "get_notes")
-        return listNotes(clip, range, offset, limit);
+        return listNotes(catalog, clip, range, offset, limit);
     if (name == "check")
         return check(catalog, clip, args, range, offset, limit);
     throw std::invalid_argument("Unknown tool");

@@ -79,3 +79,21 @@ Times are in timeline seconds, including trim, placement, and timing edits. Cont
 | `referenceMatchMs` (fallback onset proximity) | 180 |
 
 Flags are suggestions for what to listen to, not automatic edits. Intentional scoops, release falls, vibrato, or different phrasing may be flagged.
+
+## Let a local client edit notes
+
+The endpoint is read-only by default. To opt in to editing, enable **Allow edits** in **Preferences → MCP**. This is a separate saved permission, off by default. While it is on, any local client that can reach the endpoint can edit without per-change confirmation. Turn it off to hide and disable the edit tool without affecting the read tools.
+
+Call `get_notes` for the analyzed clip's `editRevision` and zero-based `noteIndex` values. Pass that revision and the `clipId` to `edit_notes`, with 1–32 operations for that clip:
+
+| Operation (`op`) | Fields in addition to `noteIndex` |
+| --- | --- |
+| `set_target_pitch` | `targetMidi` (0–127, fractional values allowed) |
+| `set_note_bounds` | `startSeconds`, `endSeconds`, or both |
+| `split_note` | `splitSeconds` |
+| `merge_notes` | `nextNoteIndex` (the touching note to its right) |
+| `set_correction_strength` | `retuneSpeed`: 0–1 correction strength (the UI's Retune Speed) |
+
+Use timeline seconds. A split must leave at least 20 ms on each side in source time. Indices refer to the original notes for that revision; a note replaced by a split or merge cannot be used again in the same call. Refresh `get_notes` after any arrangement or note change and before editing new split or merged notes. Other parameters, including vibrato, are not editable through MCP.
+
+If any operation is invalid, none are applied. Each successful call that changes anything creates one undo step named **AI (MCP): edit_notes**. The response contains before/after note records, a fresh `editRevision`, and `check` measurements at the default thresholds for the edited notes.
