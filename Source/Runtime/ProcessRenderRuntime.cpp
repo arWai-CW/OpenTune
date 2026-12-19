@@ -91,8 +91,7 @@ thread_local int t_activeAsyncDeliveries = 0;
 // ==============================================================================
 // Effective F0 Materialization
 // ==============================================================================
-// 将 contentSnap 的 forEachEffectiveF0Span 复制与 gain 应用封装为文件内函数，
-// 消除 leading lookback、trailing lookahead、主 chunk 三处完全相同的逻辑。
+// 路由只检查当前块，Vocoder 使用同一 gain 规则物化完整时间线。
 
 std::vector<float> materializeEffectiveF0Range(
     const EditableContentSnapshot& contentSnap, int startFrame, int endFrame)
@@ -1630,65 +1629,40 @@ void ProcessRenderRuntime::processChunkRenderJob(std::shared_ptr<ContentRenderSe
         return;
     }
 
-    const auto contentSnap = job.contentSnapshot;
-
-    auto pitchCurve = contentSnap->pitchCurve;
-
-    std::vector<float> monoAudio;
     // Vocoder 發布的 crossfade pad（非 vocoder 路徑恆為 0，格式輸出不變）。
     int64_t pubPadLead = 0;
     int64_t pubPadTrail = 0;
-
     auto coreJob = std::move(job);
+    const auto& contentSnap = coreJob.contentSnapshot;
+    const auto& pitchCurve = contentSnap->pitchCurve;
     FrozenRenderBoundaries boundaries;
-    int numFrames = 0;
-    bool clipFound = false;
-    bool boundariesFrozen = false;
 
     // 边界冻结使用唯一渲染 hop（RenderChunkPlanner::kRenderHopSize），与
     // Vocoder domain 配置无关；vocoder 配置延后到真实 mel/vocoder 分支前获取。
     const int audioNumSamples = coreJob.audioBuffer->getNumSamples();
     const int audioNumChannels = coreJob.audioBuffer->getNumChannels();
-
-    if (freezeRenderBoundaries(audioNumSamples,
-                               coreJob.startSample,
-                               coreJob.endSampleExclusive,
-                               RenderChunkPlanner::kRenderHopSize,
-                               boundaries))
-    {
-        boundariesFrozen = true;
-        if (audioNumChannels > 0)
-        {
-            numFrames = boundaries.frameCount;
-            monoAudio.resize(static_cast<size_t>(boundaries.synthSampleCount), 0.0f);
-            const float* ch0 = coreJob.audioBuffer->getReadPointer(0);
-            for (int64_t i = 0; i < boundaries.publishSampleCount; ++i)
-                monoAudio[static_cast<size_t>(i)] = ch0[static_cast<int>(boundaries.trueStartSample + i)];
-            ChannelLayoutLog::logChunkRender(
-                static_cast<juce::int64>(coreJob.contentKey.objectId),
-                audioNumChannels);
-            clipFound = true;
-        }
-    }
-    if (!boundariesFrozen)
+    if (!freezeRenderBoundaries(audioNumSamples,
+                                coreJob.startSample,
+                                coreJob.endSampleExclusive,
+                                RenderChunkPlanner::kRenderHopSize,
+                                boundaries))
     {
         // claim 身份不成立：以原始 claim 结算失败，不推诿给其他代际。
         failFrozen("Render chunk boundaries could not be frozen (startSample="
                    + juce::String(coreJob.startSample)
                    + ", endSampleExclusive=" + juce::String(coreJob.endSampleExclusive)
-                   + ", audioSamples=" + juce::String(coreJob.audioBuffer->getNumSamples())
+                   + ", audioSamples=" + juce::String(audioNumSamples)
                    + ", hopSize=" + juce::String(RenderChunkPlanner::kRenderHopSize) + ")");
         return;
     }
-    if (!clipFound || monoAudio.empty() || numFrames <= 0)
+    if (audioNumChannels <= 0)
     {
-        // 无原始音频可发布：保持既有失败语义
-        failFrozen("Render audio chunk could not be prepared for publication (clipFound="
-                   + juce::String(clipFound ? "true" : "false")
-                   + ", monoSamples=" + juce::String(static_cast<juce::int64>(monoAudio.size()))
-                   + ", frames=" + juce::String(numFrames) + ")");
+        failFrozen("Render audio chunk could not be prepared for publication "
+                   "(clipFound=false, monoSamples=0, frames=0)");
         return;
     }
+    ChannelLayoutLog::logChunkRender(
+        static_cast<juce::int64>(coreJob.contentKey.objectId), audioNumChannels);
 
     const auto decision = decideRoute(*contentSnap, boundaries, coreJob.lightPitchEnabled);
     if (decision.failureReason.isNotEmpty())
@@ -1722,6 +1696,8 @@ void ProcessRenderRuntime::processChunkRenderJob(std::shared_ptr<ContentRenderSe
     const double f0FrameRate = decision.f0FrameRate;
     const double firstSampleFramePhase = decision.firstSampleFramePhase;
 
+    const float* chunkAudio = route == RenderRoute::Blank ? nullptr
+        : coreJob.audioBuffer->getReadPointer(0) + boundaries.trueStartSample;
     if (route == RenderRoute::Raw)
     {
         publishedChannels = sourceChannels;
@@ -1797,7 +1773,7 @@ void ProcessRenderRuntime::processChunkRenderJob(std::shared_ptr<ContentRenderSe
         const std::vector<AutoTunePeriodDetector::DetectedPeriod>
             detectorFrames = AutoTunePeriodDetector::analyze(
                 shifterLookbehind, shifterLookbehindSamples,
-                monoAudio.data(), detectorNumSamples,
+                chunkAudio, detectorNumSamples,
                 RenderCache::kSampleRate,
                 originalF0Full.data(), originalF0Size, f0FrameRate,
                 static_cast<double>(f0StartFrame) + firstSampleFramePhase);
@@ -1824,7 +1800,7 @@ void ProcessRenderRuntime::processChunkRenderJob(std::shared_ptr<ContentRenderSe
             detectorFrames.data(), detectorNumSamples, RenderCache::kSampleRate,
             f0FrameRate, firstSampleFramePhase, snapModeFrames.get());
         auto repair = autoTuneShifter.shiftChunkWithOctaveRepair(
-            monoAudio.data(),
+            chunkAudio,
             detectorNumSamples,
             originalF0Full.data() + f0StartFrame,
             lightPlan.dspTarget.data(),
@@ -1884,7 +1860,7 @@ void ProcessRenderRuntime::processChunkRenderJob(std::shared_ptr<ContentRenderSe
             splicePayload.emplace();
             splicePayload->weights = buildVocoderSpliceWeights(
                 lightPlan.vocoderFrames, detectorNumSamples, RenderCache::kSampleRate,
-                f0FrameRate, firstSampleFramePhase, monoAudio.data());
+                f0FrameRate, firstSampleFramePhase, chunkAudio);
             splicePayload->lightAudio = std::move(repair.audio);
             splicePayload->numChannels = sourceChannels;
             route = RenderRoute::Vocoder;
@@ -2188,8 +2164,8 @@ void ProcessRenderRuntime::processChunkRenderJob(std::shared_ptr<ContentRenderSe
                                + static_cast<size_t>(pubPadLead));
 
     // ---- 阶段 C：候选就绪 + 域锁内短提交 ----
-    // 候选（PCM 预算、canonical 快照、被替代 owner）在域锁外构建；域锁内只复核
-    // 双代际、写 chunk 状态并发布候选。prepared 收尾在域锁外由 finish() 完成。
+    // prepareChunkCompletion 在域锁外构建候选和 prepared 快照。域锁内只复核
+    // 双代际、写 chunk 状态并发布候选。finish() 在域锁外仅负责收集。
     // 事务在走完 finish/丢弃后先析构，再进入失败结算（结算需要 cache 写事务）。
     bool retired = false;
 #if defined(OPENTUNE_RENDER_COMMIT_TEST_HOOKS)

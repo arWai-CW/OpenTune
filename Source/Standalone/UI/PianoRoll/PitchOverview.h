@@ -22,6 +22,8 @@ public:
         scrollOffset_ = std::clamp(scrollOffset, 0.0f, totalHeight_ - visibleHeight_);
     }
 
+    float scrollOffset() const noexcept { return scrollOffset_; }
+
     juce::Rectangle<float> track() const { return getLocalBounds().toFloat().reduced(4.0f, 5.0f); }
 
     juce::Rectangle<float> viewport() const
