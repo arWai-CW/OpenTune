@@ -76,8 +76,8 @@ batch_size: 4
 crop_mel_frames: 32
 ds_workers: 2
 num_valid_plots: 2
-max_updates: 4000
-val_check_interval: 250
+max_updates: 20
+val_check_interval: 5
 ```
 
 以下將 Drive 的分割同步到 Colab 的本機暫存 `/content/dry/`；`--delete` 只清除暫存中已不在 Drive 的檔案，避免移動歌手後舊檔仍留在另一組。不要在這個暫存目錄留唯一一份錄音。
@@ -90,6 +90,8 @@ rsync -a --delete /content/drive/MyDrive/vocoder-ft/dry/ /content/dry/
 python process.py --config configs/local_ft.yaml --num_cpu 2 --strx 1
 python - <<'PY'
 from pathlib import Path
+from utils.config_utils import read_full_config
+
 d = Path("/content/data-index")
 rows = (d / "train").read_text().splitlines()  # val_num=0: all successful files
 split = {k: [p for p in rows if Path(p).is_relative_to(f"/content/prepared/{k}")]
@@ -98,10 +100,18 @@ assert all(split.values()) and sum(map(len, split.values())) == len(rows), "Chec
 for k, paths in split.items():
     (d / k).write_text("\n".join(paths) + "\n")
     print(k, len(paths))
+batch_size = read_full_config(Path("configs/local_ft.yaml"))["batch_size"]
+batches_per_epoch = (len(split["train"]) + batch_size - 1) // batch_size
+print("Production val_check_interval:", batches_per_epoch)
+print("Production max_updates for 1, 2, 4 epochs:", [2 * batches_per_epoch * n for n in (1, 2, 4)])
 PY
 ```
 
-**Cell 4 — Train、續跑和估時。** 先用 `EXP=smoke` 並暫設 `max_updates: 20`、`val_check_interval: 5` 測 preprocess → training → validation → checkpoint。正式跑用 `EXP=multisinger-v1`、`val_check_interval: 250`，並分段提高 YAML 的 `max_updates`（累計值，不是額外步數）。建議先跑到 500，確認已備份，再跑到 1000、2000，視 held-out 結果才跑到 4000。想每次 validation 後都備份，就每次只增加約 500 logged steps：每個 batch 各做一次 G/D optimizer step，README 說實際批次約為 logged steps 一半。**未實測時間**：用 100 個 batch 的 `s/it`（若顯示 `it/s` 則取倒數）外推；例如實測 0.5–2 s/batch 的話，2000 batch 約 17–67 分鐘，另加 preprocess、validation、Drive I/O，並非 T4 預測。
+**Cell 4 — Train、續跑和估時。** 先用 `EXP=smoke` 和上面的 20 steps／5 batches 設定測 preprocess → training → validation → checkpoint；不要續跑 smoke。正式跑用 `EXP=multisinger-v1`，在 YAML 填入 Cell 3 印出的 `val_check_interval`（每個 epoch 的 batch 數），`max_updates` 先填 1 個 epoch 的值，確認備份後才提高到 2、4 個 epochs，之後依 held-out 結果決定是否繼續。這是從 run 開始累計的 optimizer step 數，不是額外步數：每個 batch 各做一次 G/D 更新，所以 `max_updates = 2 × batches_per_epoch × epochs`。
+
+正式分段只在完整 epoch 結束時停下：Lightning 2.5.0 能還原 batch 計數，但這個單 GPU recipe 的 DataLoader 不會還原讀取位置。用中途 checkpoint 續跑，會重讀 epoch 開頭而可能跳過尾段。沿用同一個 `EXP` 時保持資料 split 和 `batch_size` 不變；若有改動，重跑 Cell 3 算新值並用新的 `EXP`。
+
+**未實測時間**：用 100 個 batch 的 `s/it`（若顯示 `it/s` 則取倒數）外推；例如實測 0.5–2 s/batch 的話，2000 batch 約 17–67 分鐘，另加 preprocess、validation、Drive I/O，並非 T4 預測。
 
 將 `--work_dir` 放在 SingingVocoders repo 內，不要指向 Drive 或連到 Drive 的 symlink。上游 checkpoint callback 會解開 symlink，並要求 checkpoint 路徑在目前工作目錄下，否則會在儲存時報 `ValueError`。以下在每段正常結束後才把完整 checkpoint 複製到 Drive。
 
