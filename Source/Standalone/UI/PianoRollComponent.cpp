@@ -7043,8 +7043,7 @@ void PianoRollComponent::fitToScreen() {
         } else if (!userHasManuallyZoomed_) {
             verticalScrollOffset_ = 0.0f;
         }
-        updateScrollBars();
-        repaint();
+        commitViewportGeometry();
     }
 
     // 如果用户已手动调整过缩放，不自动覆盖
