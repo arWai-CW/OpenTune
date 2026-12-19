@@ -627,6 +627,32 @@ bool testSplitVocalAlignmentRecoversTailPhrase()
     return result.grid && std::abs(result.grid->tauForward(13.59) - 13.67) < 0.04;
 }
 
+bool testSplitVocalAlignmentPrefersMatchedSyllable()
+{
+    constexpr double duration = 24.0;
+    const auto grid = TimeGridSnapshot::makeIdentity(duration);
+    const ContentTimelineProjection targetPlacement{165.08, 18.0, 4.0, 18.0};
+    const ContentTimelineProjection guidePlacement{161.08, duration, 0.0, duration};
+    std::vector<Syllable> targetSyllables, guideSyllables;
+    for (int i = 0; i < 6; ++i) {
+        const double t = 7.0 - 1.23 + 0.65 * i;
+        const double delay = t > 8.0 ? 0.09 : 0.16;
+        const double consonant = 0.45 + (i % 2) * 0.10;
+        targetSyllables.push_back({t, t + 0.08, t + 0.26, t + 0.39, consonant});
+        guideSyllables.push_back({t + delay, t + 0.08 + delay, t + 0.26 + delay, t + 0.39 + delay, consonant});
+    }
+    for (double t : {13.1, 14.8, 16.5, 18.2, 19.9}) {
+        targetSyllables.push_back({t, t + 0.15, t + 0.50, t + 0.75, 0.45});
+        guideSyllables.push_back({t + 0.90, t + 1.05, t + 1.40, t + 1.65, 0.40});
+    }
+    const auto target = vocalFixture(duration, 200.0, targetSyllables);
+    const auto guide = vocalFixture(duration, 250.0, guideSyllables);
+    const auto analysis = analyzeVocalAlignment({target, sampleRate, *grid, targetPlacement},
+                                                {guide, sampleRate, *grid, guidePlacement});
+    const auto result = planVocalAlignment(analysis, *grid, targetPlacement, 1.0);
+    return result.grid && std::abs(result.grid->tauForward(7.075) - 7.235) < 0.04;
+}
+
 bool testReferenceAlignment()
 {
     const auto target = TimeGridSnapshot::makeFromHandles({
@@ -1284,6 +1310,10 @@ int main()
     }
     if (!testSplitVocalAlignmentRecoversTailPhrase()) {
         std::fputs("FAIL: fallback did not retry the final half-window\n", stderr);
+        return 1;
+    }
+    if (!testSplitVocalAlignmentPrefersMatchedSyllable()) {
+        std::fputs("FAIL: conflicting fallback landmark pinned a matched syllable\n", stderr);
         return 1;
     }
     if (!testStereoRenderCache()) {

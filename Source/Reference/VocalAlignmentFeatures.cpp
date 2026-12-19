@@ -396,6 +396,7 @@ TimingCorrespondences analyzeVocalAlignment(const VocalAlignmentInput& target,
 
     std::vector<WindowedLandmark> matched;
     std::vector<WindowedLandmark> unmatched;
+    std::vector<TimingOnset> phraseBoundaries;
     std::vector<std::pair<double, int>> weakWindows;
     size_t silent = 0;
     const char* failure = nullptr;
@@ -444,7 +445,7 @@ TimingCorrespondences analyzeVocalAlignment(const VocalAlignmentInput& target,
         };
         const auto lockBoundary = [&](double timeline) {
             const auto source = target.grid.tauInverse(target.placement.projectTimelineTimeToContent(timeline));
-            unmatched.push_back({{source, false}, std::nullopt, 0.0f});
+            phraseBoundaries.push_back({source, false});
         };
         std::vector<TimingOutputRange> acceptedRanges;
         double coveredUntil = result.overlap.begin;
@@ -530,8 +531,16 @@ TimingCorrespondences analyzeVocalAlignment(const VocalAlignmentInput& target,
 
     for (const auto& landmark : matched)
         result.landmarks.push_back({landmark.target, landmark.referenceTimelineSeconds});
-    for (const auto& landmark : unmatched)
-        result.landmarks.push_back({landmark.target, std::nullopt});
+    for (const auto& landmark : unmatched) {
+        const bool matchedInAnotherPhrase = !phraseBoundaries.empty()
+            && std::any_of(matched.begin(), matched.end(), [&](const auto& match) {
+                return std::abs(match.target.sourceSeconds - landmark.target.sourceSeconds) < mergeToleranceSeconds;
+            });
+        if (!matchedInAnotherPhrase)
+            result.landmarks.push_back({landmark.target, std::nullopt});
+    }
+    for (const auto& boundary : phraseBoundaries)
+        result.landmarks.push_back({boundary, std::nullopt});
     std::sort(result.landmarks.begin(), result.landmarks.end(),
         [](const auto& left, const auto& right) { return left.target.sourceSeconds < right.target.sourceSeconds; });
 
