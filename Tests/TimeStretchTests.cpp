@@ -574,6 +574,35 @@ bool testFallbackToShorterOverlappingVocalGuide()
     return chosen == 0 && tried == std::vector<size_t>{1, 0};
 }
 
+bool testSplitVocalAlignmentAcrossPhraseWindowBoundary()
+{
+    constexpr double duration = 24.0;
+    const auto grid = TimeGridSnapshot::makeIdentity(duration);
+    const ContentTimelineProjection targetPlacement{165.08, 18.0, 4.0, 18.0};
+    const ContentTimelineProjection guidePlacement{161.08, duration, 0.0, duration};
+    std::vector<Syllable> targetSyllables{{8.90, 8.97, 9.08, 9.19, 0.50},
+                                         {9.39, 9.49, 9.61, 9.74, 0.43},
+                                         {9.93, 10.07, 10.25, 10.38, 0.45}};
+    std::vector<Syllable> guideSyllables{{8.98, 9.05, 9.16, 9.27, 0.50},
+                                        {9.47, 9.57, 9.69, 9.82, 0.43},
+                                        {10.01, 10.15, 10.33, 10.46, 0.45}};
+    for (double t : {4.4, 6.0, 13.8, 15.4, 17.9, 19.6}) {
+        targetSyllables.push_back({t, t + 0.15, t + 0.50, t + 0.75, 0.45});
+        guideSyllables.push_back({t + 0.90, t + 1.05, t + 1.40, t + 1.65, 0.40});
+    }
+    const auto target = vocalFixture(duration, 200.0, targetSyllables);
+    const auto guide = vocalFixture(duration, 250.0, guideSyllables);
+    const auto analysis = analyzeVocalAlignment({target, sampleRate, *grid, targetPlacement},
+                                                {guide, sampleRate, *grid, guidePlacement});
+    const auto result = planVocalAlignment(analysis, *grid, targetPlacement, 1.0);
+    const auto duplicate = std::adjacent_find(analysis.landmarks.begin(), analysis.landmarks.end(),
+        [](const auto& left, const auto& right) {
+            return right.target.sourceSeconds - left.target.sourceSeconds < 0.02;
+        });
+    return result.grid && std::abs(result.grid->tauForward(8.90) - 8.98) < 0.04
+        && duplicate == analysis.landmarks.end();
+}
+
 bool testReferenceAlignment()
 {
     const auto target = TimeGridSnapshot::makeFromHandles({
@@ -1223,6 +1252,10 @@ int main()
     }
     if (!testSplitVocalAlignmentRecoversSharedPhrase(true)) {
         std::fputs("FAIL: split clip fallback did not preserve existing unmatched stretch\n", stderr);
+        return 1;
+    }
+    if (!testSplitVocalAlignmentAcrossPhraseWindowBoundary()) {
+        std::fputs("FAIL: fallback missed a shared phrase crossing a window boundary\n", stderr);
         return 1;
     }
     if (!testStereoRenderCache()) {

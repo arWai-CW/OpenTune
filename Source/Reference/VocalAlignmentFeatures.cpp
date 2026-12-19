@@ -446,10 +446,11 @@ TimingCorrespondences analyzeVocalAlignment(const VocalAlignmentInput& target,
             const auto source = target.grid.tauInverse(target.placement.projectTimelineTimeToContent(timeline));
             unmatched.push_back({{source, false}, std::nullopt, 0.0f});
         };
+        std::vector<TimingOutputRange> acceptedRanges;
         double coveredUntil = result.overlap.begin;
         for (const auto& [begin, count] : weakWindows) {
             const int first = static_cast<int>(std::round((std::max(begin, coveredUntil) - begin) / hop));
-            for (int i = first; i < count; i += phraseFrames) {
+            for (int i = first; i < count; i += phraseFrames / 2) {
                 const int size = std::min(phraseFrames, count - i);
                 if (size * hop < minimumTimingOverlapSeconds)
                     break;
@@ -457,23 +458,32 @@ TimingCorrespondences analyzeVocalAlignment(const VocalAlignmentInput& target,
                 const double phraseEnd = begin + (i + size) * hop;
                 auto phrase = analyzeWindow(target, guide, phraseBegin, size);
                 coveredUntil = phraseEnd;
-                if (phrase.rejection != nullptr)
-                    continue;
                 const double safeBegin = keepCrossingStretch(phraseBegin, true);
                 const double safeEnd = keepCrossingStretch(phraseEnd, false);
-                if (safeBegin >= safeEnd)
-                    continue;
-                phrase.landmarks.erase(std::remove_if(phrase.landmarks.begin(), phrase.landmarks.end(),
-                    [&](const auto& landmark) {
-                        const double time = target.placement.projectContentTimeToTimeline(
-                            target.grid.tauForward(landmark.target.sourceSeconds));
-                        const double reference = landmark.referenceTimelineSeconds.value_or(time);
-                        return time <= safeBegin || time >= safeEnd || reference <= safeBegin || reference >= safeEnd;
-                    }), phrase.landmarks.end());
-                mergeLandmarks(phrase);
-                lockBoundary(safeBegin);
-                lockBoundary(safeEnd);
+                if (phrase.rejection == nullptr && safeBegin < safeEnd) {
+                    phrase.landmarks.erase(std::remove_if(phrase.landmarks.begin(), phrase.landmarks.end(),
+                        [&](const auto& landmark) {
+                            const double time = target.placement.projectContentTimeToTimeline(
+                                target.grid.tauForward(landmark.target.sourceSeconds));
+                            const double reference = landmark.referenceTimelineSeconds.value_or(time);
+                            return time <= safeBegin || time >= safeEnd || reference <= safeBegin || reference >= safeEnd;
+                        }), phrase.landmarks.end());
+                    if (std::any_of(phrase.landmarks.begin(), phrase.landmarks.end(),
+                                    [](const auto& landmark) { return landmark.referenceTimelineSeconds.has_value(); })) {
+                        mergeLandmarks(phrase);
+                        if (!acceptedRanges.empty() && safeBegin <= acceptedRanges.back().end)
+                            acceptedRanges.back().end = std::max(acceptedRanges.back().end, safeEnd);
+                        else
+                            acceptedRanges.push_back({safeBegin, safeEnd});
+                    }
+                }
+                if (i + size == count)
+                    break;
             }
+        }
+        for (const auto& range : acceptedRanges) {
+            lockBoundary(range.begin);
+            lockBoundary(range.end);
         }
     }
 
