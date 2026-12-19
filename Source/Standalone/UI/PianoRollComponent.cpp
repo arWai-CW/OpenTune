@@ -678,11 +678,11 @@ PianoRollToolHandler::Context PianoRollComponent::buildToolHandlerContext() {
     toolCtx.isOpenDyneMixEnabled = [this]() { return isMixMode(); };
     toolCtx.notifyPlayheadChange = [this](double time, bool commit) {
         // 手势基准在发出宿主调用之前读一次：监听器可能同步改变播放态/位置。
-        const auto transport = playHeadState_.getTransportSnapshot();
+        const auto presented = samplePlayheadPresentation();
         // 停播态落点是插件自己的编辑光标：记下来，由呈现侧画到落点。播放态的画面
         // 只归宿主走带，这里只发请求。呈现提交的唯一入口是 VBlank。
         pendingSeek_.onGesture(
-            transport, time, commit, playHeadState_.allowStartupPreRollHold, playheadPresentation_);
+            presented.transport, time, commit, presented.allowStartupPreRollHold, playheadPresentation_);
         if (commit)
             listeners_.call([time](Listener& l) { l.playheadPositionChangeRequested(time); });
     };
@@ -5031,7 +5031,7 @@ void PianoRollComponent::onScrollVBlankCallback(double timestampSec)
     juce::ignoreUnused(timestampSec);
 
     // 一次读齐的宿主观测：pending seek 判据与当帧投影共用同一份读数。
-    const auto presented = playHeadState_.getPresentedSnapshot(TimeCoordinate::monotonicSeconds());
+    const auto presented = samplePlayheadPresentation();
     const bool playingNow = presented.transport.isPlaying;
     const bool playStateChanged = (playingNow != lastObservedPlayHeadPlaying_);
 
@@ -5148,8 +5148,6 @@ void PianoRollComponent::onScrollVBlankCallback(double timestampSec)
         userScrollHold_ = false;
         lastObservedPlayHeadPlaying_ = playingNow;
     }
-    trackReaperTransport();
-
     // 落点归属：停播态的画面是插件自己的编辑光标；宿主已在播或已在停播中自己移动，
     // 当帧交回宿主绝对秒。判据与绘制同源，两者都不从呈现投影回填。
     const double playheadTime = stepPlayheadPresentation(
@@ -6639,37 +6637,22 @@ void PianoRollComponent::copySelectedNotes()
                                       juce::String(static_cast<int>(notesClipboard_.size()))));
 }
 
-// Accessibility: follow REAPER's own transport state, read on every frame, to know the
-// edit cursor at the moment playback paused (so a later cursor move can be noticed).
-void PianoRollComponent::trackReaperTransport()
+PlayHeadState::PresentedSnapshot PianoRollComponent::samplePlayheadPresentation()
 {
+#if JucePlugin_Build_Standalone
+    const auto& state = playHeadState_;
+#else
+    const auto& state = processor_ != nullptr ? processor_->getPlayHeadState() : playHeadState_;
+#endif
+    const auto presented = state.getPresentedSnapshot(TimeCoordinate::monotonicSeconds());
     const auto transport = processor_ != nullptr ? processor_->getReaperTransport() : std::nullopt;
-    if (!transport)
-        return;
-
-    if (transport->playState != lastReaperPlayState_) {
-        const bool wasRunning = (lastReaperPlayState_ & (1 | 4)) != 0;
-        if (wasRunning && !transport->isRunning())
-            haltEditCursor_ = transport->editCursor;
-        lastReaperPlayState_ = transport->playState;
-    }
+    return transport ? reaperPlayheadPresentation_.resolve(presented, *transport) : presented;
 }
 
 std::optional<PianoRollComponent::SongPosition> PianoRollComponent::currentSongPosition() const
 {
     const auto transport = processor_ != nullptr ? processor_->getReaperTransport() : std::nullopt;
-    if (!transport || transport->isRunning())
-        return std::nullopt;
-
-    // The same place REAPER announces. Paused: where playback paused, unless the edit cursor
-    // was moved during the pause. Stopped: the edit cursor (REAPER itself decides whether a
-    // stop moves it; the plugin's own guess was a quarter second off in a user test).
-    if (transport->isPaused()) {
-        const bool cursorMoved = haltEditCursor_ && std::abs(transport->editCursor - *haltEditCursor_) > 1.0e-6;
-        return cursorMoved ? SongPosition{ transport->editCursor, SongPosition::Source::EditCursor }
-                           : SongPosition{ transport->playPosition, SongPosition::Source::Paused };
-    }
-    return SongPosition{ transport->editCursor, SongPosition::Source::EditCursor };
+    return transport ? reaperPlayheadPresentation_.stoppedPosition(*transport) : std::nullopt;
 }
 
 std::optional<double> PianoRollComponent::stoppedEditCursorSourceTime() const
@@ -6705,8 +6688,6 @@ void PianoRollComponent::pasteNotes()
     //   → PianoRollTimeMap::timelineToSource()
     //   → source seconds
     double pasteStartTime = 0.0;
-    // Accessibility: with REAPER stopped the plugin's playhead is where playback last
-    // stopped, not where the user moved the edit cursor; ask REAPER for the cursor then.
     const auto songPosition = currentSongPosition();
     const double playheadTime = songPosition ? songPosition->seconds
         : (lastObservedPlayHeadPlaying_ ? playheadPresentation_.displayedSeconds() : playHeadState_.getPresentedPositionSeconds());
@@ -6966,7 +6947,7 @@ void PianoRollComponent::visibilityChanged()
         tryConsumeInitialF0View(editedContentKey_);
         // 观察恢复的第一帧不构成播放边沿：隐藏期间的播放态变化不是 UI 观测到的边沿，
         // 否则后续第一帧会用陈旧画面起一次停播保持。
-        lastObservedPlayHeadPlaying_ = playHeadState_.getTransportSnapshot().isPlaying;
+        lastObservedPlayHeadPlaying_ = samplePlayheadPresentation().transport.isPlaying;
         // 进入卷帘视图：可见采样范围在显示层级的波形区块预热（事件置欠债，心跳清偿）。
         requestWaveformPreheatForVisible();
         // Use callAfterDelay to ensure focus grab after message loop processing

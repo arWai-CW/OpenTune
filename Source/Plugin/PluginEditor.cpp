@@ -791,10 +791,9 @@ void OpenTuneAudioProcessorEditor::timerCallback()
     }
 
     // The transport bar and ARA clip follow share the presented playhead sample.
-    const auto playhead = processorRef_.getPlayHeadState().getPresentedSnapshot(TimeCoordinate::monotonicSeconds());
+    const auto playhead = pianoRoll_.samplePlayheadPresentation();
     transportBar_.setPositionSeconds(playhead.positionSeconds);
 
-    // Playing state sync: TransportBar reflects canonical state from the processor.
     if (transportBar_.isPlaying() != playhead.transport.isPlaying) {
         transportBar_.setPlaying(playhead.transport.isPlaying);
     }
@@ -804,11 +803,8 @@ void OpenTuneAudioProcessorEditor::timerCallback()
         const bool interactionInProgress = juce::Desktop::getInstance().getNumDraggingMouseSources() > 0
             || juce::ModalComponentManager::getInstance()->getNumModalComponents() > 0
             || parameterPanel_.hasPendingKeyboardEdit();
-        const auto stoppedReaperPosition = pianoRoll_.currentSongPosition();
-        const double seconds = stoppedReaperPosition ? stoppedReaperPosition->seconds : playhead.positionSeconds;
-        const bool playing = !stoppedReaperPosition && playhead.transport.isPlaying;
-        if (const auto region = araPlayheadClipFollow_.update(araPresentation_.placements, seconds, playing,
-                                                              interactionInProgress))
+        if (const auto region = araPlayheadClipFollow_.update(araPresentation_.placements, playhead.positionSeconds,
+                                                              playhead.transport.isPlaying, interactionInProgress))
             activateAraRegion(region);
     }
 #endif
@@ -1120,12 +1116,10 @@ void OpenTuneAudioProcessorEditor::araRegionActivationRequested(uint64_t regionI
 
 void OpenTuneAudioProcessorEditor::anchorAraClipFollow()
 {
-    const auto playhead = processorRef_.getPlayHeadState().getPresentedSnapshot(TimeCoordinate::monotonicSeconds());
-    const auto stoppedReaperPosition = pianoRoll_.currentSongPosition();
-    const double seconds = stoppedReaperPosition ? stoppedReaperPosition->seconds : playhead.positionSeconds;
+    const auto playhead = pianoRoll_.samplePlayheadPresentation();
     araPlayheadClipFollow_ = {};
-    araPlayheadClipFollow_.update(araPresentation_.placements, seconds,
-                                 !stoppedReaperPosition && playhead.transport.isPlaying, false);
+    araPlayheadClipFollow_.update(araPresentation_.placements, playhead.positionSeconds,
+                                 playhead.transport.isPlaying, false);
 }
 
 void OpenTuneAudioProcessorEditor::activateAraRegion(uint64_t regionId)

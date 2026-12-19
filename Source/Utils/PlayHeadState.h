@@ -401,6 +401,7 @@ struct PlayHeadState
         bool fromProjection = false;
         TransportSnapshot transport;
         bool allowStartupPreRollHold = false;
+        bool followStoppedPosition = false;
     };
 
     PresentedSnapshot getPresentedSnapshot(double nowClockSeconds) const
@@ -654,7 +655,7 @@ public:
         const auto& transport = presented.transport;
         if (!transport.isPlaying)
         {
-            if (kind_ == HoldKind::PreRoll)
+            if (presented.followStoppedPosition || kind_ == HoldKind::PreRoll)
                 return reset(transport.canonicalSeconds);
 
             if (playStateChanged)

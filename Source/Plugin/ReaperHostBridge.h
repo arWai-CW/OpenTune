@@ -1,10 +1,13 @@
 #pragma once
 
 #include <juce_audio_processors/juce_audio_processors.h>
+#include <memory>
 #include <optional>
 #if JucePlugin_Enable_ARA
 #include "../ProjectBackup/ReaperProject.h"
 #endif
+
+class ReaProject;
 
 namespace OpenTune {
 
@@ -26,7 +29,7 @@ public:
 
     void setIHostApplication(Steinberg::FUnknown* host) override;
 
-    // Empty in other hosts.
+    // Empty when the owning REAPER project or its transport API is unavailable.
     std::optional<Transport> getTransport() const;
 #if JucePlugin_Enable_ARA
     ProjectBackup::ReaperProject backupProject() const noexcept { return backupProject_; }
@@ -37,9 +40,12 @@ private:
 #if JucePlugin_Enable_ARA
     ProjectBackup::ReaperProject backupProject_;
 #endif
-    double (*getCursorPosition_)() = nullptr;
-    double (*getPlayPosition_)() = nullptr;
-    int (*getPlayState_)() = nullptr;
+    struct HostApplication;
+    struct ReleaseHostApplication { void operator()(HostApplication*) const noexcept; };
+    std::unique_ptr<HostApplication, ReleaseHostApplication> hostApplication_;
+    double (*getCursorPosition_)(ReaProject*) = nullptr;
+    double (*getPlayPosition_)(ReaProject*) = nullptr;
+    int (*getPlayState_)(ReaProject*) = nullptr;
 };
 
 } // namespace OpenTune
