@@ -477,8 +477,6 @@ TimingCorrespondences analyzeVocalAlignment(const VocalAlignmentInput& target,
                             acceptedRanges.push_back({safeBegin, safeEnd});
                     }
                 }
-                if (i + size == count)
-                    break;
             }
         }
         for (const auto& range : acceptedRanges) {

@@ -603,6 +603,30 @@ bool testSplitVocalAlignmentAcrossPhraseWindowBoundary()
         && duplicate == analysis.landmarks.end();
 }
 
+bool testSplitVocalAlignmentRecoversTailPhrase()
+{
+    constexpr double duration = 20.0;
+    const auto grid = TimeGridSnapshot::makeIdentity(duration);
+    const ContentTimelineProjection targetPlacement{165.08, 12.0, 4.0, 12.0};
+    const ContentTimelineProjection guidePlacement{161.08, duration, 0.0, duration};
+    std::vector<Syllable> targetSyllables{{13.10, 13.17, 13.28, 13.39, 0.50},
+                                         {13.59, 13.69, 13.81, 13.94, 0.43},
+                                         {14.13, 14.27, 14.45, 14.58, 0.45}};
+    std::vector<Syllable> guideSyllables{{13.18, 13.25, 13.36, 13.47, 0.50},
+                                        {13.67, 13.77, 13.89, 14.02, 0.43},
+                                        {14.21, 14.35, 14.53, 14.66, 0.45}};
+    for (double t : {4.3, 6.3, 8.3, 10.3, 11.6}) {
+        targetSyllables.push_back({t, t + 0.15, t + 0.50, t + 0.75, 0.45});
+        guideSyllables.push_back({t + 0.70, t + 0.85, t + 1.20, t + 1.45, 0.40});
+    }
+    const auto target = vocalFixture(duration, 200.0, targetSyllables);
+    const auto guide = vocalFixture(duration, 250.0, guideSyllables);
+    const auto analysis = analyzeVocalAlignment({target, sampleRate, *grid, targetPlacement},
+                                                {guide, sampleRate, *grid, guidePlacement});
+    const auto result = planVocalAlignment(analysis, *grid, targetPlacement, 1.0);
+    return result.grid && std::abs(result.grid->tauForward(13.59) - 13.67) < 0.04;
+}
+
 bool testReferenceAlignment()
 {
     const auto target = TimeGridSnapshot::makeFromHandles({
@@ -1256,6 +1280,10 @@ int main()
     }
     if (!testSplitVocalAlignmentAcrossPhraseWindowBoundary()) {
         std::fputs("FAIL: fallback missed a shared phrase crossing a window boundary\n", stderr);
+        return 1;
+    }
+    if (!testSplitVocalAlignmentRecoversTailPhrase()) {
+        std::fputs("FAIL: fallback did not retry the final half-window\n", stderr);
         return 1;
     }
     if (!testStereoRenderCache()) {
