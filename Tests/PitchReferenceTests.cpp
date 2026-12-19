@@ -1380,6 +1380,34 @@ bool testMoveTuneUsesTrimmedLeadPitchOnlyWhenReady()
         && std::abs(completed.plans.front().pitchOffset - expected) < 0.05;
 }
 
+bool testMoveTuneCompensatesForSmallReferenceLag()
+{
+    const auto grid = TimeGridSnapshot::makeIdentity(0.5);
+    const auto makeFineCurve = [](std::vector<float> f0) {
+        PitchCurve curve;
+        curve.setHopSize(1);
+        curve.setSampleRate(100.0);
+        curve.setOriginalF0(std::move(f0));
+        return curve.getSnapshot();
+    };
+    std::vector<float> f0(50, 300.0f);
+    std::fill(f0.begin() + 15, f0.begin() + 30, 200.0f);
+    std::fill(f0.begin() + 30, f0.end(), 150.0f);
+    auto target = PitchReferenceSnapshot{{0.0, 0.5, 0.0, 0.5}, grid, makeFineCurve(f0)};
+    target.notes.push_back(makeMoveTuneNote(0.15, 0.30, 200.0f, 200.0f));
+    for (auto& hz : f0)
+        hz *= 1.05f;
+    const auto refCurve = makeFineCurve(f0);
+    const double expected = 12.0 * std::log2(1.05);
+    for (const double delay : {-0.05, 0.0, 0.05}) {
+        const PitchReferenceSnapshot ref{{delay, 0.5, 0.0, 0.5}, grid, refCurve};
+        const auto result = planPitchReferenceNoteCorrection(target, {ref}, {}, 1.0f);
+        if (result.plans.size() != 1 || std::abs(result.plans[0].pitchOffset - expected) > 0.05)
+            return false;
+    }
+    return true;
+}
+
 // 已對齊時不應產生任何變化（誤差已在容差內，無實質改善）。
 bool testMoveTuneNoOpWhenAlreadyAligned()
 {
@@ -1741,6 +1769,10 @@ int main()
     }
     if (!testMoveTuneAlignsPitchOffsetToReference()) {
         std::fputs("FAIL: Move-tune aligns pitchOffset to the reference center\n", stderr);
+        return 1;
+    }
+    if (!testMoveTuneCompensatesForSmallReferenceLag()) {
+        std::fputs("FAIL: Move-tune compensates for small reference lag at note boundaries\n", stderr);
         return 1;
     }
     if (!testMoveTuneUsesTrimmedLeadPitchOnlyWhenReady()) {
