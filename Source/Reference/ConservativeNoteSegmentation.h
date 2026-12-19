@@ -7,7 +7,8 @@
 
 namespace OpenTune::ConservativeNoteSegmentation {
 
-inline std::vector<bool> findSplits(const std::vector<float>& f0, int start, int end,
+inline std::vector<bool> findSplits(const std::vector<float>& f0, const std::vector<float>& energy,
+                                    int start, int end,
                                     double secondsPerFrame, int gapFrames, float threshold)
 {
     std::vector<bool> splits(static_cast<std::size_t>(end - start), false);
@@ -149,7 +150,104 @@ inline std::vector<bool> findSplits(const std::vector<float>& f0, int start, int
         return intercept;
     };
 
+    const auto findRampSplits = [&](int first, int last) {
+        const int flank = std::max(3, framesFor(0.050));
+        const int maxRamp = framesFor(0.110);
+        const auto stable = [&](int a, int b) {
+            double lo = at(a), hi = lo;
+            for (int i = a; i < b; ++i) {
+                if (!voiced(i))
+                    return std::numeric_limits<double>::quiet_NaN();
+                lo = std::min(lo, at(i));
+                hi = std::max(hi, at(i));
+            }
+            return hi - lo <= 45.0 ? (lo + hi) * 0.5
+                                    : std::numeric_limits<double>::quiet_NaN();
+        };
+        for (int a = first + flank; a + flank + 2 <= last; ++a) {
+            const double leftPitch = stable(a - flank, a);
+            if (!std::isfinite(leftPitch))
+                continue;
+            for (int b = a + 2; b <= std::min(last - flank, a + maxRamp); ++b) {
+                const double rightPitch = stable(b, b + flank);
+                const double delta = rightPitch - leftPitch;
+                if (!std::isfinite(delta) || std::abs(delta) < std::max(125.0, 1.1 * threshold))
+                    continue;
+                const double direction = delta > 0.0 ? 1.0 : -1.0;
+                const double midpoint = leftPitch + delta * 0.5;
+                if (direction * (at(b) - at(a - 1)) < std::abs(delta) * 0.65)
+                    continue;
+                bool transition = true;
+                int cut = b;
+                for (int i = a; i <= b; ++i) {
+                    if (!voiced(i) || direction * (at(i) - at(i - 1)) < -12.0)
+                        transition = false;
+                    if (cut == b && direction * (at(i) - midpoint) >= 0)
+                        cut = i;
+                }
+                const auto returns = [&](int anchor, int limit, int step, double sign) {
+                    for (int i = anchor; (limit - i) * step > 0; i += step)
+                        if (voiced(i) && sign * (at(i) - midpoint) < 0)
+                            return true;
+                    return false;
+                };
+                const int lookAhead = framesFor(0.140);
+                if (!transition
+                    || returns(b + flank, std::min(last, b + lookAhead), 1, direction)
+                    || returns(a - flank - 1, std::max(first - 1, a - lookAhead), -1, -direction))
+                    continue;
+                splits[cut - start] = true;
+                a = cut + flank - 1;
+                break;
+            }
+        }
+    };
+
+    const auto findEnergySplits = [&](int first, int last) {
+        const int flank = framesFor(0.080);
+        const int dipRadius = framesFor(0.025);
+        const int reattack = framesFor(0.050);
+        for (int dip = first + flank; dip + flank < last; ++dip) {
+            const double low = energy[dip];
+            if (low <= 0.0 || !voiced(dip))
+                continue;
+            bool isTrough = true;
+            for (int i = dip - dipRadius; i <= dip + dipRadius; ++i)
+                if (energy[i] < low || (energy[i] == low && i < dip))
+                    isTrough = false;
+            if (!isTrough)
+                continue;
+            double left = 0.0, right = 0.0;
+            for (int d = dipRadius; d <= flank; ++d) {
+                left += energy[dip - d];
+                right += energy[dip + d];
+            }
+            const double level = std::min(left, right) / (flank - dipRadius + 1);
+            if (level < std::max(0.015, low * 3.16))
+                continue;
+            double minPitch = at(dip), maxPitch = at(dip), innovation = 0.0;
+            for (int i = std::max(first + 2, dip - dipRadius);
+                 i < std::min(last - 1, dip + reattack + dipRadius); ++i) {
+                if (voiced(i)) {
+                    minPitch = std::min(minPitch, at(i));
+                    maxPitch = std::max(maxPitch, at(i));
+                    innovation = std::max(innovation, std::abs(jumpAt(i)));
+                }
+            }
+            if (maxPitch - minPitch > 45.0 && innovation < 25.0)
+                continue;
+            for (int i = dip + 1; i <= dip + reattack && voiced(i); ++i) {
+                if (energy[i] >= level * 0.66) {
+                    splits[i - start] = true;
+                    dip = i + flank - 1;
+                    break;
+                }
+            }
+        }
+    };
+
     const auto findSustainedSplits = [&](int first, int last) {
+        const int before = first;
         for (int cut = first + support; cut + support <= last; ++cut) {
             if (cut - first < support || !voiced(cut))
                 continue;
@@ -177,6 +275,19 @@ inline std::vector<bool> findSplits(const std::vector<float>& f0, int start, int
                 first = cut;
             }
         }
+        const auto withinRemainingNotes = [&](const auto& detect) {
+            int noteStart = before;
+            for (int cut = before + 1; cut < last; ++cut) {
+                if (splits[cut - start]) {
+                    detect(noteStart, cut);
+                    noteStart = cut;
+                }
+            }
+            detect(noteStart, last);
+        };
+        withinRemainingNotes(findRampSplits);
+        if (energy.size() == f0.size())
+            withinRemainingNotes(findEnergySplits);
     };
 
     for (int i = start; i < end;) {
