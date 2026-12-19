@@ -20,12 +20,6 @@ struct FUnknownAbi
     virtual std::uint32_t OT_REAPER_PLUGIN_API release() = 0;
 };
 
-struct ReaperHostApplicationAbi : FUnknownAbi
-{
-    virtual void* OT_REAPER_PLUGIN_API getReaperApi(const char* functionName) = 0;
-};
-#undef OT_REAPER_PLUGIN_API
-
 constexpr char kReaperHostApplicationIid[16] = {
 #if JUCE_WINDOWS
     '\x36', '\x5E', '\x65', '\x79', '\xEE', '\x77', '\x67', '\x42',
@@ -34,8 +28,21 @@ constexpr char kReaperHostApplicationIid[16] = {
 #endif
     '\xA5', '\x73', '\xFE', '\xF7', '\x49', '\x12', '\xC2', '\x7C'
 };
+constexpr std::uint32_t kProjectParent = 3;
 
 } // namespace
+
+struct ReaperHostBridge::HostApplication : FUnknownAbi
+{
+    virtual void* OT_REAPER_PLUGIN_API getReaperApi(const char* functionName) = 0;
+    virtual void* OT_REAPER_PLUGIN_API getReaperParent(std::uint32_t type) = 0;
+};
+#undef OT_REAPER_PLUGIN_API
+
+void ReaperHostBridge::ReleaseHostApplication::operator()(HostApplication* host) const noexcept
+{
+    host->release();
+}
 
 void ReaperHostBridge::setIHostApplication(Steinberg::FUnknown* host)
 {
@@ -44,6 +51,7 @@ void ReaperHostBridge::setIHostApplication(Steinberg::FUnknown* host)
     if (onBackupProject)
         onBackupProject(backupProject_);
 #endif
+    hostApplication_.reset();
     getCursorPosition_ = nullptr;
     getPlayPosition_ = nullptr;
     getPlayState_ = nullptr;
@@ -55,23 +63,25 @@ void ReaperHostBridge::setIHostApplication(Steinberg::FUnknown* host)
     if (unknown->queryInterface(kReaperHostApplicationIid, &found) != 0 || found == nullptr)
         return; // not REAPER
 
-    auto* reaper = static_cast<ReaperHostApplicationAbi*>(found);
-    // REAPER API functions are plain C functions that live as long as REAPER,
-    // so the interface itself can be released right away.
-    getCursorPosition_ = reinterpret_cast<double (*)()>(reaper->getReaperApi("GetCursorPosition"));
-    getPlayPosition_ = reinterpret_cast<double (*)()>(reaper->getReaperApi("GetPlayPosition"));
-    getPlayState_ = reinterpret_cast<int (*)()>(reaper->getReaperApi("GetPlayState"));
-    reaper->release();
+    auto* reaper = static_cast<HostApplication*>(found);
+    hostApplication_.reset(reaper);
+    getCursorPosition_ = reinterpret_cast<double (*)(ReaProject*)>(reaper->getReaperApi("GetCursorPositionEx"));
+    getPlayPosition_ = reinterpret_cast<double (*)(ReaProject*)>(reaper->getReaperApi("GetPlayPositionEx"));
+    getPlayState_ = reinterpret_cast<int (*)(ReaProject*)>(reaper->getReaperApi("GetPlayStateEx"));
 }
 
 std::optional<ReaperHostBridge::Transport> ReaperHostBridge::getTransport() const
 {
-    if (getCursorPosition_ == nullptr || getPlayPosition_ == nullptr || getPlayState_ == nullptr)
+    if (!hostApplication_ || getCursorPosition_ == nullptr || getPlayPosition_ == nullptr || getPlayState_ == nullptr)
+        return std::nullopt;
+    // REAPER may not assign the owning project until after VST3 initialization.
+    auto* project = static_cast<ReaProject*>(hostApplication_->getReaperParent(kProjectParent));
+    if (project == nullptr)
         return std::nullopt;
     Transport transport;
-    transport.playState = getPlayState_();
-    transport.editCursor = getCursorPosition_();
-    transport.playPosition = getPlayPosition_();
+    transport.playState = getPlayState_(project);
+    transport.editCursor = getCursorPosition_(project);
+    transport.playPosition = getPlayPosition_(project);
     return transport;
 }
 
