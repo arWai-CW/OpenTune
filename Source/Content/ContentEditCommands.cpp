@@ -194,7 +194,7 @@ std::optional<ContentNoteRangePatch> ContentEditCommands::planInitialNotesOnly(
 
 ContentNoteValueEditPlan ContentEditCommands::planNoteValueEdit(
     std::vector<Note> notes,
-    const ContentNoteValueEditRequest& request) const
+    const ContentNoteValueEditRequest& request)
 {
     ContentNoteValueEditPlan plan;
     plan.notes = std::move(notes);

@@ -53,3 +53,19 @@ claude mcp add --transport http opentune http://127.0.0.1:57349/mcp
 - Threshold 可以調，例如 `offPitchCents`（預設 25）、`referenceMs`（預設 45）
 
 而家淨係讀同分析，AI 唔可以改 note（phase 2 先加，會行 undo）。Flag 只係提你去聽，故意嘅 scoop / vibrato 都可能被 flag。
+
+## 5. 畀 AI 改音
+
+上面係預設嘅唯讀用法。想畀 AI 改音，可以去 **Preferences → MCP** 另外剔 **Allow edits**。預設係關，OpenTune 會記住你嘅選擇。開咗之後，任何連到端點嘅本機 client 都可以改音，唔會逐次問你確認。熄返就會隱藏同禁用編輯工具，但照樣可以讀資料同分析。
+
+先用 `get_notes` 拎 `editRevision` 同由 0 開始嘅 `noteIndex`。之後用 `edit_notes`，傳入 `clipId`、`editRevision` 同 1–32 個操作（每次只改一個 clip）：
+
+- `set_target_pitch`：用 `targetMidi` 改目標音高（0–127，可以有小數）。
+- `set_note_bounds`：用 `startSeconds` 同／或 `endSeconds` 改音符邊界。
+- `split_note`：用 `splitSeconds` 拆音符；拆完每邊至少要有 20 ms（按原聲時間）。
+- `merge_notes`：用 `nextNoteIndex` 合併右邊緊接嘅音符。
+- `set_correction_strength`：用 `retuneSpeed` 調 0–1 修音力度，即介面嘅 **Retune Speed**。唔可以改 vibrato 或其他參數。
+
+時間用編輯器時間軸上嘅秒數。改咗編排或音符，就再用 `get_notes`；拆開或合併咗嘅音符唔可以喺同一次呼叫再用舊 index 改。
+
+有任何一步唔合法就全部唔會改。有改動嘅呼叫只會新增一個 undo 步驟，叫 **AI (MCP): edit_notes**。回覆有改動前後嘅音符、新版 `editRevision` 同改完嘅 `check` 結果。

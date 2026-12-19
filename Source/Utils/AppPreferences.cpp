@@ -4,6 +4,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <cmath>
 #include <limits>
@@ -12,6 +13,8 @@
 namespace OpenTune {
 
 namespace {
+
+std::atomic<bool> localMcpEditsBlocked{false};
 
 constexpr const char* kSharedLanguageKey = "shared.language";
 constexpr const char* kSharedThemeKey = "shared.theme";
@@ -1064,6 +1067,28 @@ void AppPreferences::setLocalMcpEnabled(bool enabled)
     localMcpProperties_->reload();
     localMcpProperties_->setValue("enabled", enabled);
     localMcpProperties_->saveIfNeeded();
+}
+
+bool AppPreferences::getLocalMcpEditsAllowed()
+{
+    if (localMcpEditsBlocked.load())
+        return false;
+    const std::lock_guard<std::mutex> lock(mutex_);
+    return localMcpProperties_->getFile().existsAsFile() && localMcpProperties_->reload()
+        && localMcpProperties_->getBoolValue("allowEdits", false) && !localMcpEditsBlocked.load();
+}
+
+bool AppPreferences::setLocalMcpEditsAllowed(bool allowed)
+{
+    localMcpEditsBlocked.store(true);
+    const std::lock_guard<std::mutex> lock(mutex_);
+    if (!localMcpProperties_->reload())
+        return false;
+    localMcpProperties_->setValue("allowEdits", allowed);
+    if (!localMcpProperties_->saveIfNeeded())
+        return false;
+    localMcpEditsBlocked.store(false);
+    return true;
 }
 
 std::optional<int> AppPreferences::parseLocalMcpPort(const juce::String& text)

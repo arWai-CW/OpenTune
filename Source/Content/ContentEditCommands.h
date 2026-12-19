@@ -269,9 +269,9 @@ public:
     virtual bool commitGeneratedNotesOnly(ContentKey key, ContentNoteRangePatch patch) = 0;
 
     // Shared note-field rules used by editor tools and Control API operation planning.
-    ContentNoteValueEditPlan planNoteValueEdit(
+    static ContentNoteValueEditPlan planNoteValueEdit(
         std::vector<Note> notes,
-        const ContentNoteValueEditRequest& request) const;
+        const ContentNoteValueEditRequest& request);
 
     // TimeGrid anchor seed entry (async preheat + seed). Actual grid changes are
     // finalized by the processor owner, including redo invalidation and edit notification.

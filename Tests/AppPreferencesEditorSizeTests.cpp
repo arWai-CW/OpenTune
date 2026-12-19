@@ -223,14 +223,45 @@ bool testLocalMcpPreference()
     {
         OpenTune::AppPreferences first(options), second(options);
         const bool defaultOff = !first.getLocalMcpEnabled();
+        const bool editsDefaultOff = !first.getLocalMcpEditsAllowed();
         first.setLocalMcpEnabled(true);
+        const bool enableDidNotAllowEdits = !first.getLocalMcpEditsAllowed();
+        first.setLocalMcpEditsAllowed(true);
         second.setOutOfScaleDragEnabled(true);
         OpenTune::AppPreferences reopened(options);
         const bool persistedOn = reopened.getLocalMcpEnabled();
+        const bool editsPersistedOn = reopened.getLocalMcpEditsAllowed();
+        const bool otherInstanceSeesOptIn = second.getLocalMcpEditsAllowed();
+        second.setLocalMcpEditsAllowed(false);
         second.setLocalMcpEnabled(false);
-        passed = defaultOff && persistedOn && !first.getLocalMcpEnabled();
+        passed = defaultOff && persistedOn && !first.getLocalMcpEnabled()
+            && editsDefaultOff && enableDidNotAllowEdits && editsPersistedOn && otherInstanceSeesOptIn
+            && !first.getLocalMcpEditsAllowed() && !reopened.getLocalMcpEditsAllowed();
     }
     options.settingsDirectory.deleteRecursively();
+    return passed;
+}
+
+bool testLocalMcpFailedRevocation()
+{
+    OpenTune::AppPreferences::StorageOptions options;
+    const auto directory = juce::File::getCurrentWorkingDirectory()
+        .getChildFile("OpenTuneAppPreferences-" + juce::Uuid().toString());
+    options.settingsDirectory = directory.getChildFile("settings");
+    const auto backup = directory.getChildFile("backup");
+    bool passed = false;
+    {
+        OpenTune::AppPreferences first(options), second(options);
+        const bool enabled = first.setLocalMcpEditsAllowed(true) && second.getLocalMcpEditsAllowed();
+        const bool blockedStorage = options.settingsDirectory.moveFileTo(backup)
+            && options.settingsDirectory.replaceWithText("not a directory");
+        const bool reportedFailure = blockedStorage && !first.setLocalMcpEditsAllowed(false);
+        const bool restoredStorage = options.settingsDirectory.deleteFile() && backup.moveFileTo(options.settingsDirectory);
+        const bool stayedOff = !first.getLocalMcpEditsAllowed() && !second.getLocalMcpEditsAllowed();
+        const bool savedOff = first.setLocalMcpEditsAllowed(false) && !second.getLocalMcpEditsAllowed();
+        passed = enabled && reportedFailure && restoredStorage && stayedOff && savedOff;
+    }
+    directory.deleteRecursively();
     return passed;
 }
 
@@ -1086,6 +1117,10 @@ int main()
 {
     if (!testLocalMcpPreference()) {
         std::fputs("FAIL: local MCP preference default or persistence\n", stderr);
+        return 1;
+    }
+    if (!testLocalMcpFailedRevocation()) {
+        std::fputs("FAIL: failed MCP permission save must keep edits blocked in this process\n", stderr);
         return 1;
     }
     if (!testLocalMcpPortPreference()) {

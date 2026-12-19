@@ -924,6 +924,7 @@ set(OPENTUNE_COMMON_SOURCES
         Source/Utils/AppPreferences.h
         Source/MCP/EditorCatalog.cpp
         Source/MCP/EditorService.cpp
+        Source/MCP/EditTools.cpp
         Source/MCP/LocalServer.cpp
         Source/MCP/Protocol.cpp
         Source/MCP/TuningTools.cpp
@@ -2144,17 +2145,31 @@ if(OPENTUNE_BUILD_TESTS)
     add_executable(OpenTunePitchReferenceTests
         Tests/PitchReferenceTests.cpp
         Tests/McpTests.cpp
+        Source/Content/ContentEditCommands.cpp
+        Source/MCP/EditTools.cpp
         Source/MCP/LocalServer.cpp
         Source/MCP/Protocol.cpp
         Source/MCP/TuningTools.cpp
         Source/Reference/PitchReferenceSnapshot.cpp
         Source/Utils/AppLogger.cpp
+        Source/Utils/AutomationLane.cpp
+        Source/Utils/NoteDraftEdit.cpp
         Source/Utils/NoteGenerator.cpp
+        Source/Utils/NoteResizeEdit.cpp
+        Source/Utils/PianoRollEditAction.cpp
         Source/Utils/PitchCurve.cpp
+        Source/Utils/ScaleSnap.cpp
+        Source/Utils/ScissorsTopologyEdit.cpp
+        Source/Utils/SimdAccelerator.cpp
         Source/Utils/TimeGrid.cpp
+        Source/Utils/UndoManager.cpp
+        Source/Utils/VolumeEnvelopeRegionEdit.cpp
     )
     target_include_directories(OpenTunePitchReferenceTests PRIVATE Source Source/Standalone)
-    target_link_libraries(OpenTunePitchReferenceTests PRIVATE juce::juce_audio_basics)
+    target_link_libraries(OpenTunePitchReferenceTests PRIVATE juce::juce_audio_basics juce::juce_events)
+    if(APPLE)
+        target_link_libraries(OpenTunePitchReferenceTests PRIVATE "-framework Accelerate")
+    endif()
     if(MSVC)
         target_compile_options(OpenTunePitchReferenceTests PRIVATE /utf-8 /EHsc)
     endif()

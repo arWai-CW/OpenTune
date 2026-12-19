@@ -802,6 +802,7 @@ private:
 public:
 
     std::shared_ptr<ContentEditCommands> getContentCommands() const { return contentCommands_; }
+    uint64_t getContentTransientEpoch() const noexcept { return contentTransientEpoch_; }
 
     // Local edits carry their precise ranges; full mutations rebuild all content.
     // 秒域 local-mutation helper：保持现有 ARA/非 ARA 单一 Stage1 调度；

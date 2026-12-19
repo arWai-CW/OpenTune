@@ -2,6 +2,10 @@
 #include "Utils/AppPreferences.h"
 #include "Utils/LocalizationManager.h"
 
+#include <atomic>
+#include <exception>
+#include <stdexcept>
+
 namespace OpenTune::MCP {
 namespace {
 
@@ -39,12 +43,61 @@ CatalogProvider onMessageThread(const std::shared_ptr<CatalogProvider>& provider
     };
 }
 
+using EditFunction = std::function<juce::var(const juce::var&)>;
+enum class EditRequestState { queued, running, cancelled };
+
+std::optional<juce::var> editOnMessageThread(const std::weak_ptr<EditFunction>& weak, const juce::var& args)
+{
+    struct Request {
+        juce::WaitableEvent finished;
+        std::atomic<EditRequestState> state{EditRequestState::queued};
+        std::optional<juce::var> result;
+        std::exception_ptr failure;
+    };
+    auto request = std::make_shared<Request>();
+    if (!juce::MessageManager::callAsync([weak, request, args] {
+        auto expected = EditRequestState::queued;
+        if (const auto edit = weak.lock(); edit && request->state.compare_exchange_strong(expected, EditRequestState::running)) {
+            try {
+                request->result = (*edit)(args);
+            } catch (...) {
+                request->failure = std::current_exception();
+            }
+        }
+        request->finished.signal();
+    }))
+        return std::nullopt;
+
+    bool done = false;
+    for (int i = 0; i < 20 && !weak.expired(); ++i)
+        if ((done = request->finished.wait(50)))
+            break;
+    if (!done) {
+        auto expected = EditRequestState::queued;
+        if (request->state.compare_exchange_strong(expected, EditRequestState::cancelled))
+            return std::nullopt;
+        request->finished.wait();
+    }
+    if (request->failure)
+        std::rethrow_exception(request->failure);
+    return std::move(request->result);
+}
+
 class PreferencesPage final : public juce::Component, private juce::Timer {
 public:
     explicit PreferencesPage(EditorService& service) : service_(service)
     {
         enabled_.setButtonText(LOC_RAW("Enable local MCP server"));
         enabled_.onClick = [this] { service_.setEnabled(enabled_.getToggleState()); refresh(); };
+        allowEdits_.setButtonText(LOC_RAW("Allow edits"));
+        allowEdits_.onClick = [this] {
+            const bool saved = service_.setEditsAllowed(allowEdits_.getToggleState());
+            editsError_.setText(saved ? juce::String{}
+                : LOC_RAW("Could not save Allow edits. Edits are blocked here, but may still be allowed in other apps."),
+                juce::dontSendNotification);
+            resized();
+            refresh();
+        };
         portLabel_.setText(LOC_RAW("Port"), juce::dontSendNotification);
         port_.setTitle(LOC_RAW("Port"));
         port_.setText(juce::String(service_.port()), false);
@@ -53,10 +106,12 @@ public:
         applyPort_.onClick = [this] { applyPort(); };
         address_.setReadOnly(true);
         address_.setTitle(LOC_RAW("MCP endpoint"));
-        info_.setText(LOC_RAW("Read-only access for local AI clients. The server stops when this editor closes."),
+        info_.setText(LOC_RAW("Any local client can edit when allowed. AI edits can be undone. The server stops when this editor closes."),
                       juce::dontSendNotification);
         info_.setJustificationType(juce::Justification::centredLeft);
         addAndMakeVisible(enabled_);
+        addAndMakeVisible(allowEdits_);
+        addAndMakeVisible(editsError_);
         addAndMakeVisible(portLabel_);
         addAndMakeVisible(port_);
         addAndMakeVisible(applyPort_);
@@ -71,6 +126,8 @@ public:
     {
         auto area = getLocalBounds().reduced(16);
         enabled_.setBounds(area.removeFromTop(32));
+        allowEdits_.setBounds(area.removeFromTop(32));
+        editsError_.setBounds(area.removeFromTop(editsError_.getText().isEmpty() ? 0 : 32));
         area.removeFromTop(6);
         auto portRow = area.removeFromTop(28);
         portLabel_.setBounds(portRow.removeFromLeft(44));
@@ -103,9 +160,11 @@ private:
         if (editable && !port_.isEnabled())
             port_.setText(juce::String(service_.port()), false);
         enabled_.setEnabled(editable);
+        allowEdits_.setEnabled(editable);
         port_.setEnabled(editable);
         applyPort_.setEnabled(editable);
         enabled_.setToggleState(service_.enabled(), juce::dontSendNotification);
+        allowEdits_.setToggleState(service_.editsAllowed(), juce::dontSendNotification);
         const auto address = service_.endpoint();
         if (address_.getText() != address)
             address_.setText(address, false);
@@ -114,8 +173,8 @@ private:
     void timerCallback() override { refresh(); }
 
     EditorService& service_;
-    juce::ToggleButton enabled_;
-    juce::Label portLabel_, portError_;
+    juce::ToggleButton enabled_, allowEdits_;
+    juce::Label portLabel_, portError_, editsError_;
     juce::TextEditor port_;
     juce::TextButton applyPort_;
     juce::TextEditor address_;
@@ -124,8 +183,10 @@ private:
 
 } // namespace
 
-EditorService::EditorService(AppPreferences& preferences, CatalogProvider provider)
-    : preferences_(preferences), readCatalog_(std::move(provider))
+EditorService::EditorService(AppPreferences& preferences, CatalogProvider provider,
+                             OpenTuneAudioProcessor& processor, std::function<float()> defaultRetuneSpeed)
+    : preferences_(preferences), readCatalog_(std::move(provider)), processor_(processor),
+      defaultRetuneSpeed_(std::move(defaultRetuneSpeed))
 {
     if (!activeElsewhere() && preferences_.getLocalMcpEnabled())
         setEnabled(true);
@@ -155,22 +216,51 @@ void EditorService::setEnabled(bool enable)
 void EditorService::restartListener(int port)
 {
     stopListener();
-    requestCatalog_ = std::make_shared<CatalogProvider>(readCatalog_);
-    auto server = std::make_unique<LocalServer>(onMessageThread(requestCatalog_));
+    const CatalogProvider catalog = [this, sessionId = juce::Uuid().toString()] {
+        auto snapshot = readCatalog_();
+        if (snapshot)
+            snapshot->sessionId = sessionId;
+        return snapshot;
+    };
+    requestCatalog_ = std::make_shared<CatalogProvider>(catalog);
+    requestEdit_ = std::make_shared<EditFunction>([this, catalog](const juce::var& args) {
+        if (!editsAllowed())
+            throw std::invalid_argument("MCP edits are off. Enable Allow edits in OpenTune Preferences → MCP.");
+        auto snapshot = catalog();
+        if (!snapshot)
+            throw std::invalid_argument("The OpenTune editor snapshot is unavailable. Read get_notes before retrying.");
+        return applyEditorNoteEdits(processor_, std::move(*snapshot), args, defaultRetuneSpeed_(),
+            AudioEditingScheme::followsManualSegmentsWithNotePitch(preferences_.getAudioEditingScheme()));
+    });
+    auto server = std::make_unique<LocalServer>(onMessageThread(requestCatalog_), EditAccess{
+        [this] { return editsAllowed(); },
+        [weak = std::weak_ptr<EditFunction>(requestEdit_)](const juce::var& args) {
+            return editOnMessageThread(weak, args);
+        }});
     if (server->start(port))
         server_ = std::move(server);
-    else
+    else {
         requestCatalog_.reset();
+        requestEdit_.reset();
+    }
 }
 
 void EditorService::stopListener()
 {
     requestCatalog_.reset();
+    requestEdit_.reset();
     server_.reset();
 }
 
 bool EditorService::enabled() const { return activeEditor == this; }
 bool EditorService::activeElsewhere() const { return activeEditor != nullptr && activeEditor != this; }
+bool EditorService::editsAllowed() const { return preferences_.getLocalMcpEditsAllowed(); }
+
+bool EditorService::setEditsAllowed(bool allow)
+{
+    return !activeElsewhere() && preferences_.setLocalMcpEditsAllowed(allow);
+}
+
 int EditorService::port() const { return preferences_.getLocalMcpPort(localMcpHost); }
 
 bool EditorService::setPort(int port)
@@ -193,7 +283,7 @@ juce::String EditorService::endpoint() const
 
 TabbedPreferencesDialog::PageSpec EditorService::preferencePage()
 {
-    return {"MCP", std::make_unique<PreferencesPage>(*this), 212};
+    return {"MCP", std::make_unique<PreferencesPage>(*this), 276};
 }
 
 } // namespace OpenTune::MCP
