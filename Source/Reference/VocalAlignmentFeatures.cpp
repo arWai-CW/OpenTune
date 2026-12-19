@@ -16,6 +16,7 @@ constexpr float unreachable = std::numeric_limits<float>::infinity();
 constexpr double analysisWindowSeconds = maximumVocalAnalysisSeconds;
 constexpr double windowBlendSeconds = 2.0;
 constexpr double mergeToleranceSeconds = 0.03;
+constexpr int phraseFrames = 600;
 
 struct Frame
 {
@@ -220,6 +221,7 @@ struct WindowResult
 {
     std::vector<WindowedLandmark> landmarks;
     const char* rejection = nullptr;
+    bool weakSharedPhrase = false;
 };
 
 // 分析一個長度不超過 analysisWindowSeconds 的視窗；landmark 的 target 時間是
@@ -252,8 +254,10 @@ WindowResult analyzeWindow(const VocalAlignmentInput& target, const VocalAlignme
     }
     const auto best = std::min_element(scores.begin(), scores.end());
     const int offset = static_cast<int>(best - scores.begin()) - maxShift;
-    if (*best > 0.71)
+    if (*best > 0.71) {
+        window.weakSharedPhrase = std::isfinite(*best);
         return reject("no plausible shared vocal phrase");
+    }
     const auto targetStarts = syllableStarts(a);
     const auto guideStarts = syllableStarts(b);
     const auto phase = syllablePhaseScore(a, b, targetStarts, guideStarts, offset);
@@ -272,8 +276,10 @@ WindowResult analyzeWindow(const VocalAlignmentInput& target, const VocalAlignme
     Evidence evidence;
     for (size_t i = 0; i < path.size(); ++i)
         evidence.add(a[i], b[static_cast<size_t>(path[i])]);
-    if (evidence.shared < 8.0 || evidence.shared < 0.58 * evidence.active || evidence.score() > 0.33)
+    if (evidence.shared < 8.0 || evidence.shared < 0.58 * evidence.active || evidence.score() > 0.33) {
+        window.weakSharedPhrase = true;
         return reject("no reliable shared vocal phrase");
+    }
 
     struct Candidate { int frame; int guide; float score; };
     std::vector<Candidate> candidates;
@@ -390,19 +396,11 @@ TimingCorrespondences analyzeVocalAlignment(const VocalAlignmentInput& target,
 
     std::vector<WindowedLandmark> matched;
     std::vector<WindowedLandmark> unmatched;
+    std::vector<std::pair<double, int>> weakWindows;
     size_t silent = 0;
     const char* failure = nullptr;
-    for (const auto& [begin, count] : windows) {
-        auto window = analyzeWindow(target, guide, begin, count);
-        if (window.rejection != nullptr) {
-            const bool quiet = juce::String(window.rejection).contains("vocal energy");
-            if (quiet)
-                ++silent;
-            else if (failure == nullptr)
-                failure = window.rejection;
-            continue;
-        }
-        for (auto& landmark : window.landmarks) {
+    const auto mergeLandmarks = [&](const WindowResult& window) {
+        for (const auto& landmark : window.landmarks) {
             auto& store = landmark.referenceTimelineSeconds ? matched : unmatched;
             const auto existing = std::find_if(store.begin(), store.end(), [&](const auto& other) {
                 return std::abs(other.target.sourceSeconds - landmark.target.sourceSeconds) < mergeToleranceSeconds;
@@ -411,6 +409,46 @@ TimingCorrespondences analyzeVocalAlignment(const VocalAlignmentInput& target,
                 store.push_back(landmark);
             else if (landmark.score > existing->score)
                 *existing = landmark;
+        }
+    };
+    for (const auto& [begin, count] : windows) {
+        auto window = analyzeWindow(target, guide, begin, count);
+        if (window.rejection != nullptr) {
+            const bool quiet = juce::String(window.rejection).contains("vocal energy");
+            if (quiet)
+                ++silent;
+            else if (failure == nullptr)
+                failure = window.rejection;
+            if (window.weakSharedPhrase && count > phraseFrames)
+                weakWindows.emplace_back(begin, count);
+            continue;
+        }
+        mergeLandmarks(window);
+    }
+
+    // Keep a successful full pass. Otherwise look for local matches without moving audio between them.
+    if (matched.empty()) {
+        const auto lockBoundary = [&](double timeline) {
+            const auto source = target.grid.tauInverse(target.placement.projectTimelineTimeToContent(timeline));
+            unmatched.push_back({{source, false}, std::nullopt, 0.0f});
+        };
+        double coveredUntil = result.overlap.begin;
+        for (const auto& [begin, count] : weakWindows) {
+            const int first = static_cast<int>(std::round((std::max(begin, coveredUntil) - begin) / hop));
+            for (int i = first; i < count; i += phraseFrames) {
+                const int size = std::min(phraseFrames, count - i);
+                if (size * hop < minimumTimingOverlapSeconds)
+                    break;
+                const double phraseBegin = begin + i * hop;
+                const double phraseEnd = begin + (i + size) * hop;
+                auto phrase = analyzeWindow(target, guide, phraseBegin, size);
+                coveredUntil = phraseEnd;
+                if (phrase.rejection != nullptr)
+                    continue;
+                mergeLandmarks(phrase);
+                lockBoundary(phraseBegin);
+                lockBoundary(phraseEnd);
+            }
         }
     }
 

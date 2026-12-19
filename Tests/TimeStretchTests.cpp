@@ -504,6 +504,39 @@ bool testVocalAlignmentTrimAndGuideResolution()
         && projection.timelineStartSeconds == 8.0 && projection.timelineDurationSeconds == 2.8;
 }
 
+bool testSplitVocalAlignmentRecoversSharedPhrase()
+{
+    constexpr double duration = 24.0;
+    const auto grid = TimeGridSnapshot::makeIdentity(duration);
+    const ContentTimelineProjection targetPlacement{165.08, 18.0, 4.0, 18.0};
+    const ContentTimelineProjection guidePlacement{161.08, duration, 0.0, duration};
+    std::vector<Syllable> targetSyllables{
+        {4.6, 4.73, 5.10, 5.30, 0.50}, {5.6, 5.82, 6.30, 6.50, 0.40},
+        {6.78, 6.92, 7.30, 7.51, 0.43}};
+    std::vector<Syllable> guideSyllables = targetSyllables;
+    for (auto& syllable : guideSyllables) {
+        syllable.start += 0.12;
+        syllable.nucleus += 0.12;
+        syllable.release += 0.12;
+        syllable.end += 0.12;
+    }
+    for (double t = 10.0; t < 21.0; t += 2.0) {
+        targetSyllables.push_back({t, t + 0.15, t + 0.50, t + 0.75, 0.45});
+        guideSyllables.push_back({t + 0.90, t + 1.05, t + 1.40, t + 1.65, 0.40});
+    }
+
+    const auto target = vocalFixture(duration, 200.0, targetSyllables);
+    const auto guide = vocalFixture(duration, 250.0, guideSyllables);
+    const auto analysis = analyzeVocalAlignment({target, sampleRate, *grid, targetPlacement},
+                                                {guide, sampleRate, *grid, guidePlacement});
+    const auto result = planVocalAlignment(analysis, *grid, targetPlacement, 1.0, {{0.0, 4.0}, {22.0, duration}});
+    return result.grid && result.matchedAttacks >= 2
+        && std::abs(result.grid->tauForward(4.6) - 4.72) < 0.06
+        && preservesTimingAudioInRange(*grid, *result.grid, {0.0, 4.0})
+        && preservesTimingAudioInRange(*grid, *result.grid, {10.0, 22.0})
+        && preservesTimingAudioInRange(*grid, *result.grid, {22.0, duration});
+}
+
 bool testFallbackToShorterOverlappingVocalGuide()
 {
     const auto grid = TimeGridSnapshot::makeIdentity(5.0);
@@ -1167,6 +1200,10 @@ int main()
     }
     if (!testVocalAlignmentTrimAndGuideResolution()) {
         std::fputs("FAIL: standalone alignment guide resolution or trim/sibling protection\n", stderr);
+        return 1;
+    }
+    if (!testSplitVocalAlignmentRecoversSharedPhrase()) {
+        std::fputs("FAIL: overlapping unrelated vocals hid a shared phrase in a split clip\n", stderr);
         return 1;
     }
     if (!testStereoRenderCache()) {
