@@ -393,8 +393,11 @@ Result<JsonValue> runEditNotes(ControlOpContext& context, const EditNotesParams&
             // 帧空短音没有曲线写区：按 N 纯音符提交，不丢弃该次字段改动。
             noteRanges.insert(noteRanges.end(), opNoteRanges.begin(), opNoteRanges.end());
         } else {
+            EditableContentSnapshot beforeSnapshot = planning;
+            for (const auto& [position, note] : previous)
+                beforeSnapshot.notes[position] = note;
             const auto correction = ContentEditCommands::planNoteCorrectionInRanges(
-                planning, planning.notes, ranges, std::move(opNoteRanges),
+                beforeSnapshot, planning.notes, ranges, std::move(opNoteRanges),
                 productNoteGenerationDefaults(context).retuneSpeed, {}, false, nullptr, shiftManualWithPitchMoves);
             if (!correction) {
                 for (auto& [position, note] : previous)
