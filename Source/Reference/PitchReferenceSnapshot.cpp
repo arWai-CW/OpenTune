@@ -494,6 +494,66 @@ double relativeMidi(float hz)
     return 12.0 * std::log2(static_cast<double>(hz));
 }
 
+template <typename ReferencePitch, typename TimelineTime>
+double moveTuneReferenceLag(const std::vector<float>& originalF0, int start, int end,
+                            double frameSeconds, ReferencePitch referencePitch,
+                            TimelineTime timelineTime)
+{
+    constexpr double maxLagSeconds = 0.05;
+    constexpr double contextSeconds = 0.08;
+    constexpr double minimumGain = 0.10;
+    const int maxLag = static_cast<int>(std::floor(maxLagSeconds / frameSeconds + 1e-9));
+    if (maxLag == 0)
+        return 0.0;
+
+    const int context = static_cast<int>(std::lround(contextSeconds / frameSeconds));
+    start = std::max(0, start - context);
+    end = std::min(static_cast<int>(originalF0.size()), end + context);
+    std::vector<std::pair<double, float>> sourceFrames;
+    sourceFrames.reserve(static_cast<size_t>(end - start));
+    for (int frame = start; frame < end; ++frame)
+        if (const double time = timelineTime(frame); std::isfinite(time))
+            sourceFrames.emplace_back(time, originalF0[static_cast<size_t>(frame)]);
+
+    std::vector<double> offsets;
+    offsets.reserve(sourceFrames.size());
+    const auto score = [&](int lag, size_t minPairs) {
+        offsets.clear();
+        int missing = 0;
+        for (const auto& [time, source] : sourceFrames) {
+            const float ref = referencePitch(time + lag * frameSeconds);
+            if (isVoiced(source) && isVoiced(ref))
+                offsets.push_back(wrapOffsetCents(100.0 * (relativeMidi(ref) - relativeMidi(source))) / 100.0);
+            else if (isVoiced(source) != isVoiced(ref))
+                ++missing;
+        }
+        if (offsets.size() < minPairs)
+            return std::numeric_limits<double>::infinity();
+
+        const auto middle = offsets.begin() + offsets.size() / 2;
+        std::nth_element(offsets.begin(), middle, offsets.end());
+        const double center = *middle;
+        double cost = 0.0;
+        for (const double value : offsets)
+            cost += std::min(2.0, std::abs(wrapOffsetCents(100.0 * (value - center))) / 100.0);
+        return (cost + 0.5 * missing) / (offsets.size() + missing);
+    };
+
+    const double baseline = score(0, 8);
+    if (!std::isfinite(baseline))
+        return 0.0;
+    const size_t minPairs = std::max<size_t>(8, (3 * offsets.size() + 3) / 4);
+    int best = 0;
+    double bestCost = baseline - minimumGain;
+    for (int distance = 1; distance <= maxLag; ++distance)
+        for (const int lag : {-distance, distance})
+            if (const double cost = score(lag, minPairs); cost < bestCost) {
+                best = lag;
+                bestCost = cost;
+            }
+    return best * frameSeconds;
+}
+
 // 與 PitchCurve.cpp 相同的零相位 Hann FIR 低頻漂移分量（鏡像邊界、NaN 跳過）。
 std::vector<float> moveTuneZeroPhaseDrift(const std::vector<float>& deviations, int windowFrames)
 {
@@ -625,6 +685,10 @@ PitchReferenceNoteCorrection planPitchReferenceNoteCorrection(
     const auto& originalF0 = target.curve->getOriginalF0();
     const int maxFrame = timeline.endFrameExclusive();
     const double frameSeconds = timeline.secondsPerFrame();
+    const auto timelineTimeAtFrame = [&](int frame) {
+        return placement.projectContentTimeToTimeline(
+            target.timeGrid->tauForward(timeline.timeAtFrame(frame)));
+    };
     // 與引擎相同的 ~500ms 漂移窗。
     const int driftWindowFrames = std::max(5, static_cast<int>(std::lround(
         TimeCoordinate::stepsForSeconds(0.5,
@@ -668,35 +732,50 @@ PitchReferenceNoteCorrection planPitchReferenceNoteCorrection(
         const int count = noteEnd - noteStart;
         std::vector<double> timeSeconds(static_cast<size_t>(count), 0.0);
         std::vector<double> devRaw(static_cast<size_t>(count), std::numeric_limits<double>::quiet_NaN());
-        std::vector<float> f0Base(static_cast<size_t>(count), 0.0f);
-        std::vector<float> refHz(static_cast<size_t>(count), 0.0f);
         const double anchorMidi = relativeMidi(anchorPitch);
         const double timeCenter = 0.5 * (note.startTime + note.endTime);
-        bool anyOverlap = false;
         for (int f = noteStart; f < noteEnd; ++f) {
             const int local = f - noteStart;
             const double time = timeline.timeAtFrame(f);
             timeSeconds[static_cast<size_t>(local)] = time;
             const float rawF0 = originalF0[static_cast<size_t>(f)];
             const float f0 = rawF0 > 0.0f ? rawF0 * target.originalPitchRatio : rawF0;
-            f0Base[static_cast<size_t>(local)] = f0;
             if (f0 > 0.0f)
                 devRaw[static_cast<size_t>(local)] = relativeMidi(f0) - anchorMidi;
-            if (f0 <= 0.0f || (!noSelection && !frameInRanges(f)
-                && !(noteSelected && effectivePitch(target, f) > 0.0f)))
-                continue;
-            const double timelineTime = placement.projectContentTimeToTimeline(
-                target.timeGrid->tauForward(time));
-            if (timelineTime >= placement.timelineStartSeconds && timelineTime < placement.timelineEndSeconds()) {
-                if (const float hz = pitchAtTimelineTime(timelineTime); isVoiced(hz)) {
-                    refHz[static_cast<size_t>(local)] = hz;
-                    anyOverlap = true;
+        }
+        const auto sampleReference = [&](double lag, std::vector<float>& pitches) {
+            int pairs = 0;
+            for (int f = noteStart; f < noteEnd; ++f) {
+                const auto i = static_cast<size_t>(f - noteStart);
+                if (std::isnan(devRaw[i]) || (!noSelection && !frameInRanges(f)
+                    && !(noteSelected && effectivePitch(target, f) > 0.0f)))
+                    continue;
+                const double time = timelineTimeAtFrame(f);
+                if (time >= placement.timelineStartSeconds && time < placement.timelineEndSeconds()) {
+                    pitches[i] = pitchAtTimelineTime(time + lag);
+                    if (isVoiced(pitches[i]))
+                        ++pairs;
                 }
             }
-        }
-        if (!anyOverlap)
+            return pairs;
+        };
+        std::vector<float> refHz(static_cast<size_t>(count), 0.0f);
+        const int alignedPairs = sampleReference(0.0, refHz);
+        if (alignedPairs == 0)
             continue;
         result.hasVoicedOverlap = true;
+        // Compare contour shape, not absolute tuning, before trusting a shifted reference.
+        const double lag = moveTuneReferenceLag(originalF0, noteStart, noteEnd, frameSeconds,
+            pitchAtTimelineTime, [&](int frame) {
+                const double time = timelineTimeAtFrame(frame);
+                return time >= placement.timelineStartSeconds && time < placement.timelineEndSeconds()
+                    ? time : std::numeric_limits<double>::quiet_NaN();
+            });
+        if (lag != 0.0) {
+            std::vector<float> shifted(refHz.size(), 0.0f);
+            if (sampleReference(lag, shifted) >= std::max(4, (3 * alignedPairs + 3) / 4))
+                refHz = std::move(shifted);
+        }
 
         // 音符級自動旋轉：與引擎相同，以未旋轉 midi 序列估計。
         std::vector<float> voicedTimes;
