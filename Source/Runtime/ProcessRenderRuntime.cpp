@@ -1860,7 +1860,7 @@ void ProcessRenderRuntime::processChunkRenderJob(std::shared_ptr<ContentRenderSe
             splicePayload.emplace();
             splicePayload->weights = buildVocoderSpliceWeights(
                 lightPlan.vocoderFrames, detectorNumSamples, RenderCache::kSampleRate,
-                f0FrameRate, firstSampleFramePhase, detectorFrames.data());
+                f0FrameRate, firstSampleFramePhase, chunkAudio);
             splicePayload->lightAudio = std::move(repair.audio);
             splicePayload->numChannels = sourceChannels;
             route = RenderRoute::Vocoder;
