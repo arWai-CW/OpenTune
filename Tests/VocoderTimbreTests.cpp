@@ -1,3 +1,4 @@
+#include "Inference/LightRenderSplice.h"
 #include "Reference/VocoderTimbre.h"
 #include "TestAssert.h"
 
@@ -85,6 +86,39 @@ void testUnvoicedRamps()
     check(wet[14 * hop] == 0.0f, "zero F0 is not evidence of confidently unvoiced audio");
 }
 
+void testUnvoicedSpliceFade()
+{
+    constexpr int coreStart = 3 * hop + 113;
+    constexpr int coreLength = 9 * hop;
+    constexpr int fadeStart = 2 * hop + 17;
+    constexpr int fadeEnd = fadeStart + 512;
+    constexpr int midpoint = (fadeStart + fadeEnd) / 2;
+    constexpr float dryLevel = 0.25f;
+    const std::vector<float> dry(samples, dryLevel);
+    const std::vector<float> f0(frames, 220.0f);
+    const std::vector<float> unvoiced(frames, 0.0f);
+    std::vector<float> wet(samples, 0.0f);
+    OpenTune::VocoderSplicePayload splice;
+    splice.lightAudio.assign(coreLength, dryLevel);
+    splice.weights.assign(coreLength, 0.0f);
+    for (int i = fadeStart; i < fadeEnd; ++i)
+        splice.weights[i] = std::sin(1.57079632679f * (i - fadeStart) / (fadeEnd - fadeStart));
+    std::fill(splice.weights.begin() + fadeEnd, splice.weights.end(), 1.0f);
+
+    OpenTune::preserveVocoderTimbre(wet, dry, f0, unvoiced, sampleRate, hop, 0,
+                                  &splice.weights, coreStart);
+    const std::vector<float> core(wet.begin() + coreStart, wet.begin() + coreStart + coreLength);
+    const auto mixed = OpenTune::spliceVocoderIntoLight(splice, core);
+    const auto duplicateDry = OpenTune::spliceVocoderIntoLight(splice, splice.lightAudio);
+    check(duplicateDry[midpoint] > 1.4f * dryLevel, "equal-power splice boosts duplicate dry audio");
+    check(core[midpoint] == 0.0f && mixed[midpoint] < dryLevel,
+          "unvoiced restoration should not duplicate dry in an AUTO splice fade");
+    check(core[fadeStart] == 0.0f && core[fadeEnd] == 0.0f && mixed[fadeEnd + 353] == dryLevel,
+          "dry should return through its 8 ms ramp once the splice is wholly vocoder");
+    for (int i = fadeStart - 353; i <= fadeEnd + 353; ++i)
+        check(std::abs(core[i] - core[i - 1]) < 0.002f, "splice exclusion should preserve continuous dry ramps");
+}
+
 } // namespace
 
 int main()
@@ -92,5 +126,6 @@ int main()
     testIdentityAndFormantSkip();
     testEnvelope();
     testUnvoicedRamps();
+    testUnvoicedSpliceFade();
     return failures == 0 ? 0 : 1;
 }

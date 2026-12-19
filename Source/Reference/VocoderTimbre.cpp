@@ -136,7 +136,8 @@ void matchEnvelope(std::vector<float>& wet, const std::vector<float>& dry, int s
 
 void restoreUnvoiced(std::vector<float>& wet, const std::vector<float>& dry,
                      const std::vector<float>& f0, const std::vector<float>& voiced,
-                     int sampleRate, int hopSize)
+                     int sampleRate, int hopSize, const std::vector<float>* spliceWeights,
+                     size_t spliceStartSample)
 {
     const auto frames = voiced.size();
     const auto isUnvoiced = [&](size_t frame) {
@@ -147,6 +148,28 @@ void restoreUnvoiced(std::vector<float>& wet, const std::vector<float>& dry,
             && (frame + 1 == frames || isUnvoiced(frame + 1));
     };
     const auto ramp = static_cast<size_t>(std::max(1L, std::lround(0.008 * sampleRate)));
+    const auto isSpliceFade = [&](size_t sample) {
+        if (sample < spliceStartSample || sample - spliceStartSample >= spliceWeights->size())
+            return false;
+        const float weight = (*spliceWeights)[sample - spliceStartSample];
+        return weight > 0.0f && weight < 1.0f;
+    };
+    const auto mixDry = [&](size_t start, size_t end) {
+        for (size_t i = start; i < end; ++i)
+        {
+            const size_t left = start == 0 ? ramp : i - start;
+            const size_t right = end == wet.size() ? ramp : end - 1 - i;
+            const size_t edge = std::min(left, right);
+            if (edge >= ramp)
+                wet[i] = dry[i];
+            else
+            {
+                const float t = static_cast<float>(edge) / static_cast<float>(ramp);
+                const float dryWeight = t * t * (3.0f - 2.0f * t);
+                wet[i] += dryWeight * (dry[i] - wet[i]);
+            }
+        }
+    };
     for (size_t frame = 0; frame < frames;)
     {
         if (!safe(frame))
@@ -159,19 +182,19 @@ void restoreUnvoiced(std::vector<float>& wet, const std::vector<float>& dry,
             ++frame;
         const size_t start = first * static_cast<size_t>(hopSize);
         const size_t end = frame * static_cast<size_t>(hopSize);
-        for (size_t i = start; i < end; ++i)
+        if (spliceWeights == nullptr)
         {
-            const size_t left = first == 0 ? ramp : i - start;
-            const size_t right = frame == frames ? ramp : end - 1 - i;
-            const size_t edge = std::min(left, right);
-            if (edge >= ramp)
-                wet[i] = dry[i];
-            else
-            {
-                const float t = static_cast<float>(edge) / static_cast<float>(ramp);
-                const float dryWeight = t * t * (3.0f - 2.0f * t);
-                wet[i] += dryWeight * (dry[i] - wet[i]);
-            }
+            mixDry(start, end);
+            continue;
+        }
+        for (size_t i = start; i < end;)
+        {
+            while (i < end && isSpliceFade(i))
+                ++i;
+            const size_t restorableStart = i;
+            while (i < end && !isSpliceFade(i))
+                ++i;
+            mixDry(restorableStart, i);
         }
     }
 }
@@ -180,7 +203,8 @@ void restoreUnvoiced(std::vector<float>& wet, const std::vector<float>& dry,
 
 void preserveVocoderTimbre(std::vector<float>& wet, const std::vector<float>& dry,
                            const std::vector<float>& f0, const std::vector<float>& voiced,
-                           int sampleRate, int hopSize, int formantSemitones)
+                           int sampleRate, int hopSize, int formantSemitones,
+                           const std::vector<float>* spliceWeights, size_t spliceStartSample)
 {
     if (formantSemitones != 0 || wet.empty() || wet.size() != dry.size() || sampleRate <= 0
         || hopSize <= 0 || wet.size() % static_cast<size_t>(hopSize) != 0
@@ -188,7 +212,7 @@ void preserveVocoderTimbre(std::vector<float>& wet, const std::vector<float>& dr
         return;
 
     matchEnvelope(wet, dry, sampleRate);
-    restoreUnvoiced(wet, dry, f0, voiced, sampleRate, hopSize);
+    restoreUnvoiced(wet, dry, f0, voiced, sampleRate, hopSize, spliceWeights, spliceStartSample);
 }
 
 } // namespace OpenTune

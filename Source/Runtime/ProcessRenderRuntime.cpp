@@ -2120,7 +2120,9 @@ void ProcessRenderRuntime::processChunkRenderJob(std::shared_ptr<ContentRenderSe
         }
         preserveVocoderTimbre(synthAudio, extVocoderMono, pitchConditioning.f0,
                              pitchConditioning.voiced, conditioningConfig.sampleRate,
-                             boundaries.hopSize, formantSemitones);
+                             boundaries.hopSize, formantSemitones,
+                             splicePayload ? &splicePayload->weights : nullptr,
+                             static_cast<size_t>(padLeadSamplesActual));
         publishedAudio.assign(synthAudio.begin() + static_cast<size_t>(synthCropOffset),
                               synthAudio.begin() + static_cast<size_t>(synthCropOffset + pubLen));
     }
