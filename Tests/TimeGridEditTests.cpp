@@ -858,7 +858,11 @@ bool checkVoicedDragMinimum()
     const auto left = drag(original, 0.42, voiced, false);
     const auto right = drag(original, 0.45, voiced, true);
     const auto silent = drag(original, 0.42, unvoiced, false);
-    if (!left || !right || !silent || rejected
+    const auto move = planTimeGridMoves(original, {{3, 0.42}}, voiced.get());
+    const auto silentMove = planTimeGridMoves(original, {{3, 0.42}}, unvoiced.get());
+    if (!left || !right || !silent || !move || !silentMove || rejected
+        || std::abs(move->handles()[2].output_seconds - left->handles()[2].output_seconds) > 1e-12
+        || std::abs(silentMove->handles()[2].output_seconds - silent->handles()[2].output_seconds) > 1e-12
         || std::abs(left->handles()[2].output_seconds - 0.434) > 1e-12
         || std::abs(right->handles()[2].output_seconds - 0.436) > 1e-12
         || std::abs(silent->handles()[2].output_seconds - 0.42) > 1e-12)

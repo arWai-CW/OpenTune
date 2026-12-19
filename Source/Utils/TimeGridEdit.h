@@ -28,7 +28,8 @@ std::shared_ptr<const TimeGridSnapshot> planTimeGridDrag(
 
 std::shared_ptr<const TimeGridSnapshot> planTimeGridMoves(
     const std::shared_ptr<const TimeGridSnapshot>& original,
-    const std::vector<TimeGridHandleMove>& moves);
+    const std::vector<TimeGridHandleMove>& moves,
+    const PitchCurveSnapshot* pitch = nullptr);
 
 std::shared_ptr<const TimeGridSnapshot> planTimeGridReset(
     const std::shared_ptr<const TimeGridSnapshot>& original,

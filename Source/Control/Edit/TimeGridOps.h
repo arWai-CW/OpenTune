@@ -13,6 +13,7 @@
 namespace OpenTune {
 
 class OpenTuneAudioProcessor;
+class PitchCurveSnapshot;
 class TimeGridEditAction;
 
 /**
@@ -83,7 +84,7 @@ public:
      * nothing moves.
      */
     static Plan planShift(const std::shared_ptr<const TimeGridSnapshot>& grid, double startOutputSec,
-                          double endOutputSec, double deltaSec);
+                          double endOutputSec, double deltaSec, const PitchCurveSnapshot* pitch);
 
     /**
      * content.editTimeGrid op moveHandles: each named inner handle moves to its requested output time. One move is
@@ -92,7 +93,8 @@ public:
      * current time of the others), then the second pass of the group drag. The handles must be inner handles of
      * the grid, each named once (the caller checks it).
      */
-    static Plan planMoves(const std::shared_ptr<const TimeGridSnapshot>& grid, const std::vector<Move>& moves);
+    static Plan planMoves(const std::shared_ptr<const TimeGridSnapshot>& grid, const std::vector<Move>& moves,
+                          const PitchCurveSnapshot* pitch);
 
     /** The description of the undo entry of a handle move, the text the time tool gives its drag
         (PianoRollToolHandler: LOC_RAW("Drag time handle"), in the language of the window). Message thread. */

@@ -26,6 +26,14 @@ DragGap dragGap(const TimeHandle& left, const TimeHandle& right, bool snapDisabl
             std::numeric_limits<double>::infinity()};
 }
 
+DragGap guardedDragGap(const TimeHandle& left, const TimeHandle& right, bool snapDisabled,
+                       const PitchCurveSnapshot* pitch)
+{
+    auto gap = dragGap(left, right, snapDisabled);
+    gap.minimum = std::max(gap.minimum, minimumVoicedDragGap(left, right, pitch));
+    return gap;
+}
+
 struct CostSlope {
     double start;
     double end;
@@ -47,10 +55,11 @@ std::optional<std::vector<double>> fitMoveRun(
     const std::vector<TimeHandle>& handles,
     const std::vector<std::optional<double>>& targets,
     std::size_t first,
-    std::size_t end)
+    std::size_t end,
+    const PitchCurveSnapshot* pitch)
 {
     const auto gapAt = [&](std::size_t right) {
-        return dragGap(handles[right - 1], handles[right], false);
+        return guardedDragGap(handles[right - 1], handles[right], false, pitch);
     };
     const double left = handles[first - 1].output_seconds;
     const auto firstGap = gapAt(first);
@@ -152,11 +161,7 @@ std::shared_ptr<const TimeGridSnapshot> planTimeGridDrag(
                             : index == static_cast<size_t>(draggedIndex));
     };
     const auto gapAt = [&](size_t right) {
-        const auto& a = originalHandles[right - 1];
-        const auto& b = originalHandles[right];
-        auto gap = dragGap(a, b, snapDisabled);
-        gap.minimum = std::max(gap.minimum, minimumVoicedDragGap(a, b, pitch));
-        return gap;
+        return guardedDragGap(originalHandles[right - 1], originalHandles[right], snapDisabled, pitch);
     };
     auto newHandles = originalHandles;
     for (size_t i = 1; i + 1 < originalHandles.size();) {
@@ -194,7 +199,8 @@ std::shared_ptr<const TimeGridSnapshot> planTimeGridDrag(
 
 std::shared_ptr<const TimeGridSnapshot> planTimeGridMoves(
     const std::shared_ptr<const TimeGridSnapshot>& original,
-    const std::vector<TimeGridHandleMove>& moves)
+    const std::vector<TimeGridHandleMove>& moves,
+    const PitchCurveSnapshot* pitch)
 {
     if (original == nullptr)
         return nullptr;
@@ -220,7 +226,7 @@ std::shared_ptr<const TimeGridSnapshot> planTimeGridMoves(
         while (targets[i])
             ++i;
 
-        const auto positions = fitMoveRun(handles, targets, first, i);
+        const auto positions = fitMoveRun(handles, targets, first, i, pitch);
         if (!positions)
             continue;
         for (auto j = first; j < i; ++j) {

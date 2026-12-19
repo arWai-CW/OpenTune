@@ -249,7 +249,8 @@ Result<JsonValue> runShift(ControlOpContext& context, const ShiftParams& params)
     // OpenTune maps source seconds to output seconds.
     const double start = params.contentClock ? grid->tauForward(params.start) : params.start;
     const double end = params.contentClock ? grid->tauForward(params.end) : params.end;
-    return applyPlan(context, ref, TimeGridOps::planShift(grid, start, end, params.deltaSec), params.dryRun);
+    return applyPlan(context, ref, TimeGridOps::planShift(grid, start, end, params.deltaSec,
+                                                        ref.snapshot->pitchCurve.get()), params.dryRun);
 }
 
 // ---- content.editTimeGrid -----------------------------------------------------------------------------
@@ -333,7 +334,8 @@ Result<JsonValue> runMoveHandles(ControlOpContext& context, const EditGridParams
                                   "a handleId names no handle of the content's time grid");
         moves.push_back({*id, outputSec});
     }
-    return applyPlan(context, ref, TimeGridOps::planMoves(grid, moves), params.dryRun);
+    return applyPlan(context, ref, TimeGridOps::planMoves(grid, moves, ref.snapshot->pitchCurve.get()),
+                     params.dryRun);
 }
 
 ControlJobError jobErrorOf(const Error& error)
