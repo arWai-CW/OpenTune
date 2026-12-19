@@ -504,6 +504,54 @@ bool testVocalAlignmentTrimAndGuideResolution()
         && projection.timelineStartSeconds == 8.0 && projection.timelineDurationSeconds == 2.8;
 }
 
+bool testSplitVocalAlignmentRecoversSharedPhrase(bool withExistingStretch = false)
+{
+    constexpr double duration = 24.0;
+    const auto grid = withExistingStretch ? TimeGridSnapshot::makeFromHandles({
+        {1, 0.0, 0.0, HandleKind::ClipStart}, {2, 9.8, 9.8, HandleKind::UserAdded},
+        {3, 10.5, 10.7, HandleKind::UserAdded}, {4, 11.5, 11.5, HandleKind::UserAdded},
+        {5, duration, duration, HandleKind::ClipEnd}}) : TimeGridSnapshot::makeIdentity(duration);
+    const ContentTimelineProjection targetPlacement{165.08, 18.0, 4.0, 18.0};
+    const ContentTimelineProjection guidePlacement{161.08, duration, 0.0, duration};
+    std::vector<Syllable> targetSyllables{
+        {4.6, 4.73, 5.10, 5.30, 0.50}, {5.6, 5.82, 6.30, 6.50, 0.40},
+        {6.78, 6.92, 7.30, 7.51, 0.43}};
+    std::vector<Syllable> guideSyllables = targetSyllables;
+    for (auto& syllable : guideSyllables) {
+        syllable.start += 0.12;
+        syllable.nucleus += 0.12;
+        syllable.release += 0.12;
+        syllable.end += 0.12;
+    }
+    for (double t = 10.0; t < 21.0; t += 2.0) {
+        targetSyllables.push_back({t, t + 0.15, t + 0.50, t + 0.75, 0.45});
+        guideSyllables.push_back({t + 0.90, t + 1.05, t + 1.40, t + 1.65, 0.40});
+    }
+
+    const auto target = vocalFixture(duration, 200.0, targetSyllables);
+    const auto guide = vocalFixture(duration, 250.0, guideSyllables);
+    const auto analysis = analyzeVocalAlignment({target, sampleRate, *grid, targetPlacement},
+                                                {guide, sampleRate, *grid, guidePlacement});
+    const auto result = planVocalAlignment(analysis, *grid, targetPlacement, 1.0, {{0.0, 4.0}, {22.0, duration}});
+    if (withExistingStretch && result.grid) {
+        SoundTouchStretcher stretcher(sampleRate, 1);
+        const auto before = stretcher.stretch(target, *grid);
+        const auto after = stretcher.stretch(target, *result.grid);
+        const int begin = static_cast<int>(10.0 * sampleRate);
+        const int end = static_cast<int>(11.5 * sampleRate);
+        if (!std::equal(before.getReadPointer(0) + begin, before.getReadPointer(0) + end,
+                        after.getReadPointer(0) + begin)) {
+            std::fputs("FAIL: fallback changed rendered audio in the unmatched stretch span\n", stderr);
+            return false;
+        }
+    }
+    return result.grid && result.matchedAttacks >= 2
+        && std::abs(result.grid->tauForward(4.6) - 4.72) < 0.06
+        && preservesTimingAudioInRange(*grid, *result.grid, {0.0, 4.0})
+        && preservesTimingAudioInRange(*grid, *result.grid, {10.0, 22.0})
+        && preservesTimingAudioInRange(*grid, *result.grid, {22.0, duration});
+}
+
 bool testFallbackToShorterOverlappingVocalGuide()
 {
     const auto grid = TimeGridSnapshot::makeIdentity(5.0);
@@ -524,6 +572,85 @@ bool testFallbackToShorterOverlappingVocalGuide()
         return planVocalAlignment(analysis, *grid, placement, 1.0).grid != nullptr;
     });
     return chosen == 0 && tried == std::vector<size_t>{1, 0};
+}
+
+bool testSplitVocalAlignmentAcrossPhraseWindowBoundary()
+{
+    constexpr double duration = 24.0;
+    const auto grid = TimeGridSnapshot::makeIdentity(duration);
+    const ContentTimelineProjection targetPlacement{165.08, 18.0, 4.0, 18.0};
+    const ContentTimelineProjection guidePlacement{161.08, duration, 0.0, duration};
+    std::vector<Syllable> targetSyllables{{8.90, 8.97, 9.08, 9.19, 0.50},
+                                         {9.39, 9.49, 9.61, 9.74, 0.43},
+                                         {9.93, 10.07, 10.25, 10.38, 0.45}};
+    std::vector<Syllable> guideSyllables{{8.98, 9.05, 9.16, 9.27, 0.50},
+                                        {9.47, 9.57, 9.69, 9.82, 0.43},
+                                        {10.01, 10.15, 10.33, 10.46, 0.45}};
+    for (double t : {4.4, 6.0, 13.8, 15.4, 17.9, 19.6}) {
+        targetSyllables.push_back({t, t + 0.15, t + 0.50, t + 0.75, 0.45});
+        guideSyllables.push_back({t + 0.90, t + 1.05, t + 1.40, t + 1.65, 0.40});
+    }
+    const auto target = vocalFixture(duration, 200.0, targetSyllables);
+    const auto guide = vocalFixture(duration, 250.0, guideSyllables);
+    const auto analysis = analyzeVocalAlignment({target, sampleRate, *grid, targetPlacement},
+                                                {guide, sampleRate, *grid, guidePlacement});
+    const auto result = planVocalAlignment(analysis, *grid, targetPlacement, 1.0);
+    const auto duplicate = std::adjacent_find(analysis.landmarks.begin(), analysis.landmarks.end(),
+        [](const auto& left, const auto& right) {
+            return right.target.sourceSeconds - left.target.sourceSeconds < 0.02;
+        });
+    return result.grid && std::abs(result.grid->tauForward(8.90) - 8.98) < 0.04
+        && duplicate == analysis.landmarks.end();
+}
+
+bool testSplitVocalAlignmentRecoversTailPhrase()
+{
+    constexpr double duration = 20.0;
+    const auto grid = TimeGridSnapshot::makeIdentity(duration);
+    const ContentTimelineProjection targetPlacement{165.08, 12.0, 4.0, 12.0};
+    const ContentTimelineProjection guidePlacement{161.08, duration, 0.0, duration};
+    std::vector<Syllable> targetSyllables{{13.10, 13.17, 13.28, 13.39, 0.50},
+                                         {13.59, 13.69, 13.81, 13.94, 0.43},
+                                         {14.13, 14.27, 14.45, 14.58, 0.45}};
+    std::vector<Syllable> guideSyllables{{13.18, 13.25, 13.36, 13.47, 0.50},
+                                        {13.67, 13.77, 13.89, 14.02, 0.43},
+                                        {14.21, 14.35, 14.53, 14.66, 0.45}};
+    for (double t : {4.3, 6.3, 8.3, 10.3, 11.6}) {
+        targetSyllables.push_back({t, t + 0.15, t + 0.50, t + 0.75, 0.45});
+        guideSyllables.push_back({t + 0.70, t + 0.85, t + 1.20, t + 1.45, 0.40});
+    }
+    const auto target = vocalFixture(duration, 200.0, targetSyllables);
+    const auto guide = vocalFixture(duration, 250.0, guideSyllables);
+    const auto analysis = analyzeVocalAlignment({target, sampleRate, *grid, targetPlacement},
+                                                {guide, sampleRate, *grid, guidePlacement});
+    const auto result = planVocalAlignment(analysis, *grid, targetPlacement, 1.0);
+    return result.grid && std::abs(result.grid->tauForward(13.59) - 13.67) < 0.04;
+}
+
+bool testSplitVocalAlignmentPrefersMatchedSyllable()
+{
+    constexpr double duration = 24.0;
+    const auto grid = TimeGridSnapshot::makeIdentity(duration);
+    const ContentTimelineProjection targetPlacement{165.08, 18.0, 4.0, 18.0};
+    const ContentTimelineProjection guidePlacement{161.08, duration, 0.0, duration};
+    std::vector<Syllable> targetSyllables, guideSyllables;
+    for (int i = 0; i < 6; ++i) {
+        const double t = 7.0 - 1.23 + 0.65 * i;
+        const double delay = t > 8.0 ? 0.09 : 0.16;
+        const double consonant = 0.45 + (i % 2) * 0.10;
+        targetSyllables.push_back({t, t + 0.08, t + 0.26, t + 0.39, consonant});
+        guideSyllables.push_back({t + delay, t + 0.08 + delay, t + 0.26 + delay, t + 0.39 + delay, consonant});
+    }
+    for (double t : {13.1, 14.8, 16.5, 18.2, 19.9}) {
+        targetSyllables.push_back({t, t + 0.15, t + 0.50, t + 0.75, 0.45});
+        guideSyllables.push_back({t + 0.90, t + 1.05, t + 1.40, t + 1.65, 0.40});
+    }
+    const auto target = vocalFixture(duration, 200.0, targetSyllables);
+    const auto guide = vocalFixture(duration, 250.0, guideSyllables);
+    const auto analysis = analyzeVocalAlignment({target, sampleRate, *grid, targetPlacement},
+                                                {guide, sampleRate, *grid, guidePlacement});
+    const auto result = planVocalAlignment(analysis, *grid, targetPlacement, 1.0);
+    return result.grid && std::abs(result.grid->tauForward(7.075) - 7.235) < 0.04;
 }
 
 bool testReferenceAlignment()
@@ -1167,6 +1294,26 @@ int main()
     }
     if (!testVocalAlignmentTrimAndGuideResolution()) {
         std::fputs("FAIL: standalone alignment guide resolution or trim/sibling protection\n", stderr);
+        return 1;
+    }
+    if (!testSplitVocalAlignmentRecoversSharedPhrase()) {
+        std::fputs("FAIL: overlapping unrelated vocals hid a shared phrase in a split clip\n", stderr);
+        return 1;
+    }
+    if (!testSplitVocalAlignmentRecoversSharedPhrase(true)) {
+        std::fputs("FAIL: split clip fallback did not preserve existing unmatched stretch\n", stderr);
+        return 1;
+    }
+    if (!testSplitVocalAlignmentAcrossPhraseWindowBoundary()) {
+        std::fputs("FAIL: fallback missed a shared phrase crossing a window boundary\n", stderr);
+        return 1;
+    }
+    if (!testSplitVocalAlignmentRecoversTailPhrase()) {
+        std::fputs("FAIL: fallback did not retry the final half-window\n", stderr);
+        return 1;
+    }
+    if (!testSplitVocalAlignmentPrefersMatchedSyllable()) {
+        std::fputs("FAIL: conflicting fallback landmark pinned a matched syllable\n", stderr);
         return 1;
     }
     if (!testStereoRenderCache()) {
