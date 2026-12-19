@@ -76,8 +76,6 @@ batch_size: 4
 crop_mel_frames: 32
 ds_workers: 2
 num_valid_plots: 2
-max_updates: 20
-val_check_interval: 5
 ```
 
 以下將 Drive 的分割同步到 Colab 的本機暫存 `/content/dry/`；`--delete` 只清除暫存中已不在 Drive 的檔案，避免移動歌手後舊檔仍留在另一組。不要在這個暫存目錄留唯一一份錄音。
@@ -107,7 +105,15 @@ print("Production max_updates for 1, 2, 4 epochs:", [2 * batches_per_epoch * n f
 PY
 ```
 
-**Cell 4 — Train、續跑和估時。** 先用 `EXP=smoke` 和上面的 20 steps／5 batches 設定測 preprocess → training → validation → checkpoint；不要續跑 smoke。正式跑用 `EXP=multisinger-v1`，在 YAML 填入 Cell 3 印出的 `val_check_interval`（每個 epoch 的 batch 數），`max_updates` 先填 1 個 epoch 的值，確認備份後才提高到 2、4 個 epochs，之後依 held-out 結果決定是否繼續。這是從 run 開始累計的 optimizer step 數，不是額外步數：每個 batch 各做一次 G/D 更新，所以 `max_updates = 2 × batches_per_epoch × epochs`。
+**Cell 4 — Train、續跑和估時。** 先將以下設定另存為 `configs/smoke.yaml`，用 `EXP=smoke` 測 preprocess → training → validation → checkpoint；不要續跑 smoke。
+
+```yaml
+base_config: configs/local_ft.yaml
+max_updates: 20
+val_check_interval: 5
+```
+
+正式跑用 `EXP=multisinger-v1`。另存 `configs/multisinger-v1.yaml`，以 `base_config: configs/local_ft.yaml` 為第一行，再用 Cell 3 印出的數字填入 `val_check_interval`（每個 epoch 的 batch 數）和 `max_updates`。先填 1 個 epoch 的 `max_updates`，確認備份後才提高到 2、4 個 epochs，之後依 held-out 結果決定是否繼續。這是從 run 開始累計的 optimizer step 數，不是額外步數：每個 batch 各做一次 G/D 更新，所以 `max_updates = 2 × batches_per_epoch × epochs`。
 
 正式分段只在完整 epoch 結束時停下：Lightning 2.5.0 能還原 batch 計數，但這個單 GPU recipe 的 DataLoader 不會還原讀取位置。用中途 checkpoint 續跑，會重讀 epoch 開頭而可能跳過尾段。沿用同一個 `EXP` 時保持資料 split 和 `batch_size` 不變；若有改動，重跑 Cell 3 算新值並用新的 `EXP`。
 
@@ -120,17 +126,19 @@ PY
 set -e
 cd /content/SingingVocoders
 EXP=multisinger-v1  # use smoke for the 20-step trial
+CONFIG="configs/$EXP.yaml"
 RUN="experiments/$EXP"
 BACKUP="/content/drive/MyDrive/vocoder-ft/runs/$EXP"
 if [ ! -d "$RUN" ] && [ -d "$BACKUP" ]; then
   mkdir -p "$RUN"
   rsync -a "$BACKUP/" "$RUN/"
 fi
-TARGET=$(python - <<'PY'
+TARGET=$(python - "$CONFIG" <<'PY'
+import sys
 from pathlib import Path
 from utils.config_utils import read_full_config
 
-config = read_full_config(Path("configs/local_ft.yaml"))
+config = read_full_config(Path(sys.argv[1]))
 steps = config["max_updates"]
 if steps <= 0 or steps % (2 * config["val_check_interval"]):
     raise SystemExit("max_updates must be a positive multiple of 2 × val_check_interval")
@@ -139,7 +147,7 @@ PY
 )
 # Only for the verified OpenVPI checkpoint and your own checkpoints.
 TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 python train.py \
-  --config configs/local_ft.yaml --exp_name "$EXP" --work_dir "$PWD/experiments"
+  --config "$CONFIG" --exp_name "$EXP" --work_dir "$PWD/experiments"
 python - "$RUN" "$TARGET" <<'PY'
 import re
 import sys
@@ -156,7 +164,7 @@ mkdir -p "$BACKUP"
 rsync -a "$RUN/" "$BACKUP/"
 ```
 
-重連後重做 Cell 2–3（或從 Drive 還原 `prepared/` 和 `data-index/` 到**相同絕對路徑**）。重跑 Cell 4 時，同一 `EXP` 會還原已備份的 run，並由上游自動載入最新 checkpoint；新的 `EXP` 才會從官方 checkpoint 起步。Drive 備份包括 `config.yaml`、checkpoints 和 TensorBoard logs，不刪較舊的備份；需要時手動清理。若 Colab 在一段中途斷線，只能從最後一次成功備份續跑。
+重連後重做 Cell 2–3（或從 Drive 還原 `prepared/` 和 `data-index/` 到**相同絕對路徑**）。在 SingingVocoders repo root 執行 `cp /content/drive/MyDrive/vocoder-ft/runs/multisinger-v1/config.yaml configs/multisinger-v1.yaml`，取回正式 run 的設定。接著將該檔的 `max_updates` 改為下一段的累計目標（必須大於最後一次備份的 step），不要改 `val_check_interval`。重跑 Cell 4 時，同一 `EXP` 會還原已備份的 run，並由上游自動載入最新 checkpoint；新的 `EXP` 才會從官方 checkpoint 起步（設定檔也用同名）。Drive 備份包括 `config.yaml`、checkpoints 和 TensorBoard logs，不刪較舊的備份；需要時手動清理。若 Colab 在一段中途斷線，只能從最後一次成功備份續跑。
 
 ## 4. M4 Mac mini：建議用 CPU preprocess / export
 
