@@ -80,11 +80,13 @@ max_updates: 4000
 val_check_interval: 250
 ```
 
+以下將 Drive 的分割同步到 Colab 的本機暫存 `/content/dry/`；`--delete` 只清除暫存中已不在 Drive 的檔案，避免移動歌手後舊檔仍留在另一組。不要在這個暫存目錄留唯一一份錄音。
+
 ```bash
 %%bash
 set -e
 cd /content/SingingVocoders
-rsync -a /content/drive/MyDrive/vocoder-ft/dry/ /content/dry/
+rsync -a --delete /content/drive/MyDrive/vocoder-ft/dry/ /content/dry/
 python process.py --config configs/local_ft.yaml --num_cpu 2 --strx 1
 python - <<'PY'
 from pathlib import Path
