@@ -121,7 +121,9 @@ std::vector<Note> segmentPitchReferenceNotes(const PitchCurveSnapshot& curve, fl
             std::transform(values, values + length, effectivePitch.begin() + start,
                 [ratio](float hz) { return hz * ratio; });
         });
-    const PitchCurveSnapshot effectiveCurve(std::move(effectivePitch), curve.getOriginalEnergyRef(),
+    const PitchCurveSnapshot effectiveCurve(
+        std::make_shared<const std::vector<float>>(std::move(effectivePitch)),
+        curve.getOriginalEnergyRef(),
         {}, curve.getHopSize(), curve.getSampleRate(), 0, {}, curve.getOriginSeconds());
     return NoteGenerator::generate(effectiveCurve, 0, count);
 }
