@@ -80,7 +80,7 @@ std::vector<Note> NoteGenerator::generate(
             TimeCoordinate::millisecondsToSeconds(params.policy.gapBridgeMs) / secondsPerFrame)));
 
     const auto splits = ConservativeNoteSegmentation::findSplits(
-        f0, startFrame, endFrameExclusive, secondsPerFrame, gapBridgeFrames,
+        f0, curve.getOriginalEnergy(), startFrame, endFrameExclusive, secondsPerFrame, gapBridgeFrames,
         params.policy.transitionThresholdCents);
 
     Note               current;
