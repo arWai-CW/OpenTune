@@ -995,6 +995,7 @@ set(OPENTUNE_COMMON_SOURCES
         Source/Content/ContentEditCommands.cpp
         Source/Reference/PitchReferenceSnapshot.cpp
         Source/Reference/PitchReferenceEdit.cpp
+        Source/Reference/VocoderTimbre.cpp
         Source/Reference/TimingAlignment.cpp
         Source/Reference/TimingAlignment.h
         Source/Reference/TimingAlignmentPreview.cpp
@@ -2280,6 +2281,13 @@ if(OPENTUNE_BUILD_TESTS)
         "${ARA_SDK_PATH}/ARA_Library/Utilities/ARAPitchInterpretation.cpp"
         "${ARA_SDK_PATH}/ARA_Library/Utilities/ARAChannelFormat.cpp")
     add_test(NAME MelSpectrogramTests COMMAND OpenTuneMelSpectrogramTests)
+
+    add_executable(OpenTuneVocoderTimbreTests
+        Tests/VocoderTimbreTests.cpp
+        Source/Reference/VocoderTimbre.cpp)
+    target_include_directories(OpenTuneVocoderTimbreTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/Source)
+    target_link_libraries(OpenTuneVocoderTimbreTests PRIVATE juce::juce_dsp)
+    add_test(NAME VocoderTimbreTests COMMAND OpenTuneVocoderTimbreTests)
 
     # VST3 processor outer-state codec (OTST v11 / legacy v10/v9 skip) tests.
     # Links juce_core for MemoryBlock / stream I/O.

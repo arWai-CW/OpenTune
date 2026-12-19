@@ -9,6 +9,7 @@
 #include "../Formant/ChunkRenderPolicy.h"
 #include "../Inference/VocoderDomain.h"
 #include "../Inference/VocoderPitchConditioning.h"
+#include "../Reference/VocoderTimbre.h"
 #include "../Render/RenderChunkPlanner.h"
 #include "../Utils/AccelerationDetector.h"
 #include "../Utils/AppLogger.h"
@@ -2141,11 +2142,13 @@ void ProcessRenderRuntime::processChunkRenderJob(std::shared_ptr<ContentRenderSe
                 + ", actual=" + juce::String(static_cast<juce::int64>(synthAudio.size())) + ")");
             return;
         }
+        preserveVocoderTimbre(synthAudio, extVocoderMono, pitchConditioning.f0,
+                             pitchConditioning.voiced, conditioningConfig.sampleRate,
+                             boundaries.hopSize, formantSemitones);
         publishedAudio.assign(synthAudio.begin() + static_cast<size_t>(synthCropOffset),
                               synthAudio.begin() + static_cast<size_t>(synthCropOffset + pubLen));
     }
 
-    // 阶段 B（续）：per-note EQ 是发布前唯一后处理，位于音量包络之前。
     if (splicePayload)
     {
         // splice 只在 core 區段進行：light render 沒有延伸上下文，pad
