@@ -393,6 +393,27 @@ bool testDisjointBounds(Catalog catalog)
         && std::abs(content.snapshot->notes[0].startTime - 0.7) < 0.001
         && std::abs(content.snapshot->notes[0].endTime - 0.8) < 0.001;
 }
+bool testTrimmedBounds(Catalog catalog)
+{
+    auto& clip = catalog.clips.front();
+    clip.projection = {4, 0.3, 0.2, 0.3};
+    EditingContent content;
+    content.snapshot = clip.content;
+    int commits = 0;
+    const NoteEditCommit commit = [&](ContentKey key, auto notes, auto segments, const auto& writes, auto ranges, const String&) {
+        ++commits;
+        return content.commitNotesAndSegmentsInRanges(key, std::move(notes), std::move(segments), writes, std::move(ranges));
+    };
+    const auto unchanged = editTestClip(catalog,
+        R"([{"op":"set_note_bounds","noteIndex":0,"startSeconds":4,"endSeconds":4.3}])", false, commit);
+    if (bool(unchanged["changed"]) || commits != 0)
+        return false;
+    const auto changed = editTestClip(catalog,
+        R"([{"op":"set_note_bounds","noteIndex":0,"startSeconds":4,"endSeconds":4.25}])", false, commit);
+    return bool(changed["changed"]) && commits == 1 && content.snapshot->notes.size() == 1
+        && content.snapshot->notes[0].startTime == 0.1
+        && std::abs(content.snapshot->notes[0].endTime - 0.45) < 0.001;
+}
 } // namespace
 
 bool runMcpTests()
@@ -436,6 +457,10 @@ bool runMcpTests()
     }
     if (!testDisjointBounds(catalog)) {
         std::fputs("FAIL: MCP bounds edit must not retune the gap between old and new bounds\n", stderr);
+        return false;
+    }
+    if (!testTrimmedBounds(catalog)) {
+        std::fputs("FAIL: MCP bounds edits must preserve unchanged trimmed edges\n", stderr);
         return false;
     }
     return true;

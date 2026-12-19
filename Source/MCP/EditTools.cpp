@@ -60,6 +60,18 @@ double sourceTime(const Clip& clip, const var& input, const char* key)
     return clip.content->timeGrid->tauInverse(clip.projection.projectTimelineTimeToContent(time));
 }
 
+std::optional<double> editedBound(const Clip& clip, const var& input, const char* key, double original)
+{
+    if (!input.getDynamicObject()->hasProperty(key))
+        return std::nullopt;
+    const auto start = clip.projection.timelineStartSeconds;
+    const auto end = clip.projection.timelineEndSeconds();
+    const auto time = number(input, key, start, end);
+    if (std::abs(time - std::clamp(toTimeline(clip, original), start, end)) <= 1.0e-9)
+        return std::nullopt;
+    return clip.content->timeGrid->tauInverse(clip.projection.projectTimelineTimeToContent(time));
+}
+
 bool sameBounds(const Note& a, const Note& b)
 {
     return a.startTime == b.startTime && a.endTime == b.endTime;
@@ -109,10 +121,14 @@ public:
             const bool hasStart = input.getDynamicObject()->hasProperty("startSeconds");
             const bool hasEnd = input.getDynamicObject()->hasProperty("endSeconds");
             require(hasStart || hasEnd, "A bounds edit needs startSeconds or endSeconds");
-            const auto start = hasStart ? sourceTime(clip_, input, "startSeconds") : note.startTime;
-            const auto end = hasEnd ? sourceTime(clip_, input, "endSeconds") : note.endTime;
-            require(end >= start + minResizeSeconds - 1.0e-9, "Resized notes must be at least 20 ms in source time");
-            resize(index, hasStart, start, hasEnd, end);
+            const auto start = editedBound(clip_, input, "startSeconds", note.startTime);
+            const auto end = editedBound(clip_, input, "endSeconds", note.endTime);
+            if (!start && !end)
+                return;
+            const auto finalStart = start.value_or(note.startTime);
+            const auto finalEnd = end.value_or(note.endTime);
+            require(finalEnd >= finalStart + minResizeSeconds - 1.0e-9, "Resized notes must be at least 20 ms in source time");
+            resize(index, start.has_value(), finalStart, end.has_value(), finalEnd);
         } else if (action == "split_note") {
             const auto time = sourceTime(clip_, input, "splitSeconds");
             require(time - note.startTime >= minResizeSeconds - 1.0e-9
