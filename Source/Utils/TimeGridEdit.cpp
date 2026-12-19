@@ -1,4 +1,5 @@
 #include "TimeGridEdit.h"
+#include "Reference/VoicedTimeDragGuard.h"
 
 #include <algorithm>
 #include <cmath>
@@ -120,7 +121,8 @@ std::shared_ptr<const TimeGridSnapshot> planTimeGridDrag(
     uint64_t selectedHandleId,
     const std::vector<uint64_t>& additionalSelectedIds,
     bool snapDisabled,
-    bool& validationRejected)
+    bool& validationRejected,
+    const PitchCurveSnapshot* pitch)
 {
     validationRejected = false;
     if (original == nullptr)
@@ -150,7 +152,11 @@ std::shared_ptr<const TimeGridSnapshot> planTimeGridDrag(
                             : index == static_cast<size_t>(draggedIndex));
     };
     const auto gapAt = [&](size_t right) {
-        return dragGap(originalHandles[right - 1], originalHandles[right], snapDisabled);
+        const auto& a = originalHandles[right - 1];
+        const auto& b = originalHandles[right];
+        auto gap = dragGap(a, b, snapDisabled);
+        gap.minimum = std::max(gap.minimum, minimumVoicedDragGap(a, b, pitch));
+        return gap;
     };
     auto newHandles = originalHandles;
     for (size_t i = 1; i + 1 < originalHandles.size();) {

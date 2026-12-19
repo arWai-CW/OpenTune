@@ -1,4 +1,5 @@
 #include "SoundTouchStretcher.h"
+#include "Reference/ShortSpanStretch.h"
 
 #include <SoundTouch.h>
 #include <algorithm>
@@ -109,22 +110,9 @@ juce::AudioBuffer<float> SoundTouchStretcher::stretch(const juce::AudioBuffer<fl
             return [&, origin](int ch, int n) { return inputSample(ch, origin + n); };
         };
 
-        // Too short for WSOLA splices: resample the whole span so none of its
-        // audio is lost, landing exactly on both anchors.
         if (outputFrames < 4 * fade) {
-            const double step = outputFrames > 1
-                ? static_cast<double>(sourceFrames - 1) / (outputFrames - 1) : 0.0;
-            for (int ch = 0; ch < channels_; ++ch) {
-                auto* out = output.getWritePointer(ch, outputStart);
-                for (int n = 0; n < outputFrames; ++n) {
-                    const double at = sourceStart + n * step;
-                    const int index = static_cast<int>(at);
-                    const float fraction = static_cast<float>(at - index);
-                    const float a = input.getSample(ch, index);
-                    out[n] = fraction > 0.0f && index + 1 < sourceEnd
-                        ? a + fraction * (input.getSample(ch, index + 1) - a) : a;
-                }
-            }
+            stretchShortSpan(channels_, sourceStart, sourceEnd, outputFrames, fade, inputSample,
+                [&](int ch, int n, float sample) { output.setSample(ch, outputStart + n, sample); });
             continue;
         }
 

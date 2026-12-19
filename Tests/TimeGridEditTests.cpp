@@ -834,6 +834,43 @@ bool checkShortNoteAnchorDragKeepsUnselectedHandlesFixed()
         && single->handles()[3].output_seconds == 0.415;
 }
 
+bool checkVoicedDragMinimum()
+{
+    const auto original = grid({
+        handle(1, 0.0, 0.0, HandleKind::ClipStart),
+        handle(2, 0.4, 0.4, HandleKind::NoteBoundary),
+        handle(3, 0.435, 0.435, HandleKind::NoteBoundary),
+        handle(4, 0.47, 0.47, HandleKind::NoteBoundary),
+        handle(5, 1.0, 1.0, HandleKind::ClipEnd)
+    });
+    PitchCurve curve;
+    curve.setHopSize(160);
+    curve.setSampleRate(16000);
+    curve.setOriginalF0(std::vector<float>(100, 220.0f));
+    const auto voiced = curve.getSnapshot();
+    curve.setOriginalF0(std::vector<float>(100, 0.0f));
+    const auto unvoiced = curve.getSnapshot();
+    bool rejected = false;
+    const auto drag = [&](const auto& from, double target, const auto& pitch, bool alt) {
+        return planTimeGridDrag(from, 3, from->handles()[2].output_seconds,
+                                target, 0, {}, alt, rejected, pitch.get());
+    };
+    const auto left = drag(original, 0.42, voiced, false);
+    const auto right = drag(original, 0.45, voiced, true);
+    const auto silent = drag(original, 0.42, unvoiced, false);
+    if (!left || !right || !silent || rejected
+        || std::abs(left->handles()[2].output_seconds - 0.434) > 1e-12
+        || std::abs(right->handles()[2].output_seconds - 0.436) > 1e-12
+        || std::abs(silent->handles()[2].output_seconds - 0.42) > 1e-12)
+        return false;
+    const auto existingShort = drag(original, 0.42, unvoiced, false);
+    const auto notShorter = drag(existingShort, 0.419, voiced, false);
+    const auto longer = drag(existingShort, 0.435, voiced, false);
+    return notShorter && longer && !rejected
+        && std::abs(notShorter->handles()[2].output_seconds - 0.42) < 1e-12
+        && std::abs(longer->handles()[2].output_seconds - 0.435) < 1e-12;
+}
+
 bool checkTightGroupRegionAborts()
 {
     const auto original = grid({
@@ -1400,6 +1437,10 @@ int main()
     }
     if (!checkSingleHandleClamp()) {
         std::cerr << "TimeGrid single-handle clamp failed\n";
+        return 1;
+    }
+    if (!checkVoicedDragMinimum()) {
+        std::cerr << "TimeGrid voiced drag minimum failed\n";
         return 1;
     }
     if (!checkSelectedGroupTwoPassClamp()) {
