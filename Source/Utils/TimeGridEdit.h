@@ -8,6 +8,8 @@
 
 namespace OpenTune {
 
+class PitchCurveSnapshot;
+
 struct TimeGridHandleMove {
     std::uint64_t handleId = 0;
     double outputSeconds = 0.0;
@@ -21,11 +23,13 @@ std::shared_ptr<const TimeGridSnapshot> planTimeGridDrag(
     uint64_t selectedHandleId,
     const std::vector<uint64_t>& additionalSelectedIds,
     bool snapDisabled,
-    bool& validationRejected);
+    bool& validationRejected,
+    const PitchCurveSnapshot* pitch = nullptr);
 
 std::shared_ptr<const TimeGridSnapshot> planTimeGridMoves(
     const std::shared_ptr<const TimeGridSnapshot>& original,
-    const std::vector<TimeGridHandleMove>& moves);
+    const std::vector<TimeGridHandleMove>& moves,
+    const PitchCurveSnapshot* pitch = nullptr);
 
 std::shared_ptr<const TimeGridSnapshot> planTimeGridReset(
     const std::shared_ptr<const TimeGridSnapshot>& original,

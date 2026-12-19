@@ -86,7 +86,8 @@ TimeGridOps::Plan TimeGridOps::planShift(
     const std::shared_ptr<const TimeGridSnapshot>& grid,
     double startOutputSec,
     double endOutputSec,
-    double deltaSec)
+    double deltaSec,
+    const PitchCurveSnapshot* pitch)
 {
     const auto& handles = grid->handles();
     std::vector<Move> requests;
@@ -107,7 +108,7 @@ TimeGridOps::Plan TimeGridOps::planShift(
     bool validationRejected = false;
     auto after = planTimeGridDrag(grid, handles[lead].id, handles[lead].output_seconds,
                                   handles[lead].output_seconds + deltaSec, handles[lead].id,
-                                  together, false, validationRejected);
+                                  together, false, validationRejected, pitch);
     if (after != nullptr) {
         bool changed = false;
         for (std::size_t i = 0; i < handles.size(); ++i)
@@ -120,13 +121,14 @@ TimeGridOps::Plan TimeGridOps::planShift(
 
 TimeGridOps::Plan TimeGridOps::planMoves(
     const std::shared_ptr<const TimeGridSnapshot>& grid,
-    const std::vector<Move>& moves)
+    const std::vector<Move>& moves,
+    const PitchCurveSnapshot* pitch)
 {
     std::vector<TimeGridHandleMove> requested;
     requested.reserve(moves.size());
     for (const auto& move : moves)
         requested.push_back({move.handleId, move.outputSec});
-    return makePlan(grid, planTimeGridMoves(grid, requested), moves);
+    return makePlan(grid, planTimeGridMoves(grid, requested, pitch), moves);
 }
 
 juce::String TimeGridOps::moveDescription()

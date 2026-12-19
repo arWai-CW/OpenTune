@@ -5,6 +5,7 @@
 #include "Reference/StandaloneVocalAlignment.h"
 #include "Reference/VocalAlignmentFeatures.h"
 #include "Utils/TimeCoordinate.h"
+#include "Utils/PitchCurve.h"
 
 #include <atomic>
 #include <cmath>
@@ -131,6 +132,68 @@ bool testShortSpansKeepExactAnchors()
     for (int s = static_cast<int>(0.004 * sampleRate); s < static_cast<int>(0.044 * sampleRate); ++s)
         energy += squashed.getSample(0, s) * squashed.getSample(0, s);
     return energy > 1.0;
+}
+
+bool testUnvoicedShortCompressionKeepsMiddleTransient()
+{
+    const auto grid = TimeGridSnapshot::makeFromHandles({
+        {1, 0.0, 0.0, HandleKind::ClipStart},
+        {2, 0.2, 0.2, HandleKind::OnsetSibilant},
+        {3, 0.4, 0.23, HandleKind::UserAdded},
+        {4, 1.0, 1.0, HandleKind::ClipEnd}
+    });
+    if (!grid)
+        return false;
+    juce::AudioBuffer<float> input(1, sampleRate);
+    input.clear();
+    for (int s = 0.295 * sampleRate; s < 0.305 * sampleRate; ++s)
+        input.setSample(0, s, 0.5f);
+    const PitchCurveSnapshot unvoiced(std::vector<float>(100, 0.0f), {}, {}, 160, 16000);
+    SoundTouchStretcher stretcher(sampleRate, 1);
+    const auto output = stretcher.stretch(input, *grid, &unvoiced);
+    return output.getSample(0, std::lround(0.215 * sampleRate)) == 0.5f;
+}
+
+bool testShortSpanPreservesPitch()
+{
+    const auto grid = TimeGridSnapshot::makeFromHandles({
+        {1, 0.0, 0.0, HandleKind::ClipStart},
+        {2, 0.465, 0.465, HandleKind::NoteBoundary},
+        {3, 0.5, 0.485, HandleKind::NoteBoundary},
+        {4, 0.535, 0.535, HandleKind::NoteBoundary},
+        {5, 1.0, 1.0, HandleKind::ClipEnd}
+    });
+    if (!grid)
+        return false;
+    juce::AudioBuffer<float> input(2, sampleRate);
+    for (int ch = 0; ch < 2; ++ch)
+        for (int s = 0; s < sampleRate; ++s)
+            input.setSample(ch, s, 0.25f * static_cast<float>(
+                std::sin(2.0 * pi * (220.0 + ch * 110.0) * s / sampleRate)));
+    SoundTouchStretcher stretcher(sampleRate, 2);
+    const auto output = stretcher.stretch(input, *grid);
+    const int begin = static_cast<int>(std::lround(0.465 * sampleRate));
+    const int end = static_cast<int>(std::lround(0.485 * sampleRate));
+    const int sourceEnd = sampleRate / 2;
+    for (int ch = 0; ch < 2; ++ch) {
+        if (output.getSample(ch, begin - 1) != input.getSample(ch, begin - 1)
+            || output.getSample(ch, begin) != input.getSample(ch, begin)
+            || output.getSample(ch, end - 1) != input.getSample(ch, sourceEnd - 1)
+            || output.getSample(ch, end) != input.getSample(ch, sourceEnd))
+            return false;
+        const double original = estimatePitch(input, ch, begin, sourceEnd);
+        const double stretched = estimatePitch(output, ch, begin, end);
+        const double cents = 1200.0 * std::log2(stretched / original);
+        if (!(std::abs(cents) < 200.0)) {
+            std::fprintf(stderr, "short time stretch channel %d pitch error %.1f cents\n", ch, cents);
+            return false;
+        }
+        for (int s = begin + 1; s < end; ++s)
+            if (std::abs(output.getSample(ch, s) - output.getSample(ch, s - 1))
+                > 1.25 * 0.25 * 2.0 * pi * (220.0 + ch * 110.0) / sampleRate)
+                return false;
+    }
+    return true;
 }
 
 // Stretched vocals must not gain clicks or dropouts at span edges: a
@@ -1338,6 +1401,14 @@ int main()
     }
     if (!testShortSpansKeepExactAnchors()) {
         std::fputs("Short time-stretch spans lost their exact anchors\n", stderr);
+        return 1;
+    }
+    if (!testUnvoicedShortCompressionKeepsMiddleTransient()) {
+        std::fputs("Short unvoiced compression lost the middle transient\n", stderr);
+        return 1;
+    }
+    if (!testShortSpanPreservesPitch()) {
+        std::fputs("Short time-stretch span changed pitch or added a discontinuity\n", stderr);
         return 1;
     }
     if (!testStretchedSpansStayContinuous()) {

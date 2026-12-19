@@ -4008,6 +4008,7 @@ void PianoRollToolHandler::handleTimeToolMouseDrag(const juce::MouseEvent& e)
     }
     if (newOutputTime < 0.0) return;
 
+    const auto snapshot = ctx_.getEditableContentSnapshot();
     bool validationRejected = false;
     auto newSnap = planTimeGridDrag(
         noteBoundary ? tt.dragNoteBoundarySnapshot : tt.dragOriginalSnapshot,
@@ -4017,7 +4018,8 @@ void PianoRollToolHandler::handleTimeToolMouseDrag(const juce::MouseEvent& e)
         noteBoundary ? 0 : tt.selectedHandleId,
         noteBoundary ? std::vector<uint64_t>{} : tt.additionalSelectedIds,
         tt.dragSnapDisabled,
-        validationRejected);
+        validationRejected,
+        snapshot ? snapshot->pitchCurve.get() : nullptr);
     if (newSnap == nullptr) {
         if (validationRejected)
             AppLogger::warn("[TimeTool] makeFromHandles failed during drag (validation)");

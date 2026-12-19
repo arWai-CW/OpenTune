@@ -1,4 +1,6 @@
 #include "SoundTouchStretcher.h"
+#include "Reference/ShortSpanStretch.h"
+#include "Reference/TimeSpanVoicing.h"
 
 #include <SoundTouch.h>
 #include <algorithm>
@@ -36,7 +38,7 @@ SoundTouchStretcher::SoundTouchStretcher(double sampleRate, int channels)
 SoundTouchStretcher::~SoundTouchStretcher() = default;
 
 juce::AudioBuffer<float> SoundTouchStretcher::stretch(const juce::AudioBuffer<float>& input,
-                                                    const TimeGridSnapshot& grid)
+                                                    const TimeGridSnapshot& grid, const PitchCurveSnapshot* pitch)
 {
     if (grid.empty() || input.getNumChannels() != channels_ || input.getNumSamples() <= 0)
         return {};
@@ -109,22 +111,13 @@ juce::AudioBuffer<float> SoundTouchStretcher::stretch(const juce::AudioBuffer<fl
             return [&, origin](int ch, int n) { return inputSample(ch, origin + n); };
         };
 
-        // Too short for WSOLA splices: resample the whole span so none of its
-        // audio is lost, landing exactly on both anchors.
         if (outputFrames < 4 * fade) {
-            const double step = outputFrames > 1
-                ? static_cast<double>(sourceFrames - 1) / (outputFrames - 1) : 0.0;
-            for (int ch = 0; ch < channels_; ++ch) {
-                auto* out = output.getWritePointer(ch, outputStart);
-                for (int n = 0; n < outputFrames; ++n) {
-                    const double at = sourceStart + n * step;
-                    const int index = static_cast<int>(at);
-                    const float fraction = static_cast<float>(at - index);
-                    const float a = input.getSample(ch, index);
-                    out[n] = fraction > 0.0f && index + 1 < sourceEnd
-                        ? a + fraction * (input.getSample(ch, index + 1) - a) : a;
-                }
-            }
+            const auto write = [&](int ch, int n, float sample) { output.setSample(ch, outputStart + n, sample); };
+            if (sourceFrames > outputFrames && pitch != nullptr && !pitch->getOriginalF0().empty()
+                && !timeSpanHasVoicedFrames(*pitch, handles[i - 1].source_seconds, handles[i].source_seconds))
+                resampleUnvoicedSpan(channels_, sourceStart, sourceEnd, outputFrames, inputSample, write);
+            else
+                stretchShortSpan(channels_, sourceStart, sourceEnd, outputFrames, fade, inputSample, write);
             continue;
         }
 

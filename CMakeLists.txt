@@ -2185,6 +2185,7 @@ if(OPENTUNE_BUILD_TESTS)
         Source/Inference/SoundTouchStretcher.cpp
         Source/Inference/TimeStretchCache.cpp
         Source/Utils/AppLogger.cpp
+        Source/Utils/PitchCurve.cpp
         Source/Utils/TimeGrid.cpp
         ${OPENTUNE_SOUNDTOUCH_SOURCES}
     )
