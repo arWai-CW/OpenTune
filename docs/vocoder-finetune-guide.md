@@ -99,19 +99,30 @@ for k, paths in split.items():
 PY
 ```
 
-**Cell 4 — Train、續跑和估時。** 先用另一個 `--exp_name smoke` 並暫設 `max_updates: 20`、`val_check_interval: 5` 測 preprocess → training → validation → checkpoint；正式跑改回上面設定和 `multisinger-v1`。可先在 1000–2000 logged steps 比較，再視 held-out 結果跑到 4000。每 batch 各做一次 G/D optimizer step，README 說實際批次約為 logged steps 一半（4000 約 2000 batches）；`val_check_interval: 250` 是交給 Lightning 的 batch interval，不等於檔名的 step。**未實測時間**：用 100 個 batch 的 `s/it`（若顯示 `it/s` 則取倒數）外推；例如實測 0.5–2 s/batch 的話，2000 batch 約 17–67 分鐘，另加 preprocess、validation、Drive I/O，並非 T4 預測。
+**Cell 4 — Train、續跑和估時。** 先用 `EXP=smoke` 並暫設 `max_updates: 20`、`val_check_interval: 5` 測 preprocess → training → validation → checkpoint。正式跑用 `EXP=multisinger-v1`、`val_check_interval: 250`，並分段提高 YAML 的 `max_updates`（累計值，不是額外步數）。建議先跑到 500，確認已備份，再跑到 1000、2000，視 held-out 結果才跑到 4000。想每次 validation 後都備份，就每次只增加約 500 logged steps：每個 batch 各做一次 G/D optimizer step，README 說實際批次約為 logged steps 一半。**未實測時間**：用 100 個 batch 的 `s/it`（若顯示 `it/s` 則取倒數）外推；例如實測 0.5–2 s/batch 的話，2000 batch 約 17–67 分鐘，另加 preprocess、validation、Drive I/O，並非 T4 預測。
+
+將 `--work_dir` 放在 SingingVocoders repo 內，不要指向 Drive 或連到 Drive 的 symlink。上游 checkpoint callback 會解開 symlink，並要求 checkpoint 路徑在目前工作目錄下，否則會在儲存時報 `ValueError`。以下在每段正常結束後才把完整 checkpoint 複製到 Drive。
 
 ```bash
 %%bash
 set -e
 cd /content/SingingVocoders
-D=/content/drive/MyDrive/vocoder-ft
+EXP=multisinger-v1  # use smoke for the 20-step trial
+RUN="experiments/$EXP"
+BACKUP="/content/drive/MyDrive/vocoder-ft/runs/$EXP"
+if [ ! -d "$RUN" ] && [ -d "$BACKUP" ]; then
+  mkdir -p "$RUN"
+  rsync -a "$BACKUP/" "$RUN/"
+fi
 # Only for the verified OpenVPI checkpoint and your own checkpoints.
 TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 python train.py \
-  --config configs/local_ft.yaml --exp_name multisinger-v1 --work_dir "$D/runs"
+  --config configs/local_ft.yaml --exp_name "$EXP" --work_dir "$PWD/experiments"
+compgen -G "$RUN/model_ckpt_steps_*.ckpt" >/dev/null || { echo "No checkpoint saved"; exit 1; }
+mkdir -p "$BACKUP"
+rsync -a "$RUN/" "$BACKUP/"
 ```
 
-Upstream 將 `config.yaml`、`model_ckpt_steps_*.ckpt` 和 TensorBoard logs 寫到 `runs/multisinger-v1/`。重連後重做 Cell 2–3（可備份 `prepared/` 與 `data-index/` 到 Drive，還原**相同絕對路徑**），用同一名稱續跑會自動載入最新 checkpoint；不要拿正式名稱跑 smoke。不要只留最後一版：上游會輪替 checkpoint，若想保留中途的最佳版，另複製到不同資料夾。用新 run 名稱才會從官方 fine-tune checkpoint 起步。
+重連後重做 Cell 2–3（或從 Drive 還原 `prepared/` 和 `data-index/` 到**相同絕對路徑**）。重跑 Cell 4 時，同一 `EXP` 會還原已備份的 run，並由上游自動載入最新 checkpoint；新的 `EXP` 才會從官方 checkpoint 起步。Drive 備份包括 `config.yaml`、checkpoints 和 TensorBoard logs，不刪較舊的備份；需要時手動清理。若 Colab 在一段中途斷線，只能從最後一次成功備份續跑。
 
 ## 4. M4 Mac mini：建議用 CPU preprocess / export
 
