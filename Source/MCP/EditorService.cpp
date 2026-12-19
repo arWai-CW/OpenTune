@@ -44,20 +44,20 @@ CatalogProvider onMessageThread(const std::shared_ptr<CatalogProvider>& provider
 }
 
 using EditFunction = std::function<juce::var(const juce::var&)>;
+enum class EditRequestState { queued, running, cancelled };
 
 std::optional<juce::var> editOnMessageThread(const std::weak_ptr<EditFunction>& weak, const juce::var& args)
 {
-    enum class State { queued, running, cancelled };
     struct Request {
         juce::WaitableEvent finished;
-        std::atomic<State> state{State::queued};
+        std::atomic<EditRequestState> state{EditRequestState::queued};
         std::optional<juce::var> result;
         std::exception_ptr failure;
     };
     auto request = std::make_shared<Request>();
     if (!juce::MessageManager::callAsync([weak, request, args] {
-        auto expected = State::queued;
-        if (const auto edit = weak.lock(); edit && request->state.compare_exchange_strong(expected, State::running)) {
+        auto expected = EditRequestState::queued;
+        if (const auto edit = weak.lock(); edit && request->state.compare_exchange_strong(expected, EditRequestState::running)) {
             try {
                 request->result = (*edit)(args);
             } catch (...) {
@@ -73,8 +73,8 @@ std::optional<juce::var> editOnMessageThread(const std::weak_ptr<EditFunction>& 
         if ((done = request->finished.wait(50)))
             break;
     if (!done) {
-        auto expected = State::queued;
-        if (request->state.compare_exchange_strong(expected, State::cancelled))
+        auto expected = EditRequestState::queued;
+        if (request->state.compare_exchange_strong(expected, EditRequestState::cancelled))
             return std::nullopt;
         request->finished.wait();
     }
