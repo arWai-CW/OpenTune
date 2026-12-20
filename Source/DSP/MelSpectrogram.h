@@ -69,8 +69,6 @@ public:
 
     Result<void> configure(const MelSpectrogramConfig& cfg);
 
-    const MelSpectrogramConfig& getConfig() const noexcept { return config_; }
-
     Result<void> compute(const float* audio, int numSamples, int numFrames, float* output,
                          int formantSemitones = 0, const float* sourceF0ByFrame = nullptr);
 
@@ -78,7 +76,6 @@ public:
                       int formantSemitones = 0, const float* sourceF0ByFrame = nullptr);
 
 private:
-
     Result<void> initFftAndWindow();
 
     /**

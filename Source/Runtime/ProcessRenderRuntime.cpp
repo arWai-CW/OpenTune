@@ -288,7 +288,6 @@ bool chunkIntersectsActiveEqNote(const std::vector<Note>& notes,
 struct RenderRouteDecision
 {
     RenderRoute route{RenderRoute::Blank};
-    bool intersectsManualCorrection{false};  // 診斷用：chunk 幀範圍是否與手工修正段相交
     int f0StartFrame{0};
     int numF0Frames{0};
     double f0FrameRate{0.0};
@@ -396,21 +395,18 @@ RenderRouteDecision decideRoute(const EditableContentSnapshot& contentSnap,
     // 全部判定：NoteBased 修正帧按 ±75 音分阈值标记，手工段有声帧无条件标记，
     // 间隙与无声帧均不标记。掩码命中即整段 AutoTune 分支不执行（目标轨道不再
     // 物化），沿既有 fall-through 进入 vocoder。
-    // 手工修正段相交判定提升為無條件計算：診斷日誌需要對所有路由（含
-    // 非恒等移调直接進 vocoder 的 chunk）報告此判定結果。純讀取，不影響決策。
-    const int diagSafeNumF0Frames = std::min(numF0Frames, originalF0Size - f0StartFrame);
-    const int diagEndFrame = f0StartFrame + diagSafeNumF0Frames;
+    const int endFrame = f0StartFrame + std::min(numF0Frames, originalF0Size - f0StartFrame);
     const auto& correctionSegments = pitchCurve->getCorrectionSegments();
-    decision.intersectsManualCorrection = std::any_of(
+    const bool intersectsManualCorrection = std::any_of(
         correctionSegments.begin(), correctionSegments.end(), [&](const auto& seg) {
-            return seg.startFrame < diagEndFrame && seg.endFrame > f0StartFrame
+            return seg.startFrame < endFrame && seg.endFrame > f0StartFrame
                 && isManualCorrectionSource(seg.source);
         });
 
     if (f0StartFrame >= 0 && f0StartFrame < originalF0Size
         && Formant::allowsLightChunk(lightPitchEnabled, contentSnap.pitchShiftSettings,
-                                     *pitchCurve, f0StartFrame, diagEndFrame,
-                                     decision.intersectsManualCorrection))
+                                     *pitchCurve, f0StartFrame, endFrame,
+                                     intersectsManualCorrection))
     {
         decision.route = RenderRoute::AutoTune;
         return decision;
@@ -418,19 +414,6 @@ RenderRouteDecision decideRoute(const EditableContentSnapshot& contentSnap,
 
     decision.route = RenderRoute::Vocoder;
     return decision;
-}
-
-// 診斷日誌專用：路由列舉的可讀名稱。
-const char* renderRouteName(RenderRoute route)
-{
-    switch (route)
-    {
-    case RenderRoute::Blank:    return "Blank";
-    case RenderRoute::Raw:      return "Raw";
-    case RenderRoute::AutoTune: return "AutoTune";
-    case RenderRoute::Vocoder:  return "Vocoder";
-    }
-    return "Unknown";
 }
 
 // 診斷日誌專用：以同一 planner、同一輸入（snapshot 的 silentGaps 與 active-EQ
