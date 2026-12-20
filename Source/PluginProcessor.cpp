@@ -5708,6 +5708,7 @@ VolumeEnvelopeRegionEditResult OpenTuneAudioProcessor::commitVolumeEnvelopeRegio
         std::move(plan.beforeEnvelope), std::move(plan.afterEnvelope)));
     result.status = VolumeEnvelopeRegionEditStatus::Applied;
     result.contentSnapshot = std::move(committedSnap);
+    notifyContentEditCompleted(key);
     return result;
 }
 

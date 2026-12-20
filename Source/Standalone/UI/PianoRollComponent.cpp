@@ -263,9 +263,6 @@ void PianoRollComponent::handleVolumeEnvelopeRegionEditResult(
     // Drag preview was rasterized during mouseDrag. Rebuild after every result so
     // NoChange/Failed also remove it from the retained content surface.
     requestContentRedraw();
-    if (applied) {
-        listeners_.call([](Listener& listener) { listener.contentEdited(); });
-    }
 }
 
 PianoRollToolHandler::Context PianoRollComponent::buildToolHandlerContext() {
