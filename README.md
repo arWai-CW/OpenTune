@@ -64,6 +64,8 @@ GPU 加速推理：Windows DirectML / macOS CoreML
 
 使用内置只读 MCP 分析修音，见 [廣東話設定指南](docs/MCP.zh-HK.md) 或 [English guide](docs/MCP.md)。
 
+接手本 fork 请先读 [接手文件与改进计划](docs/HANDOFF.md)。
+
 
 ## 💻 支持的 CPU 与 GPU
 
