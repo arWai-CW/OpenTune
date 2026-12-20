@@ -91,7 +91,7 @@ bool testWindowedReferenceMatch(Catalog catalog)
         && closeTo(windowed["notes"][0]["reference"]["onsetDeltaMs"], 60);
 }
 
-bool testTools(const Catalog& catalog)
+bool testTools(Catalog catalog)
 {
     const auto list = callTool(catalog, "list_tracks", juce::JSON::parse("{}"));
     const auto inst = callTool(catalog, "get_inst", juce::JSON::parse(R"({"trackId":"inst"})"));
@@ -100,9 +100,14 @@ bool testTools(const Catalog& catalog)
     const auto args = juce::JSON::parse(R"({"clipId":"vocal-clip","startSeconds":4.1,"endSeconds":4.2,"frameHop":3,"limit":2})");
     const auto original = callTool(catalog, "get_original_f0", args);
     const auto corrected = callTool(catalog, "get_corrected_f0", args);
+    catalog.clips[1].referenceCurve = std::make_shared<PitchCurveSnapshot>(
+        std::vector<float>(100, 330), std::vector<float>{}, std::vector<PitchCorrectionSegment>{}, 160, 16000);
+    const auto isolated = callTool(catalog, "get_reference", juce::JSON::parse(R"({"clipId":"ref-clip","limit":1})"));
     return list["tracks"].size() == 3 && list["clips"].size() == 2
         && inst["tracks"][0]["name"] == "INST"
         && closeTo(ref["frames"][0][1], 440)
+        && ref["variant"] == "original" && isolated["variant"] == "isolated_lead"
+        && closeTo(isolated["frames"][0][1], 330)
         && closeTo(notes["notes"][0]["startSeconds"], 4.1)
         && closeTo(notes["notes"][0]["targetHz"], 440)
         && closeTo(original["frames"][1][0], 4.13) && closeTo(original["frames"][0][1], hz(-40))
@@ -169,7 +174,7 @@ bool testProtocol(const Catalog& catalog)
     const auto origin = post(port, "{}", "Origin: https://invalid.example\r\n");
     const auto badHost = post(port, "{}", {}, "invalid.example");
     return init["id"] == "first" && init["result"]["protocolVersion"] == "2025-06-18"
-        && tools["result"]["tools"].size() == 7 && result["result"]["structuredContent"]["tracks"].size() == 3
+        && tools["result"]["tools"].size() == 9 && result["result"]["structuredContent"]["tracks"].size() == 3
         && bool(invalid["result"]["isError"]) && int(unknown["error"]["code"]) == -32602
         && int(malformed["error"]["code"]) == -32700 && notification.startsWith("HTTP/1.1 202")
         && origin.startsWith("HTTP/1.1 403") && badHost.startsWith("HTTP/1.1 403") && calls == 2;
@@ -210,9 +215,11 @@ bool testEditAccess(const Catalog& catalog)
 {
     bool allowed = false;
     int calls = 0;
-    const EditAccess access{[&] { return allowed; }, [&](const var&) -> std::optional<var> {
+    const EditAccess access{[&] { return allowed; }, [&](const String& name, const var&) -> std::optional<var> {
         ++calls;
-        return juce::JSON::parse(R"({"changed":true})");
+        auto result = juce::JSON::parse(R"({"changed":true})");
+        result.getDynamicObject()->setProperty("tool", name);
+        return result;
     }};
     const auto provider = [&] { return std::optional<Catalog>{catalog}; };
     const auto list = [&] {
@@ -224,17 +231,47 @@ bool testEditAccess(const Catalog& catalog)
     };
     const auto readCount = list().size();
     const auto denied = call("edit_notes");
-    if (readCount != 7 || !bool(denied["isError"]) || !denied["content"][0]["text"].toString().contains("Allow edits")
+    if (readCount != 9 || !bool(denied["isError"]) || !denied["content"][0]["text"].toString().contains("Allow edits")
+        || !bool(call("edit_clip")["isError"]) || !bool(call("edit_history")["isError"])
         || !call("list_tracks")["structuredContent"].isObject() || calls != 0)
         return false;
     allowed = true;
     const auto tools = list();
-    if (!(tools.size() == readCount + 1 && tools[readCount]["name"] == "edit_notes"
+    if (!(tools.size() == readCount + 3 && tools[readCount]["name"] == "edit_notes"
         && juce::JSON::toString(tools[readCount]).contains("Retune Speed")
-        && bool(call("edit_notes")["structuredContent"]["changed"]) && calls == 1))
+        && bool(call("edit_notes")["structuredContent"]["changed"])
+        && juce::JSON::toString(tools[readCount + 1]).contains("draw_pitch")
+        && juce::JSON::toString(tools[readCount + 1]).contains("reset_note_edits")
+        && !juce::JSON::toString(tools[readCount + 1]).contains("\"align\"")
+        && call("edit_clip")["structuredContent"]["tool"] == "edit_clip"
+        && call("edit_history")["structuredContent"]["tool"] == "edit_history" && calls == 3))
         return false;
     allowed = false;
-    return list().size() == readCount && bool(call("edit_notes")["isError"]) && calls == 1;
+    return list().size() == readCount && bool(call("edit_notes")["isError"]) && calls == 3;
+}
+
+bool testDrawPitch(Catalog catalog)
+{
+    auto& clip = catalog.clips.front();
+    clip.projection = {4, 2, 0, 1};
+    const auto args = juce::JSON::parse(R"({"op":"draw_pitch","startSeconds":4.1,"endSeconds":4.5,
+        "points":[{"timeSeconds":4.1,"pitchHz":440},{"timeSeconds":4.3,"pitchHz":880},
+                  {"timeSeconds":4.5,"pitchHz":440}]})");
+    const auto scheme = AudioEditingScheme::Scheme::Mix;
+    const auto ops = planCurveEdit(clip, args, scheme, {});
+    if (ops.size() != 1 || ops.front().startFrame != 10 || ops.front().endFrameExclusive != 25
+        || ops.front().source != PitchCorrectionSegment::Source::HandDraw
+        || std::abs(ops.front().f0Data[5] - 880.0f) > 0.01f
+        || std::abs(ops.front().f0Data[0] - 440.0f * std::sqrt(2.0f)) > 0.01f)
+        return false;
+    const auto bad = juce::JSON::parse(R"({"op":"draw_pitch","startSeconds":4.1,"endSeconds":4.5,
+        "points":[{"timeSeconds":4.1,"pitchHz":440},{"timeSeconds":4.1,"pitchHz":880}]})");
+    try {
+        planCurveEdit(clip, bad, scheme, {});
+    } catch (const std::invalid_argument&) {
+        return true;
+    }
+    return false;
 }
 
 class EditingContent final : public TestSupport::ContentEditCommandsStub {
@@ -315,13 +352,33 @@ bool testEditNotes(Catalog catalog)
         return false;
     clip.projection.timelineStartSeconds = 4;
 
+    const auto originalContent = clip.content;
+    auto keyedContent = std::make_shared<EditableContentSnapshot>(*originalContent);
+    keyedContent->detectedKey = {Key::D, Scale::Minor, 1.0f, Origin::Manual};
+    clip.content = keyedContent;
+    const auto staleResegment = juce::JSON::parse(String(R"({"clipId":"vocal-clip","op":"resegment_notes","editRevision":")")
+        + revision + R"(","startSeconds":4.1,"endSeconds":4.6,"noteSplitCents":80})");
+    bool rejectedKeyChange = false;
+    try {
+        checkedEditClip(catalog, staleResegment);
+    } catch (const std::invalid_argument&) {
+        rejectedKeyChange = true;
+    }
+    if (!rejectedKeyChange) {
+        std::fputs("FAIL: MCP accepted a stale resegment after a manual key change\n", stderr);
+        return false;
+    }
+    clip.content = originalContent;
+
     const auto response = call(R"([{"op":"set_target_pitch","noteIndex":0,"targetMidi":72},
         {"op":"set_correction_strength","noteIndex":0,"retuneSpeed":0.4},
+        {"op":"set_note_parameters","noteIndex":0,"vibratoDepth":30,"pitchDriftScale":0.5},
         {"op":"set_note_bounds","noteIndex":0,"endSeconds":4.65}])", revision);
     if (!bool(response["changed"]) || response["before"].size() != 1 || response["after"].size() != 1
         || response["check"]["notes"].size() != 1 || response["editRevision"] == revision
         || commits != 1 || !undo.peekUndo() || undo.peekUndo()->getDescription() != "AI (MCP): edit_notes"
         || std::abs(content->snapshot->notes[0].retuneSpeed - 0.4) > 0.001
+        || content->snapshot->notes[0].vibratoDepth != 30 || content->snapshot->notes[0].pitchDriftScale != 0.5
         || std::abs(content->snapshot->notes[0].endTime - 0.65) > 0.001)
         return false;
     clip.content = content->snapshot;
@@ -445,6 +502,10 @@ bool runMcpTests()
     }
     if (!testEditAccess(catalog)) {
         std::fputs("FAIL: MCP edit opt-in or tool schema\n", stderr);
+        return false;
+    }
+    if (!testDrawPitch(catalog)) {
+        std::fputs("FAIL: MCP freehand F0 projection, interpolation, UV filtering or validation\n", stderr);
         return false;
     }
     if (!testEditNotes(catalog)) {

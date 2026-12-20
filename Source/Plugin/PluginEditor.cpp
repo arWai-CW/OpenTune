@@ -361,7 +361,8 @@ OpenTuneAudioProcessorEditor::OpenTuneAudioProcessorEditor(OpenTuneAudioProcesso
 #else
         return MCP::pluginCatalog(processorRef_, nullptr);
 #endif
-    }, processorRef_, [this] { return pianoRoll_.getCurrentAutoTuneParams().retuneSpeed; });
+    }, processorRef_, [this] { return pianoRoll_.getCurrentAutoTuneParams(); },
+    [this](bool undo, UndoAction* expected) { return performUndoRedoAction(undo, expected); });
     startTimerHz(kHeartbeatHz);
     // Host transport metadata (BPM/time signature): applied on demand from the
     // heartbeat when the processor's RT-safe generation counter moves; also
@@ -1762,41 +1763,36 @@ void OpenTuneAudioProcessorEditor::applyThemeToEditor(ThemeId themeId)
     repaint();
 }
 
-void OpenTuneAudioProcessorEditor::undoRequested()
+void OpenTuneAudioProcessorEditor::undoRequested() { performUndoRedoAction(true); }
+
+void OpenTuneAudioProcessorEditor::redoRequested() { performUndoRedoAction(false); }
+
+bool OpenTuneAudioProcessorEditor::performUndoRedoAction(bool undo, UndoAction* expected)
 {
     parameterPanel_.commitPendingEdits();
-    // Accessibility: sighted users see what came back; tell screen readers which action was undone.
-    if (auto* action = processorRef_.getUndoManager().undo()) {
+    auto& history = processorRef_.getUndoManager();
+    if (expected && expected != (undo ? history.peekUndo() : history.peekRedo()))
+        return false;
+    if (auto* action = undo ? history.undo() : history.redo()) {
         refreshCaptureProjectionCache();
         if (syncContentProjectionToPianoRoll().presentedIdentityChanged)
             markEditorLocalDiscreteDirty(OpenTuneAudioProcessor::EditorDiscrete::ActiveContent);
         pianoRoll_.onNotesRevisionChanged();
         pianoRoll_.onTimeGridRevisionChanged();
         pianoRoll_.repaint();
-        a11y::announce(pianoRoll_, Loc::format(LOC_RAW("Undone: {0}"), action->getDescription()));
-    } else {
-        a11y::announce(pianoRoll_, processorRef_.getUndoManager().canUndo()
+        a11y::announce(pianoRoll_, Loc::format(undo ? LOC_RAW("Undone: {0}") : LOC_RAW("Redone: {0}"),
+                                              action->getDescription()));
+        return true;
+    }
+    if (undo)
+        a11y::announce(pianoRoll_, history.canUndo()
             ? LOC_RAW("Cannot undo: the clip timing has changed.")
             : LOC_RAW("Nothing to undo"));
-    }
-}
-
-void OpenTuneAudioProcessorEditor::redoRequested()
-{
-    parameterPanel_.commitPendingEdits();
-    if (auto* action = processorRef_.getUndoManager().redo()) {
-        refreshCaptureProjectionCache();
-        if (syncContentProjectionToPianoRoll().presentedIdentityChanged)
-            markEditorLocalDiscreteDirty(OpenTuneAudioProcessor::EditorDiscrete::ActiveContent);
-        pianoRoll_.onNotesRevisionChanged();
-        pianoRoll_.onTimeGridRevisionChanged();
-        pianoRoll_.repaint();
-        a11y::announce(pianoRoll_, Loc::format(LOC_RAW("Redone: {0}"), action->getDescription()));
-    } else {
-        a11y::announce(pianoRoll_, processorRef_.getUndoManager().canRedo()
+    else
+        a11y::announce(pianoRoll_, history.canRedo()
             ? LOC_RAW("Cannot redo: the clip timing has changed.")
             : LOC_RAW("Nothing to redo"));
-    }
+    return false;
 }
 
 void OpenTuneAudioProcessorEditor::mouseTrailThemeChanged(MouseTrailConfig::TrailTheme theme)

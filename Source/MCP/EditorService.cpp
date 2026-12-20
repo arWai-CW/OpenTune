@@ -1,4 +1,5 @@
 #include "EditorService.h"
+#include "EditTools.h"
 #include "Utils/AppPreferences.h"
 #include "Utils/LocalizationManager.h"
 
@@ -43,10 +44,10 @@ CatalogProvider onMessageThread(const std::shared_ptr<CatalogProvider>& provider
     };
 }
 
-using EditFunction = std::function<juce::var(const juce::var&)>;
 enum class EditRequestState { queued, running, cancelled };
 
-std::optional<juce::var> editOnMessageThread(const std::weak_ptr<EditFunction>& weak, const juce::var& args)
+std::optional<juce::var> editOnMessageThread(const std::weak_ptr<EditorEditFunction>& weak,
+    const juce::String& name, const juce::var& args)
 {
     struct Request {
         juce::WaitableEvent finished;
@@ -55,11 +56,11 @@ std::optional<juce::var> editOnMessageThread(const std::weak_ptr<EditFunction>& 
         std::exception_ptr failure;
     };
     auto request = std::make_shared<Request>();
-    if (!juce::MessageManager::callAsync([weak, request, args] {
+    if (!juce::MessageManager::callAsync([weak, request, name, args] {
         auto expected = EditRequestState::queued;
         if (const auto edit = weak.lock(); edit && request->state.compare_exchange_strong(expected, EditRequestState::running)) {
             try {
-                request->result = (*edit)(args);
+                request->result = (*edit)(name, args);
             } catch (...) {
                 request->failure = std::current_exception();
             }
@@ -184,9 +185,10 @@ private:
 } // namespace
 
 EditorService::EditorService(AppPreferences& preferences, CatalogProvider provider,
-                             OpenTuneAudioProcessor& processor, std::function<float()> defaultRetuneSpeed)
+                             OpenTuneAudioProcessor& processor, std::function<NoteGeneratorParams()> tuningParams,
+                             EditorHistoryReplay historyReplay)
     : preferences_(preferences), readCatalog_(std::move(provider)), processor_(processor),
-      defaultRetuneSpeed_(std::move(defaultRetuneSpeed))
+      tuningParams_(std::move(tuningParams)), historyReplay_(std::move(historyReplay))
 {
     if (!activeElsewhere() && preferences_.getLocalMcpEnabled())
         setEnabled(true);
@@ -223,19 +225,25 @@ void EditorService::restartListener(int port)
         return snapshot;
     };
     requestCatalog_ = std::make_shared<CatalogProvider>(catalog);
-    requestEdit_ = std::make_shared<EditFunction>([this, catalog](const juce::var& args) {
+    requestEdit_ = std::make_shared<EditorEditFunction>([this, catalog](const juce::String& name, const juce::var& args) {
         if (!editsAllowed())
             throw std::invalid_argument("MCP edits are off. Enable Allow edits in OpenTune Preferences → MCP.");
         auto snapshot = catalog();
         if (!snapshot)
             throw std::invalid_argument("The OpenTune editor snapshot is unavailable. Read get_notes before retrying.");
-        return applyEditorNoteEdits(processor_, std::move(*snapshot), args, defaultRetuneSpeed_(),
-            AudioEditingScheme::followsManualSegmentsWithNotePitch(preferences_.getAudioEditingScheme()));
+        if (name == historyToolName)
+            return editHistory(processor_, snapshot->sessionId, args, historyReplay_);
+        const auto scheme = preferences_.getAudioEditingScheme();
+        const auto tuning = tuningParams_();
+        if (name == editClipToolName)
+            return applyEditorClipEdit(processor_, std::move(*snapshot), args, tuning, scheme);
+        return applyEditorNoteEdits(processor_, std::move(*snapshot), args, tuning.retuneSpeed,
+            AudioEditingScheme::followsManualSegmentsWithNotePitch(scheme));
     });
     auto server = std::make_unique<LocalServer>(onMessageThread(requestCatalog_), EditAccess{
         [this] { return editsAllowed(); },
-        [weak = std::weak_ptr<EditFunction>(requestEdit_)](const juce::var& args) {
-            return editOnMessageThread(weak, args);
+        [weak = std::weak_ptr<EditorEditFunction>(requestEdit_)](const juce::String& name, const juce::var& args) {
+            return editOnMessageThread(weak, name, args);
         }});
     if (server->start(port))
         server_ = std::move(server);

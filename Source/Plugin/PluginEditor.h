@@ -103,6 +103,7 @@ public:
     void themeChanged(ThemeId themeId) override;
     void undoRequested() override;
     void redoRequested() override;
+    bool performUndoRedoAction(bool undo, UndoAction* expected = nullptr);
     void mouseTrailThemeChanged(MouseTrailConfig::TrailTheme theme) override;
     void cursorStyleChanged(CursorStyleId style) override;
     void onboardingRequested() override;

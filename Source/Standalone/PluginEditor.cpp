@@ -974,7 +974,10 @@ OpenTuneAudioProcessorEditor::OpenTuneAudioProcessorEditor(OpenTuneAudioProcesso
 
     mcp_ = std::make_unique<MCP::EditorService>(appPreferences_, [this] {
         return MCP::standaloneCatalog(processorRef_);
-    }, processorRef_, [this] { return pianoRoll_.getCurrentAutoTuneParams().retuneSpeed; });
+    }, processorRef_, [this] { return pianoRoll_.getCurrentAutoTuneParams(); },
+    [this](bool undo, UndoAction* expected) {
+        return performUndoRedoAction(undo, [expected](UndoAction* top) { return top == expected; }) != nullptr;
+    });
 
 // Playhead render via VBlank overlay; main editor heartbeat reduced to 30Hz to ease message thread pressure
     startTimerHz(kHeartbeatHzIdle);

@@ -2153,6 +2153,7 @@ if(OPENTUNE_BUILD_TESTS)
         Source/Reference/PitchReferenceSnapshot.cpp
         Source/Utils/AppLogger.cpp
         Source/Utils/AutomationLane.cpp
+        Source/Utils/ManualCorrectionEdit.cpp
         Source/Utils/NoteDraftEdit.cpp
         Source/Utils/NoteGenerator.cpp
         Source/Utils/NoteResizeEdit.cpp

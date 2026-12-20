@@ -64,8 +64,13 @@ claude mcp add --transport http opentune http://127.0.0.1:57349/mcp
 - `set_note_bounds`：用 `startSeconds` 同／或 `endSeconds` 改音符邊界。
 - `split_note`：用 `splitSeconds` 拆音符；拆完每邊至少要有 20 ms（按原聲時間）。
 - `merge_notes`：用 `nextNoteIndex` 合併右邊緊接嘅音符。
-- `set_correction_strength`：用 `retuneSpeed` 調 0–1 修音力度，即介面嘅 **Retune Speed**。唔可以改 vibrato 或其他參數。
+- `set_correction_strength`：用 `retuneSpeed` 調 0–1 修音力度，即介面嘅 **Retune Speed**。
+- `set_note_parameters`：可以改 vibrato 深度／頻率、漂移、Flex Tune 同 Humanize。`set_pitch_transition` 改音符之間嘅滑音；`reset_drawn_pitch` 清除該音符入面嘅手畫修音。
 
 時間用編輯器時間軸上嘅秒數。改咗編排或音符，就再用 `get_notes`；拆開或合併咗嘅音符唔可以喺同一次呼叫再用舊 index 改。
 
 有任何一步唔合法就全部唔會改。有改動嘅呼叫只會新增一個 undo 步驟，叫 **AI (MCP): edit_notes**。回覆有改動前後嘅音符、新版 `editRevision` 同改完嘅 `check` 結果。
+
+`edit_clip` 用同一套 `clipId` 同新版 `editRevision`，每次做一個手改操作。手畫曲線用 `draw_pitch`：畀 `startSeconds`、`endSeconds` 同按時間順序嘅 `points`（每點有 `timeSeconds` 同 `pitchHz`，頭尾要對應範圍）。仲可以畫音符、落線錨、擦除、刪除／還原音符、改音量、EQ、formant 同手動拉時間點。工具同欄位見[英文表格](MCP.md#let-a-local-client-edit-notes)。自動對齊冇開放。要 undo／redo，先用 `edit_history` 嘅 `list` 拎相應 ID，再用 `expectedId` 指定要還原邊一步。
+
+可以叫 AI 先用 `get_inst` 睇伴奏嘅片段位置，再用 `get_reference` 讀你喺 ARA 揀好嘅參考人聲（有和聲可以先喺介面切到隔離主唱，等分析完成），跟住用 `check` 比較、改音，再用 `check` 複查。伴奏工具唔會聽音訊或者自動認和弦。

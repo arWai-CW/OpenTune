@@ -9,7 +9,7 @@ namespace OpenTune::MCP {
 using CatalogProvider = std::function<std::optional<Catalog>()>;
 struct EditAccess {
     std::function<bool()> allowed;
-    std::function<std::optional<juce::var>(const juce::var&)> run;
+    std::function<std::optional<juce::var>(const juce::String&, const juce::var&)> run;
 };
 
 bool supportsProtocolVersion(const juce::String&);

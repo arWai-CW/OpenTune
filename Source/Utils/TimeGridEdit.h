@@ -31,6 +31,10 @@ std::shared_ptr<const TimeGridSnapshot> planTimeGridMoves(
     const std::vector<TimeGridHandleMove>& moves,
     const PitchCurveSnapshot* pitch = nullptr);
 
+std::shared_ptr<const TimeGridSnapshot> planTimeGridMoveFromTrim(
+    const std::shared_ptr<const TimeGridSnapshot>& original, std::uint64_t handleId,
+    double trimSourceSeconds, double targetSecondsFromTrim, const PitchCurveSnapshot* pitch = nullptr);
+
 std::shared_ptr<const TimeGridSnapshot> planTimeGridReset(
     const std::shared_ptr<const TimeGridSnapshot>& original,
     std::optional<juce::Range<double>> clipRange = std::nullopt);

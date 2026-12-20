@@ -238,6 +238,32 @@ std::shared_ptr<const TimeGridSnapshot> planTimeGridMoves(
     return changed ? original->withHandles(std::move(next)) : nullptr;
 }
 
+std::shared_ptr<const TimeGridSnapshot> planTimeGridMoveFromTrim(
+    const std::shared_ptr<const TimeGridSnapshot>& original, std::uint64_t handleId,
+    double trimSourceSeconds, double targetSecondsFromTrim, const PitchCurveSnapshot* pitch)
+{
+    if (!original)
+        return nullptr;
+    const auto& handles = original->handles();
+    for (std::size_t i = 1; i + 1 < handles.size(); ++i) {
+        const auto& handle = handles[i];
+        if (handle.id != handleId)
+            continue;
+        // Only this fraction of the handle's displacement changes its distance from the trim.
+        const double left = handles[i - 1].source_seconds;
+        const double right = handles[i + 1].source_seconds;
+        const double movableFraction = trimSourceSeconds <= handle.source_seconds
+            ? std::clamp((handle.source_seconds - trimSourceSeconds) / (handle.source_seconds - left), 0.0, 1.0)
+            : std::clamp((trimSourceSeconds - handle.source_seconds) / (right - handle.source_seconds), 0.0, 1.0);
+        if (movableFraction == 0.0)
+            return nullptr;
+        const double current = handle.output_seconds - original->tauForward(trimSourceSeconds);
+        const double target = handle.output_seconds + (targetSecondsFromTrim - current) / movableFraction;
+        return planTimeGridMoves(original, {{handleId, target}}, pitch);
+    }
+    return nullptr;
+}
+
 std::shared_ptr<const TimeGridSnapshot> planTimeGridReset(
     const std::shared_ptr<const TimeGridSnapshot>& original,
     std::optional<juce::Range<double>> clipRange)

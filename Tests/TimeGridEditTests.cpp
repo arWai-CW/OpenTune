@@ -834,6 +834,27 @@ bool checkShortNoteAnchorDragKeepsUnselectedHandlesFixed()
         && single->handles()[3].output_seconds == 0.415;
 }
 
+bool checkMoveFromTrim()
+{
+    const auto original = grid({
+        handle(1, 0.0, 0.0, HandleKind::ClipStart),
+        handle(2, 0.4, 0.4, HandleKind::UserAdded),
+        handle(3, 1.0, 1.0, HandleKind::ClipEnd)
+    });
+    const auto oldProjection = planTimeGridMoves(original, {{2, 0.5}});
+    if (!oldProjection || std::abs(oldProjection->handles()[1].output_seconds
+                                   - oldProjection->tauForward(0.2) - 0.25) > 1e-9)
+        return false;
+    const auto moved = planTimeGridMoveFromTrim(original, 2, 0.2, 0.3);
+    if (!moved || std::abs(moved->handles()[1].output_seconds - moved->tauForward(0.2) - 0.3) > 1e-9)
+        return false;
+
+    const auto boundary = planNoteBoundaryDrag(original, 0.6, 0.4, 1.0);
+    const auto warped = planTimeGridMoveFromTrim(boundary.grid, boundary.handleId, 0.5, 0.13);
+    return warped && std::abs(warped->tauForward(0.6) - warped->tauForward(0.5) - 0.13) < 1e-9
+        && !planTimeGridMoveFromTrim(original, 2, 0.4, 0.1);
+}
+
 bool checkVoicedDragMinimum()
 {
     const auto original = grid({
@@ -1422,6 +1443,10 @@ int main()
         return 1;
     }
     std::cout << "TimeGrid group drag keeps short-spaced unselected note anchors fixed.\n";
+    if (!checkMoveFromTrim()) {
+        std::cerr << "TimeGrid moves did not land at the requested distance from the source trim\n";
+        return 1;
+    }
     if (!checkNoteBoundaryDrag()) {
         std::cerr << "TimeGrid note-anchor locality, spacing or reuse failed\n";
         return 1;
