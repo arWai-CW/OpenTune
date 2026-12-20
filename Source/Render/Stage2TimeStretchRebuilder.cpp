@@ -80,7 +80,8 @@ bool Stage2TimeStretchRebuilder::rebuild(ContentRenderService& crs,
         input = &editedInput;
     }
 
-    auto output = stretcher->stretch(*input, *snapshot.timeGrid, snapshot.pitchCurve.get());
+    auto output = stretcher->stretch(*input, *snapshot.timeGrid, snapshot.pitchCurve.get(),
+        static_cast<float>(snapshot.pitchShiftSettings.getPitchRatio()));
     if (output.getNumSamples() == 0 || !isCurrentPublishedRequest())
         return false;
 

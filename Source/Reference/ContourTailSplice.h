@@ -6,8 +6,8 @@ namespace OpenTune {
 
 class ContourTailSplice {
 public:
-    ContourTailSplice(const PitchCurveSnapshot* pitch, double sampleRate)
-        : pitch_(pitch), sampleRate_(sampleRate) {}
+    ContourTailSplice(const PitchCurveSnapshot* pitch, double sampleRate, float originalPitchRatio)
+        : pitch_(pitch), sampleRate_(sampleRate), originalPitchRatio_(originalPitchRatio) {}
 
     bool shiftsMarkerContour(int anchor, int tail, int reset, int fade, int lag) const
     {
@@ -57,8 +57,8 @@ private:
         const int frame = static_cast<int>(pos);
         const auto read = [&](int i) {
             double hz = 0.0;
-            pitch_->forEachEffectiveF0Span(i, i + 1, 1.0f,
-                [&](int, const float* values, int, float) { hz = values[0]; });
+            pitch_->forEachEffectiveF0Span(i, i + 1, originalPitchRatio_,
+                [&](int, const float* values, int, float gain) { hz = values[0] * gain; });
             return hz > 0.0 && std::isfinite(hz)
                 ? std::log2(hz) : std::numeric_limits<double>::quiet_NaN();
         };
@@ -71,6 +71,7 @@ private:
 
     const PitchCurveSnapshot* pitch_;
     double sampleRate_;
+    float originalPitchRatio_;
 };
 
 }

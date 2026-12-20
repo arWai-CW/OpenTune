@@ -177,8 +177,8 @@ bool testContourTailSplice()
     }
     const PitchCurveSnapshot pitch(f0, {}, {}, 441, sampleRate);
     const PitchCurveSnapshot flat(std::vector<float>(100, 180.0f), {}, {}, 441, sampleRate);
-    const ContourTailSplice contour(&pitch, sampleRate);
-    const ContourTailSplice timingOnly(&flat, sampleRate);
+    const ContourTailSplice contour(&pitch, sampleRate, 1.0f);
+    const ContourTailSplice timingOnly(&flat, sampleRate, 1.0f);
     if (!(contour.penalty(22050, 23814, -882) > timingOnly.penalty(22050, 23814, -882)
           && timingOnly.penalty(22050, 23814, -882) > contour.penalty(22050, 23814, 0)))
         return false;
@@ -202,6 +202,25 @@ bool testContourTailSplice()
         && same(0, begin) && same(end, sampleRate - end)
         && alternative.getSample(0, marker - 1) == input.getSample(0, sourceMarker - 1)
         && alternative.getSample(0, marker) == input.getSample(0, sourceMarker);
+}
+
+bool testTransposedContourTailSplice()
+{
+    const PitchCurveSnapshot pitch(std::vector<float>(100, 220.0f), {},
+        {{50, 100, std::vector<float>(50, 220.0f)}}, 441, sampleRate);
+    const PitchCurveSnapshot materialized(std::vector<float>(100, 440.0f), {},
+        {{50, 100, std::vector<float>(50, 220.0f)}}, 441, sampleRate);
+    const ContourTailSplice contour(&pitch, sampleRate, 2.0f);
+    const ContourTailSplice withoutTranspose(&pitch, sampleRate, 1.0f);
+    const ContourTailSplice reference(&materialized, sampleRate, 1.0f);
+    constexpr int anchor = 54 * 441;
+    constexpr int tail = 52 * 441;
+    constexpr int lag = -5 * 441;
+    constexpr int fade = 353;
+    return contour.shiftsMarkerContour(anchor, tail, anchor, fade, lag)
+        && !withoutTranspose.shiftsMarkerContour(anchor, tail, anchor, fade, lag)
+        && contour.penalty(tail, anchor, lag) > withoutTranspose.penalty(tail, anchor, lag)
+        && contour.penalty(tail, anchor, lag) == reference.penalty(tail, anchor, lag);
 }
 
 bool testShortSpanPreservesPitch()
@@ -1463,6 +1482,10 @@ int main()
     }
     if (!testContourTailSplice()) {
         std::fputs("Contour tail selection did not honor contour, anchors or untouched spans\n", stderr);
+        return 1;
+    }
+    if (!testTransposedContourTailSplice()) {
+        std::fputs("Contour tail selection mixed raw and transposed pitch at a correction boundary\n", stderr);
         return 1;
     }
     if (!testStretchedSpansStayContinuous()) {

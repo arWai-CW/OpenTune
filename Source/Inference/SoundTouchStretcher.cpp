@@ -39,7 +39,8 @@ SoundTouchStretcher::SoundTouchStretcher(double sampleRate, int channels)
 SoundTouchStretcher::~SoundTouchStretcher() = default;
 
 juce::AudioBuffer<float> SoundTouchStretcher::stretch(const juce::AudioBuffer<float>& input,
-                                                    const TimeGridSnapshot& grid, const PitchCurveSnapshot* pitch)
+                                                    const TimeGridSnapshot& grid, const PitchCurveSnapshot* pitch,
+                                                    float originalPitchRatio)
 {
     if (grid.empty() || input.getNumChannels() != channels_ || input.getNumSamples() <= 0)
         return {};
@@ -219,7 +220,7 @@ juce::AudioBuffer<float> SoundTouchStretcher::stretch(const juce::AudioBuffer<fl
         int reset = outputFrames;
         const int tailFirst = std::max(head, std::max(outputFrames / 2, outputFrames - tailSearch));
         const int tailOrigin = sourceEnd - outputFrames;
-        const ContourTailSplice contour(pitch, sampleRate_);
+        const ContourTailSplice contour(pitch, sampleRate_, originalPitchRatio);
         const auto selectTail = [&](bool preferContour, double referenceEnergy) {
             double bestError = -1.0;
             int lastLag = 0;
