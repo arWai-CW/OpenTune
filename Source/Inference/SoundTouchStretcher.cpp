@@ -1,4 +1,5 @@
 #include "SoundTouchStretcher.h"
+#include "Reference/ContourTailSplice.h"
 #include "Reference/ShortSpanStretch.h"
 #include "Reference/TimeSpanVoicing.h"
 
@@ -216,61 +217,89 @@ juce::AudioBuffer<float> SoundTouchStretcher::stretch(const juce::AudioBuffer<fl
         int tail = outputFrames - fade - 1;
         int tailLag = 0;
         int reset = outputFrames;
-        double bestError = -1.0;
-        int lastLag = 0;
-        bool haveLast = false;
         const int tailFirst = std::max(head, std::max(outputFrames / 2, outputFrames - tailSearch));
-        for (int q = outputFrames - fade - 1; q >= tailFirst; --q) {
-            if (!unspliced(offset + q))
-                continue;
-            const int lagHere = static_cast<int>(std::lround(position[static_cast<size_t>(offset + q)]))
-                + outputFrames - q - sourceEnd;
-            if (haveLast && lagHere == lastLag)
-                continue;
-            haveLast = true;
-            lastLag = lagHere;
-            if (lagHere == 0) {
-                tail = q;
-                tailLag = 0;
-                reset = outputFrames;
-                bestError = 0.0;
-                break;
-            }
-            // Prefer short jumps: a long lag drops or repeats audible material.
-            const double jumpWeight = 1.0 + std::abs(lagHere) / static_cast<double>(toSample(0.02));
-            const int firstAt = sourceEnd - outputFrames;
-            const bool inside = firstAt + q + std::min(0, lagHere) >= 0
-                && sourceEnd + std::max(0, lagHere) <= inputFrames;
-            for (int k = q + fade; k + fade < outputFrames; k += 2) {
-                double error = 0.0;
-                for (int ch = 0; ch < channels_ && (bestError < 0.0 || error < bestError); ++ch) {
-                    if (inside) {
-                        const float* exact = input.getReadPointer(ch, firstAt + k);
-                        const float* shifted = exact + lagHere;
-                        float sum = 0.0f;
-                        for (int n = 0; n < fade; ++n) {
-                            const float d = shifted[n] - exact[n];
-                            sum += d * d;
-                        }
-                        error += sum * jumpWeight;
-                        continue;
-                    }
-                    for (int n = 0; n < fade; ++n) {
-                        const int at = firstAt + k + n;
-                        const double d = inputSample(ch, at + lagHere) - inputSample(ch, at);
-                        error += d * d * jumpWeight;
-                    }
-                }
-                if (bestError < 0.0 || error < bestError) {
-                    bestError = error;
-                    tail = q;
-                    tailLag = lagHere;
-                    reset = k;
-                }
-            }
-        }
         const int tailOrigin = sourceEnd - outputFrames;
-
+        const ContourTailSplice contour(pitch, sampleRate_);
+        const auto selectTail = [&](bool preferContour, double referenceEnergy) {
+            double bestError = -1.0;
+            int lastLag = 0;
+            bool haveLast = false;
+            for (int q = outputFrames - fade - 1; q >= tailFirst; --q) {
+                if (!unspliced(offset + q))
+                    continue;
+                const int lagHere = static_cast<int>(std::lround(position[static_cast<size_t>(offset + q)]))
+                    + outputFrames - q - sourceEnd;
+                if (haveLast && lagHere == lastLag)
+                    continue;
+                haveLast = true;
+                lastLag = lagHere;
+                if (lagHere == 0) {
+                    tail = q;
+                    tailLag = 0;
+                    reset = outputFrames;
+                    bestError = 0.0;
+                    break;
+                }
+                // Prefer short jumps: a long lag drops or repeats audible material.
+                const double jumpWeight = 1.0 + std::abs(lagHere) / static_cast<double>(toSample(0.02));
+                if (preferContour) {
+                    double error = 0.0;
+                    for (int ch = 0; ch < channels_; ++ch)
+                        for (int n = q; n < q + fade; ++n) {
+                            const double d = wsola(ch, n) - inputSample(ch, tailOrigin + n);
+                            error += d * d * jumpWeight;
+                        }
+                    error += referenceEnergy * contour.penalty(tailOrigin + q, tailOrigin + q + fade, lagHere);
+                    if (bestError < 0.0 || error < bestError) {
+                        bestError = error;
+                        tail = q;
+                        tailLag = 0;
+                        reset = outputFrames;
+                    }
+                }
+                const bool inside = tailOrigin + q + std::min(0, lagHere) >= 0
+                    && sourceEnd + std::max(0, lagHere) <= inputFrames;
+                for (int k = q + fade; k + fade < outputFrames; k += 2) {
+                    double error = 0.0;
+                    for (int ch = 0; ch < channels_ && (bestError < 0.0 || error < bestError); ++ch) {
+                        if (inside) {
+                            const float* exact = input.getReadPointer(ch, tailOrigin + k);
+                            const float* shifted = exact + lagHere;
+                            float sum = 0.0f;
+                            for (int n = 0; n < fade; ++n) {
+                                const float d = shifted[n] - exact[n];
+                                sum += d * d;
+                            }
+                            error += sum * jumpWeight;
+                            continue;
+                        }
+                        for (int n = 0; n < fade; ++n) {
+                            const int at = tailOrigin + k + n;
+                            const double d = inputSample(ch, at + lagHere) - inputSample(ch, at);
+                            error += d * d * jumpWeight;
+                        }
+                    }
+                    if (preferContour && (bestError < 0.0 || error < bestError))
+                        error += referenceEnergy * contour.penalty(tailOrigin + q, tailOrigin + k + fade, lagHere);
+                    if (bestError < 0.0 || error < bestError) {
+                        bestError = error;
+                        tail = q;
+                        tailLag = lagHere;
+                        reset = k;
+                    }
+                }
+            }
+        };
+        selectTail(false, 0.0);
+        if (contour.shiftsMarkerContour(sourceEnd, tailOrigin + tail, tailOrigin + reset, fade, tailLag)) {
+            double referenceEnergy = 0.0;
+            for (int ch = 0; ch < channels_; ++ch)
+                for (int n = 1; n <= fade; ++n) {
+                    const double sample = inputSample(ch, sourceEnd - n);
+                    referenceEnergy += sample * sample;
+                }
+            selectTail(true, referenceEnergy);
+        }
         for (int ch = 0; ch < channels_; ++ch) {
             auto* out = output.getWritePointer(ch, outputStart);
             for (int n = 0; n < outputFrames; ++n)

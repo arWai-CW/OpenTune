@@ -1,6 +1,7 @@
 #include "Inference/SoundTouchStretcher.h"
 #include "Inference/RenderCache.h"
 #include "Inference/TimeStretchCache.h"
+#include "Reference/ContourTailSplice.h"
 #include "Reference/TimingAlignment.h"
 #include "Reference/StandaloneVocalAlignment.h"
 #include "Reference/VocalAlignmentFeatures.h"
@@ -10,6 +11,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <string_view>
 #include <thread>
 
@@ -152,6 +154,54 @@ bool testUnvoicedShortCompressionKeepsMiddleTransient()
     SoundTouchStretcher stretcher(sampleRate, 1);
     const auto output = stretcher.stretch(input, *grid, &unvoiced);
     return output.getSample(0, std::lround(0.215 * sampleRate)) == 0.5f;
+}
+
+bool testContourTailSplice()
+{
+    const auto grid = TimeGridSnapshot::makeFromHandles({
+        {1, 0.0, 0.0, HandleKind::ClipStart},
+        {2, 0.38, 0.38, HandleKind::NoteBoundary},
+        {3, 0.54, 0.47, HandleKind::NoteBoundary},
+        {4, 0.70, 0.70, HandleKind::NoteBoundary},
+        {5, 1.0, 1.0, HandleKind::ClipEnd}
+    });
+    if (!grid)
+        return false;
+    juce::AudioBuffer<float> input(1, sampleRate);
+    std::vector<float> f0(100);
+    for (size_t i = 0; i < f0.size(); ++i)
+        f0[i] = 180.0f + 5.0f * i;
+    for (int s = 0; s < sampleRate; ++s) {
+        const double t = static_cast<double>(s) / sampleRate;
+        input.setSample(0, s, static_cast<float>(0.25 * std::sin(2.0 * pi * (180.0 * t + 250.0 * t * t))));
+    }
+    const PitchCurveSnapshot pitch(f0, {}, {}, 441, sampleRate);
+    const PitchCurveSnapshot flat(std::vector<float>(100, 180.0f), {}, {}, 441, sampleRate);
+    const ContourTailSplice contour(&pitch, sampleRate);
+    const ContourTailSplice timingOnly(&flat, sampleRate);
+    if (!(contour.penalty(22050, 23814, -882) > timingOnly.penalty(22050, 23814, -882)
+          && timingOnly.penalty(22050, 23814, -882) > contour.penalty(22050, 23814, 0)))
+        return false;
+    if (!contour.shiftsMarkerContour(23814, 22050, 23814 - 100, 353, -1323)
+        || timingOnly.shiftsMarkerContour(23814, 22050, 23814 - 100, 353, -1323)
+        || contour.shiftsMarkerContour(23814, 22050, 22050, 353, -1323))
+        return false;
+
+    SoundTouchStretcher stretcher(sampleRate, 1);
+    const auto current = stretcher.stretch(input, *grid);
+    const auto alternative = stretcher.stretch(input, *grid, &pitch);
+    const int begin = std::lround(0.38 * sampleRate);
+    const int marker = std::lround(0.47 * sampleRate);
+    const int sourceMarker = std::lround(0.54 * sampleRate);
+    const int end = std::lround(0.70 * sampleRate);
+    const auto same = [&](int start, int count) {
+        return std::memcmp(current.getReadPointer(0, start), alternative.getReadPointer(0, start),
+                           count * sizeof(float)) == 0;
+    };
+    return current.getNumSamples() == sampleRate && alternative.getNumSamples() == sampleRate
+        && same(0, begin) && same(end, sampleRate - end)
+        && alternative.getSample(0, marker - 1) == input.getSample(0, sourceMarker - 1)
+        && alternative.getSample(0, marker) == input.getSample(0, sourceMarker);
 }
 
 bool testShortSpanPreservesPitch()
@@ -1409,6 +1459,10 @@ int main()
     }
     if (!testShortSpanPreservesPitch()) {
         std::fputs("Short time-stretch span changed pitch or added a discontinuity\n", stderr);
+        return 1;
+    }
+    if (!testContourTailSplice()) {
+        std::fputs("Contour tail selection did not honor contour, anchors or untouched spans\n", stderr);
         return 1;
     }
     if (!testStretchedSpansStayContinuous()) {
