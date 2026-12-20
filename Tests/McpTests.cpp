@@ -352,6 +352,24 @@ bool testEditNotes(Catalog catalog)
         return false;
     clip.projection.timelineStartSeconds = 4;
 
+    const auto originalContent = clip.content;
+    auto keyedContent = std::make_shared<EditableContentSnapshot>(*originalContent);
+    keyedContent->detectedKey = {Key::D, Scale::Minor, 1.0f, Origin::Manual};
+    clip.content = keyedContent;
+    const auto staleResegment = juce::JSON::parse(String(R"({"clipId":"vocal-clip","op":"resegment_notes","editRevision":")")
+        + revision + R"(","startSeconds":4.1,"endSeconds":4.6,"noteSplitCents":80})");
+    bool rejectedKeyChange = false;
+    try {
+        checkedEditClip(catalog, staleResegment);
+    } catch (const std::invalid_argument&) {
+        rejectedKeyChange = true;
+    }
+    if (!rejectedKeyChange) {
+        std::fputs("FAIL: MCP accepted a stale resegment after a manual key change\n", stderr);
+        return false;
+    }
+    clip.content = originalContent;
+
     const auto response = call(R"([{"op":"set_target_pitch","noteIndex":0,"targetMidi":72},
         {"op":"set_correction_strength","noteIndex":0,"retuneSpeed":0.4},
         {"op":"set_note_parameters","noteIndex":0,"vibratoDepth":30,"pitchDriftScale":0.5},

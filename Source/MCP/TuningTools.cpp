@@ -440,6 +440,9 @@ String noteEditRevision(const Catalog& catalog, const Clip& clip)
           << static_cast<juce::uint64>(content.notesRevision) << ':'
           << static_cast<juce::uint64>(content.pitchRevision) << ':'
           << static_cast<juce::uint64>(content.timeGridRevision);
+    const auto& key = content.detectedKey;
+    if (key.origin == Origin::Manual && key.scale != Scale::Chromatic)
+        token << ":scale:" << static_cast<int>(key.root) << ':' << static_cast<int>(key.scale);
     String cleanup;
     for (const auto& region : content.vocalCleanup)
         cleanup << '|' << String(region.begin, 17) << ':' << String(region.end, 17) << ':'
