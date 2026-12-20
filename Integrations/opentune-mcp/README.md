@@ -2,6 +2,18 @@
 
 OpenTune Standalone 的本地 MCP stdio 服务。提供 45 个工具：44 个工具对应现有 Control API 方法，`instances_list` 发现本机实例。编辑、预览、撤销、dirty 和音频处理均由 OpenTune 的共享产品命令执行。
 
+## 使用原生 MCP 工具（包括手绘音高）
+
+在 OpenTune 的 **Preferences → MCP** 启用原生服务，再把以下命令配置为客户端的 stdio 命令：
+
+```sh
+node /absolute/path/opentune-mcp/dist/main.js --native-port 57349
+```
+
+默认端口：Standalone 为 `57349`，DAW 插件为 `57350`；若已更改端口，请使用 Preferences 中显示的端口。此模式只连接 `127.0.0.1`，不使用 Control API、`--discovery-dir` 或 `instanceId`。不加 `--native-port` 时继续使用下文的 Control API 模式。
+
+适配器直接转发原生工具定义及参数。先调用 `list_tracks`，再用 `get_notes` 取得 `editRevision`。启用 **Allow edits** 后，`edit_notes`、`edit_clip`（包括 `draw_pitch`）及 `edit_history` 可用；若客户端缓存工具列表，请刷新或重新连接。可用 `get_inst` 查看伴奏位置，`get_reference` 读取选定的 ARA 参考音高（如可用则包括隔离主唱），以及 `get_time_handles` 和 `get_cleanup_regions` 读取编辑目标。不会提供自动对齐。完整工具与参数见[原生 MCP 文档](../../docs/MCP.md)。
+
 ## 安装与启动
 
 环境：Node.js 24 LTS、启用了 Control API 的 OpenTune Standalone，以及 OpenTune 所需模型。客户端、MCP 服务与 OpenTune 使用同一台机器、同一用户。
