@@ -96,8 +96,12 @@ std::optional<var> dispatchRequest(const var& request, const CatalogProvider& pr
         return result(id, object({}));
     if (method == "tools/list") {
         auto tools = listTools();
-        if (edits.allowed && edits.allowed() && edits.run)
-            tools.getDynamicObject()->getProperty("tools").getArray()->add(noteEditTool());
+        if (edits.allowed && edits.allowed() && edits.run) {
+            auto* exposed = tools.getDynamicObject()->getProperty("tools").getArray();
+            exposed->add(noteEditTool());
+            exposed->add(clipEditTool());
+            exposed->add(historyTool());
+        }
         return result(id, tools);
     }
     if (method != "tools/call")
@@ -107,15 +111,16 @@ std::optional<var> dispatchRequest(const var& request, const CatalogProvider& pr
     const auto arguments = params.getProperty("arguments", object({}));
     if (!name.isString() || !arguments.isObject())
         return error(id, -32602, "tools/call requires a name and optional arguments object");
-    const bool isEdit = name == editNotesToolName;
+    const bool isEdit = name == editNotesToolName || name == editClipToolName || name == historyToolName;
     if (isEdit && (!edits.allowed || !edits.allowed() || !edits.run))
         return result(id, toolResult("MCP edits are off. Enable Allow edits in OpenTune Preferences → MCP.", true));
     if (!(name == "list_tracks" || name == "get_notes" || name == "get_original_f0"
-          || name == "get_corrected_f0" || name == "get_reference" || name == "get_inst" || name == "check" || isEdit))
+          || name == "get_corrected_f0" || name == "get_reference" || name == "get_inst"
+          || name == "get_time_handles" || name == "get_cleanup_regions" || name == "check" || isEdit))
         return error(id, -32602, "Unknown tool");
     try {
         if (isEdit) {
-            if (const auto changed = edits.run(arguments))
+            if (const auto changed = edits.run(name.toString(), arguments))
                 return result(id, toolResult(*changed));
             return result(id, toolResult("The OpenTune editor is unavailable. Read get_notes before retrying.", true));
         }

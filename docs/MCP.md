@@ -8,7 +8,7 @@ To change the port, enter a number from **1024 to 65535** and select **Apply por
 
 ## Connect an AI client
 
-This is a read-only, stateless Streamable HTTP endpoint on `127.0.0.1`. The examples use the standalone default. Use `http://127.0.0.1:57350/mcp` for the DAW plugin by default, or copy the URL in Preferences if you changed the port.
+This is a stateless Streamable HTTP endpoint on `127.0.0.1`, read-only by default. The examples use the standalone default. Use `http://127.0.0.1:57350/mcp` for the DAW plugin by default, or copy the URL in Preferences if you changed the port.
 
 **Claude Code**
 
@@ -60,6 +60,8 @@ Use a client on the same computer. Browser requests are not accepted; the endpoi
 | `get_original_f0` | Original analyzed contour, before pitch shift or correction |
 | `get_corrected_f0` | Effective contour after correction and global pitch shift |
 | `get_reference` | Selected ARA reference track and clips; pass `clipId` to read a reference contour |
+| `get_time_handles` | Manual warp handle IDs and timeline positions |
+| `get_cleanup_regions` | Breath and sibilant regions and their current gains |
 | `check` | One measurement record per voiced note, including flags and reference deltas where available |
 
 Times are in timeline seconds, including trim, placement, and timing edits. Contours return `[time, Hz]` pairs; `null` frequency means unvoiced. Supply `startSeconds`, `endSeconds`, and `frameHop` (in analysis frames, default 5) to select a contour window and resolution. Contour pages use `limit` (default 400, max 1000) and return `nextStartSeconds` when more frames remain. For tracks, clips and notes, `limit` defaults to 100 (max 200); continue using `trackOffset`, `clipOffset`, or note `offset`. Refresh the track/clip list after changing the arrangement. IDs belong to this session.
@@ -93,7 +95,36 @@ Call `get_notes` for the analyzed clip's `editRevision` and zero-based `noteInde
 | `split_note` | `splitSeconds` |
 | `merge_notes` | `nextNoteIndex` (the touching note to its right) |
 | `set_correction_strength` | `retuneSpeed`: 0–1 correction strength (the UI's Retune Speed) |
+| `set_note_parameters` | One or more of `retuneSpeed` (0–1), `vibratoDepth` (0–100), `vibratoRateHz` (3–12), `pitchDriftScale` (1 = unchanged, 0 = flat, negative = inverted), `flexTuneCents` (0–200), `humanize` (0–1) |
+| `set_pitch_transition` | `durationSeconds` (0–0.5 or null to reset); applies to the transition into the next note |
+| `reset_drawn_pitch` | Rebuild this note's correction without freehand or line-anchor pitch |
 
-Use timeline seconds. A split must leave at least 20 ms on each side in source time. Indices refer to the original notes for that revision; a note replaced by a split or merge cannot be used again in the same call. Refresh `get_notes` after any arrangement or note change and before editing new split or merged notes. Other parameters, including vibrato, are not editable through MCP.
+Use timeline seconds. A split must leave at least 20 ms on each side in source time. Indices refer to the original notes for that revision; a note replaced by a split or merge cannot be used again in the same call. Refresh `get_notes` after any arrangement or note change and before editing new split or merged notes.
 
 If any operation is invalid, none are applied. Each successful call that changes anything creates one undo step named **AI (MCP): edit_notes**. The response contains before/after note records, a fresh `editRevision`, and `check` measurements at the default thresholds for the edited notes.
+
+`edit_clip` takes one operation per call, with the same `clipId` and fresh `editRevision`:
+
+| Operation | Inputs in addition to `op`, `clipId`, and `editRevision` |
+| --- | --- |
+| `draw_pitch` | `startSeconds`, `endSeconds`, and 2–256 ordered `points` of `{timeSeconds, pitchHz}`. The first and last points must match the range endpoints. Uses log-pitch interpolation; unvoiced frames stay unvoiced. |
+| `draw_line_anchors` | Same fields, exactly two points. Uses the editor's semitone-snapped anchors and Retune Speed. OpenTune and Mix modes. |
+| `draw_note` | `startSeconds`, `endSeconds`, `pitchHz`. OpenTune and Mix modes. |
+| `erase` | `startSeconds`, `endSeconds`, and optional overlapping `noteIndices`. Like the eraser, this can clear original F0 as well as corrections. |
+| `delete_notes`, `restore_notes` | `noteIndices` |
+| `reset_note_edits` | `noteIndices` and `field` (`pitch`, `modulation`, `drift`, `transition`, or `all`). Mirrors the piano-roll Reset menu; `all` also resets the selected notes' timing and drawn pitch. |
+| `paste_notes` | `noteIndices` to copy within this clip, and destination `startSeconds` |
+| `set_note_gain`, `reset_note_gain` | `noteIndices` and `deltaDb`, or a single `noteIndex` to reset |
+| `set_note_eq` | `noteIndices` and `eq` (same shape as returned by `get_notes`; null removes EQ) |
+| `set_pitch_shift` | One or more of `semitones`, `cents`, `formantSemitones` (integers; omitted fields are preserved) |
+| `set_curve_parameter` | `startSeconds`, `endSeconds`, `parameter` (`retuneSpeed`, `vibratoDepth`, or `vibratoRateHz`), and `value` |
+| `resegment_notes` | `startSeconds`, `endSeconds`, and `noteSplitCents` (0–200) |
+| `snap_notes` | `noteIndices`, `root` (0–11, C = 0), and `scale` |
+| `set_cleanup_gain` | `kind` (`breath` or `sibilant`), `gainDb` (−36 to 0), and optional `regionIndex` from `get_cleanup_regions`; omit it to change all matching visible regions |
+| `insert_time_handle`, `move_time_handle`, `delete_time_handle` | `timeSeconds` to insert, `handleId` and `timeSeconds` to move, or `handleId` to delete |
+| `warp_note_boundary`, `reset_note_timing` | `noteIndex`, `edge` (`start` or `end`), and `timeSeconds` to warp, or `noteIndices` to reset |
+| `reset_timing`, `delete_all_time_handles` | No extra fields |
+
+Automatic timing alignment is not exposed. The manual timing calls only change positions or handles you explicitly specify. To undo or redo, first call `edit_history` with `{"op":"list"}`, then pass `op: "undo"` or `"redo"` with the matching `expectedId`. This is the same history used by the editor, including manual UI changes.
+
+For reference-guided correction, ask the AI to read `get_inst` for placement context, read `get_reference` for the chosen vocal contour (`variant` is `original` or `isolated_lead` when available), compare the target with `check`, then make explicit pitch edits and check the result again. The instrumental tool does not listen to the backing audio or extract chords.

@@ -134,8 +134,62 @@ var listNotes(const Catalog& catalog, const Clip& clip, Range range, int offset,
             }
             out.add(describeNote(clip, index));
         }
-    return object({{"clipId", clip.id}, {"notes", out}, {"hasMore", more},
-                   {"editRevision", noteEditRevision(catalog, clip)}});
+    auto result = object({{"clipId", clip.id}, {"notes", out}, {"hasMore", more},
+                         {"editRevision", noteEditRevision(catalog, clip)}});
+    if (clip.content && clip.content->timeGrid) {
+        const auto& shift = clip.content->pitchShiftSettings;
+        result.getDynamicObject()->setProperty("pitchShift", object({{"semitones", shift.semitone},
+            {"cents", shift.cents}, {"formantSemitones", shift.formantSemitones}}));
+    }
+    return result;
+}
+
+var readTimeHandles(const Clip& clip, Range range, int offset, int limit)
+{
+    Array out;
+    bool more = false;
+    if (clip.content && clip.content->timeGrid && range.valid())
+        for (const auto& handle : clip.content->timeGrid->handles()) {
+            const auto time = clip.projection.projectContentTimeToTimeline(handle.output_seconds);
+            if (time < range.start || time > range.end)
+                continue;
+            if (offset > 0) {
+                --offset;
+                continue;
+            }
+            if (out.size() == limit) {
+                more = true;
+                break;
+            }
+            out.add(object({{"handleId", String(static_cast<juce::uint64>(handle.id))},
+                            {"timeSeconds", time}, {"endpoint", handle.isEndpoint()}}));
+        }
+    return object({{"clipId", clip.id}, {"handles", out}, {"hasMore", more}});
+}
+
+var readCleanupRegions(const Clip& clip, Range range, int offset, int limit)
+{
+    Array out;
+    bool more = false;
+    if (clip.content && clip.content->timeGrid)
+        for (std::size_t i = 0; i < clip.content->vocalCleanup.size(); ++i) {
+            const auto& region = clip.content->vocalCleanup[i];
+            const auto visible = intersect(range, {toTimeline(clip, region.begin), toTimeline(clip, region.end)});
+            if (!visible.valid())
+                continue;
+            if (offset > 0) {
+                --offset;
+                continue;
+            }
+            if (out.size() == limit) {
+                more = true;
+                break;
+            }
+            out.add(object({{"regionIndex", static_cast<juce::int64>(i)}, {"startSeconds", visible.start},
+                {"endSeconds", visible.end}, {"kind", region.kind == VocalCleanup::Kind::Breath ? "breath" : "sibilant"},
+                {"gainDb", region.gainDb}}));
+        }
+    return object({{"clipId", clip.id}, {"regions", out}, {"hasMore", more}});
 }
 
 enum class CurveKind { original, corrected, reference };
@@ -158,9 +212,12 @@ var readCurve(const Clip& clip, Range range, int frameHop, int limit, CurveKind 
                 [&](int, const float* data, int, float gain) { hz = *data * gain; });
         out.add(Array{toTimeline(clip, timeline.timeAtFrame(frame)), hzOrNull(hz)});
     }
-    return object({{"clipId", clip.id}, {"available", true}, {"frames", out},
+    auto result = object({{"clipId", clip.id}, {"available", true}, {"frames", out},
                    {"nextStartSeconds", frame < frames.endFrameExclusive
                         ? var(toTimeline(clip, timeline.timeAtFrame(frame))) : var()}});
+    if (kind == CurveKind::reference)
+        result.getDynamicObject()->setProperty("variant", curve == clip.content->pitchCurve ? "original" : "isolated_lead");
+    return result;
 }
 
 struct Moments {
@@ -383,6 +440,12 @@ String noteEditRevision(const Catalog& catalog, const Clip& clip)
           << static_cast<juce::uint64>(content.notesRevision) << ':'
           << static_cast<juce::uint64>(content.pitchRevision) << ':'
           << static_cast<juce::uint64>(content.timeGridRevision);
+    String cleanup;
+    for (const auto& region : content.vocalCleanup)
+        cleanup << '|' << String(region.begin, 17) << ':' << String(region.end, 17) << ':'
+                << static_cast<int>(region.kind) << ':' << String(region.gainDb, 9)
+                << ':' << String(region.fadeInOffset, 17) << ':' << String(region.fadeOutOffset, 17);
+    token << ':' << String::toHexString(cleanup.hashCode64());
     return token;
 }
 
@@ -390,6 +453,17 @@ var describeNote(const Clip& clip, std::size_t index)
 {
     const auto& note = clip.content->notes[index];
     const auto visible = noteRange(clip, note);
+    var eq;
+    if (note.eq) {
+        constexpr const char* types[]{"lowCut", "lowShelf", "peak", "highShelf", "highCut"};
+        Array filters;
+        for (const auto& filter : note.eq->filters)
+            if (filter.isValid())
+                filters.add(object({{"type", types[static_cast<int>(filter.type)]},
+                    {"frequencyHz", filter.frequencyHz}, {"gainDb", filter.gainDb}, {"q", filter.q},
+                    {"paletteSlot", filter.paletteSlot}, {"bypassed", filter.bypassed}}));
+        eq = object({{"active", note.eq->active}, {"filters", filters}});
+    }
     return object({{"noteIndex", static_cast<juce::int64>(index)},
                    {"startSeconds", visible.start}, {"endSeconds", visible.end},
                    {"pitchHz", hzOrNull(note.pitch)}, {"targetHz", hzOrNull(note.getAdjustedPitch())},
@@ -397,7 +471,8 @@ var describeNote(const Clip& clip, std::size_t index)
                    {"pitchOffsetSemitones", note.pitchOffset}, {"retuneSpeed", note.retuneSpeed},
                    {"vibratoDepth", note.vibratoDepth}, {"vibratoRateHz", note.vibratoRate},
                    {"pitchDriftScale", note.pitchDriftScale}, {"flexTuneCents", note.flexTuneCents},
-                   {"humanize", note.humanize}, {"outgoingTransitionSeconds", note.outgoingTransitionSeconds}});
+                   {"humanize", note.humanize}, {"outgoingTransitionSeconds", note.outgoingTransitionSeconds},
+                   {"gainDb", clip.content->volumeEnvelope.evalNoteGain(note.startTime, note.endTime)}, {"eq", eq}});
 }
 
 var checkEditedNotes(const Catalog& catalog, const Clip& clip, const std::vector<std::size_t>& indices)
@@ -434,6 +509,10 @@ var listTools()
              properties(true, false), {"clipId"}),
         tool("get_reference", "List the selected ARA reference track, or read its F0 by clipId.",
              properties(true, false)),
+        tool("get_time_handles", "Read manual time-grid handle IDs and their editor timeline positions.",
+             properties(false, false), {"clipId"}),
+        tool("get_cleanup_regions", "Read analyzed breath and sibilant regions and their existing gain.",
+             properties(false, false), {"clipId"}),
         tool("get_inst", "Read metadata for the existing accompaniment track selected by trackId.",
              object({{"trackId", type("string")}, {"clipOffset", type("integer")}, {"limit", type("integer")}}), {"trackId"}),
         tool("check", "Measure tuning deviations and reference mismatches by placed note.",
@@ -496,6 +575,10 @@ var callTool(const Catalog& catalog, const String& name, const var& args)
     const auto limit = integer(args, "limit", 100, 1, 200);
     if (name == "get_notes")
         return listNotes(catalog, clip, range, offset, limit);
+    if (name == "get_time_handles")
+        return readTimeHandles(clip, intersect(range, clipRange(clip)), offset, limit);
+    if (name == "get_cleanup_regions")
+        return readCleanupRegions(clip, intersect(range, clipRange(clip)), offset, limit);
     if (name == "check")
         return check(catalog, clip, args, range, offset, limit);
     throw std::invalid_argument("Unknown tool");

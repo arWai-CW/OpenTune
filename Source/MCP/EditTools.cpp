@@ -113,10 +113,45 @@ public:
                 edit.pitchOffset = edit.targetMidi - PitchUtils::freqToMidi(note.pitch);
             }
             setValue(edit, false);
-        } else if (action == "set_correction_strength") {
+        } else if (action == "set_note_parameters" || action == "set_correction_strength") {
             ContentNoteValueEdit edit{ContentNoteValueEdit::Kind::Parameters, index};
-            edit.retuneSpeed = number(input, "retuneSpeed", 0, 1);
-            setValue(edit, true);
+            if (action == "set_correction_strength" || input.hasProperty("retuneSpeed"))
+                edit.retuneSpeed = number(input, "retuneSpeed", 0, 1);
+            if (input.hasProperty("vibratoDepth"))
+                edit.vibratoDepth = number(input, "vibratoDepth", 0, 100);
+            if (input.hasProperty("vibratoRateHz"))
+                edit.vibratoRate = number(input, "vibratoRateHz", 3, 12);
+            if (input.hasProperty("pitchDriftScale"))
+                edit.pitchDriftScale = number(input, "pitchDriftScale", -100, 100);
+            if (input.hasProperty("flexTuneCents"))
+                edit.flexTuneCents = number(input, "flexTuneCents", 0, Note::kMaxFlexTuneCents);
+            if (input.hasProperty("humanize"))
+                edit.humanize = number(input, "humanize", 0, 1);
+            require(edit.retuneSpeed || edit.vibratoDepth || edit.vibratoRate
+                    || edit.pitchDriftScale || edit.flexTuneCents || edit.humanize,
+                    "Provide at least one note parameter");
+            setValue(edit, action == "set_correction_strength");
+        } else if (action == "reset_drawn_pitch") {
+            const auto ranges = ContentEditCommands::noteFrameRanges(*working_.pitchCurve, working_.notes, {index});
+            if (const auto plan = ContentEditCommands::planNoteCorrectionInRanges(
+                    working_, working_.notes, ranges, {}, defaultRetuneSpeed_, {}, false, &ranges)) {
+                mark(index);
+                working_.pitchCurve = plan->curve;
+                writes_.insert(writes_.end(), plan->writes.begin(), plan->writes.end());
+            }
+        } else if (action == "set_pitch_transition") {
+            require(input.hasProperty("durationSeconds"), "Provide durationSeconds (null resets it)");
+            require(index + 1 < working_.notes.size() && visible(clip_, working_.notes[index + 1]),
+                    "A pitch transition needs a following visible note");
+            auto notes = working_.notes;
+            notes[index].outgoingTransitionSeconds = input["durationSeconds"].isVoid()
+                ? -1.0 : number(input, "durationSeconds", 0, PitchCurve::kMaxOutgoingTransitionSeconds);
+            const auto ranges = PitchCurve::outgoingTransitionEditRanges(
+                working_.notes, notes, F0Timeline::forCurve(*working_.pitchCurve), defaultRetuneSpeed_);
+            if (ranges.empty())
+                return;
+            mark(index);
+            correct(std::move(notes), ranges, false);
         } else if (action == "set_note_bounds") {
             const bool hasStart = input.getDynamicObject()->hasProperty("startSeconds");
             const bool hasEnd = input.getDynamicObject()->hasProperty("endSeconds");
@@ -292,7 +327,13 @@ var noteEditTool()
         operation("merge_notes", object({{"nextNoteIndex", index}}), {"nextNoteIndex"}),
         operation("set_correction_strength", object({{"retuneSpeed", object({
                   {"type", "number"}, {"minimum", 0}, {"maximum", 1},
-                  {"description", "0–1 correction strength (the UI's Retune Speed)."}})}}), {"retuneSpeed"})
+                  {"description", "0–1 correction strength (the UI's Retune Speed)."}})}}), {"retuneSpeed"}),
+        operation("set_note_parameters", object({{"retuneSpeed", type("number")}, {"vibratoDepth", type("number")},
+                  {"vibratoRateHz", type("number")}, {"pitchDriftScale", type("number")},
+                  {"flexTuneCents", type("number")}, {"humanize", type("number")}}), {}),
+        operation("reset_drawn_pitch", object({}), {}),
+        operation("set_pitch_transition", object({{"durationSeconds", object({{"type", Array{"number", "null"}},
+                  {"description", "0–0.5 seconds, or null to reset to the default."}})}}), {"durationSeconds"})
     };
     return object({{"name", editNotesToolName},
                    {"description", "Edit one clip's notes with one undo step. Read get_notes for its editRevision and note indices first. Use editor timeline seconds."},
@@ -304,8 +345,94 @@ var noteEditTool()
                    {"annotations", object({{"readOnlyHint", false}, {"openWorldHint", false}})}});
 }
 
-var editNotes(Catalog catalog, const var& args, float defaultRetuneSpeed,
-              bool shiftManualWithPitchMoves, const NoteEditCommit& commit)
+var clipEditTool()
+{
+    const auto type = [](const char* value) { return object({{"type", value}}); };
+    const auto choices = [](Array values) { return object({{"type", "string"}, {"enum", values}}); };
+    const auto edit = [&](Array names, var fields, Array required) {
+        auto* props = fields.getDynamicObject();
+        props->setProperty("op", choices(std::move(names)));
+        props->setProperty("clipId", type("string"));
+        props->setProperty("editRevision", type("string"));
+        required.add("op");
+        required.add("clipId");
+        required.add("editRevision");
+        return object({{"type", "object"}, {"properties", fields}, {"required", required},
+                       {"additionalProperties", false}});
+    };
+    const auto timed = [&](var fields) {
+        fields.getDynamicObject()->setProperty("startSeconds", type("number"));
+        fields.getDynamicObject()->setProperty("endSeconds", type("number"));
+        return fields;
+    };
+    const auto indices = object({{"type", "array"}, {"minItems", 1}, {"maxItems", 64}, {"uniqueItems", true},
+        {"items", object({{"type", "integer"}, {"minimum", 0}})}});
+    const auto points = [&](int maxPoints) { return object({{"type", "array"}, {"minItems", 2}, {"maxItems", maxPoints},
+        {"items", object({{"type", "object"}, {"properties", object({
+            {"timeSeconds", type("number")}, {"pitchHz", type("number")}})},
+            {"required", Array{"timeSeconds", "pitchHz"}}})}}); };
+    const auto eq = object({{"type", Array{"object", "null"}}, {"properties", object({
+        {"active", type("boolean")}, {"filters", object({{"type", "array"}, {"minItems", 1}, {"maxItems", kEqMaxFilters},
+            {"items", object({{"type", "object"}, {"properties", object({
+                {"type", choices({"lowCut", "lowShelf", "peak", "highShelf", "highCut"})},
+                {"frequencyHz", type("number")}, {"gainDb", type("number")}, {"q", type("number")},
+                {"paletteSlot", type("integer")}, {"bypassed", type("boolean")}})},
+                {"required", Array{"type", "frequencyHz", "gainDb", "q", "paletteSlot"}}})}})}})},
+        {"required", Array{"active", "filters"}}});
+    const Array operations{
+        edit({"draw_pitch"}, timed(object({{"points", points(256)}})),
+             {"startSeconds", "endSeconds", "points"}),
+        edit({"draw_line_anchors"}, timed(object({{"points", points(2)}})),
+             {"startSeconds", "endSeconds", "points"}),
+        edit({"draw_note"}, timed(object({{"pitchHz", type("number")}})), {"startSeconds", "endSeconds", "pitchHz"}),
+        edit({"erase"}, timed(object({{"noteIndices", indices}})), {"startSeconds", "endSeconds"}),
+        edit({"delete_notes", "restore_notes"}, object({{"noteIndices", indices}}), {"noteIndices"}),
+        edit({"reset_note_edits"}, object({{"noteIndices", indices},
+             {"field", choices({"pitch", "modulation", "drift", "transition", "all"})}}), {"noteIndices", "field"}),
+        edit({"paste_notes"}, object({{"noteIndices", indices}, {"startSeconds", type("number")}}),
+             {"noteIndices", "startSeconds"}),
+        edit({"set_note_gain"}, object({{"noteIndices", indices}, {"deltaDb", type("number")}}),
+             {"noteIndices", "deltaDb"}),
+        edit({"reset_note_gain"}, object({{"noteIndex", type("integer")}}), {"noteIndex"}),
+        edit({"set_note_eq"}, object({{"noteIndices", indices}, {"eq", eq}}), {"noteIndices", "eq"}),
+        edit({"set_pitch_shift"}, object({{"semitones", type("integer")}, {"cents", type("integer")},
+             {"formantSemitones", type("integer")}}), {}),
+        edit({"set_curve_parameter"}, timed(object({{"parameter", choices(
+             {"retuneSpeed", "vibratoDepth", "vibratoRateHz"})},
+             {"value", type("number")}})), {"startSeconds", "endSeconds", "parameter", "value"}),
+        edit({"resegment_notes"}, timed(object({{"noteSplitCents", type("number")}})),
+             {"startSeconds", "endSeconds", "noteSplitCents"}),
+        edit({"set_cleanup_gain"}, object({{"kind", choices({"breath", "sibilant"})},
+             {"regionIndex", type("integer")}, {"gainDb", type("number")}}), {"kind", "gainDb"}),
+        edit({"snap_notes"}, object({{"noteIndices", indices}, {"root", type("integer")},
+             {"scale", choices({"chromatic", "major", "minor", "harmonicMinor", "dorian", "mixolydian",
+                                 "pentatonicMajor", "pentatonicMinor"})}}), {"noteIndices", "root", "scale"}),
+        edit({"insert_time_handle"}, object({{"timeSeconds", type("number")}}), {"timeSeconds"}),
+        edit({"move_time_handle"}, object({{"handleId", type("string")}, {"timeSeconds", type("number")}}),
+             {"handleId", "timeSeconds"}),
+        edit({"delete_time_handle"}, object({{"handleId", type("string")}}), {"handleId"}),
+        edit({"warp_note_boundary"}, object({{"noteIndex", type("integer")}, {"edge", choices({"start", "end"})},
+             {"timeSeconds", type("number")}}), {"noteIndex", "edge", "timeSeconds"}),
+        edit({"reset_note_timing"}, object({{"noteIndices", indices}}), {"noteIndices"}),
+        edit({"reset_timing", "delete_all_time_handles"}, object({}), {})
+    };
+    return object({{"name", editClipToolName},
+        {"description", "Apply one manual editor operation to one clip with one undo step. Read get_notes for the current editRevision. All times are editor timeline seconds. Draw points are ordered and include both range endpoints. No automatic alignment."},
+        {"inputSchema", object({{"type", "object"}, {"oneOf", operations}})},
+        {"annotations", object({{"readOnlyHint", false}, {"openWorldHint", false}})}});
+}
+
+var historyTool()
+{
+    return object({{"name", historyToolName},
+        {"description", "Inspect or replay shared editor history. For undo or redo, pass the matching ID from a fresh list call."},
+        {"inputSchema", object({{"type", "object"}, {"properties", object({
+            {"op", object({{"type", "string"}, {"enum", Array{"list", "undo", "redo"}}})},
+            {"expectedId", object({{"type", "string"}})}})}, {"required", Array{"op"}}})},
+        {"annotations", object({{"readOnlyHint", false}, {"openWorldHint", false}})}});
+}
+
+Clip& checkedEditClip(Catalog& catalog, const var& args)
 {
     const auto id = args.getProperty("clipId", {});
     require(id.isString(), "clipId must be a string");
@@ -319,7 +446,71 @@ var editNotes(Catalog catalog, const var& args, float defaultRetuneSpeed,
     require(revision.isString() && current.isNotEmpty() && revision.toString() == current,
             "Stale or missing editRevision; read get_notes again");
     require(clip.projection.isValid() && clip.content->timeGrid && clip.content->hasUsableOriginalF0(),
-            "Analyze the clip before editing its notes");
+            "Analyze the clip before editing it");
+    return clip;
+}
+
+double editNumber(const var& args, const char* key, double min, double max)
+{
+    return number(args, key, min, max);
+}
+
+double editSourceTime(const Clip& clip, const var& args, const char* key)
+{
+    return sourceTime(clip, args, key);
+}
+
+std::vector<ManualCorrectionOp> planCurveEdit(const Clip& clip, const var& args,
+    AudioEditingScheme::Scheme scheme, const NoteGeneratorParams& params)
+{
+    const double start = number(args, "startSeconds", clip.projection.timelineStartSeconds,
+                                clip.projection.timelineEndSeconds());
+    const double end = number(args, "endSeconds", start, clip.projection.timelineEndSeconds());
+    require(end > start, "endSeconds must be after startSeconds");
+    const auto pointData = args.getProperty("points", {});
+    const auto* points = pointData.getArray();
+    const bool line = args["op"].toString() == "draw_line_anchors";
+    require(points && points->size() >= 2 && points->size() <= (line ? 2 : 256),
+            "Supply 2 to 256 points for a freehand stroke, or exactly 2 for line anchors");
+    std::vector<LineAnchor> anchors;
+    anchors.reserve(static_cast<std::size_t>(points->size()));
+    for (const auto& point : *points) {
+        const auto time = number(point, "timeSeconds", start, end);
+        const auto hz = static_cast<float>(number(point, "pitchHz", 20, 20000));
+        require(anchors.empty() || time > anchors.back().time, "Points must be in strictly increasing time order");
+        anchors.push_back({time, hz});
+    }
+    require(anchors.front().time == start && anchors.back().time == end,
+            "The first and last points must match startSeconds and endSeconds");
+    const auto& curve = *clip.content->pitchCurve;
+    const auto timeline = F0Timeline::forCurve(curve);
+    PitchCorrectionSegment::ParameterSnapshot parameters;
+    parameters.retuneSpeed = params.retuneSpeed;
+    parameters.vibratoDepth = params.vibratoDepth;
+    parameters.vibratoRate = params.vibratoRate;
+    const auto beginSource = sourceTime(clip, args, "startSeconds");
+    const auto endSource = sourceTime(clip, args, "endSeconds");
+    if (line) {
+        require(AudioEditingScheme::allowsTuneDrawingTools(scheme), "Line anchors require OpenTune or Mix mode");
+        return planLineAnchorOps(scheme, curve.getOriginalF0(), timeline,
+            {beginSource, PitchUtils::snapToNearestSemitoneHz(anchors.front().freq)},
+            {endSource, PitchUtils::snapToNearestSemitoneHz(anchors.back().freq)}, params.retuneSpeed, parameters);
+    }
+    const auto range = timeline.nonEmptyRangeForTimes(beginSource, endSource);
+    auto right = anchors.begin() + 1;
+    return planManualCorrectionOps(scheme, curve.getOriginalF0(), range, [&](int frame) {
+        const auto time = std::clamp(toTimeline(clip, timeline.timeAtFrame(frame)), start, end);
+        while (right + 1 != anchors.end() && right->time < time)
+            ++right;
+        const auto& left = *(right - 1);
+        return interpolateLogF0(left.freq, right->freq, static_cast<float>((time - left.time) / (right->time - left.time)));
+    }, PitchCorrectionSegment::Source::HandDraw, parameters);
+}
+
+var editNotes(Catalog catalog, const var& args, float defaultRetuneSpeed,
+              bool shiftManualWithPitchMoves, const NoteEditCommit& commit)
+{
+    auto& clip = checkedEditClip(catalog, args);
     const auto operations = args.getProperty("operations", {});
     const auto* list = operations.getArray();
     require(list && !list->isEmpty() && list->size() <= maxOperations, "operations must contain 1 to 32 edits");
