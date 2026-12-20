@@ -19,7 +19,6 @@
 
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <juce_audio_basics/juce_audio_basics.h>
-#include "Utils/PlayHeadPresentation.h"
 #include "Plugin/ReaperPlayheadPresentation.h"
 #include "ViewMapper.h"
 #include "PianoRoll/PitchOverview.h"
@@ -275,7 +274,6 @@ public:
                                    std::optional<float> pixelsPerSemitone);
     /** 立即吐出尚未防抖到期的縮放記憶通知（Editor 析构前呼叫，避免尾值遺失）。 */
     void flushZoomMemoryNotification();
-    bool hasRememberedZoomActive() const noexcept { return zoomMemoryActive_; }
 
     void setRetuneSpeed(float speed) { currentRetuneSpeed_ = speed; }
     float getCurrentRetuneSpeed() const { return currentRetuneSpeed_; }
@@ -661,7 +659,6 @@ private:
     ScrollMode scrollMode_ = ScrollMode::Page;
 
     const PlayHeadState& playHeadState_;
-    PlayHeadPresenter playHeadPresenter_;
     UndoManager& undoManager_;
     SpectrumReader spectrumReader_;
     bool lastObservedPlayHeadPlaying_{false};

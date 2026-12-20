@@ -69,13 +69,6 @@ struct PlayHeadPresentationProjection
         bool     valid        = false;
         double   blockStart   = 0.0;
 
-        double projectUncappedAt(double nowClockSeconds) const
-        {
-            if (!valid) return 0.0;
-            const double elapsed = nowClockSeconds - anchorClock;
-            return anchorPosition + (elapsed > 0.0 ? elapsed : 0.0);
-        }
-
         double projectAt(double nowClockSeconds) const
         {
             if (!valid) return 0.0;
