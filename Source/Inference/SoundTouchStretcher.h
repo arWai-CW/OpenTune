@@ -15,7 +15,8 @@ public:
     ~SoundTouchStretcher();
 
     juce::AudioBuffer<float> stretch(const juce::AudioBuffer<float>& input,
-                                    const TimeGridSnapshot& grid, const PitchCurveSnapshot* pitch = nullptr);
+                                    const TimeGridSnapshot& grid, const PitchCurveSnapshot* pitch = nullptr,
+                                    float originalPitchRatio = 1.0f);
 
 private:
     std::unique_ptr<soundtouch::SoundTouch> impl_;
