@@ -1300,10 +1300,6 @@ private:
             const auto bounds = getLocalBounds();
             return {bounds.getRight() - badgeSize, bounds.getBottom() - badgeSize, badgeSize, badgeSize};
         }
-        bool isBadgeArea(juce::Point<int> position) const
-        {
-            return badgeArea().contains(position);
-        }
         void paintButton(juce::Graphics& g, bool highlighted, bool) override
         {
             const auto bounds = getLocalBounds().toFloat().reduced(1.0f);
