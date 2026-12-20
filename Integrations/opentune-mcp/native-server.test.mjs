@@ -38,10 +38,27 @@ test('native mode forwards schemas, arguments and edit gating over stdio', async
   });
   upstream.listen(0, '127.0.0.1');
   await once(upstream, 'listening');
+  let proxyRequests = 0;
+  const proxy = createServer((_req, res) => {
+    proxyRequests++;
+    res.writeHead(502).end();
+  });
+  proxy.on('connect', (_req, socket) => {
+    proxyRequests++;
+    socket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n');
+  });
+  proxy.listen(0, '127.0.0.1');
+  await once(proxy, 'listening');
+  const proxyUrl = `http://127.0.0.1:${proxy.address().port}`;
   const client = new Client({ name: 'test', version: '1.0.0' });
-  t.after(async () => { await client.close(); await new Promise(resolve => upstream.close(resolve)); });
+  t.after(async () => {
+    await client.close();
+    await Promise.all([new Promise(resolve => upstream.close(resolve)), new Promise(resolve => proxy.close(resolve))]);
+    assert.equal(proxyRequests, 0, 'native MCP requests must bypass the environment proxy');
+  });
   await client.connect(new StdioClientTransport({
     command: process.execPath, args: [main, '--native-port', String(upstream.address().port)],
+    env: { NODE_USE_ENV_PROXY: '1', HTTP_PROXY: proxyUrl, http_proxy: proxyUrl, NO_PROXY: '', no_proxy: '' },
   }));
   assert.deepEqual((await client.listTools()).tools, reads);
   const args = { op: 'draw_pitch', clipId: 'vocal', editRevision: 'opaque:revision',
