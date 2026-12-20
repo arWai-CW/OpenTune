@@ -12,6 +12,7 @@ struct Clip {
     std::shared_ptr<const EditableContentSnapshot> content;
     std::shared_ptr<const PitchCurveSnapshot> referenceCurve;
     ContentKey key{};
+    std::optional<double> trimSourceSeconds{};
 };
 
 struct Track {

@@ -127,7 +127,7 @@ Catalog standaloneCatalog(OpenTuneAudioProcessor& processor)
                                                                : placement.clipInSeconds;
                 catalog.clips.push_back({identifier("clip-", placement.placementId), trackId, placement.name,
                     {placement.timelineStartSeconds, placement.durationSeconds, start, placement.durationSeconds},
-                    std::move(content), {}, placement.contentKey});
+                    std::move(content), {}, placement.contentKey, placement.clipInSeconds});
             }
         }
     return catalog;
@@ -439,6 +439,13 @@ juce::var applyEditorClipEdit(OpenTuneAudioProcessor& processor, Catalog catalog
             return p.projectTimelineTimeToContent(
                 editNumber(args, "timeSeconds", p.timelineStartSeconds, p.timelineEndSeconds()));
         };
+        const auto moveHandle = [&](const std::shared_ptr<const TimeGridSnapshot>& working,
+                                    std::uint64_t id, double target) {
+            if (clip.trimSourceSeconds)
+                return planTimeGridMoveFromTrim(working, id, *clip.trimSourceSeconds,
+                    target - p.contentStartSeconds, before->pitchCurve.get());
+            return planTimeGridMoves(working, {{id, target}}, before->pitchCurve.get());
+        };
         std::shared_ptr<const TimeGridSnapshot> next;
         if (op == "insert_time_handle") {
             next = planTimeGridInsert(grid, outputTime()).snapshot;
@@ -454,7 +461,7 @@ juce::var applyEditorClipEdit(OpenTuneAudioProcessor& processor, Catalog catalog
                     && handle->output_seconds <= p.contentStartSeconds + p.contentDurationSeconds,
                     "Unknown or non-editable handle; read get_time_handles");
             next = op == "move_time_handle"
-                ? planTimeGridMoves(grid, {{handle->id, outputTime()}}, before->pitchCurve.get())
+                ? moveHandle(grid, handle->id, outputTime())
                 : planTimeGridDelete(grid, handle->id).snapshot;
         } else {
             const auto range = key.domainKind == DomainKind::ARAAudioModification
@@ -485,7 +492,7 @@ juce::var applyEditorClipEdit(OpenTuneAudioProcessor& processor, Catalog catalog
                     }
                     const auto plan = planNoteBoundaryDrag(grid, source, leftPin, rightPin);
                     require(plan.grid != nullptr, "Cannot create a handle for this note boundary");
-                    next = planTimeGridMoves(plan.grid, {{plan.handleId, target}}, before->pitchCurve.get());
+                    next = moveHandle(plan.grid, plan.handleId, target);
                 }
             }
         }
@@ -495,6 +502,10 @@ juce::var applyEditorClipEdit(OpenTuneAudioProcessor& processor, Catalog catalog
         throw std::invalid_argument("Unknown clip edit; automatic timing alignment is not exposed");
     }
     require(after != nullptr, "OpenTune could not commit the edit. Read get_notes before retrying.");
+    if (after->timeGrid != before->timeGrid)
+        for (auto& placement : catalog.clips)
+            if (placement.key == key && placement.trimSourceSeconds)
+                placement.projection.contentStartSeconds = after->timeGrid->tauForward(*placement.trimSourceSeconds);
     clip.content = after;
     return object({{"clipId", clip.id}, {"changed", after != before},
                    {"editRevision", noteEditRevision(catalog, clip)}});
