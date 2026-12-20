@@ -3,6 +3,7 @@
 #include "PluginProcessor.h"
 #include "Formant/EnvelopeWarp.h"
 #include "Utils/NoteDraftEdit.h"
+#include "Utils/ScaleUiMapping.h"
 #include "Utils/TimeGridEdit.h"
 
 #include <stdexcept>
@@ -387,7 +388,8 @@ juce::var applyEditorClipEdit(OpenTuneAudioProcessor& processor, Catalog catalog
             PitchControlConfig::kMinNoteSplitCents, PitchControlConfig::kMaxNoteSplitCents));
         const auto range = frameRange();
         if (!range.isEmpty()) {
-            const auto result = commands->commitAutoTuneRangesUndoable(key, {range}, tuning, std::nullopt, description);
+            const auto result = commands->commitAutoTuneRangesUndoable(
+                key, {range}, tuning, makeScaleSnapConfig(before->detectedKey), description);
             after = result.status == ContentAutoTuneRangesCommitResult::Status::NothingGenerated ? before
                 : result.status == ContentAutoTuneRangesCommitResult::Status::Committed ? result.commit.snapshot : nullptr;
         }
