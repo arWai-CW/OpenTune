@@ -387,7 +387,7 @@ juce::var applyEditorClipEdit(OpenTuneAudioProcessor& processor, Catalog catalog
             PitchControlConfig::kMinNoteSplitCents, PitchControlConfig::kMaxNoteSplitCents));
         const auto range = frameRange();
         if (!range.isEmpty()) {
-            const auto result = commands->commitAutoTuneRangesUndoable(key, {range}, tuning, std::nullopt, description, mix);
+            const auto result = commands->commitAutoTuneRangesUndoable(key, {range}, tuning, std::nullopt, description);
             after = result.status == ContentAutoTuneRangesCommitResult::Status::NothingGenerated ? before
                 : result.status == ContentAutoTuneRangesCommitResult::Status::Committed ? result.commit.snapshot : nullptr;
         }
