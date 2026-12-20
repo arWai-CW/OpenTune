@@ -64,6 +64,8 @@ To control local OpenTune from OpenCode, Claude Code, or Codex CLI, see the [MCP
 
 To analyze tuning with the built-in read-only MCP server, see the setup guide in [English](docs/MCP.md) or [Cantonese](docs/MCP.zh-HK.md).
 
+Taking over this fork? Start with the [handoff notes and improvement plan](docs/HANDOFF.md) (Cantonese).
+
 
 ## 💻 Supported CPUs and GPUs
 
