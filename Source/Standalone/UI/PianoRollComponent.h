@@ -22,6 +22,7 @@
 #include "Plugin/ReaperPlayheadPresentation.h"
 #include "ViewMapper.h"
 #include "PianoRoll/PitchOverview.h"
+#include "PianoRoll/ToolSelectionBar.h"
 #include "ToolIds.h"
 #include "UIColors.h"
 #include "Utils/F0Timeline.h"
@@ -690,12 +691,7 @@ private:
     ToolId currentTool_ = ToolId::Select;
 
     // OpenDyne 右键工具选择弹出条
-    class ToolSelectionBar;
-    struct ToolMenuEntry {
-        ToolId tool;
-        juce::String name;
-        KeyShortcutConfig::ShortcutId shortcut;
-    };
+    using ToolMenuEntry = OpenTune::ToolMenuEntry;
     enum class NoteReset { Pitch, DrawnPitch, Modulation, Drift, Transition, Timing, All };
     struct NoteResetEntry {
         NoteReset action;

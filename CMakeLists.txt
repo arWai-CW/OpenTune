@@ -840,6 +840,8 @@ set(OPENTUNE_COMMON_SOURCES
         Source/Standalone/UI/ParameterPanel.h
         Source/Standalone/UI/PianoRollComponent.cpp
         Source/Standalone/UI/PianoRollComponent.h
+        Source/Standalone/UI/PianoRoll/ToolSelectionBar.cpp
+        Source/Standalone/UI/PianoRoll/ToolSelectionBar.h
         Source/VocalCleanup/VocalCleanupEditor.cpp
         Source/Standalone/UI/PianoRoll/PianoRollRenderer.cpp
         Source/Standalone/UI/PianoRoll/PianoRollRenderer.h
@@ -2571,6 +2573,14 @@ if(OPENTUNE_BUILD_TESTS)
         JucePlugin_Build_Standalone=1
         JUCE_MODAL_LOOPS_PERMITTED=1)
     add_test(NAME PianoRollZoomRenderTests COMMAND OpenTunePianoRollZoomRenderTests)
+
+    add_executable(OpenTuneToolSelectionBarTests
+        Tests/ToolSelectionBarTests.cpp
+        Source/Standalone/UI/PianoRoll/ToolSelectionBar.cpp)
+    target_include_directories(OpenTuneToolSelectionBarTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/Source)
+    target_link_libraries(OpenTuneToolSelectionBarTests PRIVATE juce::juce_gui_basics)
+    target_compile_definitions(OpenTuneToolSelectionBarTests PRIVATE JUCE_MODAL_LOOPS_PERMITTED=1)
+    add_test(NAME ToolSelectionBarTests COMMAND OpenTuneToolSelectionBarTests)
 
     add_executable(OpenTunePianoRollLineAnchorInteractionTests
         Tests/PianoRollLineAnchorInteractionTests.cpp
