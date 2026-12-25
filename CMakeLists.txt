@@ -2089,6 +2089,7 @@ if(OPENTUNE_BUILD_TESTS)
     add_executable(OpenTuneSelectedNoteResetTests
         Tests/SelectedNoteResetTests.cpp
         Source/Content/ContentEditCommands.cpp
+        Source/Content/NoteIndex.cpp
         Source/Utils/AppLogger.cpp
         Source/Utils/AutomationLane.cpp
         Source/Utils/NoteGenerator.cpp
@@ -2182,6 +2183,7 @@ if(OPENTUNE_BUILD_TESTS)
         Tests/PitchReferenceTests.cpp
         Tests/McpTests.cpp
         Source/Content/ContentEditCommands.cpp
+        Source/Content/NoteIndex.cpp
         Source/MCP/EditTools.cpp
         Source/MCP/LocalServer.cpp
         Source/MCP/Protocol.cpp

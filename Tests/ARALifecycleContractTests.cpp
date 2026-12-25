@@ -64,9 +64,11 @@ struct PianoRollComponentTestProbe
     static bool resetTargetsLaterNote(const PianoRollComponent& roll)
     {
         const auto& notes = roll.getCommittedNotes();
-        if (notes.size() != 2)
+        const auto snap = roll.readEditedSnapshot();
+        if (notes.size() != 2 || !snap || !snap->timeGrid)
             return false;
-        const auto edge = juce::Point<int>{roll.sourceTimeToX(notes[1].startTime), noteCentre(roll, 1).y};
+        const PianoRollTimeMap map(roll.activeContentProjection(), *snap->timeGrid, roll.makeViewMapper());
+        const auto edge = juce::Point<int>{map.sourceToX(notes[1].startTime), noteCentre(roll, 1).y};
         return roll.noteResetTarget(edge).positions == std::vector<std::size_t>{1};
     }
 };
@@ -1069,7 +1071,8 @@ bool verifyNoteResetMenu(OpenTune::OpenTuneAudioProcessor& processor,
                                                 PitchCorrectionSegment::Source::HandDraw);
     auto combinedCurve = PitchCurve::fromSnapshot(curve->getSnapshot());
     combinedCurve->replaceCorrectionSegments({});
-    combinedCurve->applyCorrectionToRange(combinedNotes, 0, 100, NoteCorrectionParams{1.0f, roll.getCurrentAutoTuneParams().retuneSpeed});
+    const std::vector<std::size_t> allCombinedCandidates{0, 1, 2};
+    combinedCurve->applyCorrectionToRange(combinedNotes, allCombinedCandidates, 0, 100, NoteCorrectionParams{1.0f, roll.getCurrentAutoTuneParams().retuneSpeed});
     combinedCurve->setManualCorrectionRange(incomingManual.startFrame, incomingManual.endFrame,
                                             incomingManual.f0Data, incomingManual.source);
     if (!controller.applyContentToModification(key, combinedNotes, nullptr)
@@ -1093,7 +1096,7 @@ bool verifyNoteResetMenu(OpenTune::OpenTuneAudioProcessor& processor,
     expectedNotes[1].pitchDriftScale = defaults.pitchDriftScale;
     expectedNotes[1].outgoingTransitionSeconds = defaults.outgoingTransitionSeconds;
     const auto expected = combinedCurve->applyCorrectionToRange(
-        expectedNotes, 0, 100, NoteCorrectionParams{1.0f, roll.getCurrentAutoTuneParams().retuneSpeed});
+        expectedNotes, allCombinedCandidates, 0, 100, NoteCorrectionParams{1.0f, roll.getCurrentAutoTuneParams().retuneSpeed});
     if (!check(combined && combined->pitchCurve
                    && std::abs(sample(expected, 34) - oldIncoming) > 1.0f
                    && sample(combined->pitchCurve, 34) == sample(expected, 34)
@@ -3349,16 +3352,23 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
     const auto version = records.readInt();
     const auto count = records.readInt();
     const auto recordStart = records.getPosition();
-    records.readString();
-    const auto xml = records.readString();
+    const auto firstIdLen = records.readInt();
+    records.skipNextBytes(firstIdLen);
+    const auto firstPayloadLen = records.readInt();
+    juce::MemoryBlock firstPayload(static_cast<size_t>(std::max(0, firstPayloadLen)));
+    if (firstPayloadLen > 0)
+        records.read(firstPayload.getData(), firstPayloadLen);
     juce::MemoryOutputStream withUnmatched;
     withUnmatched.writeInt(magic);
     withUnmatched.writeInt(version);
     withUnmatched.writeInt(count + 1);
     withUnmatched.write(static_cast<const char*>(exported.getData()) + recordStart,
                         exported.getSize() - static_cast<size_t>(recordStart));
-    withUnmatched.writeString("missing-edit-backup-modification");
-    withUnmatched.writeString(xml);
+    const juce::String unmatchedId("missing-edit-backup-modification");
+    withUnmatched.writeInt(static_cast<int>(unmatchedId.getNumBytesAsUTF8()));
+    withUnmatched.write(unmatchedId.toRawUTF8(), unmatchedId.getNumBytesAsUTF8());
+    withUnmatched.writeInt(static_cast<int>(firstPayload.getSize()));
+    withUnmatched.write(firstPayload.getData(), firstPayload.getSize());
 
     OpenTune::OpenTuneAudioProcessor undoProcessor, redoProcessor;
     const auto editorViewRole = static_cast<ARA::ARAPlugInInstanceRoleFlags>(ARA::kARAEditorViewRole);
@@ -3418,22 +3428,40 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
     bool foundMatchingRecord = false;
     for (int i = 0; i < count; ++i)
     {
-        const auto id = savedRecords.readString();
-        const auto savedXml = savedRecords.readString();
+        const auto idLen = savedRecords.readInt();
+        if (idLen <= 0 || idLen > savedRecords.getNumBytesRemaining())
+            break;
+        juce::MemoryBlock idBytes(static_cast<size_t>(idLen));
+        savedRecords.read(idBytes.getData(), idLen);
+        const auto id = juce::String::fromUTF8(static_cast<const char*>(idBytes.getData()), idLen);
+        const auto payloadLen = savedRecords.readInt();
+        if (payloadLen <= 0 || payloadLen > savedRecords.getNumBytesRemaining())
+            break;
+        juce::MemoryBlock savedPayload(static_cast<size_t>(payloadLen));
+        savedRecords.read(savedPayload.getData(), payloadLen);
         if (id != archiveModificationId)
             continue;
         foundMatchingRecord = true;
-        auto mismatched = juce::XmlDocument::parse(savedXml);
-        if (!expect(mismatched != nullptr && mismatched->getChildByName("SourceWindow") != nullptr,
+        auto restored = OpenTune::AraContentArchive::restoreAudioModificationContentBinary(savedPayload);
+        if (!expect(restored.has_value(), "edit_backup_wrong_source_setup_failed"))
+            return false;
+        restored->content.sourceWindow.sourcePersistentId = "wrong-audio-source";
+        restored->content.sourceWindow.sourceStartSeconds = restored->window.startSeconds;
+        restored->content.sourceWindow.sourceEndSeconds = restored->window.endSeconds;
+        juce::MemoryBlock wrongPayload;
+        if (!expect(OpenTune::AraContentArchive::serializeAudioModificationContentBinary(
+                        restored->content, restored->analysisContinuationPending,
+                        restored->originalF0InputStamp, wrongPayload, restored->referenceHarmony),
                     "edit_backup_wrong_source_setup_failed"))
             return false;
-        mismatched->getChildByName("SourceWindow")->setAttribute("sourcePersistentId", "wrong-audio-source");
         juce::MemoryOutputStream wrongSource;
         wrongSource.writeInt(magic);
         wrongSource.writeInt(version);
         wrongSource.writeInt(1);
-        wrongSource.writeString(id);
-        wrongSource.writeString(mismatched->toString());
+        wrongSource.writeInt(static_cast<int>(id.getNumBytesAsUTF8()));
+        wrongSource.write(id.toRawUTF8(), id.getNumBytesAsUTF8());
+        wrongSource.writeInt(static_cast<int>(wrongPayload.getSize()));
+        wrongSource.write(wrongPayload.getData(), wrongPayload.getSize());
         const juce::TemporaryFile wrongFile(".otedits");
         expect(wrongFile.getFile().replaceWithData(wrongSource.getData(), wrongSource.getDataSize()),
                "edit_backup_wrong_source_file_setup_failed");
@@ -3637,6 +3665,7 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
            "stamp_mismatch_did_not_wait_for_initial_sample_access");
 
     documentController.enableAudioSourceSamplesAccess(pasteSource, true);
+    ControllerAccess::flushSourceReads(controller);
     const auto bufferedTask = ControllerAccess::f0Task(controller, pasteKey);
     expect(bufferedTask.value != 0
                && controller.readOriginalF0State(pasteKey) == OriginalF0State::Extracting,
@@ -3713,6 +3742,9 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
 
     if (passed)
         std::puts("ARA edit backup: import clears linked batch history and stale Undo/Redo across instances; independent clips, skipped, empty and failed imports, and host restore preserve history.");
+
+    // Wait for async AraSourceWorker materialization queued by batchImport before testing host rebind.
+    ControllerAccess::flushSourceReads(controller);
 
     // Host rebind: a host may legally rewrite a live ARA object's persistentId
     // inside the document. The content identity, the adopted archive F0, the
@@ -3821,6 +3853,7 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
 
     expect(controller.requestReanalyzeOriginalF0(reopenKey) == 1,
            "reanalyze_did_not_bypass_same_stamp");
+    ControllerAccess::flushSourceReads(controller);
     const auto reanalyzingCurve = controller.readPitchCurve(reopenKey);
     expect(controller.readOriginalF0State(reopenKey) == OriginalF0State::Extracting
                && reanalyzingCurve != nullptr && reanalyzingCurve->getOriginalF0().empty()
@@ -3976,6 +4009,7 @@ bool runPreUpstreamArchiveRegression(ARA::Host::DocumentController& host,
     }
 
     host.enableAudioSourceSamplesAccess(sources[1], true);
+    ControllerAccess::flushSourceReads(controller);
     const auto bufferedTask = ControllerAccess::f0Task(controller, resumedKey);
     expect(bufferedTask.value != 0, "golden_access_grant_did_not_start_pending_analysis");
     for (int toggle = 0; toggle < 3; ++toggle)
@@ -4138,7 +4172,9 @@ bool runContentVersionRegression(ARA::Host::DocumentController& documentControll
     // Same fill and conversion parameters as the old synchronous birth: the
     // asynchronous worker's canonical PCM must match value for value.
     constexpr int sourceSamples = 48000;
-    const std::vector<float> sourceFill(static_cast<size_t>(sourceSamples), 0.25f);
+    std::vector<float> sourceFill(static_cast<size_t>(sourceSamples), 0.25f);
+    for (int i = 36000; i < sourceSamples; ++i)
+        sourceFill[static_cast<size_t>(i)] += (i % 2 == 0 ? 0.125f : -0.125f);
     OpenTune::ResamplingManager referenceResampler;
     const auto expectedCanonical = referenceResampler.resampleRange(
         sourceFill.data(), sourceFill.size(), 48000.0, OpenTune::TimeCoordinate::kRenderSampleRate,
@@ -4306,12 +4342,14 @@ bool runContentVersionRegression(ARA::Host::DocumentController& documentControll
 
     const uint64_t rebornVersion = sourceState->getContentVersion();
     const uint64_t rebornAudioRevision = modificationState->content->audioRevision;
-    // Closing access while F0 is Extracting normalizes the state and keeps the continuation flag.
+    // 本 fork 策略：已完成樣本複製並送進 F0ExtractionService 的任務持有自有 PCM，
+    // 關閉宿主樣本權限只取消未完成的宿主讀取、不中止已緩衝的推論；重開權限也不重複讀宿主。
+    const auto rebornTask = OpenTuneDocumentControllerTestAccess::f0Task(controller, contentKey);
     documentController.enableAudioSourceSamplesAccess(source, false);
     expect(sourceState->getContentVersion() == rebornVersion
                && modificationState->birthState == AudioModificationBirthState::Ready
-               && modificationState->content->analysis.originalF0State == OriginalF0State::NotRequested
-               && modificationState->analysisContinuationPending,
+               && modificationState->content->analysis.originalF0State == OriginalF0State::Extracting
+               && OpenTuneDocumentControllerTestAccess::f0Task(controller, contentKey) == rebornTask,
            "a4_extracting_suspend_lost_continuation");
     const int f0ResumeReads = audioAccess.readCalls.load();
     documentController.enableAudioSourceSamplesAccess(source, true);
@@ -4320,7 +4358,7 @@ bool runContentVersionRegression(ARA::Host::DocumentController& documentControll
                && modificationState->content->audioRevision == rebornAudioRevision
                && modificationState->birthState == AudioModificationBirthState::Ready
                && modificationState->content->analysis.originalF0State == OriginalF0State::Extracting
-               && modificationState->analysisContinuationPending
+               && OpenTuneDocumentControllerTestAccess::f0Task(controller, contentKey) == rebornTask
                && audioAccess.readCalls.load() == f0ResumeReads,
            "a4_reenable_dropped_continuation_or_bumped_version");
 
@@ -4329,7 +4367,7 @@ bool runContentVersionRegression(ARA::Host::DocumentController& documentControll
     documentController.enableAudioSourceSamplesAccess(source, false);
     expect(sourceState->getContentVersion() == rebornVersion
                && modificationState->birthState == AudioModificationBirthState::Ready
-               && modificationState->analysisContinuationPending,
+               && modificationState->content->analysis.originalF0State == OriginalF0State::Extracting,
            "a4_shape_setup_suspend_failed");
 
     auto reshapedProperties = sourceProperties;
@@ -5641,42 +5679,36 @@ bool runContentArchiveVersionRegression(ARA::Host::DocumentController& documentC
     {
         OpenTune::AraContentArchive::ArchivedF0InputStamp stamp;
         stamp.sourcePersistentId = juce::String(sourceId);
-        stamp.sourceSampleGeneration = 7;
+        stamp.sourceContentVersion = 7;
         stamp.sourceSampleRate = 44100.0;
         stamp.numSamples = 110250;
         stamp.numChannels = 2;
 
-        juce::XmlElement harmonyXml("AudioModificationContent");
-        OpenTune::AraContentArchive::serializeAudioModificationContent(
-            standardContent, false, stamp, true, harmonyXml);
-        auto* harmonyAnalysis = harmonyXml.getChildByName("AnalysisState");
-        expect(harmonyAnalysis != nullptr
-                   && harmonyAnalysis->hasAttribute("referenceHarmony")
-                   && harmonyAnalysis->getIntAttribute("referenceHarmony") == 1,
-               "harmony_verdict_must_persist_with_stamp");
-
-        const auto restoredHarmony = OpenTune::AraContentArchive::restoreAudioModificationContent(
-            harmonyXml, restoreWindow, OpenTune::AraContentArchive::kVersion);
-        if (expect(restoredHarmony.has_value(), "harmony_verdict_restore_failed"))
-            expect(restoredHarmony->referenceHarmony.has_value()
-                       && *restoredHarmony->referenceHarmony,
-                   "harmony_verdict_roundtrip_mismatch");
+        juce::MemoryBlock harmonyPayload;
+        if (expect(OpenTune::AraContentArchive::serializeAudioModificationContentBinary(
+                       standardContent, false, stamp, harmonyPayload, true),
+                   "harmony_verdict_binary_serialize_failed"))
+        {
+            const auto restoredHarmony =
+                OpenTune::AraContentArchive::restoreAudioModificationContentBinary(harmonyPayload);
+            if (expect(restoredHarmony.has_value(), "harmony_verdict_restore_failed"))
+                expect(restoredHarmony->referenceHarmony.has_value()
+                           && *restoredHarmony->referenceHarmony,
+                       "harmony_verdict_roundtrip_mismatch");
+        }
 
         // 無 stamp（提取中或無輸入身份）時判決不落盤。
-        juce::XmlElement stampLessXml("AudioModificationContent");
-        OpenTune::AraContentArchive::serializeAudioModificationContent(
-            standardContent, false, std::nullopt, true, stampLessXml);
-        auto* stampLessAnalysis = stampLessXml.getChildByName("AnalysisState");
-        expect(stampLessAnalysis != nullptr
-                   && !stampLessAnalysis->hasAttribute("referenceHarmony"),
-               "harmony_verdict_must_not_persist_without_stamp");
-
-        // 舊版封存無屬性：還原為未知，由 ReferenceEditor 重新偵測一次後寫回。
-        const auto restoredLegacy = OpenTune::AraContentArchive::restoreAudioModificationContent(
-            stampLessXml, restoreWindow, OpenTune::AraContentArchive::kVersion);
-        if (expect(restoredLegacy.has_value(), "harmony_verdict_legacy_restore_failed"))
-            expect(!restoredLegacy->referenceHarmony.has_value(),
-                   "harmony_verdict_legacy_must_restore_as_unknown");
+        juce::MemoryBlock stampLessPayload;
+        if (expect(OpenTune::AraContentArchive::serializeAudioModificationContentBinary(
+                       standardContent, false, std::nullopt, stampLessPayload, true),
+                   "harmony_verdict_stampless_serialize_failed"))
+        {
+            const auto restoredStampLess =
+                OpenTune::AraContentArchive::restoreAudioModificationContentBinary(stampLessPayload);
+            if (expect(restoredStampLess.has_value(), "harmony_verdict_legacy_restore_failed"))
+                expect(!restoredStampLess->referenceHarmony.has_value(),
+                       "harmony_verdict_must_not_persist_without_stamp");
+        }
     }
     }
 

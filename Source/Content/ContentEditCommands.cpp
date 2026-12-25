@@ -328,6 +328,54 @@ std::vector<std::size_t> ContentEditCommands::candidateNoteStorageIndicesForCorr
     return storageIndices;
 }
 
+namespace {
+
+// 供 planNoteCorrectionInRanges 使用：比純幀窗多擴張 kMaxOutgoingTransitionSeconds，
+// 並補齊前後最多 2 個時間鄰居，讓 transitionSpan(p) 檢視 p-1、p+1、p+2 做中點裁切
+// （含遠端 0 秒過渡邊界）時與全區計算逐幀一致。
+std::vector<std::size_t> candidateNoteStorageIndicesForTransitionCorrection(
+    const NoteIndex& notesIndex,
+    const PitchCurveSnapshot& curve,
+    int startFrame,
+    int endFrameExclusive)
+{
+    const auto calc = PitchCurve::correctionCalculationRange(
+        startFrame, endFrameExclusive, static_cast<int>(curve.size()));
+    if (calc.isEmpty())
+        return {};
+    const F0Timeline timeline = F0Timeline::forCurve(curve);
+    const double transitionMargin = PitchCurve::kMaxOutgoingTransitionSeconds;
+    const double start = std::max(0.0, timeline.timeAtFrame(calc.startFrame) - transitionMargin);
+    const double end = calc.endFrameExclusive >= static_cast<int>(curve.size())
+        ? std::numeric_limits<double>::max()
+        : timeline.timeAtFrame(calc.endFrameExclusive) + transitionMargin;
+    std::vector<std::size_t> positions;
+    notesIndex.queryRange(start, end, positions);
+    if (!positions.empty()) {
+        const std::size_t firstPos = positions.front();
+        const std::size_t lastPos = positions.back();
+        std::vector<std::size_t> expanded;
+        expanded.reserve(positions.size() + 4);
+        if (firstPos >= 2)
+            expanded.push_back(firstPos - 2);
+        if (firstPos >= 1)
+            expanded.push_back(firstPos - 1);
+        expanded.insert(expanded.end(), positions.begin(), positions.end());
+        if (lastPos + 1 < notesIndex.size())
+            expanded.push_back(lastPos + 1);
+        if (lastPos + 2 < notesIndex.size())
+            expanded.push_back(lastPos + 2);
+        positions = std::move(expanded);
+    }
+    std::vector<std::size_t> storageIndices;
+    storageIndices.reserve(positions.size());
+    for (const auto position : positions)
+        storageIndices.push_back(notesIndex.storageAt(position));
+    return storageIndices;
+}
+
+} // namespace
+
 std::optional<ContentCorrectionRangesPlan> ContentEditCommands::planNoteCorrectionInRanges(
     const EditableContentSnapshot& before,
     const std::vector<Note>& notes,
@@ -403,7 +451,7 @@ std::optional<ContentCorrectionRangesPlan> ContentEditCommands::planNoteCorrecti
     for (const auto& range : calcRanges) {
         // 候选按每个 merged range 各自查询；计算区由 applyCorrectionToRange 内部
         // 扩 ±context 帧；写区仍是请求段。
-        const auto candidates = candidateNoteStorageIndicesForCorrection(
+        const auto candidates = candidateNoteStorageIndicesForTransitionCorrection(
             notesIndex, curve, range.startFrame, range.endFrameExclusive);
         scratch->applyCorrectionToRange(
             notes, candidates, range.startFrame, range.endFrameExclusive, params,

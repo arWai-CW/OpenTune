@@ -489,9 +489,17 @@ bool sameProtocol(const ProtocolSample& lhs, const ProtocolSample& rhs)
 
 } // namespace
 
+#if JUCE_MAC
+namespace juce { void initialiseNSApplication(); }
+#endif
+
 int main()
 {
     juce::ScopedJuceInitialiser_GUI gui;
+#if JUCE_MAC
+    // 本測試僅連結 juce_events；macOS 上若未初始化 NSApp，[NSApp run] 會立即返回導致主執行緒空轉死鎖。
+    juce::initialiseNSApplication();
+#endif
     auto* messages = juce::MessageManager::getInstance();
     const auto messageId = std::this_thread::get_id();
 

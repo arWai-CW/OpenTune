@@ -122,11 +122,15 @@ public:
     {
         explicit PointerView(const Context& ctx)
             : projection(ctx.getContentProjection()), mapper(ctx.getViewMapper()),
-              snapshot(ctx.getEditableContentSnapshot())
+              snapshot(ctx.getEditableContentSnapshot ? ctx.getEditableContentSnapshot() : nullptr),
+              fallbackTimeGrid((!ctx.getEditableContentSnapshot && ctx.getActiveContentTimeGrid)
+                                   ? ctx.getActiveContentTimeGrid() : nullptr)
         {
             // 投影失效只阻止新增采样，释放时仍可用快照提交已有笔迹。
-            if (projection.isValid() && snapshot && snapshot->timeGrid)
-                timeMap.emplace(projection, *snapshot->timeGrid, mapper);
+            const auto* grid = (snapshot && snapshot->timeGrid) ? snapshot->timeGrid.get()
+                                                                : fallbackTimeGrid.get();
+            if (projection.isValid() && grid != nullptr)
+                timeMap.emplace(projection, *grid, mapper);
         }
 
         std::optional<double> xToSource(int x) const
@@ -155,6 +159,7 @@ public:
         const ViewMapper mapper;
         // 声明顺序保证先释放借用网格的 map，再释放 owner。
         const std::shared_ptr<const EditableContentSnapshot> snapshot;
+        const std::shared_ptr<const TimeGridSnapshot> fallbackTimeGrid;
         std::optional<PianoRollTimeMap> timeMap;
     };
     PointerView pointerView() const { return PointerView(ctx_); }

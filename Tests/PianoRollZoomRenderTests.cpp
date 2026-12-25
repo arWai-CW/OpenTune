@@ -301,7 +301,8 @@ struct PianoRollComponentTestProbe
     }
     static void rasterContentFull(PianoRollComponent& roll, const PianoRollRenderer::ContentRenderItems& items)
     {
-        roll.rasterizeContentSurfaces(items);
+        roll.rasterizeContent(items);
+        roll.rasterizeWaveform(items);
     }
     // 经生产 drawContent 真实绘制一遍内容层，只取 strokePath 传入的 F0 中心线路径。
     static std::vector<juce::Path> captureF0Strokes(PianoRollComponent& roll,
@@ -1617,16 +1618,25 @@ bool verifyPitchTransitionGesture(const std::shared_ptr<const EditableContentSna
     ctx.getContentProjection = [&] { return placement; };
     ctx.getF0Timeline = [&] { return timeline; };
     ctx.beginNoteDraft = [&] {
-        state.noteDraft.active = true;
-        state.noteDraft.baselineNotes = state.noteDraft.workingNotes = notes;
+        auto mutableSnap = std::make_shared<EditableContentSnapshot>(*snapshot);
+        mutableSnap->notes = notes;
+        mutableSnap->noteIndex = std::make_shared<const NoteIndex>(NoteIndex::build(mutableSnap->notes));
+        state.noteDraft.begin(std::move(mutableSnap));
     };
     ctx.clearNoteDraft = [&] { state.noteDraft.clear(); };
+    ctx.planNoteCorrection = [](const EditableContentSnapshot& snap,
+                                const std::vector<Note>& workingNotes,
+                                const std::vector<F0FrameRange>& ranges,
+                                const std::vector<NoteRangeSeconds>& noteRanges) {
+        const auto idx = NoteIndex::build(workingNotes);
+        return ContentEditCommands::planNoteCorrectionInRanges(snap, workingNotes, idx, ranges, noteRanges, 0.15f);
+    };
     int commits = 0;
-    ctx.commitNoteCorrectionDraft = [&](uint64_t, const auto& changed, const auto& ranges) {
-        if (ranges.empty())
+    ctx.commitNoteCorrectionPlan = [&](uint64_t, uint64_t, std::vector<Note> changed, const ContentCorrectionRangesPlan& plan) {
+        if (plan.writes.empty() && plan.noteRanges.empty())
             return false;
         ++commits;
-        notes = changed;
+        notes = std::move(changed);
         return true;
     };
     auto view = roll.viewportState();

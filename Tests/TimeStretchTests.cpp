@@ -1231,7 +1231,7 @@ bool testStereoRenderCache()
     }
 
     RenderCache cache;
-    cache.setCanonicalSource(canonical, origin, {native, sourceRate, 0});
+    cache.setCanonicalSource(canonical, origin, {native, sourceRate, 0}, true);
     if (!cache.prepareForPlaybackSampleRate(sourceRate))
         return false;
     cache.reconcileFullPlanAndRequest({{0, frames}, {frames, 2 * frames}}, {{0, 2 * frames}}, 1);

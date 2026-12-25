@@ -112,14 +112,16 @@ bool ContentRenderService::getPlaybackReadSource(ContentKey key, PlaybackReadSou
 }
 
 bool ContentRenderService::getPlaybackReadSourceForRate(
-    ContentKey key, double targetSampleRate, PlaybackReadSource& out) const
+    ContentKey key, double targetSampleRate, PlaybackReadSource& out,
+    bool forcePreparedDry) const
 {
-    if (!playbackSources_.getForRate(key, targetSampleRate, out))
+    if (!playbackSources_.getForRate(key, targetSampleRate, out, forcePreparedDry))
         return false;
-    // Identity views only: on-demand rate view for content whose cache was
-    // created after the last bulk preparePlaybackSampleRate. Return value means
-    // the source resolved; readiness is reported by renderCache->isPreparedRateReady.
-    if (out.contentSnapshot->timeGrid->isIdentity())
+    // Identity views (or pooled sibling regions reading native timing): on-demand
+    // rate view for content whose cache was created after the last bulk
+    // preparePlaybackSampleRate. Return value means the source resolved;
+    // readiness is reported by renderCache->isPreparedRateReady.
+    if (forcePreparedDry || out.contentSnapshot->timeGrid->isIdentity())
         out.renderCache->prepareForPlaybackSampleRate(targetSampleRate);
     return true;
 }

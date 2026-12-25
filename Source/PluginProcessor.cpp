@@ -1026,8 +1026,13 @@ void OpenTuneAudioProcessor::initializeRuntimeStateOnce()
             if (noteDraft.status == NoteDraftEditStatus::Ready)
                 noteRanges = noteDraft.changedNoteRanges;
 
+            std::optional<NoteIndex> fallbackNoteIndex;
+            const NoteIndex& activeNoteIndex = snapshot.noteIndex != nullptr
+                ? *snapshot.noteIndex
+                : fallbackNoteIndex.emplace(NoteIndex::build(calculationNotes));
+
             const auto correction = planNoteCorrectionInRanges(
-                snapshot, calculationNotes, *snapshot.noteIndex, targetRanges, std::move(noteRanges), params.retuneSpeed, indices,
+                snapshot, calculationNotes, activeNoteIndex, targetRanges, std::move(noteRanges), params.retuneSpeed, indices,
                 preserveManualOutsideEdits, nullptr, shiftManualWithPitchMoves);
             if (!correction) {
                 plan.status = ContentAutoSnapPlan::Status::EmptyRange;

@@ -56,11 +56,7 @@ std::vector<PitchCorrectionSegment> patchSegments(std::vector<PitchCorrectionSeg
                                                  const std::vector<PitchCorrectionSegment>& replacement,
                                                  const std::vector<ContentEditRangeFrames>& ranges)
 {
-    for (const auto& range : ranges)
-        segments = replaceSegmentsInFrameRange(
-            segments, clipSegmentsToFrameRange(replacement, range.startFrame, range.endFrameExclusive),
-            range.startFrame, range.endFrameExclusive);
-    return segments;
+    return replaceSegmentsInFrameRanges(segments, replacement, ranges);
 }
 
 class RecordingCommands final : public TestSupport::ContentEditCommandsStub

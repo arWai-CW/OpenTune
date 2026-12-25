@@ -150,6 +150,19 @@ bool freezeRenderBoundaries(int64_t audioNumSamples,
     return true;
 }
 
+bool preparePublishedAudioFromSynthesis(const FrozenRenderBoundaries& boundaries,
+                                        std::vector<float>&& synthesizedAudio,
+                                        std::vector<float>& publishedAudio)
+{
+    if (boundaries.publishSampleCount <= 0 || boundaries.synthSampleCount <= 0)
+        return false;
+    if (synthesizedAudio.size() != static_cast<size_t>(boundaries.synthSampleCount))
+        return false;
+    synthesizedAudio.resize(static_cast<size_t>(boundaries.publishSampleCount));
+    publishedAudio = std::move(synthesizedAudio);
+    return true;
+}
+
 void notifyChunkSettled(const ProcessRenderRuntime::CompletionContext& completion,
                         ContentKey key,
                         std::shared_ptr<const EditableContentSnapshot> contentSnapshot,

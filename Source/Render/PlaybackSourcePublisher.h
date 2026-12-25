@@ -19,8 +19,10 @@ public:
 
     bool get(ContentKey key, PlaybackReadSource& out) const noexcept;
     // Fills out.preparedDry for targetSampleRate from the immutable per-rate
-    // cache (identity content only). Message/control thread only.
-    bool getForRate(ContentKey key, double targetSampleRate, PlaybackReadSource& out) const;
+    // cache (identity content only, unless forcePreparedDry is set for pooled
+    // sibling regions reading native timing). Message/control thread only.
+    bool getForRate(ContentKey key, double targetSampleRate, PlaybackReadSource& out,
+                    bool forcePreparedDry = false) const;
     void remove(ContentKey key);
     void clear();
 

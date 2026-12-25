@@ -900,8 +900,9 @@ void OpenTuneDocumentController::willEnableAudioSourceSamplesAccess(juce::ARAAud
     if (enable)
         return;
 
+    // 立即取消仍在讀取宿主樣本的背景工作並釋放 reader lease，確保權限關閉期間不碰宿主；
+    // 已完成複製並送進 F0ExtractionService 的任務持有自有 PCM 副本，不因暫時關閉權限而中止。
     cancelSourceReads(source);
-    abortSourceF0(source, AraF0Abort::SamplesDisabled);
     source.clearReaderLease();
 }
 
@@ -1088,21 +1089,21 @@ bool OpenTuneDocumentController::restoreArchive(juce::InputStream& input,
         if (version >= AraContentArchive::kVersion)
         {
             const int idLength = input.readInt();
-            if (input.failed() || input.getPosition() != recordStart + static_cast<int64_t>(sizeof(int32_t))
+            if (failed() || input.getPosition() != recordStart + static_cast<int64_t>(sizeof(int32_t))
                 || idLength <= 0
                 || static_cast<int64_t>(idLength)
                     > input.getTotalLength() - input.getPosition())
                 return finish(false, 0, " record=" + juce::String(i)
                     + " decode=failed reason=archive_record_id_length");
             juce::MemoryBlock idBytes(static_cast<size_t>(idLength));
-            if (input.read(idBytes.getData(), idLength) != idLength || input.failed())
+            if (input.read(idBytes.getData(), idLength) != idLength || failed())
                 return finish(false, 0, " record=" + juce::String(i)
                     + " decode=failed reason=archive_record_id_read");
             const auto archivedId = juce::String::fromUTF8(
                 static_cast<const char*>(idBytes.getData()), idLength);
             auto record = " record=" + juce::String(i) + " archive=" + archivedId.quoted();
             const int payloadLength = input.readInt();
-            if (input.failed() || input.getPosition() != recordStart
+            if (failed() || input.getPosition() != recordStart
                     + static_cast<int64_t>(sizeof(int32_t)) + idLength
                     + static_cast<int64_t>(sizeof(int32_t))
                 || payloadLength < 0
@@ -1123,7 +1124,7 @@ bool OpenTuneDocumentController::restoreArchive(juce::InputStream& input,
             }
 
             juce::MemoryBlock payload(static_cast<size_t>(payloadLength));
-            if (input.read(payload.getData(), payloadLength) != payloadLength || input.failed())
+            if (input.read(payload.getData(), payloadLength) != payloadLength || failed())
                 return finish(false, 0, record + " decode=failed reason=archive_record_payload_read");
             auto decodedPayload = AraContentArchive::restoreAudioModificationContentBinary(payload);
             if (!decodedPayload.has_value())
@@ -1163,7 +1164,7 @@ bool OpenTuneDocumentController::restoreArchive(juce::InputStream& input,
             const auto reject = [&](const char* reason) {
                 return finish(false, 0, record + " decode=failed reason=" + reason);
             };
-            if (input.failed()
+            if (failed()
                 || input.getPosition() - recordStart != static_cast<juce::int64>(archivedId.getNumBytesAsUTF8() + xmlString.getNumBytesAsUTF8() + 2))
                 return reject("archive_record_read");
 
@@ -1206,7 +1207,7 @@ bool OpenTuneDocumentController::restoreArchive(juce::InputStream& input,
         }
     }
 
-    if (input.failed() || input.getPosition() != input.getTotalLength())
+    if (failed() || input.getPosition() != input.getTotalLength())
         return finish(false, 0, " reason=archive_trailing_bytes");
 
     std::vector<ContentKey> replacedKeys;
@@ -1367,7 +1368,7 @@ bool OpenTuneDocumentController::writeArchive(juce::OutputStream& output,
     const std::vector<const AudioModification*>& bindings, const juce::String& logPrefix) const
 {
     juce::ignoreUnused(logPrefix);
-    if (bindings.size() > static_cast<size_t>(kMaxContentPayloadRecords))
+    if (bindings.size() > static_cast<size_t>(AraContentArchive::kMaxRecords))
         return false;
     bool ok = output.writeInt(kContentPayloadArchiveMagic);
     ok = output.writeInt(AraContentArchive::kVersion) && ok;
@@ -3280,7 +3281,7 @@ bool OpenTuneDocumentController::applyVocalCleanupToModification(ContentKey key,
     if (mod->audioModification != nullptr)
         mod->audioModification->notifyContentChanged(
             juce::ARAContentUpdateScopes::samplesAreAffected(), true);
-    publishDocumentChanges();
+    publishContentChange(key);
     return true;
 }
 
@@ -3329,6 +3330,19 @@ bool OpenTuneDocumentController::applyOriginalF0ToModification(const ContentKey&
             *mod, juce::ARAContentUpdateScopes::tuningIsAffected());
     if (generatedNotes)
     {
+        publishContentChange(key);
+        return true;
+    }
+    const bool hasActivePitchEdits =
+        (mod->content->analysis.pitchCurve != nullptr
+         && !mod->content->analysis.pitchCurve->getSnapshot()->getCorrectionSegments().empty())
+        || !mod->content->pitchShiftSettings.isIdentity();
+    if (hasActivePitchEdits)
+    {
+        requestFullModificationRender(key);
+        mod->audioModification->notifyContentChanged(
+            juce::ARAContentUpdateScopes::tuningIsAffected()
+                + juce::ARAContentUpdateScopes::samplesAreAffected(), true);
         publishContentChange(key);
         return true;
     }

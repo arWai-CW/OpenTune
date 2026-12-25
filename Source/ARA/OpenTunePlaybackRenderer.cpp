@@ -198,7 +198,7 @@ bool sourcesPreparedAtRate(
 {
     for (const auto& handle : items) {
         const auto& item = *handle;
-        if (!item.source.contentSnapshot->timeGrid->isIdentity())
+        if (!item.readsNativeTiming && !item.source.contentSnapshot->timeGrid->isIdentity())
             continue;
         if (item.source.preparedDry.sampleRate != sampleRate
             || item.source.renderCache == nullptr
@@ -358,6 +358,8 @@ PlaybackSampleGeometry::Placement computeItemNativePlacement(
 }
 
 } // namespace
+
+OpenTunePlaybackRenderer::OpenTunePlaybackRenderer(
     ARA::PlugIn::DocumentController* araDc,
     OpenTuneDocumentController* docController,
     NotePitchAudition::SuppressionView auditionSuppression)
@@ -651,6 +653,12 @@ bool OpenTunePlaybackRenderer::makeRenderItem(
     item.readsNativeTiming = readSource.contentSnapshot->timeGrid->isIdentityInOutputRange(
         anchors.semanticAnchorSeconds,
         projection.endInModificationTime - readSource.contentSnapshot->sourceWindow.sourceStartSeconds);
+    if (item.readsNativeTiming && !readSource.contentSnapshot->timeGrid->isIdentity())
+    {
+        if (!crs->getPlaybackReadSourceForRate(
+                projection.contentKey, targetSampleRate, readSource, true))
+            return false;
+    }
     item.source = std::move(readSource);
     return true;
 }

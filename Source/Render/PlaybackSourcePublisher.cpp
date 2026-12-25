@@ -49,7 +49,8 @@ bool PlaybackSourcePublisher::get(ContentKey key, PlaybackReadSource& out) const
 }
 
 bool PlaybackSourcePublisher::getForRate(ContentKey key, double targetSampleRate,
-                                         PlaybackReadSource& out) const
+                                         PlaybackReadSource& out,
+                                         bool forcePreparedDry) const
 {
     if (!(targetSampleRate > 0.0)) return false;
 
@@ -58,8 +59,9 @@ bool PlaybackSourcePublisher::getForRate(ContentKey key, double targetSampleRate
     if (it == entries_.end()) return false;
 
     PlaybackReadSource source = it->second;
-    // Non-identity playback reads only Stage2 TimeStretchCache output.
-    if (!source.contentSnapshot->timeGrid->isIdentity()) {
+    // Non-identity playback normally reads only Stage2 TimeStretchCache output,
+    // except pooled sibling regions that still read native timing.
+    if (!forcePreparedDry && !source.contentSnapshot->timeGrid->isIdentity()) {
         source.preparedDry = {};
         out = std::move(source);
         return true;

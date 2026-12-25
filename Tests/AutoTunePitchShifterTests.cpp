@@ -2090,7 +2090,7 @@ void testStereoChannelsShareRepairedTimeline()
     }
     const auto detected = OpenTune::AutoTunePeriodDetector::analyze(
         left.data(), history, left.data() + history, numSamples,
-        sampleRate, &original, 1, 100.0);
+        &original, 1, 100.0);
     for (bool snap : {false, true}) for (double cents : {-25.0, 25.0})
         for (bool wrongOctave : {false, true}) {
             auto periods = detected;
@@ -3170,7 +3170,7 @@ void testIdentityRealignsAfterEditedSpan()
             static_cast<float>(220.0 * std::exp2(50.0 / 1200.0));
 
     const auto detector = OpenTune::AutoTunePeriodDetector::analyze(
-        full.data(), kHistory, input, kNumSamples, kSampleRate,
+        full.data(), kHistory, input, kNumSamples,
         originalF0.data(), kNumFrames, kFrameRate, 0.0);
     const auto snapModeFrames = makeUniformSnapModeTrack(kNumFrames, true);
     Shifter shifter(static_cast<double>(kSampleRate));

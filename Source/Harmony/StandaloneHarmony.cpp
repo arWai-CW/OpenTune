@@ -17,13 +17,19 @@
 namespace OpenTune::Harmony {
 namespace {
 
-std::vector<StandaloneArrangement::PlaybackPlacement> backingPlacements(
+struct BackingPlacement {
+    StandaloneArrangement::PlaybackPlacement playback;
+    StandaloneArrangement::PlaybackPlacementMix mix;
+};
+
+std::vector<BackingPlacement> backingPlacements(
     const OpenTuneAudioProcessor& processor, const StandaloneArrangement& arrangement, int trackId)
 {
-    std::vector<StandaloneArrangement::PlaybackPlacement> backing;
+    std::vector<StandaloneArrangement::PlaybackPlacement> playbacks;
+    std::vector<StandaloneArrangement::PlaybackPlacementMix> mixes;
     const auto* service = processor.getContentRenderService();
     if (trackId < 0 || !service)
-        return backing;
+        return {};
     const int count = arrangement.getNumPlacements(trackId);
     for (int index = 0; index < count; ++index) {
         StandaloneArrangement::Placement clip;
@@ -37,25 +43,31 @@ std::vector<StandaloneArrangement::PlaybackPlacement> backingPlacements(
         playback.timelineStartSeconds = clip.timelineStartSeconds;
         playback.durationSeconds = clip.durationSeconds;
         playback.clipInSeconds = clip.clipInSeconds;
-        playback.gain = clip.gain;
-        playback.fadeInDuration = clip.fadeInDuration;
-        playback.fadeOutDuration = clip.fadeOutDuration;
-        backing.push_back(std::move(playback));
+        StandaloneArrangement::PlaybackPlacementMix mix;
+        mix.gain = clip.gain;
+        mix.fadeInDuration = clip.fadeInDuration;
+        mix.fadeOutDuration = clip.fadeOutDuration;
+        playbacks.push_back(std::move(playback));
+        mixes.push_back(mix);
     }
-    StandaloneArrangement::buildPlaybackGeometry(backing, TimeCoordinate::kRenderSampleRate);
+    StandaloneArrangement::buildPlaybackGeometry(playbacks, TimeCoordinate::kRenderSampleRate);
+    std::vector<BackingPlacement> backing;
+    backing.reserve(playbacks.size());
+    for (std::size_t i = 0; i < playbacks.size(); ++i)
+        backing.push_back({std::move(playbacks[i]), mixes[i]});
     return backing;
 }
 
 std::vector<ChordSpan> chordsForPlacement(
-    const std::vector<StandaloneArrangement::PlaybackPlacement>& backing,
+    const std::vector<BackingPlacement>& backing,
     const StandaloneArrangement::Placement& lead, float tuningHz)
 {
     constexpr auto rate = TimeCoordinate::kRenderSampleRate;
     constexpr int decimation = static_cast<int>(rate) / kChordSampleRate;
     static_assert(rate == kChordSampleRate * decimation);
     std::optional<ChordAnalysisRange> available;
-    for (const auto& clip : backing) {
-        const auto& geo = clip.sampleGeometry;
+    for (const auto& entry : backing) {
+        const auto& geo = entry.playback.sampleGeometry;
         if (geo.playbackBeginSample >= geo.playbackEndSample)
             continue;
         const auto first = TimeCoordinate::secondsToSamplesFloor(
@@ -78,19 +90,21 @@ std::vector<ChordSpan> chordsForPlacement(
     if (first >= end)
         return {};
 
-    std::vector<const StandaloneArrangement::PlaybackPlacement*> overlaps;
-    for (const auto& clip : backing)
-        if (clip.sampleGeometry.playbackBeginSample < end * decimation
-            && clip.sampleGeometry.playbackEndSample > first * decimation)
-            overlaps.push_back(&clip);
+    std::vector<const BackingPlacement*> overlaps;
+    for (const auto& entry : backing)
+        if (entry.playback.sampleGeometry.playbackBeginSample < end * decimation
+            && entry.playback.sampleGeometry.playbackEndSample > first * decimation)
+            overlaps.push_back(&entry);
     if (overlaps.empty())
         return {};
 
     juce::AudioBuffer<float> audio;
     return detectBackingChords(first, end, tuningHz, [&](std::int64_t start, float* left, float* right, int count) {
         const auto windowStart = start * decimation;
-        for (const auto* clip : overlaps) {
-            const auto& geometry = clip->sampleGeometry;
+        for (const auto* entry : overlaps) {
+            const auto& clip = entry->playback;
+            const auto& mix = entry->mix;
+            const auto& geometry = clip.sampleGeometry;
             const auto begin = std::max(windowStart, geometry.playbackBeginSample);
             const auto finish = std::min(windowStart + count * decimation, geometry.playbackEndSample);
             if (begin >= finish)
@@ -99,15 +113,15 @@ std::vector<ChordSpan> chordsForPlacement(
             const auto size = static_cast<int>(finish - begin);
             const double offset = TimeCoordinate::samplesToSeconds(begin - geometry.playbackBeginSample, rate);
             audio.setSize(2, size, false, false, true);
-            PlaybackReadRequest request(clip->source, begin - geometry.offsetSamples, rate,
-                                        size, clip->outputAnchorSeconds + offset);
-            request.cleanupEdgeFades = clip->cleanupEdgeFades;
+            PlaybackReadRequest request(clip.source, begin - geometry.offsetSamples, rate,
+                                        size, clip.outputAnchorSeconds + offset);
+            request.cleanupEdgeFades = clip.cleanupEdgeFades;
             const int read = readExportPlaybackAudio(request, audio, 0);
             for (int i = 0; i < read; ++i) {
                 const float fade = placementFadeGain(offset + TimeCoordinate::samplesToSeconds(i, rate),
-                    clip->durationSeconds, clip->fadeInDuration, clip->fadeOutDuration);
+                    clip.durationSeconds, mix.fadeInDuration, mix.fadeOutDuration);
                 const auto sample = (begin - windowStart + i) / decimation;
-                const float gain = clip->gain * fade / decimation;
+                const float gain = mix.gain * fade / decimation;
                 left[sample] += audio.getSample(0, i) * gain;
                 right[sample] += audio.getSample(1, i) * gain;
             }
@@ -254,7 +268,7 @@ TrackResult generateTracks(OpenTuneAudioProcessor& processor, int sourceTrack, i
 
     const auto backing = backingTrack >= 0 && backingTrack < visibleCount && backingTrack != sourceTrack
         ? backingPlacements(processor, *arrangement, backingTrack)
-        : std::vector<StandaloneArrangement::PlaybackPlacement>{};
+        : std::vector<BackingPlacement>{};
     const auto tuningHz = TuningConfig::currentTuningHz();
     const auto count = arrangement->getNumPlacements(sourceTrack);
     for (int index = 0; index < count; ++index) {

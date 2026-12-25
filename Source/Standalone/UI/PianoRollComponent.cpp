@@ -497,8 +497,12 @@ PianoRollToolHandler::Context PianoRollComponent::buildToolHandlerContext() {
         // 混合模式：手绘/线锚段在编辑范围外原位保留，且音符 pitchOffset 变化时随音符
         // 平移；预览与提交共用本 planner，最终提交走同一组 shiftManual 语义。
         const bool shiftManual = isMixMode();
+        std::optional<NoteIndex> fallbackNoteIndex;
+        const NoteIndex& activeNoteIndex = snapshot.noteIndex != nullptr
+            ? *snapshot.noteIndex
+            : fallbackNoteIndex.emplace(NoteIndex::build(notes));
         return ContentEditCommands::planNoteCorrectionInRanges(
-            snapshot, notes, *snapshot.noteIndex, ranges, noteRanges, currentRetuneSpeed_, {}, shiftManual, nullptr, shiftManual);
+            snapshot, notes, activeNoteIndex, ranges, noteRanges, currentRetuneSpeed_, {}, shiftManual, nullptr, shiftManual);
     };
     toolCtx.applyAutoSnap = [this](const EditableContentSnapshot& snapshot,
                                    const std::vector<std::size_t>& targets,
@@ -735,7 +739,7 @@ PianoRollToolHandler::Context PianoRollComponent::buildToolHandlerContext() {
     toolCtx.repaintTimeGridHandles = [this]() {
         repaint();
     };
-    toolCtx.redrawPitchTransitionPreview = [this]() { requestContentRedraw(); };
+    toolCtx.redrawPitchTransitionPreview = [this]() { requestNotesRedraw(); };
 
     return toolCtx;
 }
@@ -841,13 +845,17 @@ PianoRollComponent::NoteResetTarget PianoRollComponent::noteResetTarget(
             target.positions.push_back(static_cast<std::size_t>(index));
     if (target.positions.empty() && position && position->x >= getTimelineContentStartX()
         && position->y >= rulerHeight_) {
+        const auto snapshot = readEditedSnapshot();
+        const auto map = snapshot && snapshot->timeGrid
+            ? std::optional<PianoRollTimeMap>(PianoRollTimeMap(activeContentProjection(), *snapshot->timeGrid, makeViewMapper()))
+            : std::nullopt;
         std::optional<std::size_t> paddedHit;
         for (std::size_t i = 0; i < notes.size(); ++i) {
             if (!getNoteBounds(notes[i]).contains(*position))
                 continue;
-            const int firstX = sourceTimeToX(notes[i].startTime);
-            const int endX = std::max(firstX + 1, sourceTimeToX(notes[i].endTime));
-            if (position->x >= firstX && position->x < endX) {
+            const int firstX = map ? map->sourceToX(notes[i].startTime) : 0;
+            const int endX = map ? std::max(firstX + 1, map->sourceToX(notes[i].endTime)) : 0;
+            if (map && position->x >= firstX && position->x < endX) {
                 target.positions.push_back(i);
                 return target;
             }
@@ -963,7 +971,7 @@ void PianoRollComponent::resetNotes(const NoteResetTarget& target, const NoteRes
         lastKnownPitchRevision_ = result.contentSnapshot->pitchRevision;
         lastKnownTimeGridRevision_ = result.contentSnapshot->timeGridRevision;
         applyEditedContentCurve(result.contentSnapshot->pitchCurve);
-        requestContentRedraw();
+        requestNotesRedraw();
         parameterTargetDidChange();
         if (noteOnly)
             listeners_.call([](Listener& listener) { listener.contentEdited(); });
@@ -1490,13 +1498,17 @@ bool PianoRollComponent::selectNotesOverlappingFrames(int startFrame, int endFra
         ? std::optional<juce::Range<int>>{playbackRegionPixels(placement->projection, makeViewMapper())}
         : std::nullopt;
 
+    const auto snapshot = readEditedSnapshot();
+    const auto map = snapshot && snapshot->timeGrid
+        ? std::optional<PianoRollTimeMap>(PianoRollTimeMap(activeContentProjection(), *snapshot->timeGrid, makeViewMapper()))
+        : std::nullopt;
     bool anyOverlap = false;
     std::vector<int> selectedIndices;
     selectedIndices.reserve(notes.size());
     for (int noteIndex = 0; noteIndex < static_cast<int>(notes.size()); ++noteIndex) {
         const auto& note = notes[static_cast<size_t>(noteIndex)];
-        if (regionPixels && !regionPixels->intersects(notePixels(sourceTimeToX(note.startTime),
-                                                                 sourceTimeToX(note.endTime))))
+        if (regionPixels && map && !regionPixels->intersects(notePixels(map->sourceToX(note.startTime),
+                                                                        map->sourceToX(note.endTime))))
             continue;
         const auto noteRange = f0tl.nonEmptyRangeForTimes(note.startTime, note.endTime);
         const bool overlaps = std::min(selectionRange.endFrameExclusive, noteRange.endFrameExclusive)
@@ -3368,9 +3380,13 @@ AudioEditingScheme::ParameterEditResult PianoRollComponent::editParameter(AudioE
         const auto savedUndoDescription = pendingUndoDescription_;
         pendingUndoDescription_ = LOC_RAW("Edit note");
         // 展示音符与索引取同一已发布快照，避免缓存与快照不同步时错配。
+        std::optional<NoteIndex> fallbackNoteIndex;
+        const NoteIndex& activeNoteIndex = contentSnapshot->noteIndex != nullptr
+            ? *contentSnapshot->noteIndex
+            : fallbackNoteIndex.emplace(NoteIndex::build(contentSnapshot->notes));
         const auto bake = ContentEditCommands::commitSegmentParameterEdit(
             contentCommands_.get(), editedContentKey_, currentCurve_, contentSnapshot->notes,
-            *contentSnapshot->noteIndex, frameRanges,
+            activeNoteIndex, frameRanges,
             id, value,
             static_cast<float>(contentSnapshot->pitchShiftSettings.getPitchRatio()),
             pendingUndoDescription_);
@@ -6577,7 +6593,7 @@ void PianoRollComponent::restoreSelectedNotes()
         lastKnownNotesRevision_ = snapshot->notesRevision;
         lastKnownPitchRevision_ = snapshot->pitchRevision;
         applyEditedContentCurve(snapshot->pitchCurve);
-        requestContentRedraw();
+        requestNotesRedraw();
     }
     parameterTargetDidChange();
 }

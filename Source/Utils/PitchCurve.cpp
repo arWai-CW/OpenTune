@@ -560,31 +560,67 @@ std::shared_ptr<const PitchCurveSnapshot> PitchCurve::applyCorrectionToRanges(
     std::vector<size_t> relevantNoteIndices;
     if (candidateNoteStorageIndices != nullptr) {
         // 候选来源是显式存储索引：先按存储索引升序（保持旧全表遍历的初始顺序，
-        // 决定相等 startTime 的 tie 行为），再用精确帧界判据过滤。
-        std::vector<size_t> candidateIndices = *candidateNoteStorageIndices;
+        // 决定相等 startTime 的 tie 行为），再按 startTime 稳定排序后保留落在
+        // 过渡扩张窗内的音符及其前后各 2 个邻近音符（供 transitionSpan 中点裁切）。
+        std::vector<size_t> candidateIndices;
+        candidateIndices.reserve(candidateNoteStorageIndices->size());
+        for (const size_t noteIndex : *candidateNoteStorageIndices) {
+            if (noteIndex < notes.size())
+                candidateIndices.push_back(noteIndex);
+        }
         std::sort(candidateIndices.begin(), candidateIndices.end());
         candidateIndices.erase(std::unique(candidateIndices.begin(), candidateIndices.end()),
                                candidateIndices.end());
-        relevantNoteIndices.reserve(candidateIndices.size());
-        for (const size_t noteIndex : candidateIndices) {
-            if (noteIndex >= notes.size())
-                continue;
-            const auto& note = notes[noteIndex];
-            const int noteStartFrame = f0tl.frameAtOrBefore(note.startTime);
-            const int noteEndFrame = f0tl.exclusiveFrameAt(note.endTime);
-            const bool overlaps = std::any_of(ranges.begin(), ranges.end(), [&](const F0FrameRange& r) {
-                return noteEndFrame > r.startFrame && noteStartFrame < r.endFrameExclusive;
-            });
-            if (!overlaps)
-                continue;
-            relevantNoteIndices.push_back(noteIndex);
-        }
-        if (relevantNoteIndices.empty())
-            return oldSnapshot;
-        std::stable_sort(relevantNoteIndices.begin(), relevantNoteIndices.end(),
+        std::stable_sort(candidateIndices.begin(), candidateIndices.end(),
             [&notes](size_t left, size_t right) {
                 return notes[left].startTime < notes[right].startTime;
             });
+
+        const bool hasExplicitTransition = std::any_of(
+            candidateIndices.begin(), candidateIndices.end(),
+            [&notes](size_t idx) {
+                const double t = notes[idx].outgoingTransitionSeconds;
+                return std::isfinite(t) && t >= 0.0;
+            });
+        if (hasExplicitTransition) {
+            const int maxTransitionFrames = static_cast<int>(std::ceil(
+                PitchCurve::kMaxOutgoingTransitionSeconds / f0tl.secondsPerFrame()));
+            std::vector<uint8_t> keep(candidateIndices.size(), 0);
+            for (size_t pos = 0; pos < candidateIndices.size(); ++pos) {
+                const auto& note = notes[candidateIndices[pos]];
+                const int noteStartFrame = f0tl.frameAtOrBefore(note.startTime);
+                const int noteEndFrame = f0tl.exclusiveFrameAt(note.endTime);
+                const bool overlaps = std::any_of(ranges.begin(), ranges.end(), [&](const F0FrameRange& r) {
+                    return noteEndFrame > r.startFrame - maxTransitionFrames
+                        && noteStartFrame < r.endFrameExclusive + maxTransitionFrames;
+                });
+                if (!overlaps)
+                    continue;
+                const size_t lo = pos >= 2 ? pos - 2 : 0;
+                const size_t hi = std::min(candidateIndices.size(), pos + 3);
+                for (size_t k = lo; k < hi; ++k)
+                    keep[k] = 1;
+            }
+            relevantNoteIndices.reserve(candidateIndices.size());
+            for (size_t pos = 0; pos < candidateIndices.size(); ++pos) {
+                if (keep[pos] != 0)
+                    relevantNoteIndices.push_back(candidateIndices[pos]);
+            }
+        } else {
+            relevantNoteIndices.reserve(candidateIndices.size());
+            for (const size_t noteIndex : candidateIndices) {
+                const auto& note = notes[noteIndex];
+                const int noteStartFrame = f0tl.frameAtOrBefore(note.startTime);
+                const int noteEndFrame = f0tl.exclusiveFrameAt(note.endTime);
+                const bool overlaps = std::any_of(ranges.begin(), ranges.end(), [&](const F0FrameRange& r) {
+                    return noteEndFrame > r.startFrame && noteStartFrame < r.endFrameExclusive;
+                });
+                if (overlaps)
+                    relevantNoteIndices.push_back(noteIndex);
+            }
+        }
+        if (relevantNoteIndices.empty())
+            return oldSnapshot;
     } else {
         relevantNoteIndices = chronologicalNoteIndices(notes);
     }

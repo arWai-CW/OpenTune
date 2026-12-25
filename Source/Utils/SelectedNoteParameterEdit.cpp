@@ -80,8 +80,13 @@ std::optional<SelectedNoteParameterPatch> planSelectedNoteParameterEdit(
     if (ranges.empty())
         return patch; // 帧空短音没有曲线写区：按 N 纯音符提交
 
+    std::optional<NoteIndex> fallbackNoteIndex;
+    const NoteIndex& activeNoteIndex = snapshot.noteIndex != nullptr
+        ? *snapshot.noteIndex
+        : fallbackNoteIndex.emplace(NoteIndex::build(patch.afterNotes));
+
     const auto correction = ContentEditCommands::planNoteCorrectionInRanges(
-        snapshot, patch.afterNotes, *snapshot.noteIndex, ranges, patch.noteRanges, retuneSpeedDefault, {},
+        snapshot, patch.afterNotes, activeNoteIndex, ranges, patch.noteRanges, retuneSpeedDefault, {},
         preserveManualOutsideEdits, nullptr, shiftManualWithPitchMoves);
     if (!correction)
         return patch;

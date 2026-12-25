@@ -292,9 +292,8 @@ public:
             return a.startTime < b.startTime;
         });
         auto curve = PitchCurve::fromSnapshot(snapshot->pitchCurve);
-        auto corrected = snapshot->pitchCurve->getCorrectionSegments();
-        for (const auto range : writes)
-            corrected = replaceSegmentsInFrameRange(corrected, segments, range.startFrame, range.endFrameExclusive);
+        auto corrected = replaceSegmentsInFrameRanges(
+            snapshot->pitchCurve->getCorrectionSegments(), segments, writes);
         curve->replaceCorrectionSegments(std::move(corrected));
         next->pitchCurve = curve->getSnapshot();
         ++next->notesRevision;

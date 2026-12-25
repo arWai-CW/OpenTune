@@ -328,9 +328,9 @@ bool checkMixDrawNotePrecedence()
     auto input = makeInput(23.25, 32.0, 440.0f);
     input.preserveManualOutsideEdits = true;
     const auto plan = planDrawNoteEdit(snapshot, input, 12);
-    auto segments = replaceSegmentsInFrameRange(
+    auto segments = replaceSegmentsInFrameRanges(
         snapshot.pitchCurve->getCorrectionSegments(), plan.segmentsToCommit,
-        plan.affectedRange.startFrame, plan.affectedRange.endFrameExclusive);
+        {plan.affectedRange});
     const auto sourceAt = [](const auto& corrections, int frame) {
         for (const auto& segment : corrections)
             if (segment.startFrame <= frame && frame < segment.endFrame)
@@ -404,11 +404,14 @@ bool checkMixDisjointNoteChanges()
     explicitParams.vibratoRate = 7.5f;
     explicitParams.pitchDriftScale = 1.0f;
     params.explicitParameters = explicitParams;
-    const auto mix = curve.applyCorrectionToRange(after, 24, 74, params, &exactRanges);
-    const auto normal = PitchCurve::fromSnapshot(manual)->applyCorrectionToRange(after, 24, 74, params);
+    std::vector<std::size_t> allCandidates(after.size());
+    for (std::size_t i = 0; i < after.size(); ++i)
+        allCandidates[i] = i;
+    const auto mix = curve.applyCorrectionToRange(after, allCandidates, 24, 74, params, &exactRanges);
+    const auto normal = PitchCurve::fromSnapshot(manual)->applyCorrectionToRange(after, allCandidates, 24, 74, params);
     auto noteOnlyCurve = PitchCurve::fromSnapshot(manual);
     noteOnlyCurve->replaceCorrectionSegments({});
-    const auto noteOnly = noteOnlyCurve->applyCorrectionToRange(after, 24, 74, params);
+    const auto noteOnly = noteOnlyCurve->applyCorrectionToRange(after, allCandidates, 24, 74, params);
     const auto effectiveAt = [](const PitchCurveSnapshot& snapshot, int frame) {
         float value = -1.0f;
         snapshot.forEachEffectiveF0Span(frame, frame + 1, 1.0f, [&](int, const float* values, int, float gain) {

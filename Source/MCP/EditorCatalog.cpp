@@ -376,8 +376,9 @@ juce::var applyEditorClipEdit(OpenTuneAudioProcessor& processor, Catalog catalog
         } else {
             throw std::invalid_argument("Unknown curve parameter");
         }
+        const auto noteIndex = before->noteIndex ? *before->noteIndex : NoteIndex::build(before->notes);
         const auto result = ContentEditCommands::commitSegmentParameterEdit(commands.get(), key, before->pitchCurve,
-            before->notes, {range}, id, static_cast<float>(value),
+            before->notes, noteIndex, {range}, id, static_cast<float>(value),
             static_cast<float>(before->pitchShiftSettings.getPitchRatio()), description);
         if (result.status == ContentFrameParameterBakeResult::Status::Committed)
             after = result.commit.snapshot;

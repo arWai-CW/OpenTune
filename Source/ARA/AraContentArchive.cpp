@@ -1170,6 +1170,7 @@ std::optional<RestoredPayload> restoreAudioModificationContentBinary(
     }
     auto timeGrid = TimeGridSnapshot::makeFromHandles(std::move(handles));
     const SourceWindow restoredWindow{
+        0,
         restored.window.sourcePersistentId,
         restored.window.startSeconds,
         restored.window.endSeconds};

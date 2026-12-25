@@ -116,8 +116,9 @@ PianoRollComponent::AutoTuneApplyResult PianoRollComponent::moveTuneToPitchRefer
     // （跨界段在 span 邊界切分，見 ContentPatchGeometry.h 的
     // collectNotePitchShiftSpans/shiftManualCorrectionSegments，該機制本就
     // 為本功能預留），避免手畫線與音符目標音高脫節，保留混用體驗。
+    const auto noteIndex = NoteIndex::build(notePlan.notes);
     auto correction = ContentEditCommands::planNoteCorrectionInRanges(
-        *snapshot, notePlan.notes, ranges, noteRanges, autoTuneParams.retuneSpeed, {},
+        *snapshot, notePlan.notes, noteIndex, ranges, noteRanges, autoTuneParams.retuneSpeed, {},
         /*preserveManualOutsideEdits=*/false, nullptr,
         /*shiftManualWithPitchMoves=*/true);
     if (!correction)

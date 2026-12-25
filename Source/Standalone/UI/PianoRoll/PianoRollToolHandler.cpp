@@ -1315,7 +1315,7 @@ void PianoRollToolHandler::splitSelectedNoteByKeyboard(bool atEditCursor)
 
     // The parts and their pitch centres come from the scissors planner, applied to the
     // selected note only (the scissors cut every note under the line).
-    const auto snapshot = ctx_.getEditableContentSnapshot();
+    const auto snapshot = ctx_.getEditableContentSnapshot ? ctx_.getEditableContentSnapshot() : nullptr;
     const auto plan = planScissorsSplit({ original }, splitTime, loadEffectiveF0(snapshot.get(), f0tl), f0tl);
     if (plan.cutCount == 0 || plan.afterNotes.size() != 2) {
         notifyKeyboardNote(KeyboardNoteEvent::EditFailed, beforeNotes, -1);
@@ -1387,7 +1387,7 @@ void PianoRollToolHandler::mergeSelectedNoteWithNext()
     // so the boundary is its middle and the planner's tolerance covers both note edges.
     const double boundary = 0.5 * (left.endTime + right.startTime);
     const double tolerance = 0.5 * std::abs(right.startTime - left.endTime) + 1.0e-6;
-    const auto snapshot = ctx_.getEditableContentSnapshot();
+    const auto snapshot = ctx_.getEditableContentSnapshot ? ctx_.getEditableContentSnapshot() : nullptr;
     const auto f0tl = ctx_.getF0Timeline();
     const auto plan = planScissorsMerge({ left, right }, boundary, tolerance,
                                         loadEffectiveF0(snapshot.get(), f0tl), f0tl);
@@ -1592,7 +1592,7 @@ bool PianoRollToolHandler::applyNoteDefaultActionByKeyboard()
     targets.reserve(selected.size());
     for (const int index : selected)
         targets.push_back(static_cast<std::size_t>(index));
-    const auto snapshot = ctx_.getEditableContentSnapshot();
+    const auto snapshot = ctx_.getEditableContentSnapshot ? ctx_.getEditableContentSnapshot() : nullptr;
     if (ctx_.applyAutoSnap && snapshot && ctx_.applyAutoSnap(*snapshot, targets, snap, LOC_RAW("Pitch snap")))
         notifyKeyboardNote(KeyboardNoteEvent::PitchMoved, committedNotes(ctx_), selected.front());
     else
@@ -2563,7 +2563,7 @@ std::pair<int, juce::Point<float>> PianoRollToolHandler::hitPitchTransition(cons
     const auto content = ctx_.getEditableContentSnapshot();
     if (!content || !content->pitchCurve || !content->pitchCurve->hasOriginalF0Data())
         return {-1, {}};
-    const auto& notes = committedNotes(ctx_);
+    const auto& notes = ctx_.getCommittedNotes();
     const auto editRange = sourceEditRange();
     const auto timeline = ctx_.getF0Timeline();
     if (timeline.isEmpty())
@@ -2651,24 +2651,32 @@ void PianoRollToolHandler::updatePitchTransition(const juce::MouseEvent& e, bool
         else if (target != length)
             left.outgoingTransitionSeconds = target;
     }
+    auto& draft = ctx_.getNoteDraft();
+    std::vector<NoteRangeSeconds> noteRanges;
+    for (const int index : drag.draggedNoteIndices) {
+        if (index < 0 || static_cast<size_t>(index) >= notes.size()
+            || static_cast<size_t>(index) >= before.size())
+            continue;
+        const auto& b = before[static_cast<size_t>(index)];
+        const auto& a = notes[static_cast<size_t>(index)];
+        noteRanges.push_back({std::min(b.startTime, a.startTime), std::max(b.endTime, a.endTime)});
+    }
     const auto ranges = PitchCurve::outgoingTransitionEditRanges(before, notes, timeline, retune);
+    std::optional<ContentCorrectionRangesPlan> plan;
+    if (!ranges.empty() && ctx_.planNoteCorrection && draft.baselineSnapshot)
+        plan = ctx_.planNoteCorrection(*draft.baselineSnapshot, notes, ranges, noteRanges);
     if (commit) {
-        if (!ranges.empty()) {
+        if (plan.has_value() && ctx_.commitNoteCorrectionPlan) {
             ctx_.setUndoDescription(reset ? LOC_RAW("Reset pitch transition") : LOC_RAW("Pitch transition"));
-            commitNoteBasedCorrection(ctx_, notes, ranges);
+            ctx_.commitNoteCorrectionPlan(draft.expectedNotesRevision, draft.plannedContentRevision,
+                                          std::move(notes), *plan);
         }
         drag.clear();
         ctx_.clearNoteDraft();
         mouseMove(e);
     } else {
-        workingDraftNotes(ctx_) = notes;
-        drag.previewCurve.reset();
-        if (!ranges.empty() && ctx_.planNoteCorrection) {
-            if (const auto snapshot = ctx_.getEditableContentSnapshot ? ctx_.getEditableContentSnapshot() : nullptr) {
-                if (auto plan = ctx_.planNoteCorrection(*snapshot, notes, ranges, draggedNoteSeconds(ctx_, notes)))
-                    drag.previewCurve = std::move(plan->curve);
-            }
-        }
+        draft.workingNotes = std::move(notes);
+        draft.correctionPlan = std::move(plan);
     }
     if (ctx_.redrawPitchTransitionPreview)
         ctx_.redrawPitchTransitionPreview();
@@ -3708,8 +3716,10 @@ bool PianoRollToolHandler::findF0ContiguousStretch(const EditableContentSnapshot
 
 uint64_t PianoRollToolHandler::hitTestTimeGridHandle(const juce::MouseEvent& e, const PointerView& view) const
 {
-    if (!view.timeMap || !isInPlaybackRegion(e.x)) return 0;
-    const auto* snap = view.timeMap->timeGrid;
+    const std::shared_ptr<const TimeGridSnapshot> fallbackGrid =
+        (!view.timeMap && ctx_.getActiveContentTimeGrid) ? ctx_.getActiveContentTimeGrid() : nullptr;
+    const TimeGridSnapshot* snap = view.timeMap ? view.timeMap->timeGrid : fallbackGrid.get();
+    if (snap == nullptr || !view.projection.isValid() || !isInPlaybackRegion(e.x)) return 0;
     const auto& projection = view.projection;
     const auto& mapper = view.mapper;
 
@@ -3745,7 +3755,7 @@ PianoRollToolHandler::NoteHitResult PianoRollToolHandler::hitTestTimeToolNoteEdg
     const float mouseMidi = mapper.freqToMidi(mapper.yToFreq(static_cast<float>(e.y - ctx_.contentOriginY)));
     int closest = kNoteResizeEdgeThresholdPx + 1;
     NoteHitResult hit;
-    const auto& notes = committedNotes(ctx_);
+    const auto& notes = ctx_.getCommittedNotes();
     for (int i = 0; i < static_cast<int>(notes.size()); ++i) {
         const auto& note = notes[static_cast<size_t>(i)];
         if (std::abs(mouseMidi - mapper.freqToMidi(note.getAdjustedPitch())) > kNotePitchHitToleranceSemitones)
@@ -3789,7 +3799,8 @@ void PianoRollToolHandler::handleTimeToolMouseMove(const juce::MouseEvent& e)
 void PianoRollToolHandler::handleTimeToolMouseDown(const juce::MouseEvent& e, const PointerView& view)
 {
     auto& tt = ctx_.getState().timeTool;
-    const auto snap = view.snapshot ? view.snapshot->timeGrid : nullptr;
+    const auto snap = view.snapshot ? view.snapshot->timeGrid
+                                    : (ctx_.getActiveContentTimeGrid ? ctx_.getActiveContentTimeGrid() : nullptr);
     const auto& mapper = view.mapper;
     const uint64_t hitId = hitTestTimeGridHandle(e, view);
 
@@ -3934,7 +3945,7 @@ void PianoRollToolHandler::handleTimeToolMouseDrag(const juce::MouseEvent& e)
     }
     if (newOutputTime < 0.0) return;
 
-    const auto snapshot = ctx_.getEditableContentSnapshot();
+    const auto snapshot = ctx_.getEditableContentSnapshot ? ctx_.getEditableContentSnapshot() : nullptr;
     bool validationRejected = false;
     auto newSnap = planTimeGridDrag(
         noteBoundary ? tt.dragNoteBoundarySnapshot : tt.dragOriginalSnapshot,

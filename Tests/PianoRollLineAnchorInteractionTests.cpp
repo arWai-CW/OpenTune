@@ -260,7 +260,8 @@ bool checkPreviewViews(juce::Component& component)
         snapped = &snapshot == harness.contentSnapshot.get() && targets == std::vector<std::size_t>{0};
         return snapped;
     };
-    ctx.getAudioEditingScheme = [] { return AudioEditingScheme::Scheme::NotesPrimary; };
+    // 本 fork 中純 NotesPrimary (OpenDyne) 隱藏畫線類工具，Mix 模式同時開放音符工具與畫線工具。
+    ctx.getAudioEditingScheme = [] { return AudioEditingScheme::Scheme::Mix; };
     PianoRollToolHandler handler(std::move(ctx));
     auto& note = harness.notes.emplace_back();
     note.pitch = mapper.yToFreq(200.0f);

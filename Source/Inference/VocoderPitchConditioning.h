@@ -22,7 +22,8 @@ inline VocoderPitchConditioning makeVocoderPitchConditioning(
         return result;
 
     auto filledF0 = effectiveF0;
-    fillF0GapsForVocoder(filledF0, erasedRanges);
+    fillF0GapsForVocoder(filledF0, 0, erasedRanges, static_cast<int>(effectiveF0.size()),
+                         [&effectiveF0](int frame) { return effectiveF0[static_cast<size_t>(frame)]; });
     const auto isErased = [&](int frame) {
         return std::any_of(erasedRanges.begin(), erasedRanges.end(),
             [frame](const F0FrameRange& range) { return frame >= range.startFrame && frame < range.endFrameExclusive; });

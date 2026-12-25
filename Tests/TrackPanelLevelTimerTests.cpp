@@ -76,7 +76,13 @@ struct TrackPanelWindowFixture
         parent.addAndMakeVisible(panel);
         panel.setBounds(0, 0, 200, 200);
 
+#if JUCE_MAC
+        // macOS AppKit 要求視窗具備 miniaturizable 樣式（windowHasMinimiseButton）才允許 miniaturize。
+        window.addToDesktop(juce::ComponentPeer::windowHasTitleBar
+                            | juce::ComponentPeer::windowHasMinimiseButton);
+#else
         window.addToDesktop(juce::ComponentPeer::windowIsTemporary);
+#endif
         window.setVisible(true);
     }
 

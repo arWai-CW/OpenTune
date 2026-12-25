@@ -133,8 +133,9 @@ public:
             setValue(edit, action == "set_correction_strength");
         } else if (action == "reset_drawn_pitch") {
             const auto ranges = ContentEditCommands::noteFrameRanges(*working_.pitchCurve, working_.notes, {index});
+            const auto noteIndex = NoteIndex::build(working_.notes);
             if (const auto plan = ContentEditCommands::planNoteCorrectionInRanges(
-                    working_, working_.notes, ranges, {}, defaultRetuneSpeed_, {}, false, &ranges)) {
+                    working_, working_.notes, noteIndex, ranges, {}, defaultRetuneSpeed_, {}, false, &ranges)) {
                 mark(index);
                 working_.pitchCurve = plan->curve;
                 writes_.insert(writes_.end(), plan->writes.begin(), plan->writes.end());
@@ -252,8 +253,9 @@ private:
 
     void correct(std::vector<Note> notes, const std::vector<F0FrameRange>& ranges, bool shiftManual)
     {
+        const auto noteIndex = NoteIndex::build(notes);
         if (const auto correction = ContentEditCommands::planNoteCorrectionInRanges(
-                working_, notes, ranges, {}, defaultRetuneSpeed_, {}, false, nullptr, shiftManual)) {
+                working_, notes, noteIndex, ranges, {}, defaultRetuneSpeed_, {}, false, nullptr, shiftManual)) {
             working_.pitchCurve = correction->curve;
             writes_.insert(writes_.end(), correction->writes.begin(), correction->writes.end());
         }
