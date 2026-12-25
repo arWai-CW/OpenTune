@@ -227,6 +227,7 @@ ProjectSnapshot ProjectSession::captureSnapshot(SaveTask::Mode mode) const
         trackEntry.mute = arrangement->isTrackMuted(trackId);
         trackEntry.solo = arrangement->isTrackSolo(trackId);
         trackEntry.colour = arrangement->getTrackColour(trackId);
+        trackEntry.name = arrangement->getTrackName(trackId);
 
         const int numPlacements = arrangement->getNumPlacements(trackId);
         for (int pi = 0; pi < numPlacements; ++pi) {
@@ -616,6 +617,8 @@ Result<ProjectSession::OpenedProjectFacts> ProjectSession::commitPreparedOpen(Pr
         arrangement->setTrackMuted(trackId, trackEntry.mute);
         arrangement->setTrackSolo(trackId, trackEntry.solo);
         arrangement->setTrackColour(trackId, trackEntry.colour);
+        if (trackEntry.name.isNotEmpty())
+            arrangement->setTrackName(trackId, trackEntry.name);
 
         for (const auto& pEntry : trackEntry.placements) {
             // Verify clip exists

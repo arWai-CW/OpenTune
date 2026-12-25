@@ -192,6 +192,8 @@ public:
 
     bool setTrackColour(int trackId, juce::Colour colour);
     juce::Colour getTrackColour(int trackId) const;
+    bool setTrackName(int trackId, const juce::String& name);
+    juce::String getTrackName(int trackId) const;
 
     // 当前会话里用户可见的轨道头数量。播放不消费该值，只用于工程恢复。
     void setVisibleTrackCount(int count);

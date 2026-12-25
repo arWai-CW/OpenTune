@@ -192,6 +192,13 @@ static void paintHistoricalClipWaveform(juce::Graphics& g,
         g.strokePath(wavePath, glowStroke);
         g.setColour(UIColors::pianoRollWaveform.withAlpha(0.24f));
         g.strokePath(wavePath, mainStroke);
+    } else if (themeId == ThemeId::NeutralGray) {
+        const auto clipBg = clip.selected ? UIColors::buttonHover : UIColors::buttonNormal;
+        const auto waveColour = UIColors::ensureWaveformContrast(UIColors::waveformFill.withAlpha(1.0f), clipBg);
+        g.setColour(waveColour.withAlpha(0.24f));
+        g.strokePath(wavePath, glowStroke);
+        g.setColour(waveColour.withAlpha(0.88f));
+        g.strokePath(wavePath, mainStroke);
     } else {
         g.setColour(juce::Colour(0xFF3E4652).withAlpha(0.22f));
         g.strokePath(wavePath, glowStroke);

@@ -29,6 +29,9 @@ public:
                              std::unique_ptr<juce::StandalonePluginHolder> pluginHolder)
         : juce::StandaloneFilterWindow(title, backgroundColour, std::move(pluginHolder))
     {
+       #if JUCE_MAC
+        setUsingNativeTitleBar(true);
+       #endif
     }
 
     void closeButtonPressed() override

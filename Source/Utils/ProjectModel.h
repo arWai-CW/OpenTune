@@ -181,6 +181,7 @@ struct ProjectTrackEntry {
     bool mute{false};
     bool solo{false};
     juce::Colour colour;
+    juce::String name;
     std::vector<ProjectPlacementEntry> placements;
 };
 

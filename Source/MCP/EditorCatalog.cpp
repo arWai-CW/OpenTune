@@ -116,7 +116,8 @@ Catalog standaloneCatalog(OpenTuneAudioProcessor& processor)
     if (const auto* arrangement = processor.getStandaloneArrangement())
         for (int track = 0; track < arrangement->getVisibleTrackCount(); ++track) {
             const auto trackId = identifier("track-", arrangement->getTrackIdentity(track));
-            catalog.tracks.push_back({trackId, "Track " + juce::String(track + 1)});
+            const auto trackName = arrangement->getTrackName(track);
+            catalog.tracks.push_back({trackId, trackName.isNotEmpty() ? trackName : ("Track " + juce::String(track + 1))});
             const auto count = arrangement->getNumPlacements(track);
             for (int index = 0; index < count; ++index) {
                 StandaloneArrangement::Placement placement;

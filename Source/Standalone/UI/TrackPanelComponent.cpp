@@ -440,6 +440,76 @@ void TrackPanelComponent::paint(juce::Graphics& g)
             g.setColour(UIColors::panelBorder.withAlpha(0.55f));
             g.drawRoundedRectangle(cardBounds, style.controlRadius, 1.0f);
         }
+
+        // Track name header (+ optional REF badge for pitch reference track)
+        const auto& trackState = tracks_[i];
+        const juce::String displayName = trackState.name.isNotEmpty()
+            ? trackState.name
+            : (LOC(kTrackPrefix) + juce::String(i + 1));
+        const bool isRefTrack = (referenceTrackId_ == i);
+        const float refBadgeWidth = isRefTrack ? 28.0f : 0.0f;
+        const auto nameRect = juce::Rectangle<float>(
+            cardBounds.getX() + 6.0f,
+            cardBounds.getY() + 2.0f,
+            juce::jmax(0.0f, cardBounds.getWidth() - 12.0f - (isRefTrack ? refBadgeWidth + 3.0f : 0.0f)),
+            14.0f);
+        g.setColour((trackState.isActive ? UIColors::textPrimary : UIColors::textSecondary).withAlpha(0.92f));
+        g.setFont(UIColors::getUIFontExact(11.0f));
+        g.drawText(displayName, nameRect, juce::Justification::centredLeft, true);
+
+        if (isRefTrack)
+        {
+            const auto badgeRect = juce::Rectangle<float>(
+                cardBounds.getRight() - 6.0f - refBadgeWidth,
+                cardBounds.getY() + 3.0f,
+                refBadgeWidth,
+                12.0f);
+            g.setColour(UIColors::accent.withAlpha(0.85f));
+            g.fillRoundedRectangle(badgeRect, 3.0f);
+            g.setColour(UIColors::backgroundDark);
+            g.setFont(UIColors::getUIFontExact(8.5f));
+            g.drawText("REF", badgeRect, juce::Justification::centred, false);
+        }
+
+        // Per-track rendering / processing progress bar in the left track column
+        if (trackState.renderActive)
+        {
+            const float barHeight = 4.0f;
+            const auto barArea = juce::Rectangle<float>(
+                cardBounds.getX() + 6.0f,
+                cardBounds.getBottom() - barHeight - 4.0f,
+                juce::jmax(0.0f, cardBounds.getWidth() - 12.0f),
+                barHeight);
+
+            g.setColour(UIColors::backgroundDark.withAlpha(0.65f));
+            g.fillRoundedRectangle(barArea, barHeight * 0.5f);
+
+            const bool determinate = trackState.renderProgress >= 0.0f;
+            const float fillFraction = determinate
+                ? juce::jlimit(0.0f, 1.0f, trackState.renderProgress)
+                : 0.35f;
+            auto fillRect = barArea.withWidth(barArea.getWidth() * fillFraction);
+            if (!determinate)
+            {
+                const float phase = std::fmod(static_cast<float>(juce::Time::getMillisecondCounterHiRes() * 0.0012), 1.0f);
+                const float maxOffset = barArea.getWidth() - fillRect.getWidth();
+                fillRect.setX(barArea.getX() + maxOffset * (0.5f - 0.5f * std::cos(phase * juce::MathConstants<float>::twoPi)));
+            }
+            g.setColour(UIColors::accent);
+            g.fillRoundedRectangle(fillRect, barHeight * 0.5f);
+
+            if (trackState.renderLabel.isNotEmpty() && cardBounds.getHeight() >= 76.0f)
+            {
+                const auto labelRect = juce::Rectangle<float>(
+                    cardBounds.getX() + 6.0f,
+                    barArea.getY() - 13.0f,
+                    juce::jmax(0.0f, cardBounds.getWidth() - 12.0f),
+                    12.0f);
+                g.setColour(UIColors::textSecondary.withAlpha(0.95f));
+                g.setFont(UIColors::getUIFontExact(9.5f));
+                g.drawText(trackState.renderLabel, labelRect, juce::Justification::centredRight, true);
+            }
+        }
     }
 }
 
@@ -609,6 +679,10 @@ void TrackPanelComponent::showTrackMenu(int trackIndex, const juce::PopupMenu::O
     constexpr int alignmentBase = restoreTiming + 1;
     constexpr int humanize = alignmentBase + MAX_TRACKS;
     constexpr int resetHumanize = humanize + 1;
+    constexpr int renameTrack = resetHumanize + 1;
+    constexpr int toggleReference = renameTrack + 1;
+    constexpr int tuneToReference = toggleReference + 1;
+    constexpr int moveTuneToReference = tuneToReference + 1;
     if (visibleTrackCount_ > 1) {
         juce::PopupMenu harmony;
         for (int track = 0; track < visibleTrackCount_; ++track)
@@ -652,13 +726,45 @@ void TrackPanelComponent::showTrackMenu(int trackIndex, const juce::PopupMenu::O
     menu.addSubMenu(LOC(kTrackColor), colorSub);
 
     menu.addSeparator();
+    const bool isRef = (referenceTrackId_ == trackIndex);
+    menu.addItem(toggleReference, LOC(kReferenceTrack), true, isRef);
+    const bool canTuneToRef = (referenceTrackId_ >= 0 && referenceTrackId_ != trackIndex);
+    menu.addItem(tuneToReference, LOC(kTuneToPitchReference), canTuneToRef);
+    menu.addItem(moveTuneToReference, LOC(kMoveTuneToPitchReference), canTuneToRef);
+    menu.addSeparator();
+    menu.addItem(renameTrack, LOC_RAW("Rename Track"));
     menu.addItem(5, LOC(kDeleteTrack));
 
     menu.showMenuAsync(options,
         [safeThis = juce::Component::SafePointer<TrackPanelComponent>(this), trackIndex,
-         humanize, resetHumanize, alignmentBase, restoreTiming, melodyOnly, backingBase](int result) {
+         humanize, resetHumanize, renameTrack, toggleReference, tuneToReference, moveTuneToReference,
+         alignmentBase, restoreTiming, melodyOnly, backingBase](int result) {
             if (safeThis == nullptr)
                 return;
+            if (result == toggleReference) {
+                safeThis->listeners_.call([trackIndex](Listener& listener) {
+                    listener.trackReferenceToggleRequested(trackIndex);
+                });
+                return;
+            }
+            if (result == tuneToReference) {
+                safeThis->listeners_.call([trackIndex](Listener& listener) {
+                    listener.trackTuneToReferenceRequested(trackIndex);
+                });
+                return;
+            }
+            if (result == moveTuneToReference) {
+                safeThis->listeners_.call([trackIndex](Listener& listener) {
+                    listener.trackMoveTuneToReferenceRequested(trackIndex);
+                });
+                return;
+            }
+            if (result == renameTrack) {
+                safeThis->listeners_.call([trackIndex](Listener& listener) {
+                    listener.trackRenameRequested(trackIndex);
+                });
+                return;
+            }
             if (result == humanize || result == resetHumanize) {
                 safeThis->listeners_.call([=](Listener& listener) {
                     listener.trackHumanizeRequested(trackIndex, result == resetHumanize);
@@ -920,6 +1026,51 @@ void TrackPanelComponent::setTrackLevel(int trackId, float levelDB)
     if (trackId >= 0 && trackId < MAX_TRACKS)
     {
         tracks_[trackId].levelMeter.setLevel(levelDB);
+    }
+}
+
+void TrackPanelComponent::setTrackName(int trackId, const juce::String& name)
+{
+    if (trackId < 0 || trackId >= MAX_TRACKS)
+        return;
+    if (tracks_[trackId].name != name)
+    {
+        tracks_[trackId].name = name;
+        repaint();
+    }
+}
+
+juce::String TrackPanelComponent::getTrackName(int trackId) const
+{
+    if (trackId < 0 || trackId >= MAX_TRACKS)
+        return {};
+    return tracks_[trackId].name;
+}
+
+void TrackPanelComponent::setReferenceTrack(int trackId)
+{
+    const int normalized = (trackId >= 0 && trackId < MAX_TRACKS) ? trackId : -1;
+    if (referenceTrackId_ != normalized)
+    {
+        referenceTrackId_ = normalized;
+        repaint();
+    }
+}
+
+void TrackPanelComponent::setTrackRenderProgress(int trackId, bool active, float progress, const juce::String& label)
+{
+    if (trackId < 0 || trackId >= MAX_TRACKS)
+        return;
+    auto& track = tracks_[trackId];
+    const bool changed = (track.renderActive != active)
+        || (std::abs(track.renderProgress - progress) > 0.005f)
+        || (track.renderLabel != label);
+    if (changed || (active && progress < 0.0f))
+    {
+        track.renderActive = active;
+        track.renderProgress = progress;
+        track.renderLabel = label;
+        repaint();
     }
 }
 

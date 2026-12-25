@@ -1265,4 +1265,20 @@ juce::Colour StandaloneArrangement::getTrackColour(int trackId) const
     return tracks_[static_cast<size_t>(trackId)].colour;
 }
 
+bool StandaloneArrangement::setTrackName(int trackId, const juce::String& name)
+{
+    if (!isValidTrackId(trackId)) return false;
+    const juce::String trimmed = name.trim();
+    const juce::ScopedWriteLock lock(stateLock_);
+    tracks_[static_cast<size_t>(trackId)].name = trimmed.isNotEmpty() ? trimmed : defaultTrackName(trackId);
+    return true;
+}
+
+juce::String StandaloneArrangement::getTrackName(int trackId) const
+{
+    const juce::ScopedReadLock lock(stateLock_);
+    if (!isValidTrackId(trackId)) return {};
+    return tracks_[static_cast<size_t>(trackId)].name;
+}
+
 } // namespace OpenTune

@@ -3,6 +3,7 @@
 #endif
 
 #include "PluginEditor.h"
+#include "Reference/PitchReferenceSnapshot.h"
 
 #include <juce_audio_devices/juce_audio_devices.h>
 #include <juce_audio_utils/juce_audio_utils.h>
@@ -1513,6 +1514,15 @@ bool OpenTuneAudioProcessorEditor::keyPressed(const juce::KeyPress& key)
                          : pianoRoll_.handleViewportShortcut(key))
         return true;
 
+    if ((keyCode == 's' || keyCode == 'S')
+        && key.getModifiers().isCommandDown()
+        && !key.getModifiers().isShiftDown()
+        && !key.getModifiers().isAltDown())
+    {
+        saveProjectRequested();
+        return true;
+    }
+
     if (KeyShortcutConfig::matchesShortcut(shortcutSettings_, KeyShortcutConfig::ShortcutId::Undo, key))
     {
         if (!shouldAcceptUndoRedoShortcut()) {
@@ -2193,6 +2203,54 @@ void OpenTuneAudioProcessorEditor::updateRenderBadgeFromDiscreteState()
 
     const bool stage2HasWork = !stage1HasWork && processorRef_.isReadableContentTimingRendering(activeContentKey);
 
+    // Per-track rendering progress in TrackPanel's left column
+    if (const auto* arrangement = processorRef_.getStandaloneArrangement()) {
+        const int visibleTracks = arrangement->getVisibleTrackCount();
+        for (int trackId = 0; trackId < MAX_TRACKS; ++trackId) {
+            if (trackId >= visibleTracks) {
+                trackPanel_.setTrackRenderProgress(trackId, false, 0.0f, {});
+                continue;
+            }
+
+            std::vector<ContentKey> seenKeys;
+            bool trackStage1 = false;
+            int trackDone = 0;
+            int trackTotal = 0;
+            bool trackStage2 = false;
+
+            const int numPlacements = arrangement->getNumPlacements(trackId);
+            for (int pi = 0; pi < numPlacements; ++pi) {
+                StandaloneArrangement::Placement placement;
+                if (!arrangement->getPlacementByIndex(trackId, pi, placement) || !placement.isValid())
+                    continue;
+                if (std::find(seenKeys.begin(), seenKeys.end(), placement.contentKey) != seenKeys.end())
+                    continue;
+                seenKeys.push_back(placement.contentKey);
+
+                if (processorRef_.isVocoderReady()) {
+                    const auto stats = processorRef_.getReadableContentChunkStats(placement.contentKey);
+                    if (stats.hasActiveWork()) {
+                        trackStage1 = true;
+                        trackDone += stats.idle + stats.blank;
+                        trackTotal += stats.total();
+                    }
+                }
+                if (processorRef_.isReadableContentTimingRendering(placement.contentKey))
+                    trackStage2 = true;
+            }
+
+            if (trackStage1) {
+                const float ratio = trackTotal > 0 ? static_cast<float>(trackDone) / static_cast<float>(trackTotal) : 0.0f;
+                trackPanel_.setTrackRenderProgress(trackId, true, ratio,
+                    juce::String(trackDone) + "/" + juce::String(trackTotal));
+            } else if (trackStage2) {
+                trackPanel_.setTrackRenderProgress(trackId, true, -1.0f, LOC_RAW("Timing…"));
+            } else {
+                trackPanel_.setTrackRenderProgress(trackId, false, 0.0f, {});
+            }
+        }
+    }
+
     bool shouldShowBadge = stage1HasWork || stage2HasWork;
     if (stage1HasWork) {
         renderBadge_.setMessageText(LOC_RAW("Rendering (")
@@ -2242,8 +2300,11 @@ void OpenTuneAudioProcessorEditor::handleAsyncUpdate()
         return;
 
     const ContentKey activeKey = getStandaloneContentKey(processorRef_, activeTrack, placementIndex);
-    if (changedKey != activeKey)
+    if (changedKey != activeKey) {
+        if (pitchReferenceTrackId_ >= 0 && pitchReferenceTrackId_ != activeTrack)
+            syncPitchReferencesToPianoRoll();
         return;
+    }
 
     syncActiveContentFromProcessor(activeTrack, placementIndex, false);
 }
@@ -2322,8 +2383,67 @@ void OpenTuneAudioProcessorEditor::syncSharedAppPreferences()
 
 void OpenTuneAudioProcessorEditor::syncTrackColorsToPanel()
 {
-    for (int i = 0; i < MAX_TRACKS; ++i)
+    const auto* arrangement = processorRef_.getStandaloneArrangement();
+    for (int i = 0; i < MAX_TRACKS; ++i) {
         trackPanel_.setTrackColour(i, getStandaloneTrackColour(processorRef_, i));
+        if (arrangement != nullptr)
+            trackPanel_.setTrackName(i, arrangement->getTrackName(i));
+    }
+    trackPanel_.setReferenceTrack(pitchReferenceTrackId_);
+    syncPitchReferencesToPianoRoll();
+}
+
+void OpenTuneAudioProcessorEditor::syncPitchReferencesToPianoRoll()
+{
+    const auto* arrangement = processorRef_.getStandaloneArrangement();
+    if (arrangement == nullptr || pitchReferenceTrackId_ < 0
+        || pitchReferenceTrackId_ >= arrangement->getVisibleTrackCount()) {
+        if (pitchReferenceTrackId_ != -1) {
+            pitchReferenceTrackId_ = -1;
+            trackPanel_.setReferenceTrack(-1);
+        }
+        pianoRoll_.setPitchReferences({});
+        return;
+    }
+
+    const int activeTrack = getStandaloneActiveTrack(processorRef_);
+    if (activeTrack == pitchReferenceTrackId_) {
+        pianoRoll_.setPitchReferences({});
+        return;
+    }
+
+    std::vector<PitchReferenceSnapshot> references;
+    const int numPlacements = arrangement->getNumPlacements(pitchReferenceTrackId_);
+    references.reserve(static_cast<std::size_t>(numPlacements));
+    for (int pi = 0; pi < numPlacements; ++pi) {
+        StandaloneArrangement::Placement placement;
+        if (!arrangement->getPlacementByIndex(pitchReferenceTrackId_, pi, placement) || !placement.isValid())
+            continue;
+        auto content = processorRef_.getContentSnapshot(placement.contentKey);
+        if (!content || !content->timeGrid)
+            continue;
+
+        const double contentStart = content->timeGrid->tauForward(placement.clipInSeconds);
+        const ContentTimelineProjection projection{
+            placement.timelineStartSeconds,
+            placement.durationSeconds,
+            contentStart,
+            placement.durationSeconds};
+
+        PitchReferenceSnapshot reference{
+            projection,
+            content->timeGrid,
+            content->pitchCurve,
+            static_cast<float>(content->pitchShiftSettings.getPitchRatio()),
+            {}};
+        if (reference.curve == content->pitchCurve
+            && (content->noteTopologyInitialized || !content->notes.empty()))
+            reference.notes = projectStoredPitchReferenceNotes(reference, content->notes);
+        else if (reference.curve != nullptr)
+            reference.notes = segmentPitchReferenceNotes(*reference.curve, reference.originalPitchRatio);
+        references.push_back(std::move(reference));
+    }
+    pianoRoll_.setPitchReferences(std::move(references));
 }
 
 void OpenTuneAudioProcessorEditor::syncPianoRollFromPlacementSelection(int trackId, int placementIndex)
@@ -2519,6 +2639,7 @@ void OpenTuneAudioProcessorEditor::applyPlacementSelectionContext(int trackId, u
     {
         syncActiveContentFromProcessor(trackId, -1, false);
         syncParameterPanelFromSelection(true);
+        syncPitchReferencesToPianoRoll();
         return;
     }
 
@@ -3910,6 +4031,7 @@ void OpenTuneAudioProcessorEditor::trackSelected(int trackId)
     const int placementIndex = getStandaloneSelectedPlacementIndex(processorRef_, trackId);
     const uint64_t placementId = (placementIndex >= 0) ? processorRef_.getPlacementId(trackId, placementIndex) : 0;
     applyPlacementSelectionContext(trackId, placementId);
+    syncPitchReferencesToPianoRoll();
 }
 
 void OpenTuneAudioProcessorEditor::trackMuteToggled(int trackId, bool muted)
@@ -4333,6 +4455,69 @@ void OpenTuneAudioProcessorEditor::trackHumanizeRequested(int trackId, bool rese
 void OpenTuneAudioProcessorEditor::trackDeleteRequested(int trackId)
 {
     deleteTrack(trackId);
+}
+
+void OpenTuneAudioProcessorEditor::trackRenameRequested(int trackId)
+{
+    auto* arrangement = processorRef_.getStandaloneArrangement();
+    if (arrangement == nullptr || trackId < 0 || trackId >= MAX_TRACKS)
+        return;
+
+    const juce::String currentName = arrangement->getTrackName(trackId);
+    auto* window = new juce::AlertWindow(
+        LOC_RAW("Rename Track"),
+        LOC_RAW("Enter a new track name:"),
+        juce::MessageBoxIconType::NoIcon,
+        &contentRoot_);
+    window->addTextEditor("name", currentName, LOC_RAW("Name"));
+    window->addButton(LOC_RAW("OK"), 1, juce::KeyPress(juce::KeyPress::returnKey));
+    window->addButton(LOC(kCancel), 0, juce::KeyPress(juce::KeyPress::escapeKey));
+
+    juce::Component::SafePointer<OpenTuneAudioProcessorEditor> safeThis(this);
+    juce::Component::SafePointer<juce::AlertWindow> safeWindow(window);
+    window->enterModalState(true,
+        juce::ModalCallbackFunction::create([safeThis, safeWindow, trackId](int result) {
+            if (safeThis == nullptr || safeWindow == nullptr || result != 1)
+                return;
+            const juce::String newName = safeWindow->getTextEditorContents("name").trim();
+            if (auto* arr = safeThis->processorRef_.getStandaloneArrangement()) {
+                arr->setTrackName(trackId, newName);
+                safeThis->trackPanel_.setTrackName(trackId, arr->getTrackName(trackId));
+                safeThis->projectSession_.markDirty();
+            }
+        }),
+        true);
+}
+
+void OpenTuneAudioProcessorEditor::trackReferenceToggleRequested(int trackId)
+{
+    if (pitchReferenceTrackId_ == trackId)
+        pitchReferenceTrackId_ = -1;
+    else
+        pitchReferenceTrackId_ = trackId;
+
+    trackPanel_.setReferenceTrack(pitchReferenceTrackId_);
+    syncPitchReferencesToPianoRoll();
+}
+
+void OpenTuneAudioProcessorEditor::trackTuneToReferenceRequested(int trackId)
+{
+    if (pitchReferenceTrackId_ < 0 || pitchReferenceTrackId_ == trackId)
+        return;
+    if (getStandaloneActiveTrack(processorRef_) != trackId)
+        trackSelected(trackId);
+    syncPitchReferencesToPianoRoll();
+    pianoRoll_.tuneToPitchReference();
+}
+
+void OpenTuneAudioProcessorEditor::trackMoveTuneToReferenceRequested(int trackId)
+{
+    if (pitchReferenceTrackId_ < 0 || pitchReferenceTrackId_ == trackId)
+        return;
+    if (getStandaloneActiveTrack(processorRef_) != trackId)
+        trackSelected(trackId);
+    syncPitchReferencesToPianoRoll();
+    pianoRoll_.moveTuneToPitchReference();
 }
 
 void OpenTuneAudioProcessorEditor::trackColorRandomizeRequested(int trackId)

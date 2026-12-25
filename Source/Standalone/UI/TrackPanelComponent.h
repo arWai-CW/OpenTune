@@ -490,6 +490,10 @@ public:
         virtual void trackAlignmentRequested(int, int) {}
         virtual void trackTimingRestoreRequested(int) {}
         virtual void trackDeleteRequested(int trackId) { juce::ignoreUnused(trackId); }
+        virtual void trackRenameRequested(int trackId) { juce::ignoreUnused(trackId); }
+        virtual void trackReferenceToggleRequested(int trackId) { juce::ignoreUnused(trackId); }
+        virtual void trackTuneToReferenceRequested(int trackId) { juce::ignoreUnused(trackId); }
+        virtual void trackMoveTuneToReferenceRequested(int trackId) { juce::ignoreUnused(trackId); }
         virtual void trackColorRandomizeRequested(int trackId) { juce::ignoreUnused(trackId); }
         // 可见轨道数量变化回调（用于同步ArrangementView滚动边界）
         virtual void visibleTrackCountChanged(int newCount) { juce::ignoreUnused(newCount); }
@@ -524,6 +528,11 @@ public:
     float getTrackVolume(int trackId) const;
 
     void setTrackLevel(int trackId, float levelDB);
+    void setTrackName(int trackId, const juce::String& name);
+    juce::String getTrackName(int trackId) const;
+    void setReferenceTrack(int trackId);
+    int getReferenceTrack() const { return referenceTrackId_; }
+    void setTrackRenderProgress(int trackId, bool active, float progress, const juce::String& label = {});
 
     // 可见轨道数量控制
     void setVisibleTrackCount(int count);
@@ -566,11 +575,16 @@ private:
         MuteSoloIconButton soloButton { "S", MuteSoloIconButton::IconType::Solo };
         VolumeKnob volumeSlider;
         CircularLevelMeter levelMeter;  // 环形LED电平表（包裹旋钮）
+        juce::String name;
+        bool renderActive{false};
+        float renderProgress{-1.0f};  // 0..1 for determinate, <0 for indeterminate
+        juce::String renderLabel;
         bool isActive{false};
     };
 
     std::array<TrackControl, MAX_TRACKS> tracks_;  // 12条轨道
     int activeTrackId_{0};
+    int referenceTrackId_{-1};
     int visibleTrackCount_{DEFAULT_VISIBLE_TRACKS};  // 当前可见轨道数量，默认2
     int trackHeight_{DEFAULT_TRACK_HEIGHT};  // 动态轨道高度
     KeyShortcutConfig::KeyShortcutSettings shortcutSettings_ = KeyShortcutConfig::KeyShortcutSettings::getDefault();

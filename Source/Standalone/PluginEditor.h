@@ -156,6 +156,10 @@ public:
     void trackAlignmentRequested(int trackId, int guideTrackId) override;
     void trackTimingRestoreRequested(int trackId) override;
     void trackDeleteRequested(int trackId) override;
+    void trackRenameRequested(int trackId) override;
+    void trackReferenceToggleRequested(int trackId) override;
+    void trackTuneToReferenceRequested(int trackId) override;
+    void trackMoveTuneToReferenceRequested(int trackId) override;
     void trackColorRandomizeRequested(int trackId) override;
     void visibleTrackCountChanged(int newCount) override;
     bool pointerShortcutBindingRequested(const KeyShortcutConfig::KeyBinding& binding) override;
@@ -257,6 +261,7 @@ private:
     void showPreferencesDialog();
     void syncSharedAppPreferences();
     void syncTrackColorsToPanel();
+    void syncPitchReferencesToPianoRoll();
     void overviewNavigateRequested(double visibleStartSeconds,
                                    double pixelsPerSecond) override;
     void overviewWheelMoved(const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel) override;
@@ -376,6 +381,7 @@ private:
     int windowSizeStableTicks_ = 0;
 
     ThemeId appliedThemeId_ = ThemeId::Aurora;
+    int pitchReferenceTrackId_ = -1;
     Language appliedLanguage_ = Language::Chinese;
     PitchShiftSettings lastPitchShiftIndicatorSettings_;
     ContentKey pendingContentChangedKey_;

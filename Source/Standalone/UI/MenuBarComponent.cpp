@@ -118,7 +118,11 @@ juce::PopupMenu MenuBarComponent::getMenuForIndex(int topLevelMenuIndex, const j
                 menu.addSubMenu(LOC(kRecentProjects), recentMenu);
             }
             menu.addSeparator();
-            menu.addItem(SaveProject, LOC(kSaveProject));
+           #if JUCE_MAC
+            menu.addItem(SaveProject, LOC(kSaveProject) + "  (Cmd+S)");
+           #else
+            menu.addItem(SaveProject, LOC(kSaveProject) + "  (Ctrl+S)");
+           #endif
             menu.addItem(SaveProjectAs, LOC(kSaveProjectAs));
             menu.addSeparator();
 

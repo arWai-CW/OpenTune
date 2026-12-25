@@ -932,6 +932,8 @@ juce::ValueTree ProjectPersistence::trackToValueTree(const ProjectTrackEntry& tr
     tree.setProperty("mute", track.mute ? 1 : 0, nullptr);
     tree.setProperty("solo", track.solo ? 1 : 0, nullptr);
     setColourProperty(tree, "colour", track.colour);
+    if (track.name.isNotEmpty())
+        tree.setProperty("name", track.name, nullptr);
 
     if (!track.placements.empty()) {
         tree.addChild(placementsToValueTree(track.placements), -1, nullptr);
@@ -948,6 +950,7 @@ ProjectTrackEntry ProjectPersistence::trackFromValueTree(const juce::ValueTree& 
     t.mute = static_cast<int>(tree.getProperty("mute", 0)) != 0;
     t.solo = static_cast<int>(tree.getProperty("solo", 0)) != 0;
     t.colour = getColourProperty(tree, "colour", juce::Colours::grey);
+    t.name = tree.getProperty("name", juce::String()).toString();
 
     auto placementsTree = tree.getChildWithName("Placements");
     if (placementsTree.isValid()) {
