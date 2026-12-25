@@ -80,14 +80,9 @@ JsonValue colourJson(std::uint32_t argb)
     return JsonValue::string(text);
 }
 
-bool renderInputChanged(const ControlContentVersions& was, const ControlContentVersions& now)
+bool describeContents(const ControlEditState& before, const ControlEditState& after, ControlWriteEnvelope& envelope)
 {
-    return was.notes != now.notes || was.pitch != now.pitch || was.content != now.content || was.grid != now.grid
-           || was.pitchShift != now.pitchShift;
-}
-
-void describeContents(const ControlEditState& before, const ControlEditState& after, ControlWriteEnvelope& envelope)
-{
+    bool anyChanged = false;
     std::vector<std::string> ids;
     for (const auto& versions : before.versions.contents)
         ids.push_back(versions.contentId);
@@ -103,7 +98,9 @@ void describeContents(const ControlEditState& before, const ControlEditState& af
                 envelope.addCreated("content", contentRef(id), JsonValue());
             else
                 envelope.addRemoved("content", contentRef(id), JsonValue());
-            envelope.touchContent(id);
+            envelope.contentChanged(was != nullptr ? std::optional<ControlContentVersions>(*was) : std::nullopt,
+                                    now != nullptr ? std::optional<ControlContentVersions>(*now) : std::nullopt, true);
+            anyChanged = true;
             continue;
         }
         auto fields = JsonValue::object();
@@ -122,18 +119,15 @@ void describeContents(const ControlEditState& before, const ControlEditState& af
             addField(key, "origin", originJson(wasValues->key), originJson(nowValues->key), nullptr);
             if (key.size() != 0)
                 envelope.addChange("key", contentRef(id), JsonValue(), std::move(key));
-            auto shift = JsonValue::object();
-            addField(shift, "semitones", JsonValue::integer(wasValues->pitchShift.semitone),
-                     JsonValue::integer(nowValues->pitchShift.semitone), "semitones");
-            addField(shift, "cents", JsonValue::integer(wasValues->pitchShift.cents),
-                     JsonValue::integer(nowValues->pitchShift.cents), "cents");
-            if (shift.size() != 0)
-                envelope.addChange("pitchShift", contentRef(id), JsonValue(), std::move(shift));
+            controlDescribePitchShiftChange(envelope, id, wasValues->pitchShift, nowValues->pitchShift);
         }
         if (was->revision() != now->revision() || was->grid != now->grid || was->key != now->key
-            || was->pitchShift != now->pitchShift)
-            envelope.touchContent(id);
+            || was->pitchShift != now->pitchShift) {
+            envelope.contentChanged(*was, *now, true);
+            anyChanged = true;
+        }
     }
+    return anyChanged;
 }
 
 void describePlacements(const ControlEditState& before, const ControlEditState& after, ControlWriteEnvelope& envelope)
@@ -142,14 +136,14 @@ void describePlacements(const ControlEditState& before, const ControlEditState& 
         const auto* was = findPlacement(before, now.placement.placementId);
         if (was == nullptr) {
             envelope.addCreated("placement", placementRef(now.placementId), JsonValue());
-            envelope.touchPlacement(now.placement.placementId);
+            envelope.touchPlacement(now);
             continue;
         }
         auto fields = controlPlacementChangeFields(*was, now);
         if (fields.size() == 0)
             continue;
         envelope.addChange("placement", placementRef(now.placementId), JsonValue(), std::move(fields));
-        envelope.touchPlacement(now.placement.placementId);
+        envelope.touchPlacement(now);
     }
     for (const auto& was : before.placements)
         if (findPlacement(after, was.placement.placementId) == nullptr)
@@ -206,6 +200,16 @@ JsonValue controlPlacementChangeFields(const ControlPlacementRef& was, const Con
     addField(fields, "fadeInSec", controlJsonSeconds(a.fadeInDuration), controlJsonSeconds(b.fadeInDuration), "sec");
     addField(fields, "fadeOutSec", controlJsonSeconds(a.fadeOutDuration), controlJsonSeconds(b.fadeOutDuration), "sec");
     return fields;
+}
+
+void controlDescribePitchShiftChange(ControlWriteEnvelope& envelope, const std::string& contentId,
+                                     const PitchShiftSettings& was, const PitchShiftSettings& now)
+{
+    auto shift = JsonValue::object();
+    addField(shift, "semitones", JsonValue::integer(was.semitone), JsonValue::integer(now.semitone), "semitones");
+    addField(shift, "cents", JsonValue::integer(was.cents), JsonValue::integer(now.cents), "cents");
+    if (shift.size() != 0)
+        envelope.addChange("pitchShift", contentRef(contentId), JsonValue(), std::move(shift));
 }
 
 // ---- Params ---------------------------------------------------------------------------------------
@@ -305,6 +309,12 @@ JsonValue controlNoteRefJson(const std::string& contentId, std::size_t index, co
     return ref;
 }
 
+bool controlRenderInputChanged(const ControlContentVersions& was, const ControlContentVersions& now)
+{
+    return was.notes != now.notes || was.pitch != now.pitch || was.content != now.content || was.grid != now.grid
+           || was.pitchShift != now.pitchShift;
+}
+
 JsonValue controlNoteLabelJson(std::size_t index, const Note& note)
 {
     std::optional<double> targetMidi;
@@ -313,25 +323,13 @@ JsonValue controlNoteLabelJson(std::size_t index, const Note& note)
     return JsonValue::string(controlNoteLabel(index, targetMidi, note.startTime, note.endTime));
 }
 
-void controlAddReRenderQueued(ControlWriteEnvelope& envelope, const ControlWorldVersions& before,
-                              const ControlWorldVersions& after)
+void controlAddReRenderQueued(ControlWriteEnvelope& envelope, const std::vector<std::string>& contentIds)
 {
-    auto ids = JsonValue::array();
-    for (const auto& now : after.contents)
-        if (const auto* was = findVersions(before, now.contentId); was != nullptr && renderInputChanged(*was, now))
-            ids.append(JsonValue::string(now.contentId));
-    if (ids.size() == 0)
+    if (contentIds.empty())
         return;
-    auto effect = JsonValue::object();
-    effect.appendMember("contentIds", std::move(ids));
-    effect.appendMember("revert", JsonValue());
-    envelope.addSideEffect("reRenderQueued", std::move(effect));
-}
-
-void controlAddPredictedReRenderQueued(ControlWriteEnvelope& envelope, const std::string& contentId)
-{
     auto ids = JsonValue::array();
-    ids.append(JsonValue::string(contentId));
+    for (const auto& contentId : contentIds)
+        ids.append(JsonValue::string(contentId));
     auto effect = JsonValue::object();
     effect.appendMember("contentIds", std::move(ids));
     effect.appendMember("revert", JsonValue());
@@ -339,21 +337,20 @@ void controlAddPredictedReRenderQueued(ControlWriteEnvelope& envelope, const std
 }
 
 std::size_t controlListNoteChanges(ControlWriteEnvelope& envelope, const std::string& contentId,
-                                   const std::vector<Note>& before, const std::vector<Note>& after,
+                                   const std::vector<Note>& before, const NoteIndex& beforeIndex,
+                                   const std::vector<Note>& after, const NoteIndex& afterIndex,
                                    const std::string& revision, std::size_t maxListed)
 {
     jassert(before.size() == after.size());
     const auto count = std::min(before.size(), after.size());
     // Note indexes count in start-time order, as content.getNotes counts them, each list in its own: the commit
     // stores the notes sorted, also when they were stored in another order before.
-    const auto beforeOrder = controlNoteIndexOrder(before);
-    const auto afterOrder = controlNoteIndexOrder(after);
     const float tuningHz = TuningConfig::currentTuningHz();
     std::size_t listed = 0;
     std::size_t omitted = 0;
     for (std::size_t index = 0; index < count; ++index) {
-        const auto& was = before[beforeOrder[index]];
-        const auto& now = after[afterOrder[index]];
+        const auto& was = before[beforeIndex.storageAt(index)];
+        const auto& now = after[afterIndex.storageAt(index)];
         auto fields = JsonValue::object();
         // The commit trims a note that overlaps its successor (normalizeStoredNotes()): the count of notes stays,
         // but the times differ from what was read before. Listed as content.getNotes reports them.
@@ -385,23 +382,6 @@ std::size_t controlListNoteChanges(ControlWriteEnvelope& envelope, const std::st
     return omitted;
 }
 
-Result<ControlCommittedNotes> controlReadCommittedNotes(ControlOpContext& context, const ControlContentRef& content,
-                                                        std::optional<std::size_t> expectedCount)
-{
-    const auto now = controlLiveSnapshot(context, content.key);
-    if (now == nullptr)
-        return controlOpErrorAfterChange("INTERNAL", "",
-                                         "the content cannot be read back after the commit; read it again");
-    if (expectedCount && now->notes.size() != *expectedCount)
-        return controlOpErrorAfterChange("INTERNAL", "",
-                                         "OpenTune stored another number of notes than the edit gave it; read the "
-                                         "notes again");
-    ControlCommittedNotes committed;
-    committed.notes = now->notes;
-    committed.revision = controlContentVersions(content.contentId, *now).revision();
-    return committed;
-}
-
 // ---- The effect of an undo or redo step --------------------------------------------------------------
 
 ControlEditState controlCaptureEditState(ControlOpContext& context)
@@ -429,13 +409,26 @@ ControlEditState controlCaptureEditState(ControlOpContext& context)
     return state;
 }
 
-void controlDescribeEffect(ControlOpContext& context, const ControlEditState& before, const ControlEditState& after,
+bool controlDescribeEffect(ControlOpContext& context, const ControlEditState& before, const ControlEditState& after,
                            ControlWriteEnvelope& envelope)
 {
-    describeContents(before, after, envelope);
+    juce::ignoreUnused(context);
+    const bool contentsChanged = describeContents(before, after, envelope);
     describePlacements(before, after, envelope);
     describeTracks(before, after, envelope);
-    controlAddReRenderQueued(envelope, before.versions, after.versions);
+    const bool arrangementChanged = before.versions.arrangement != after.versions.arrangement;
+    const bool trackStateChanged = before.versions.trackState != after.versions.trackState;
+    if (arrangementChanged)
+        envelope.watchArrangement(before.versions.arrangement);
+    if (trackStateChanged)
+        envelope.watchTrackState(before.versions.trackState);
+    std::vector<std::string> renderIds;
+    for (const auto& now : after.versions.contents)
+        if (const auto* was = findVersions(before.versions, now.contentId); was != nullptr
+            && controlRenderInputChanged(*was, now))
+            renderIds.push_back(now.contentId);
+    controlAddReRenderQueued(envelope, renderIds);
+    return contentsChanged || arrangementChanged || trackStateChanged;
 }
 
 } // namespace OpenTune

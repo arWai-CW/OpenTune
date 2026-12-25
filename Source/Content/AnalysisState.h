@@ -21,6 +21,10 @@ struct AnalysisState
     std::shared_ptr<const PitchCurve> pitchCurve;
     DetectedKey detectedKey;
     std::vector<SilentGap> silentGaps;
+    // 静音段分析的完成真值：只有真实做完一次检测（检测器结果、继承自既有分析、
+    // 或从带完成标记的存档加载）才为 true；clearOriginalAnalysis 清零。
+    // silentGaps 为空既可能是“分析完且零静音段”，也可能是“还没分析”，由本标记区分。
+    bool silentGapsAnalyzed{false};
     ReferenceFeatureSet referenceFeatures;
     uint64_t analysisRevision{0};
 
@@ -36,7 +40,8 @@ struct AnalysisState
     }
 
     // The correction layer and a manually chosen key are user edits.
-    void clearOriginalAnalysis()
+    // Returns whether the detected key was actually cleared (it is the keyRevision bump).
+    bool clearOriginalAnalysis()
     {
         if (pitchCurve)
         {
@@ -45,10 +50,16 @@ struct AnalysisState
             pitchCurve = std::move(next);
         }
         setOriginalF0State(OriginalF0State::NotRequested);
-        if (detectedKey.origin != Origin::Manual)
-            detectedKey = {};
+        bool keyCleared = false;
+        if (detectedKey.origin != Origin::Manual) {
+            const DetectedKey cleared{};
+            keyCleared = !sameDetectedKey(detectedKey, cleared);
+            detectedKey = cleared;
+        }
         silentGaps.clear();
+        silentGapsAnalyzed = false;
         referenceFeatures = {};
+        return keyCleared;
     }
 };
 

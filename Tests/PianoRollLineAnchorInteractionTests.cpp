@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "TestAssert.h"
+#include "NoteCompare.h"
 
 namespace {
 
@@ -23,6 +24,44 @@ constexpr int kRulerHeight = 30;
 bool nearDouble(double actual, double expected, double tolerance = 1.0e-9)
 {
     return OpenTune::TestSupport::nearlyEqual(actual, expected, tolerance);
+}
+
+bool sameFrameRanges(const std::vector<F0FrameRange>& left,
+                     const std::vector<F0FrameRange>& right)
+{
+    if (left.size() != right.size())
+        return false;
+    for (std::size_t i = 0; i < left.size(); ++i)
+        if (left[i].startFrame != right[i].startFrame
+            || left[i].endFrameExclusive != right[i].endFrameExclusive)
+            return false;
+    return true;
+}
+
+bool sameCurveSnapshots(const std::shared_ptr<const PitchCurveSnapshot>& left,
+                        const std::shared_ptr<const PitchCurveSnapshot>& right)
+{
+    if (left == nullptr || right == nullptr)
+        return left == right;
+    return left->getOriginalF0() == right->getOriginalF0()
+        && left->getOriginalEnergy() == right->getOriginalEnergy()
+        && TestSupport::sameSegments(left->getCorrectionSegments(),
+                                     right->getCorrectionSegments())
+        && left->getHopSize() == right->getHopSize()
+        && left->getSampleRate() == right->getSampleRate()
+        && left->getRenderGeneration() == right->getRenderGeneration()
+        && sameFrameRanges(left->getErasedRanges(), right->getErasedRanges())
+        && left->getOriginSeconds() == right->getOriginSeconds();
+}
+
+// 计划逐值比较：curve 值、segments 全字段、writes、noteRanges（不比较指针）。
+bool sameCorrectionPlan(const ContentCorrectionRangesPlan& left,
+                        const ContentCorrectionRangesPlan& right)
+{
+    return sameCurveSnapshots(left.curve, right.curve)
+        && TestSupport::sameSegments(left.segments, right.segments)
+        && sameFrameRanges(left.writes, right.writes)
+        && TestSupport::sameNoteRanges(left.noteRanges, right.noteRanges);
 }
 
 // 直接驱动 PianoRollToolHandler 的 Context：真实 InteractionState / ViewMapper，
@@ -58,6 +97,7 @@ struct InteractionHarness
         timeGrid = TimeGridSnapshot::makeIdentity(3.0);
         auto snapshot = std::make_shared<EditableContentSnapshot>();
         snapshot->notes = notes;
+        snapshot->noteIndex = std::make_shared<const NoteIndex>(NoteIndex::build(snapshot->notes));
         snapshot->pitchCurve = pitchCurve;
         snapshot->timeGrid = timeGrid;
         contentSnapshot = snapshot;
@@ -275,40 +315,84 @@ bool checkNoteDragPreview(juce::Component& component)
     note.endTime = 0.5;
     note.pitch = ctx.getViewMapper().yToFreq(200.0f);
     uint64_t revision = 17;
+    // 手势基线的唯一权威是不可变快照：夹具让快照持有被测音符、版本与索引。
+    {
+        auto snapshot = std::make_shared<EditableContentSnapshot>();
+        snapshot->notes = harness.notes;
+        snapshot->notesRevision = revision;
+        snapshot->noteIndex = std::make_shared<const NoteIndex>(NoteIndex::build(snapshot->notes));
+        snapshot->pitchCurve = harness.pitchCurve;
+        snapshot->timeGrid = harness.timeGrid;
+        harness.contentSnapshot = snapshot;
+    }
     ctx.getNotesRevision = [&] { return revision; };
     ctx.getNoteDraft = [&]() -> NoteInteractionDraft& { return draft; };
     ctx.getDisplayNotes = [&]() -> const std::vector<Note>& {
         return state.displaysNoteDraft(revision, harness.pitchCurve.get()) ? draft.workingNotes : harness.notes;
     };
-    ctx.beginNoteDraft = [&] { draft = {true, revision, harness.notes, harness.notes}; };
+    int snapshotReads = 0, invalidations = 0;
+    std::size_t largestInvalidatedVector = 0;
+    ctx.getEditableContentSnapshot = [&] { ++snapshotReads; return harness.contentSnapshot; };
+    ctx.invalidateLiveNotes = [&](const auto& before, const auto& after, const EditableContentSnapshot* snapshot) {
+        if (snapshot == harness.contentSnapshot.get()) ++invalidations;
+        largestInvalidatedVector = std::max(before.size(), after.size());
+    };
+    // 夹具 begin：与组件一致，读一次快照并走唯一草稿建立入口。
+    ctx.beginNoteDraft = [&] {
+        const auto snapshot = harness.contentSnapshot;
+        ++snapshotReads;
+        if (!snapshot) return;
+        draft.begin(snapshot);
+    };
     ctx.clearNoteDraft = [&] { draft.clear(); };
     ctx.setUndoDescription = [](juce::String) {};
-    ctx.planNoteValueEdit = [](const auto& notes, const ContentNoteValueEditRequest& request) {
-        ContentNoteValueEditPlan plan;
-        plan.notes = notes;
-        for (const auto& edit : request.edits)
-            plan.notes[edit.position].pitchOffset = static_cast<float>(edit.pitchOffset);
-        return plan;
+    ctx.applyNoteValueEditsInPlace = [](std::vector<Note>& notes,
+                                        const ContentNoteValueEditRequest& request,
+                                        std::vector<std::size_t>& changed) {
+        ContentEditCommands::applyNoteValueEditsInPlace(notes, request, changed);
     };
-    int snapshotReads = 0, invalidations = 0;
-    ctx.getEditableContentSnapshot = [&] { ++snapshotReads; return harness.contentSnapshot; };
-    ctx.invalidateLiveNotes = [&](const auto&, const auto&, const EditableContentSnapshot* snapshot) {
-        if (snapshot == harness.contentSnapshot.get()) ++invalidations;
-    };
+    int correctionPlans = 0;
     std::shared_ptr<const PitchCurveSnapshot> planned;
+    std::shared_ptr<const EditableContentSnapshot> plannedBaseline;
+    std::vector<F0FrameRange> plannedWrites;
+    std::vector<NoteRangeSeconds> plannedNoteRanges;
     ctx.planNoteCorrection = [&](const EditableContentSnapshot& snapshot, const auto& notes,
                                  const auto& ranges, const auto& seconds) {
+        ++correctionPlans;
+        plannedBaseline = draft.baselineSnapshot;
+        plannedWrites = ranges;
+        plannedNoteRanges = seconds;
+        const NoteIndex notesIndex = NoteIndex::build(notes);
         auto plan = ContentEditCommands::planNoteCorrectionInRanges(
-            snapshot, notes, ranges, seconds, 1.0f, {});
+            snapshot, notes, notesIndex, ranges, seconds, 1.0f, {});
         planned = plan && &snapshot == harness.contentSnapshot.get() ? plan->curve : nullptr;
         return plan;
     };
     int commits = 0;
-    uint64_t submittedRevision = 0;
-    ctx.commitNoteCorrectionDraft = [&](uint64_t expected, const auto&, const auto&) {
+    ContentCorrectionRangesPlan submittedPlan;
+    bool committedPlanMatchesIndependent = false;
+    bool committedThePreviewedPlan = false;
+    uint64_t submittedNotesRevision = 0;
+    uint64_t submittedContentRevision = 0;
+    std::size_t submittedNoteCount = 0;
+    ctx.commitNoteCorrectionPlan = [&](uint64_t expected, uint64_t plannedContent,
+                                       std::vector<Note> workingNotes,
+                                       const ContentCorrectionRangesPlan& plan) {
         ++commits;
-        if (!state.noteDrag.previewCurve)
-            submittedRevision = expected;
+        submittedNotesRevision = expected;
+        submittedContentRevision = plannedContent;
+        submittedNoteCount = workingNotes.size();
+        submittedPlan = plan;
+        // 独立等价：用提交时传入的 workingNotes 与规划时记录的输入重算期望计划，逐值比较。
+        const auto independent = plannedBaseline
+            ? ContentEditCommands::planNoteCorrectionInRanges(
+                  *plannedBaseline, workingNotes, NoteIndex::build(workingNotes),
+                  plannedWrites, plannedNoteRanges, 1.0f, {})
+            : std::nullopt;
+        committedPlanMatchesIndependent = independent.has_value()
+            && sameCorrectionPlan(plan, *independent);
+        committedThePreviewedPlan = draft.correctionPlan.has_value()
+            && sameCorrectionPlan(plan, *draft.correctionPlan);
         return expected == revision;
     };
     PianoRollToolHandler handler(std::move(ctx));
@@ -318,22 +402,259 @@ bool checkNoteDragPreview(juce::Component& component)
     const auto moved = makeMouseEvent(component, 85, kRulerHeight + 180);
     handler.mouseDown(down);
     handler.mouseDrag(moved);
-    if (!planned || state.noteDrag.previewCurve != planned || !draft.active
-        || snapshotReads != 2 || invalidations != 1)
+    // 每个拖动事件只规划一次，预览画的就是草稿里那一份 plan 的曲线。
+    if (correctionPlans != 1 || !planned || !draft.correctionPlan || !draft.active
+        || draft.correctionPlan->curve != planned) {
+        std::cerr << "drag must plan exactly once into one draft plan (" << correctionPlans << ")\n";
         return false;
+    }
+    // 脏区只登记被拖动的音符（数量级），不是整表。
+    if (largestInvalidatedVector > state.noteDrag.draggedNoteIndices.size()) {
+        std::cerr << "drag must invalidate only the dragged notes, not the whole table ("
+                  << largestInvalidatedVector << ")\n";
+        return false;
+    }
+    // 速率：按下 + 拖拽各读一次快照；拖拽额外读一次建立草稿基线。
+    if (snapshotReads != 3 || invalidations != 1) {
+        std::cerr << "drag must read the snapshot once per event and invalidate once (reads="
+                  << snapshotReads << " invalidations=" << invalidations << ")\n";
+        return false;
+    }
+    // 拖回原点：没有变化索引 → 没有计划。
     handler.mouseDrag(down);
-    if (state.noteDrag.previewCurve) return false;
+    if (draft.correctionPlan || correctionPlans != 1) {
+        std::cerr << "dragging back to the origin must leave no plan\n";
+        return false;
+    }
     handler.mouseDrag(moved);
     handler.setTool(ToolId::LineAnchor);
-    if (state.noteDrag.previewCurve || draft.active || commits != 0) return false;
+    if (draft.correctionPlan || draft.active || commits != 0) {
+        std::cerr << "a tool switch must drop the draft and its plan without committing\n";
+        return false;
+    }
 
     handler.setTool(ToolId::Select);
     handler.mouseDown(down);
     handler.mouseDrag(moved);
+    if (!draft.correctionPlan) {
+        std::cerr << "drag must leave a preview plan before mouseUp\n";
+        return false;
+    }
+    // 预览计划值拷贝：松手后提交计划必须与预览逐值相同（不是同一对象/指针）。
+    const ContentCorrectionRangesPlan previewPlan = *draft.correctionPlan;
+    const int plansBeforeMouseUp = correctionPlans;
     ++revision;
     handler.mouseUp(moved);
-    return commits == 1 && submittedRevision == 17 && !state.noteDrag.previewCurve && !draft.active
-        && snapshotReads == 7 && invalidations == 6;
+    // 松手位置只补采一次（+1 次规划），提交计划与独立重算、预览计划逐值一致。
+    if (commits != 1 || submittedNotesRevision != 17 || submittedContentRevision != 1
+        || submittedNoteCount != 1 || !committedThePreviewedPlan
+        || !committedPlanMatchesIndependent
+        || !sameCorrectionPlan(submittedPlan, previewPlan)
+        || correctionPlans != plansBeforeMouseUp + 1) {
+        std::cerr << "mouseUp must submit the previewed plan once with the draft revisions (commits="
+                  << commits << " plans=" << correctionPlans - plansBeforeMouseUp
+                  << " independent=" << committedPlanMatchesIndependent
+                  << " preview==" << sameCorrectionPlan(submittedPlan, previewPlan) << ")\n";
+        return false;
+    }
+    // 速率：每个鼠标事件一次视图快照，每次手势建立草稿基线多读一次。
+    if (draft.correctionPlan || draft.active || snapshotReads != 9 || invalidations != 5) {
+        std::cerr << "mouseUp must clear the draft and keep per-event snapshot reads (reads="
+                  << snapshotReads << " invalidations=" << invalidations << ")\n";
+        return false;
+    }
+    return true;
+}
+
+// 音符拖拽提交场景共用夹具：草稿与提交回调同 checkNoteDragPreview。
+struct NoteDragFixture
+{
+    InteractionHarness harness;
+    uint64_t revision = 17;
+    int correctionPlans = 0;
+    int commits = 0;
+    ContentCorrectionRangesPlan submittedPlan;
+    bool committedPlanMatchesIndependent = false;
+    bool committedThePreviewedPlan = false;
+    uint64_t submittedNotesRevision = 0;
+    uint64_t submittedContentRevision = 0;
+    std::shared_ptr<const EditableContentSnapshot> plannedBaseline;
+    std::vector<F0FrameRange> plannedWrites;
+    std::vector<NoteRangeSeconds> plannedNoteRanges;
+
+    explicit NoteDragFixture(bool withPitchCurve = true)
+    {
+        if (withPitchCurve)
+            return;
+        harness.pitchCurve.reset();
+        auto snapshot = std::make_shared<EditableContentSnapshot>();
+        snapshot->timeGrid = harness.timeGrid;
+        snapshot->noteIndex = std::make_shared<const NoteIndex>(NoteIndex::build(snapshot->notes));
+        harness.contentSnapshot = snapshot;
+    }
+
+    void addNote()
+    {
+        auto& note = harness.notes.emplace_back();
+        note.startTime = 0.0;
+        note.endTime = 0.5;
+        note.pitch = harness.makeContext().getViewMapper().yToFreq(200.0f);
+        auto snapshot = std::make_shared<EditableContentSnapshot>();
+        snapshot->notes = harness.notes;
+        snapshot->notesRevision = revision;
+        snapshot->noteIndex = std::make_shared<const NoteIndex>(NoteIndex::build(snapshot->notes));
+        snapshot->pitchCurve = harness.pitchCurve;
+        snapshot->timeGrid = harness.timeGrid;
+        harness.contentSnapshot = snapshot;
+    }
+
+    PianoRollToolHandler::Context makeContext()
+    {
+        auto ctx = harness.makeContext();
+        ctx.getAudioEditingScheme = [] {
+            return AudioEditingScheme::Scheme::NotesPrimary;
+        };
+        ctx.getNotesRevision = [this] { return revision; };
+        ctx.getNoteDraft = [this]() -> NoteInteractionDraft& { return harness.state.noteDraft; };
+        ctx.getDisplayNotes = [this]() -> const std::vector<Note>& {
+            return harness.state.displaysNoteDraft(revision, harness.pitchCurve.get())
+                ? harness.state.noteDraft.workingNotes : harness.notes;
+        };
+        ctx.getEditableContentSnapshot = [this] { return harness.contentSnapshot; };
+        ctx.getPitchCurve = [this]() { return harness.pitchCurve; };
+        ctx.getF0Timeline = [this]() {
+            return harness.pitchCurve ? F0Timeline::forCurve(*harness.pitchCurve) : F0Timeline{};
+        };
+        ctx.beginNoteDraft = [this] {
+            const auto snapshot = harness.contentSnapshot;
+            if (!snapshot) return;
+            harness.state.noteDraft.begin(snapshot);
+        };
+        ctx.clearNoteDraft = [this] { harness.state.noteDraft.clear(); };
+        ctx.setUndoDescription = [](juce::String) {};
+        ctx.applyNoteValueEditsInPlace = [](std::vector<Note>& notes,
+                                            const ContentNoteValueEditRequest& request,
+                                            std::vector<std::size_t>& changed) {
+            ContentEditCommands::applyNoteValueEditsInPlace(notes, request, changed);
+        };
+        ctx.planNoteCorrection = [this](const EditableContentSnapshot& snapshot, const auto& notes,
+                                        const auto& ranges, const auto& seconds) {
+            ++correctionPlans;
+            plannedBaseline = harness.state.noteDraft.baselineSnapshot;
+            plannedWrites = ranges;
+            plannedNoteRanges = seconds;
+            const NoteIndex notesIndex = NoteIndex::build(notes);
+            return ContentEditCommands::planNoteCorrectionInRanges(
+                snapshot, notes, notesIndex, ranges, seconds, 1.0f, {});
+        };
+        ctx.commitNoteCorrectionPlan = [this](uint64_t expected, uint64_t plannedContent,
+                                              std::vector<Note> workingNotes,
+                                              const ContentCorrectionRangesPlan& plan) {
+            ++commits;
+            submittedNotesRevision = expected;
+            submittedContentRevision = plannedContent;
+            submittedPlan = plan;
+            // 独立等价：用提交时传入的 workingNotes 与规划时记录的输入重算期望计划，逐值比较。
+            const auto independent = plannedBaseline
+                ? ContentEditCommands::planNoteCorrectionInRanges(
+                      *plannedBaseline, workingNotes, NoteIndex::build(workingNotes),
+                      plannedWrites, plannedNoteRanges, 1.0f, {})
+                : std::nullopt;
+            committedPlanMatchesIndependent = independent.has_value()
+                && sameCorrectionPlan(plan, *independent);
+            // 保留「提交计划 == 预览计划」，改为逐值比较（curve 值、segments 全字段、
+            // writes、noteRanges），不再比较共享指针。
+            const auto& draftPlan = harness.state.noteDraft.correctionPlan;
+            committedThePreviewedPlan = draftPlan.has_value()
+                && sameCorrectionPlan(plan, *draftPlan);
+            return expected == revision;
+        };
+        return ctx;
+    }
+};
+
+bool checkEmptyDragLeavesNoDraft(juce::Component& component)
+{
+    NoteDragFixture fixture;
+    PianoRollToolHandler handler(fixture.makeContext());
+    handler.setTool(ToolId::Pitch);
+    handler.setPitchGridMode(PitchGridMode::NoSnap);
+    auto& draft = fixture.harness.state.noteDraft;
+
+    // 空白处（无音符命中）：拖动不建立草稿、不提交。
+    handler.mouseDown(makeMouseEvent(component, kContentStartX - 10, kRulerHeight + 200));
+    handler.mouseDrag(makeMouseEvent(component, kContentStartX - 10, kRulerHeight + 180));
+    if (draft.active || draft.correctionPlan || fixture.commits != 0
+        || !fixture.harness.state.noteDrag.draggedNoteIndices.empty()) {
+        std::cerr << "empty drag must not create a draft or commit\n";
+        return false;
+    }
+    handler.mouseUp(makeMouseEvent(component, kContentStartX - 10, kRulerHeight + 180));
+    return !draft.active && !draft.correctionPlan && fixture.commits == 0;
+}
+
+bool checkNoteDragCommitWithoutRevisionChange(juce::Component& component)
+{
+    NoteDragFixture fixture;
+    fixture.addNote();
+    PianoRollToolHandler handler(fixture.makeContext());
+    handler.setTool(ToolId::Select);
+    handler.setPitchGridMode(PitchGridMode::NoSnap);
+    const auto down = makeMouseEvent(component, 85, kRulerHeight + 200);
+    const auto moved = makeMouseEvent(component, 85, kRulerHeight + 180);
+    handler.mouseDown(down);
+    handler.mouseDrag(moved);
+    auto& draft = fixture.harness.state.noteDraft;
+    if (fixture.correctionPlans != 1 || !draft.active || !draft.correctionPlan
+        || fixture.commits != 0) {
+        std::cerr << "drag must plan once into the draft plan before mouseUp\n";
+        return false;
+    }
+
+    const uint64_t draftNotesRevision = draft.expectedNotesRevision;
+    const uint64_t draftContentRevision = draft.plannedContentRevision;
+    const ContentCorrectionRangesPlan previewPlan = *draft.correctionPlan;
+    const int plansBeforeMouseUp = fixture.correctionPlans;
+    handler.mouseUp(moved);
+    // revision 未变：提交恰好一次，revision 与草稿一致，提交计划与独立重算及
+    // 松手前的预览计划逐值一致，补采一次后清草稿。
+    if (fixture.commits != 1 || fixture.submittedNotesRevision != draftNotesRevision
+        || fixture.submittedContentRevision != draftContentRevision
+        || fixture.submittedNotesRevision != fixture.revision
+        || fixture.submittedContentRevision != fixture.harness.contentSnapshot->contentRevision
+        || !fixture.committedThePreviewedPlan
+        || !fixture.committedPlanMatchesIndependent
+        || !sameCorrectionPlan(fixture.submittedPlan, previewPlan)
+        || fixture.correctionPlans != plansBeforeMouseUp + 1
+        || draft.active || draft.correctionPlan) {
+        std::cerr << "mouseUp must commit the previewed plan once and clear the draft (commits="
+                  << fixture.commits
+                  << " independent=" << fixture.committedPlanMatchesIndependent
+                  << " preview==" << sameCorrectionPlan(fixture.submittedPlan, previewPlan)
+                  << ")\n";
+        return false;
+    }
+    return true;
+}
+
+bool checkPitchDragWithoutCurveDoesNotCommit(juce::Component& component)
+{
+    NoteDragFixture fixture(false);
+    fixture.addNote();
+    PianoRollToolHandler handler(fixture.makeContext());
+    handler.setTool(ToolId::Pitch);
+    handler.setPitchGridMode(PitchGridMode::NoSnap);
+    const auto down = makeMouseEvent(component, 85, kRulerHeight + 200);
+    const auto moved = makeMouseEvent(component, 85, kRulerHeight + 180);
+    handler.mouseDown(down);
+    handler.mouseDrag(moved);
+    auto& draft = fixture.harness.state.noteDraft;
+    if (!draft.active || !draft.correctionPlan || fixture.commits != 0) {
+        std::cerr << "drag without pitchCurve must still preview without committing\n";
+        return false;
+    }
+    handler.mouseUp(moved);
+    return fixture.commits == 0 && !draft.active && !draft.correctionPlan;
 }
 
 bool checkSeekBelowRuler(juce::Component& component)
@@ -545,6 +866,103 @@ bool checkFailedCommitDoesNotAdvanceChain(juce::Component& component)
     return harness.state.drawing.isPlacingAnchors;
 }
 
+std::shared_ptr<const PitchCurveSnapshot> makeFrameEmptyPitchCurve()
+{
+    std::vector<float> originalF0{ 100.0f, 100.0f, 100.0f };
+    return std::make_shared<const PitchCurveSnapshot>(
+        originalF0, std::vector<float>(originalF0.size(), 1.0f),
+        std::vector<PitchCorrectionSegment>{}, 16000, 16000.0);
+}
+
+void rebuildSnapshot(NoteDragFixture& fixture)
+{
+    auto snapshot = std::make_shared<EditableContentSnapshot>();
+    snapshot->notes = fixture.harness.notes;
+    snapshot->notesRevision = fixture.revision;
+    snapshot->noteIndex = std::make_shared<const NoteIndex>(NoteIndex::build(snapshot->notes));
+    snapshot->pitchCurve = fixture.harness.pitchCurve;
+    snapshot->timeGrid = fixture.harness.timeGrid;
+    fixture.harness.contentSnapshot = snapshot;
+}
+
+// UI-01：键盘编辑的帧空短音写区为空，必须失败且不规划、不提交、清空草稿。
+bool checkKeyboardFrameEmptyShortNoteFails(juce::Component&)
+{
+    NoteDragFixture fixture;
+    fixture.harness.pitchCurve = makeFrameEmptyPitchCurve();
+    fixture.addNote();
+    fixture.harness.notes[0].startTime = 0.10;
+    fixture.harness.notes[0].endTime = 0.50;
+    rebuildSnapshot(fixture);
+
+    auto ctx = fixture.makeContext();
+    const KeyShortcutConfig::KeyShortcutSettings shortcuts{};
+    ctx.getShortcutSettings = [&shortcuts]() -> const KeyShortcutConfig::KeyShortcutSettings& {
+        return shortcuts;
+    };
+    ctx.accessibilityModeEnabled = [] { return true; };
+    std::vector<PianoRollToolHandler::KeyboardNoteEvent> events;
+    ctx.notifyKeyboardNote = [&events](PianoRollToolHandler::KeyboardNoteEvent event,
+                                       const std::vector<Note>&, int) {
+        events.push_back(event);
+    };
+    PianoRollToolHandler handler(std::move(ctx));
+    handler.setPitchGridMode(PitchGridMode::NoSnap);
+    fixture.harness.state.noteSelection.setSingle(0, 1);
+    const auto handled = handler.keyPressed(juce::KeyPress(
+        juce::KeyPress::upKey, juce::ModifierKeys(juce::ModifierKeys::ctrlModifier), 0));
+    auto& draft = fixture.harness.state.noteDraft;
+    return handled && fixture.correctionPlans == 0 && fixture.commits == 0
+        && !draft.active && !draft.correctionPlan
+        && !events.empty() && events.back() == PianoRollToolHandler::KeyboardNoteEvent::EditFailed;
+}
+
+// UI-01：双击音高调制走同一 RequireFrameWrite 路径，一次规划一次提交。
+bool checkPitchModulationDoubleClickPlansOnceAndCommits(juce::Component& component)
+{
+    NoteDragFixture fixture;
+    fixture.addNote();
+    PianoRollToolHandler handler(fixture.makeContext());
+    handler.setTool(ToolId::PitchModulation);
+    handler.mouseDoubleClick(makeMouseEvent(component, 85, kRulerHeight + 200, 2));
+    auto& draft = fixture.harness.state.noteDraft;
+    return fixture.correctionPlans == 1 && fixture.commits == 1
+        && !draft.active && !draft.correctionPlan;
+}
+
+// UI-02：鼠标拖动帧空短音写区为空，仍允许纯音符提交。
+bool checkDragFrameEmptyShortNoteCommitsPureNote(juce::Component& component)
+{
+    NoteDragFixture fixture;
+    fixture.harness.pitchCurve = makeFrameEmptyPitchCurve();
+    fixture.addNote();
+    fixture.harness.notes[0].startTime = 0.10;
+    fixture.harness.notes[0].endTime = 0.50;
+    rebuildSnapshot(fixture);
+
+    bool committedEmptyWrites = false;
+    auto ctx = fixture.makeContext();
+    auto baseCommit = ctx.commitNoteCorrectionPlan;
+    ctx.commitNoteCorrectionPlan = [&fixture, &committedEmptyWrites,
+                                     baseCommit = std::move(baseCommit)](
+        uint64_t expected, uint64_t planned, std::vector<Note> workingNotes,
+        const ContentCorrectionRangesPlan& plan) {
+        committedEmptyWrites = plan.writes.empty() && !plan.noteRanges.empty();
+        return baseCommit(expected, planned, std::move(workingNotes), plan);
+    };
+    PianoRollToolHandler handler(std::move(ctx));
+    handler.setTool(ToolId::Pitch);
+    handler.setPitchGridMode(PitchGridMode::NoSnap);
+    const auto down = makeMouseEvent(component, 85, kRulerHeight + 200);
+    const auto moved = makeMouseEvent(component, 85, kRulerHeight + 180);
+    handler.mouseDown(down);
+    handler.mouseDrag(moved);
+    handler.mouseUp(moved);
+    auto& draft = fixture.harness.state.noteDraft;
+    return fixture.commits == 1 && committedEmptyWrites
+        && !draft.active && !draft.correctionPlan;
+}
+
 } // namespace
 
 int main()
@@ -561,6 +979,12 @@ int main()
     const TestCase cases[] = {
         { "note drag preview", checkNoteDragPreview,
           "note drag must discard stale curves and submit the original draft revision" },
+        { "empty drag leaves no draft", checkEmptyDragLeavesNoDraft,
+          "empty drag must not leave an active note draft" },
+        { "note drag commit without revision change", checkNoteDragCommitWithoutRevisionChange,
+          "note drag commit without revision change check failed" },
+        { "pitch drag without curve does not commit", checkPitchDragWithoutCurveDoesNotCommit,
+          "pitch drag without pitchCurve must not commit" },
         { "seek below ruler", checkSeekBelowRuler,
           "line-anchor seek below ruler check failed" },
         { "seek inside ruler", checkSeekInsideRuler,
@@ -577,6 +1001,12 @@ int main()
           "line-anchor double click in seek band check failed" },
         { "failed commit", checkFailedCommitDoesNotAdvanceChain,
           "line-anchor failed commit check failed" },
+        { "keyboard frame-empty short note fails", checkKeyboardFrameEmptyShortNoteFails,
+          "keyboard frame-empty short note must fail without planning or committing" },
+        { "pitch modulation double click plans once", checkPitchModulationDoubleClickPlansOnceAndCommits,
+          "pitch modulation double click must plan and commit exactly once" },
+        { "drag frame-empty short note commits pure note", checkDragFrameEmptyShortNoteCommitsPureNote,
+          "drag with empty frame writes must still commit the pure note" },
     };
 
     for (const auto& testCase : cases) {

@@ -132,19 +132,20 @@ Result<JsonValue> runSetKey(ControlOpContext& context, const SetKeyParams& param
         return *busy;
     if (auto notReady = controlCheckContentReady(context, ref))
         return *notReady;
-    if (auto conflict = controlCheckExpectedTokens(controlContentVersions(ref.contentId, *ref.snapshot),
-                                                   std::nullopt, params.expectedKeyRevision))
+    const auto versions = controlContentVersions(ref.contentId, *ref.snapshot);
+    if (auto conflict = controlCheckExpectedTokens(versions, std::nullopt, params.expectedKeyRevision))
         return *conflict;
 
     ControlWriteEnvelope envelope(context);
-    envelope.touchContent(ref.contentId);
     auto commands = context.processor().getContentCommands();
     const auto keyEdit = commands->setDetectedKey(ref.key, params.key);
     if (!keyEdit)
         return controlOpError("INTERNAL", "", "OpenTune did not accept the key");
     const DetectedKey previous = keyEdit->before;
-    if (!keyEdit->changed)
+    if (!keyEdit->changed) {
+        envelope.contentChanged(versions, versions, true);
         return envelope.committed(context);
+    }
 
     // setDetectedKey() already clears redo and notifies the product owner.
     auto fields = JsonValue::object();
@@ -182,6 +183,7 @@ Result<JsonValue> runSetKey(ControlOpContext& context, const SetKeyParams& param
         envelope.addSideEffect("uiScaleChanged", std::move(effect));
     }
     envelope.setNotUndoable("ui_parity", std::move(revert));
+    envelope.contentChanged(versions, now != nullptr ? controlContentVersions(ref.contentId, *now) : versions, true);
     return envelope.committed(context);
 }
 
@@ -404,41 +406,36 @@ void diffNotes(const std::vector<Note>& before, const std::vector<Note>& after,
     }
 }
 
-/** The position of every note in start-time order, as content.getNotes counts them (controlNoteIndexOrder):
-    result[storageIndex] is the note index a client uses. */
-std::vector<std::size_t> noteIndexes(const std::vector<Note>& notes)
-{
-    const auto order = controlNoteIndexOrder(notes);
-    std::vector<std::size_t> index(notes.size());
-    for (std::size_t position = 0; position < order.size(); ++position)
-        index[order[position]] = position;
-    return index;
-}
-
 /** Lists removed notes (at the revision before) and created notes (at the revision after; for a prediction at
     the current one), at most kMaxListedEntries each; returns {removed, created} omitted counts. removed and
     created hold positions in before and after as stored; the entries carry the content.getNotes index of each
-    list, in that order. */
+    list (NoteIndex positions), in that order. */
 std::pair<std::size_t, std::size_t> listNotes(ControlWriteEnvelope& envelope, const std::string& contentId,
-                                              const std::vector<Note>& before, const std::string& revisionBefore,
-                                              const std::vector<Note>& after, const std::string& revisionAfter,
+                                              const std::vector<Note>& before, const NoteIndex& beforeIndex,
+                                              const std::string& revisionBefore,
+                                              const std::vector<Note>& after, const NoteIndex& afterIndex,
+                                              const std::string& revisionAfter,
                                               const std::vector<std::size_t>& removedStored,
                                               const std::vector<std::size_t>& createdStored)
 {
-    const auto beforeIndex = noteIndexes(before);
-    const auto afterIndex = noteIndexes(after);
     auto removed = removedStored;
     auto created = createdStored;
-    std::sort(removed.begin(), removed.end(),
-              [&beforeIndex](std::size_t a, std::size_t b) { return beforeIndex[a] < beforeIndex[b]; });
-    std::sort(created.begin(), created.end(),
-              [&afterIndex](std::size_t a, std::size_t b) { return afterIndex[a] < afterIndex[b]; });
-    for (std::size_t i = 0; i < removed.size() && i < kMaxListedEntries; ++i)
-        envelope.addRemoved("note", controlNoteRefJson(contentId, beforeIndex[removed[i]], revisionBefore),
-                            controlNoteLabelJson(beforeIndex[removed[i]], before[removed[i]]));
-    for (std::size_t i = 0; i < created.size() && i < kMaxListedEntries; ++i)
-        envelope.addCreated("note", controlNoteRefJson(contentId, afterIndex[created[i]], revisionAfter),
-                            controlNoteLabelJson(afterIndex[created[i]], after[created[i]]));
+    std::sort(removed.begin(), removed.end(), [&beforeIndex](std::size_t a, std::size_t b) {
+        return beforeIndex.positionOf(a) < beforeIndex.positionOf(b);
+    });
+    std::sort(created.begin(), created.end(), [&afterIndex](std::size_t a, std::size_t b) {
+        return afterIndex.positionOf(a) < afterIndex.positionOf(b);
+    });
+    for (std::size_t i = 0; i < removed.size() && i < kMaxListedEntries; ++i) {
+        const auto position = beforeIndex.positionOf(removed[i]);
+        envelope.addRemoved("note", controlNoteRefJson(contentId, position, revisionBefore),
+                            controlNoteLabelJson(position, before[removed[i]]));
+    }
+    for (std::size_t i = 0; i < created.size() && i < kMaxListedEntries; ++i) {
+        const auto position = afterIndex.positionOf(created[i]);
+        envelope.addCreated("note", controlNoteRefJson(contentId, position, revisionAfter),
+                            controlNoteLabelJson(position, after[created[i]]));
+    }
     return {removed.size() > kMaxListedEntries ? removed.size() - kMaxListedEntries : 0,
             created.size() > kMaxListedEntries ? created.size() - kMaxListedEntries : 0};
 }
@@ -493,14 +490,13 @@ Result<JsonValue> runRegenerate(ControlOpContext& context, const AutoTuneParams&
     const auto& curve = *ref.snapshot->pitchCurve;
     const auto ranges = frameRanges(curve, params);
     const auto beforeNotes = ref.snapshot->notes;
-    const auto beforeWorld = controlCaptureWorldVersions(context);
 
     ControlWriteEnvelope envelope(context);
-    envelope.touchContent(ref.contentId);
     const juce::String description = autoTuneDescription();
     // 未生成任何音符（例如全部请求段为空）时与基线一致：不提交、响应报告 noOp。
     std::vector<F0FrameRange> committed;
     std::vector<Note> afterNotes = beforeNotes;
+    std::shared_ptr<const EditableContentSnapshot> afterSnapshot;
     std::string revisionAfter = versions.revision();
     if (params.dryRun) {
         // dryRun 只预测：planner 恰好一次，零 commit/undo/dirty。
@@ -509,6 +505,7 @@ Result<JsonValue> runRegenerate(ControlOpContext& context, const AutoTuneParams&
             committed = plan->writes;
             afterNotes = plan->notes;
         }
+        envelope.contentChanged(versions, versions, true);
     } else {
         // The commit's entries are the API's, not the user's.
         UndoOriginScope originScope(processor.getUndoManager(), UndoOrigin::Control);
@@ -518,24 +515,20 @@ Result<JsonValue> runRegenerate(ControlOpContext& context, const AutoTuneParams&
         if (edit.status == ContentAutoTuneRangesCommitResult::Status::Committed) {
             // 同一次提交实际使用的规划范围。
             committed = edit.plan->writes;
-            afterNotes = edit.commit.snapshot->notes;
+            afterSnapshot = edit.commit.snapshot;
+            afterNotes = afterSnapshot->notes;
             const auto undoId =
                 controlUndoId(context.instanceShort(), processor.getUndoManager().entryIdOf(edit.commit.undoAction));
             const std::vector<std::string> names{undoActionName(*edit.commit.undoAction)};
             envelope.setUndoable(undoId, description.toStdString(), names);
-            if (const auto now = controlLiveSnapshot(context, ref.key))
-                revisionAfter = controlContentVersions(ref.contentId, *now).revision();
+            const auto afterVersions = controlContentVersions(ref.contentId, *edit.commit.snapshot);
+            revisionAfter = afterVersions.revision();
+            envelope.contentChanged(versions, afterVersions, true);
+            if (controlRenderInputChanged(versions, afterVersions))
+                controlAddReRenderQueued(envelope, {ref.contentId});
+        } else {
+            envelope.contentChanged(versions, versions, true);
         }
-    }
-
-    // Read a committed result back from the content owner for the response.
-    std::optional<Error> unreadable;
-    if (!params.dryRun && !committed.empty()) {
-        auto read = controlReadCommittedNotes(context, ref, std::nullopt);
-        if (read.ok())
-            afterNotes = std::move(read).value().notes;
-        else
-            unreadable = read.error();
     }
 
     std::vector<std::size_t> removed;
@@ -544,11 +537,16 @@ Result<JsonValue> runRegenerate(ControlOpContext& context, const AutoTuneParams&
     // Notes that overlap a range but do not lie inside one are dropped, not regenerated: the commit removes
     // every note that overlaps the range and generates only inside it (an OpenTune behaviour).
     auto dropped = JsonValue::array();
-    const auto beforeIndex = noteIndexes(beforeNotes);
-    std::sort(removed.begin(), removed.end(),
-              [&beforeIndex](std::size_t a, std::size_t b) { return beforeIndex[a] < beforeIndex[b]; });
+    const auto& beforeIndex = *ref.snapshot->noteIndex;
+    std::optional<NoteIndex> afterIndex;
+    const NoteIndex& afterIndexRef = afterSnapshot != nullptr ? *afterSnapshot->noteIndex
+                                                              : afterIndex.emplace(NoteIndex::build(afterNotes));
+    const auto byBeforeOrder = [&beforeIndex](std::size_t a, std::size_t b) {
+        return beforeIndex.positionOf(a) < beforeIndex.positionOf(b);
+    };
+    std::sort(removed.begin(), removed.end(), byBeforeOrder);
     for (const auto stored : removed) {
-        const auto index = beforeIndex[stored];
+        const auto index = beforeIndex.positionOf(stored);
         const auto& note = beforeNotes[stored];
         const auto noteRange = f0FrameRangeForSeconds(curve, note.startTime, note.endTime);
         const bool inside = noteRange && std::any_of(committed.begin(), committed.end(), [&noteRange](const auto& range) {
@@ -567,10 +565,8 @@ Result<JsonValue> runRegenerate(ControlOpContext& context, const AutoTuneParams&
         dropped.append(std::move(entry));
     }
 
-    if (unreadable)
-        return *unreadable;
-    const auto omitted = listNotes(envelope, ref.contentId, beforeNotes, versions.revision(), afterNotes, revisionAfter,
-                                   removed, created);
+    const auto omitted = listNotes(envelope, ref.contentId, beforeNotes, beforeIndex, versions.revision(), afterNotes,
+                                   afterIndexRef, revisionAfter, removed, created);
     if (dropped.size() != 0) {
         auto data = JsonValue::object();
         data.appendMember("notes", std::move(dropped));
@@ -579,10 +575,9 @@ Result<JsonValue> runRegenerate(ControlOpContext& context, const AutoTuneParams&
     JsonValue result;
     if (params.dryRun) {
         if (!committed.empty())
-            controlAddPredictedReRenderQueued(envelope, ref.contentId);
+            controlAddReRenderQueued(envelope, {ref.contentId});
         result = envelope.predicted(context);
     } else {
-        controlAddReRenderQueued(envelope, beforeWorld, controlCaptureWorldVersions(context));
         result = envelope.committed(context);
     }
     appendAutoTuneMembers(result, TuneMode::Regenerate, key, generator, beforeNotes.size(), afterNotes.size(), omitted);
@@ -595,8 +590,10 @@ Result<JsonValue> runNotesOnly(ControlOpContext& context, const AutoTuneParams& 
     auto commands = context.processor().getContentCommands();
     const auto generator = generatorParams(context, params);
     const auto beforeNotes = ref.snapshot->notes;
-    const auto beforeWorld = controlCaptureWorldVersions(context);
+    const auto& beforeIndex = *ref.snapshot->noteIndex;
     std::vector<Note> afterNotes;
+    std::shared_ptr<const EditableContentSnapshot> afterSnapshot;
+    std::optional<ControlContentVersions> afterVersions;
     if (params.dryRun) {
         auto patch = commands->planGenerateNotesOnly(*ref.snapshot, generator);
         if (!patch)
@@ -604,44 +601,47 @@ Result<JsonValue> runNotesOnly(ControlOpContext& context, const AutoTuneParams& 
         afterNotes = mergeNotesRange(beforeNotes, patch->affectedRange, patch->afterNotesInRange);
     }
     ControlWriteEnvelope envelope(context);
-    envelope.touchContent(ref.contentId);
     std::string revisionAfter = versions.revision();
     if (!params.dryRun) {
         // Replaces all notes through the same command as OpenTune's note-generation entry. A generator that returns
         // no valid result changes nothing.
         UndoOriginScope originScope(context.processor().getUndoManager(), UndoOrigin::Control);
-        if (!commands->generateNotesOnly(ref.key, generator))
+        afterSnapshot = commands->generateNotesOnly(ref.key, generator);
+        if (afterSnapshot == nullptr)
             return controlOpError("INTERNAL", "", "OpenTune's note generator returned no valid result");
-        auto committed = controlReadCommittedNotes(context, ref, std::nullopt);
-        if (!committed.ok())
-            return committed.error();
-        auto read = std::move(committed).value();
-        afterNotes = std::move(read.notes);
-        revisionAfter = std::move(read.revision);
+        afterNotes = afterSnapshot->notes;
+        afterVersions = controlContentVersions(ref.contentId, *afterSnapshot);
+        revisionAfter = afterVersions->revision();
+        envelope.contentChanged(versions, *afterVersions, true);
+        if (controlRenderInputChanged(versions, *afterVersions))
+            controlAddReRenderQueued(envelope, {ref.contentId});
     }
+    std::optional<NoteIndex> dryRunAfterIndex;
+    const NoteIndex& afterIndex = afterSnapshot != nullptr ? *afterSnapshot->noteIndex
+                                                           : dryRunAfterIndex.emplace(NoteIndex::build(afterNotes));
     // The note-generation command replaces the notes of a range that covers the whole content: every note
     // before is removed, every note after is new.
     std::vector<std::size_t> removed(beforeNotes.size());
     std::vector<std::size_t> created(afterNotes.size());
     std::iota(removed.begin(), removed.end(), std::size_t{0});
     std::iota(created.begin(), created.end(), std::size_t{0});
-    const auto omitted = listNotes(envelope, ref.contentId, beforeNotes, versions.revision(), afterNotes, revisionAfter,
-                                   removed, created);
+    const auto omitted = listNotes(envelope, ref.contentId, beforeNotes, beforeIndex, versions.revision(), afterNotes,
+                                   afterIndex, revisionAfter, removed, created);
     auto counts = JsonValue::object();
     counts.appendMember("removedCount", JsonValue::integer(static_cast<std::int64_t>(removed.size())));
     counts.appendMember("createdCount", JsonValue::integer(static_cast<std::int64_t>(created.size())));
     envelope.addWarning("REPLACES_ALL_NOTES", contentRef(ref.contentId), std::move(counts));
     JsonValue result;
     if (params.dryRun) {
+        envelope.contentChanged(versions, versions, true);
         // The topology commit always advances the notes revision, so the
         // commit reports the content in reRenderQueued: the prediction lists the side effects the commit would have.
-        controlAddPredictedReRenderQueued(envelope, ref.contentId);
+        controlAddReRenderQueued(envelope, {ref.contentId});
         result = envelope.predicted(context);
     } else {
         // No request can bring the previous notes back.
         envelope.addWarning("IRREVERSIBLE", contentRef(ref.contentId));
         envelope.setNotUndoable("ui_parity");
-        controlAddReRenderQueued(envelope, beforeWorld, controlCaptureWorldVersions(context));
         result = envelope.committed(context);
     }
     appendAutoTuneMembers(result, TuneMode::NotesOnly, std::nullopt, generator, beforeNotes.size(), afterNotes.size(),
@@ -666,24 +666,23 @@ Result<JsonValue> runSnapNotes(ControlOpContext& context, const AutoTuneParams& 
     const auto scaleSnap = makeScaleSnapConfig(key).value_or(ScaleSnapConfig{});
     const auto& curve = *ref.snapshot->pitchCurve;
     const auto beforeNotes = ref.snapshot->notes;
+    const auto& beforeIndex = *ref.snapshot->noteIndex;
     std::optional<std::vector<std::size_t>> targets;
     if (!params.ranges.empty()) {
         targets.emplace();
-        std::vector<std::pair<double, double>> activeRanges;
-        for (const auto& [start, end] : params.ranges)
-            if (f0FrameRangeForSeconds(curve, start, end))
-                activeRanges.emplace_back(start, end);
-        for (std::size_t index = 0; index < beforeNotes.size(); ++index) {
-            const auto& note = beforeNotes[index];
-            if (std::any_of(activeRanges.begin(), activeRanges.end(), [&](const auto& range) {
-                    return halfOpenRangesOverlap(note.startTime, note.endTime, range.first, range.second);
-                }))
-                targets->push_back(index);
+        std::vector<std::size_t> hits;
+        for (const auto& [start, end] : params.ranges) {
+            if (!f0FrameRangeForSeconds(curve, start, end))
+                continue;
+            hits.clear();
+            beforeIndex.queryRange(start, end, hits);
+            for (const auto position : hits)
+                targets->push_back(beforeIndex.storageAt(position));
         }
+        std::sort(targets->begin(), targets->end());
+        targets->erase(std::unique(targets->begin(), targets->end()), targets->end());
     }
-    const auto beforeWorld = controlCaptureWorldVersions(context);
     ControlWriteEnvelope envelope(context);
-    envelope.touchContent(ref.contentId);
     const juce::String description = snapDescription();
     // 混合模式：吸附改 pitchOffset，手绘/线锚段随音符平移。
     const bool shiftManual = AudioEditingScheme::followsManualSegmentsWithNotePitch(
@@ -691,7 +690,9 @@ Result<JsonValue> runSnapNotes(ControlOpContext& context, const AutoTuneParams& 
     const auto plan = commands->planAutoSnap(*ref.snapshot, targets, scaleSnap, generator, false, shiftManual);
     const bool changed = plan.status == ContentAutoSnapPlan::Status::Commit;
     std::vector<Note> afterNotes = plan.notes;
+    std::shared_ptr<const EditableContentSnapshot> afterSnapshot;
     std::string revisionAfter = versions.revision();
+    std::optional<ControlContentVersions> committedVersions;
     if (!params.dryRun && changed) {
         // The commit's entries are the API's, not the user's.
         UndoOriginScope originScope(processor.getUndoManager(), UndoOrigin::Control);
@@ -700,27 +701,35 @@ Result<JsonValue> runSnapNotes(ControlOpContext& context, const AutoTuneParams& 
             plan.correction.noteRanges, description);
         if (edit.snapshot == nullptr || edit.undoAction == nullptr)
             return controlOpError("INTERNAL", "", "OpenTune did not commit the snap");
-        afterNotes = edit.snapshot->notes;
+        afterSnapshot = edit.snapshot;
+        afterNotes = afterSnapshot->notes;
+        committedVersions = controlContentVersions(ref.contentId, *afterSnapshot);
+        revisionAfter = committedVersions->revision();
         const auto undoId =
             controlUndoId(context.instanceShort(), processor.getUndoManager().entryIdOf(edit.undoAction));
         const std::vector<std::string> names{undoActionName(*edit.undoAction)};
         envelope.setUndoable(undoId, description.toStdString(), names);
-        auto committed = controlReadCommittedNotes(context, ref, beforeNotes.size());
-        if (!committed.ok())
-            return committed.error();
-        auto read = std::move(committed).value();
-        afterNotes = std::move(read.notes);
-        revisionAfter = std::move(read.revision);
     }
+    std::optional<NoteIndex> builtAfterIndex;
+    const NoteIndex& afterIndex = afterSnapshot != nullptr ? *afterSnapshot->noteIndex
+                                                           : builtAfterIndex.emplace(NoteIndex::build(afterNotes));
     const auto omittedChanges =
-        controlListNoteChanges(envelope, ref.contentId, beforeNotes, afterNotes, revisionAfter, kMaxListedEntries);
+        controlListNoteChanges(envelope, ref.contentId, beforeNotes, beforeIndex, afterNotes, afterIndex,
+                               revisionAfter, kMaxListedEntries);
     JsonValue result;
     if (params.dryRun) {
+        envelope.contentChanged(versions, versions, true);
         if (changed)
-            controlAddPredictedReRenderQueued(envelope, ref.contentId);
+            controlAddReRenderQueued(envelope, {ref.contentId});
         result = envelope.predicted(context);
     } else {
-        controlAddReRenderQueued(envelope, beforeWorld, controlCaptureWorldVersions(context));
+        if (committedVersions) {
+            envelope.contentChanged(versions, *committedVersions, true);
+            if (controlRenderInputChanged(versions, *committedVersions))
+                controlAddReRenderQueued(envelope, {ref.contentId});
+        } else {
+            envelope.contentChanged(versions, versions, true);
+        }
         result = envelope.committed(context);
     }
     appendAutoTuneMembers(result, TuneMode::SnapNotes, key, generator, beforeNotes.size(), afterNotes.size(), {0, 0},
@@ -762,8 +771,8 @@ Result<JsonValue> runAutoTune(ControlOpContext& context, const AutoTuneParams& p
 
 void registerContentTuneOps(ControlMethodTable& table)
 {
-    table.add(controlWriteMethod<SetKeyParams>("content.setKey", parseSetKey, runSetKey));
-    table.add(controlWriteMethod<AutoTuneParams>("content.autoTune", parseAutoTune, runAutoTune));
+    table.add(controlWriteMethod<SetKeyParams>("content.setKey", {"edit.v1"}, parseSetKey, runSetKey));
+    table.add(controlWriteMethod<AutoTuneParams>("content.autoTune", {"edit.v1"}, parseAutoTune, runAutoTune));
 }
 
 } // namespace OpenTune

@@ -85,16 +85,6 @@ Result<JsonValue> runGetHistory(ControlOpContext& context, const ControlNoParams
     return result;
 }
 
-bool isEmptyDiff(const ControlWorldVersions& before, const ControlWorldVersions& after)
-{
-    const auto diff = controlRevisionDiff(before, after);
-    const JsonValue* arrangement = diff.find("arrangement");
-    const JsonValue* trackState = diff.find("trackState");
-    const JsonValue* contents = diff.find("contents");
-    return arrangement != nullptr && arrangement->isNull() && trackState != nullptr && trackState->isNull()
-           && contents != nullptr && contents->size() == 0;
-}
-
 /** Runs edit.undo (undo true) or edit.redo. */
 Result<JsonValue> runStep(ControlOpContext& context, const StepParams& params, bool undo)
 {
@@ -146,9 +136,8 @@ Result<JsonValue> runStep(ControlOpContext& context, const StepParams& params, b
     jassert(entryId == manager.entryIdOf(applied) && entryId != 0);
     const auto undoId = controlUndoId(context.instanceShort(), entryId);
     const auto after = controlCaptureEditState(context);
-    controlDescribeEffect(context, *before, after, *envelope);
-    const bool emptyDiff = isEmptyDiff(before->versions, after.versions);
-    if (emptyDiff)
+    const bool changed = controlDescribeEffect(context, *before, after, *envelope);
+    if (!changed)
         envelope->addWarning("UNDO_NO_EFFECT");
     auto revertParams = JsonValue::object();
     revertParams.appendMember("expectedUndoId", JsonValue::string(undoId));
@@ -173,9 +162,9 @@ Result<JsonValue> runRedo(ControlOpContext& context, const StepParams& params)
 
 void registerUndoOps(ControlMethodTable& table)
 {
-    table.add(controlReadMethod<ControlNoParams>("edit.getHistory", controlParseNoParams, runGetHistory));
-    table.add(controlWriteMethod<StepParams>("edit.undo", parseStepParams, runUndo));
-    table.add(controlWriteMethod<StepParams>("edit.redo", parseStepParams, runRedo));
+    table.add(controlReadMethod<ControlNoParams>("edit.getHistory", {"history.v1"}, controlParseNoParams, runGetHistory));
+    table.add(controlWriteMethod<StepParams>("edit.undo", {"history.v1"}, parseStepParams, runUndo));
+    table.add(controlWriteMethod<StepParams>("edit.redo", {"history.v1"}, parseStepParams, runRedo));
 }
 
 } // namespace OpenTune

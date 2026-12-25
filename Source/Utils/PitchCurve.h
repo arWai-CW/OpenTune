@@ -56,7 +56,8 @@ struct NoteCorrectionParams {
     // 遗留哨兵解析值：音符 retuneSpeed < 0 表示"跟随全局旋钮"，此处给出本次生效值。
     float followGlobalRetuneSpeed = PitchControlConfig::kDefaultRetuneSpeedNormalized;
     std::optional<PitchCorrectionSegment::ParameterSnapshot> explicitParameters;
-    std::vector<bool> snapTargets;
+    // SNAP 授权音符的存储索引：升序去重，snapshotForNote 用二分判定。
+    std::vector<std::size_t> snapTargets;
 };
 
 // 手工段来源谓词：只用于 computeVocoderMask 的渲染路由，不参与任何写权限判断。
@@ -64,6 +65,23 @@ inline bool isManualCorrectionSource(PitchCorrectionSegment::Source source) noex
 {
     return source == PitchCorrectionSegment::Source::HandDraw
         || source == PitchCorrectionSegment::Source::LineAnchor;
+}
+
+// 段内容相等的唯一谓词：逐字段比较（含参数快照与授权位），不含任何容差。
+// 规划端的写区差分与提交端的分段去重共用这一份真值，不得各写一份。
+inline bool sameSegmentContent(const PitchCorrectionSegment& left,
+                               const PitchCorrectionSegment& right) noexcept
+{
+    return left.startFrame == right.startFrame
+        && left.endFrame == right.endFrame
+        && left.source == right.source
+        && left.f0Data == right.f0Data
+        && left.baseF0Data == right.baseF0Data
+        && left.parameterSnapshot.retuneSpeed == right.parameterSnapshot.retuneSpeed
+        && left.parameterSnapshot.vibratoDepth == right.parameterSnapshot.vibratoDepth
+        && left.parameterSnapshot.vibratoRate == right.parameterSnapshot.vibratoRate
+        && left.parameterSnapshot.pitchDriftScale == right.parameterSnapshot.pitchDriftScale
+        && left.parameterSnapshot.parametersAuthored == right.parameterSnapshot.parametersAuthored;
 }
 
 // 持久化加载边界的一次性归一：恢复 f0Data/baseF0Data 与帧跨度的不变量。
@@ -417,8 +435,11 @@ public:
             oldSnapshot->getOriginSeconds());
         std::atomic_store(&snapshot_, newSnapshot);
     }
+    // 候选音符由调用方按显式存储索引给出（必填，无全表扫描回退）；核心按精确帧界
+    // 判据过滤，结果与旧全表遍历逐值一致。
     std::shared_ptr<const PitchCurveSnapshot> applyCorrectionToRange(
         const std::vector<Note>& notes,
+        const std::vector<std::size_t>& candidateNoteStorageIndices,
         int startFrame,
         int endFrame,
         const NoteCorrectionParams& params,
@@ -428,7 +449,8 @@ public:
         const std::vector<Note>& notes,
         std::vector<F0FrameRange> ranges,
         const NoteCorrectionParams& params,
-        const std::vector<F0FrameRange>* manualReplacementRanges = nullptr);
+        const std::vector<F0FrameRange>* manualReplacementRanges = nullptr,
+        const std::vector<std::size_t>* candidateNoteStorageIndices = nullptr);
 
     static constexpr int getCorrectedF0BoundaryContextFrames() noexcept { return 8; }
     static constexpr double kMaxOutgoingTransitionSeconds = 0.5;
@@ -440,7 +462,13 @@ public:
     static std::vector<F0FrameRange> extendedTransitionRangesForNoteEdits(
         const std::vector<Note>& notes, const std::vector<F0FrameRange>& edits,
         const F0Timeline& timeline, float retuneSpeed);
-    static F0FrameRange expandNoteBasedCorrectionRange(int startFrame, int endFrameExclusive, int frameCount) noexcept;
+    // 唯一计算区推导：start/end 合法检查 + clamp 到 [0,frameCount] + ±context 扩张。
+    // 空 = 无计算区。applyCorrectionToRange 与 Content 侧候选窗口共用，不得另写一份。
+    static F0FrameRange correctionCalculationRange(int startFrame, int endFrameExclusive, int frameCount) noexcept;
+    static F0FrameRange expandNoteBasedCorrectionRange(int startFrame, int endFrameExclusive, int frameCount) noexcept
+    {
+        return correctionCalculationRange(startFrame, endFrameExclusive, frameCount);
+    }
 
     std::shared_ptr<const PitchCurveSnapshot> setManualCorrectionRange(
         int startFrame,

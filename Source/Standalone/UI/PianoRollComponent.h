@@ -68,6 +68,7 @@ class NoteAudition;
 class RenderCache;
 class AppPreferences;
 class OpenTuneAudioProcessor;
+class NoteIndex;
 
 struct PianoRollComponentTestProbe;
 
@@ -368,8 +369,6 @@ public:
     void addListener(Listener* listener);
     void removeListener(Listener* listener);
 
-    /** Request a semantic content redraw. */
-    void requestContentRedraw();
     void requestThemeRedraw();
 
     // ── EQ 工具（per-note EQ） ──────────────────────────────────────
@@ -391,7 +390,10 @@ private:
     juce::Image contentSurface_;
     ViewportState surfaceView_;
     bool staticDirty_ = true;
+    // 音符层失效（无声帧、notes、F0、TimeGrid 锚点、ghost）。
     bool contentDirty_ = true;
+    // 波形层失效（背景 PCM 波形源/theme/映射/表面重建）。与音符层相互独立。
+    bool waveformDirty_ = true;
     // 内容编辑与相机平移待补的物理像素区域，由同一次 paint 消费。
     juce::RectangleList<int> pendingContentRaster_;
     bool cameraPanPending_ = false;
@@ -420,13 +422,81 @@ private:
     void drawPitchOverview(juce::Graphics& g, const Items* items) const;
     Items buildContentRenderItems();
     std::optional<Item> buildContentRenderItem(ContentKey key) const;
-    void rasterizeContentSurfaces(const Items& items);
     void rasterizeContent(const Items& items,
                           std::optional<juce::Rectangle<int>> dirtyRect = std::nullopt,
                           std::optional<juce::Rectangle<int>> physicalDirtyRect = std::nullopt);
     void rasterizeWaveform(const Items& items,
                            std::optional<juce::Rectangle<int>> dirtyRect = std::nullopt,
                            std::optional<juce::Rectangle<int>> physicalDirtyRect = std::nullopt);
+
+    // ── 按层唯一失效入口（UI-06）：调用点按真实受影响层选择，禁止一个总入口 ──
+    /** 音符层失效并请求呈现。 */
+    void requestNotesRedraw();
+    /** 波形层失效并请求呈现。 */
+    void requestWaveformRedraw();
+
+    // ── 播放头命中（UI-03）：索引查询唯一实现 + 活跃命中集缓存 ──
+    struct PlayheadHitNote
+    {
+        int placementIndex = 0;
+        int noteIndex = 0;   // displayNotes 存储索引
+        ContentTimelineProjection projection;
+        std::shared_ptr<const TimeGridSnapshot> timeGrid;
+    };
+    struct PlayheadHitCacheKey
+    {
+        // 键覆盖命中判定与写入共用的全部条件；匹配规则只在 operator== 一处比较，
+        // 字段清单只在 makePlayheadHitCacheKey 一处填充。
+        // committed/noteIndex 持有被引用对象生命周期；草稿 workingNotes 由
+        // interactionState_.noteDraft 持有，生命周期由 begin/clear 与 notesRevision 覆盖。
+        std::shared_ptr<const EditableContentSnapshot> committed;
+        std::shared_ptr<const NoteIndex> noteIndex;
+        const std::vector<Note>* displayNotes = nullptr;
+        bool draft = false;
+        uint64_t notesRevision = 0;      // 快照 notesRevision；草稿显示时为草稿 notesRevision
+        uint64_t contentRevision = 0;
+        ContentKey contentKey;
+        double playheadSeconds = -1.0;
+        bool playing = false;
+        std::vector<TimelineContentPlacement> placements;
+
+        bool operator==(const PlayheadHitCacheKey& other) const noexcept;
+    };
+    struct PlayheadHitCache
+    {
+        // 命中集缓存：key 判定新鲜度，hits 供 paint 复用，hitBounds 是写入时按当时
+        // displayNotes 与相机算出的高亮 bounds（编辑单位=命中数），旧损伤直接消费
+        // hitBounds，不再用 hits 索引去读可能被原地改写的草稿数组。
+        PlayheadHitCacheKey key;
+        std::vector<PlayheadHitNote> hits;
+        std::vector<juce::Rectangle<int>> hitBounds;
+    };
+    /** item 显示数组对应的读索引；无索引返回空（不扫全表）。 */
+    std::shared_ptr<const NoteIndex> noteIndexForItem(const Item& item) const;
+    /** 显示数组是否来自草稿 workingNotes（草稿索引与版本键的来源）。 */
+    bool displaysDraftNotes(const Item& item) const noexcept;
+    /** 键字段唯一填充入口：命中判定与缓存写入共用。 */
+    PlayheadHitCacheKey makePlayheadHitCacheKey(const Item& item, double timelineSeconds,
+                                                bool playing) const;
+    /** 唯一命中查询：O(log N + 命中数)，按协议位置顺序返回。 */
+    std::vector<PlayheadHitNote> queryPlayheadHitNotes(const Item& item,
+                                                       double timelineSeconds,
+                                                       bool playing) const;
+    /** 命中音符高亮 bounds 唯一几何实现：给定显示数组、命中与相机。 */
+    juce::Rectangle<int> playheadHighlightBounds(const std::vector<Note>& notes,
+                                                 const PlayheadHitNote& hit,
+                                                 const TimelineViewportCamera& camera) const;
+    /** 缓存只读读取：键不匹配返回空，不重算（唯一写者是 VBlank）。 */
+    const std::vector<PlayheadHitNote>& cachedPlayheadHitNotes(const Item& item,
+                                                               double timelineSeconds,
+                                                               bool playing) const;
+    bool playheadHitCacheMatches(const Item& item, double timelineSeconds, bool playing) const noexcept;
+    void updatePlayheadHitCache(const Item& item, std::vector<PlayheadHitNote> hits,
+                                double timelineSeconds, bool playing);
+    void invalidatePlayheadHitCache() noexcept;
+    PlayheadHitCache playheadHitCache_;
+    // 命中查询计数（测试观测点；不参与行为）
+    mutable uint64_t playheadHitQueryCount_ = 0;
 
     // ── 按坐标域拆分的绘制函数 ──
     void drawFixedChrome(juce::Graphics& g, juce::Rectangle<int> damage);
@@ -606,12 +676,35 @@ private:
     void initializeToolHandler();
     void applyEditedContentCurve(std::shared_ptr<const PitchCurveSnapshot> curve);
     void applyEditedContentAudioBuffer(std::shared_ptr<const juce::AudioBuffer<float>> buffer, double sampleRate);
+    // 一次编辑内容/曲线/buffer/投影变化判定（唯一实现）；调用方计算一次
+    // anyEditedChange 传入 applyEditedContent，后者的无变化分支只消费该判断。
+    struct EditedContentChanges
+    {
+        bool contentChanged = false;
+        bool curveChanged = false;
+        bool bufferChanged = false;
+        bool projectionChanged = false;
+
+        bool anyEditedChange(bool activePlacementChanged) const noexcept
+        {
+            return contentChanged || activePlacementChanged || curveChanged || bufferChanged;
+        }
+    };
+    EditedContentChanges classifyEditedContentChange(
+        ContentKey contentKey,
+        const std::shared_ptr<const PitchCurveSnapshot>& curve,
+        const std::shared_ptr<const juce::AudioBuffer<float>>& buffer,
+        double sampleRate,
+        const ContentTimelineProjection& projection) const;
     void applyEditedContent(ContentKey contentKey,
                             std::shared_ptr<const PitchCurveSnapshot> curve,
                             std::shared_ptr<const juce::AudioBuffer<float>> buffer,
                             double sampleRate,
                             bool activePlacementChanged,
-                            bool deferRedraw);
+                            bool deferRedraw,
+                            const EditedContentChanges& changes,
+                            bool anyEditedChange,
+                            const ContentTimelineProjection* incomingProjection);
     const std::vector<Note>& getCommittedNotes() const;
     const std::vector<Note>& getDisplayedNotes() const;
     NoteInteractionDraft& getNoteDraft();
@@ -630,7 +723,6 @@ private:
         const std::shared_ptr<const EditableContentSnapshot>& contentSnapshot);
     bool selectNotesOverlappingFrames(int startFrame, int endFrameExclusive);
     juce::Rectangle<int> getNoteBounds(const Note& note) const;
-    juce::Rectangle<int> getNotesBounds(const std::vector<Note>& notes) const;
     juce::Rectangle<int> getHandDrawPreviewBounds(const PianoRollToolHandler::PointerView& view) const;
     juce::Rectangle<int> getLineAnchorPreviewBounds(const PianoRollToolHandler::PointerView& view) const;
     void invalidateLiveNotes(const std::vector<Note>& beforeNotes, const std::vector<Note>& afterNotes,
@@ -651,8 +743,6 @@ private:
     const TimelineContentPlacement* findEditedPlacement() const noexcept { return findPlacementFor(editedContentKey_); }
     bool pruneAraSelection(const ContentTimelineProjection& projection, const EditableContentSnapshot& snapshot);
     double sourceTimeToTimelineTime(double sourceSeconds) const;
-    int  sourceTimeToX(double sourceSeconds) const;
-    SourceEditRange sourceEditRange() const;
 
 private:
     TimelineViewportCamera camera_{0.0, TimelineViewportCamera::kDefaultPixelsPerSecond};
@@ -808,7 +898,6 @@ private:
     double audioBufferSampleRate_ = 0.0;
 
     std::vector<TimelineContentPlacement> timelineContentPlacements_;
-    ContentTimelineProjection pendingSingleContentProjection_;
     bool explicitTimelineContentPlacements_ = false;
 
     AppPreferences* appPreferences_ = nullptr;
@@ -858,7 +947,8 @@ private:
 
     bool applyTimelineContentPlacements(std::vector<TimelineContentPlacement> placements,
                                                 bool explicitContract);
-    void deriveSingleTimelineContentPlacement();
+    // 非显式契约下唯一单内容投影写入：projection 由调用方提供（新投影或保持的当前投影）。
+    void deriveSingleTimelineContentPlacement(const ContentTimelineProjection& projection);
 
     std::vector<Note> getEditedContentNotesCopy() const;
 

@@ -3,15 +3,19 @@
 #include <optional>
 
 #include "RenderJob.h"
+#include "Stage2Request.h"
 #include <atomic>
 #include <cstdint>
 #include <condition_variable>
 #include <cstddef>
-#include <deque>
 #include <functional>
+#include <list>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace OpenTune {
@@ -122,9 +126,32 @@ private:
     void syncStage1QueueLocked(const RenderJob& templateJob,
                                std::vector<RenderCache::PendingJob>& rejectedJobs);
 
+    // 队列按调度顺序保存在 intrusive 链表里；stage1Index_ 按 (cache, startSample)
+    // 有序索引 Stage1 项，stage2Index_ 按 contentKey 索引 Stage2 项，二者指向
+    // queue_ 中同一批唯一节点。索引只作可重建定位，不持独立数据；增删入口唯一：
+    // 插入经 insertStage1Locked / enqueueStage2Locked，删除经 takeQueueNodeLocked
+    // （clearQueueLocked 循环调用它）。Node 删除与索引擦除在同一临界区、同一调用内完成。
+    using Queue = std::list<RenderJob>;
+    using QueueIt = Queue::iterator;
+    void insertStage1Locked(RenderJob&& job);
+    void enqueueStage2Locked(RenderJob&& job);
+    RenderJob takeQueueNodeLocked(QueueIt node);
+    void clearQueueLocked(std::vector<RenderJob>& discarded);
+
+    // 运行中的 Stage2（worker 已领取但回调未完成）：同 key 的新请求按 identity 合并，
+    // 不同 identity 只保留最新一个 latest，待当前回调结束后再入队。
+    struct Stage2InFlight
+    {
+        Stage2RequestIdentity identity;
+        std::optional<RenderJob> latest;
+    };
+
     mutable std::mutex mutex_;
     std::condition_variable cv_;
-    std::deque<RenderJob> queue_;
+    Queue queue_;
+    std::map<std::pair<RenderCache*, int64_t>, QueueIt> stage1Index_;
+    std::map<ContentKey, QueueIt> stage2Index_;
+    std::map<ContentKey, Stage2InFlight> stage2InFlight_;
 
     RenderExecutionLease lease_;
 
@@ -135,6 +162,8 @@ private:
     std::optional<ContentKey> runningStage2Key_;
     std::function<void()> stateChangedCallback_;
     std::function<void(ContentKey)> stage2StateCallback_;
+
+    friend struct RenderWorkerQueueTestAccess;
 };
 
 } // namespace OpenTune

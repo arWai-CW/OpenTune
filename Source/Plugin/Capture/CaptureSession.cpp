@@ -147,24 +147,30 @@ bool CaptureSession::armNewCapture()
 
 void CaptureSession::stopCapture()
 {
-    std::lock_guard<std::mutex> lock(mutableMutex_);
-    for (auto& seg : mutableSegments_) {
-        if (seg->getState() != SegmentState::Capturing)
-            continue;
-        // A span-budget-exhausted take is reclaimed whole by tick(); it must
-        // never enter Pending and publish partial data as a success.
-        if (seg->spanBudgetExhausted.load(std::memory_order_acquire))
-            continue;
-        // Fails while the audio thread holds the writer bit: latch the request so
-        // tick() retries the transition as soon as the claim is released.
-        if (seg->tryStopCapturing()) {
-            seg->stopRequested.store(false, std::memory_order_release);
-            AppLogger::log("CaptureSession::stopCapture id="
-                           + juce::String(static_cast<juce::int64>(seg->contentKey.objectId)));
-        } else {
-            seg->stopRequested.store(true, std::memory_order_release);
+    bool transitioned = false;
+    {
+        std::lock_guard<std::mutex> lock(mutableMutex_);
+        for (auto& seg : mutableSegments_) {
+            if (seg->getState() != SegmentState::Capturing)
+                continue;
+            // A span-budget-exhausted take is reclaimed whole by tick(); it must
+            // never enter Pending and publish partial data as a success.
+            if (seg->spanBudgetExhausted.load(std::memory_order_acquire))
+                continue;
+            // Publish the stop latch before the CAS: the audio thread checks it
+            // after releasing the writer bit, so a failed CAS cannot lose its wake
+            // when the writer releases concurrently.
+            seg->stopRequested.store(true, std::memory_order_seq_cst);
+            if (seg->tryStopCapturing()) {
+                seg->stopRequested.store(false, std::memory_order_release);
+                transitioned = true;
+                AppLogger::log("CaptureSession::stopCapture id="
+                               + juce::String(static_cast<juce::int64>(seg->contentKey.objectId)));
+            }
         }
     }
+    if (transitioned)
+        requestAdvance();
 }
 
 // ─── Audio thread ─────────────────────────────────────────────────────────
@@ -176,20 +182,33 @@ void CaptureSession::processBlock(juce::AudioBuffer<float>& buffer,
 {
     auto viewRead = publishedSegments_.read();
 
-    if (hostAbsoluteSample >= 0)
-        lastHostPlaying_.store(isPlaying, std::memory_order_release);
+    bool hostStopTransition = false;
+    if (hostAbsoluteSample >= 0) {
+        const bool wasPlaying = lastHostPlaying_.exchange(isPlaying, std::memory_order_acq_rel);
+        hostStopTransition = wasPlaying && !isPlaying;
+    }
 
     // The read lease protects the raw view pointer; audio never touches shared_ptr.
     const SegmentsView* view = viewRead.get();
     if (view == nullptr || view->snapshot.empty())
         return;  // No segments → dry pass-through
 
+    if (!isPlaying || hostAbsoluteSample < 0) {
+        if (hostStopTransition) {
+            for (auto* seg : view->snapshot) {
+                if (seg->getState() == SegmentState::Capturing
+                    && seg->numSpans.load(std::memory_order_acquire) > 0) {
+                    requestAdvance();
+                    break;
+                }
+            }
+        }
+        return;
+    }
+
     const int numChannels = buffer.getNumChannels();
     const int numSamples = buffer.getNumSamples();
     if (numChannels <= 0 || numSamples <= 0)
-        return;
-
-    if (!isPlaying || hostAbsoluteSample < 0)
         return;
 
     // Host bus padding is excluded. An oversized block skips both operations.
@@ -211,6 +230,8 @@ void CaptureSession::processBlock(juce::AudioBuffer<float>& buffer,
             || seg->windowExhausted.load(std::memory_order_acquire)) {
             break;  // latched: tick() ends the take; audio thread writes nothing
         }
+        if (seg->stopRequested.load(std::memory_order_seq_cst))
+            break;  // user stop latched: tick() ends the take; audio thread writes nothing
 
         // CAS writer bit: only one writer (audio thread) at a time.
         if (!seg->tryAcquireWriter())
@@ -224,8 +245,10 @@ void CaptureSession::processBlock(juce::AudioBuffer<float>& buffer,
 
         // 采集率在 arm 时冻结：宿主换率后本 take 不再写入，交由 tick 收尾。
         if (hostSampleRate != seg->captureSampleRate) {
-            seg->captureRateMismatch.store(true, std::memory_order_release);
+            const bool firstLatch = !seg->captureRateMismatch.exchange(true, std::memory_order_acq_rel);
             seg->releaseWriter();
+            if (firstLatch)
+                requestAdvance();
             break;
         }
 
@@ -236,8 +259,10 @@ void CaptureSession::processBlock(juce::AudioBuffer<float>& buffer,
         if (newMax - newMin > capacity) {
             // The take already spans the whole window. Stop writing; tick() ends the
             // take and finalize publishes what was written before the overflow.
-            seg->windowExhausted.store(true, std::memory_order_release);
+            const bool firstLatch = !seg->windowExhausted.exchange(true, std::memory_order_acq_rel);
             seg->releaseWriter();
+            if (firstLatch)
+                requestAdvance();
             break;
         }
 
@@ -250,8 +275,10 @@ void CaptureSession::processBlock(juce::AudioBuffer<float>& buffer,
         }
         if (!extendLastSpan && curSpans >= static_cast<int>(seg->spans.size())) {
             // Span metadata budget is spent: the whole unfinished take is dropped.
-            seg->spanBudgetExhausted.store(true, std::memory_order_release);
+            const bool firstLatch = !seg->spanBudgetExhausted.exchange(true, std::memory_order_acq_rel);
             seg->releaseWriter();
+            if (firstLatch)
+                requestAdvance();
             break;
         }
 
@@ -289,42 +316,41 @@ void CaptureSession::processBlock(juce::AudioBuffer<float>& buffer,
             seg->observedPeak.store(blockPeak, std::memory_order_relaxed);
 
         seg->releaseWriter();
+        if (seg->stopRequested.load(std::memory_order_seq_cst))
+            requestAdvance();
 
         break;  // single-Capturing invariant
     }
 
     // Replace only intersections in creation order. Later reads overwrite earlier ones.
-    if (!bindings_.replaceWithRendered || view->replacements.empty())
+    if (!bindings_.replaceWithRendered)
         return;
 
-    for (auto* seg : view->snapshot) {
+    for (size_t index = 0; index < view->snapshot.size(); ++index) {
+        auto* seg = view->snapshot[index];
         if (seg->getState() != SegmentState::Edited)
             continue;
 
-        const SegmentsView::Replacement* replacement = nullptr;
-        for (const auto& entry : view->replacements) {
-            if (entry.contentKey == seg->contentKey) {
-                replacement = &entry;
-                break;
-            }
-        }
-        if (replacement == nullptr || replacement->placement.playbackRate != hostSampleRate)
+        const auto& replacementOptional = view->replacements[index];
+        if (!replacementOptional)
+            continue;
+        const auto& replacement = *replacementOptional;
+        if (replacement.placement.playbackRate != hostSampleRate)
             continue;
 
         const auto overlap = PlaybackSampleGeometry::intersect(
-            PlaybackSampleGeometry::hostPlaybackSpan(replacement->placement),
+            PlaybackSampleGeometry::hostPlaybackSpan(replacement.placement),
             {blockStart, blockEnd});
         if (overlap.empty())
             continue;
 
         const int destStart = static_cast<int>(overlap.begin - blockStart);
         const int overlapNumSamples = static_cast<int>(overlap.end - overlap.begin);
-        const int64_t readStartSample = overlap.begin - replacement->placement.offsetSamples;
-        const double outputStartSeconds = replacement->outputAnchorSeconds
-            + TimeCoordinate::samplesToSeconds(
-                overlap.begin - replacement->placement.playbackBeginSample, hostSampleRate);
+        const int64_t readStartSample = overlap.begin - replacement.placement.offsetSamples;
+        const double outputStartSeconds = PlaybackSampleGeometry::placementOutputSeconds(
+            replacement.outputAnchorSeconds, replacement.placement, overlap.begin);
         bindings_.replaceWithRendered(buffer, destStart, overlapNumSamples,
-                                      replacement->source, readStartSample,
+                                      replacement.source, readStartSample,
                                       outputStartSeconds, hostSampleRate);
     }
 }
@@ -424,51 +450,8 @@ void CaptureSession::tick()
         }
     }
 
-    // 3. Read Processing segments' F0 state directly from content owner.
-    {
-        std::vector<ContentKey> keysToRender;
-
-        {
-            std::lock_guard<std::mutex> lock(mutableMutex_);
-
-            auto it = mutableSegments_.begin();
-            while (it != mutableSegments_.end()) {
-                auto& seg = **it;
-                const auto state = seg.getState();
-                if (state != SegmentState::Processing) {
-                    ++it;
-                    continue;
-                }
-
-                const auto& analysis = seg.content->content().analysis;
-                const OriginalF0State f0State = analysis.originalF0State;
-                // F0 render gate 以 owner 实际数据为准（等价 hasUsableOriginalF0），
-                // 不以 originalF0State 枚举单独放行。
-                const bool hasUsableOriginalF0 = analysis.pitchCurve != nullptr
-                    && analysis.pitchCurve->hasUsableOriginalF0();
-
-                if (hasUsableOriginalF0) {
-                    // F0 可用跃迁（含首次观察即可用）：提交一次全量渲染，
-                    // 等待 onRenderComplete 回调。状态记录+跃迁检测：tick 每轮只观察比对，
-                    // requestFullRender 仅出现在跃迁路径，无"每 tick 触发"残留。
-                    // 重复提交会在渲染窗口内（>33ms）把 Running chunk 取消并重启，
-                    // 30Hz tick 下渲染永远无法完成。
-                    if (seg.lastObservedF0State != OriginalF0State::Ready)
-                        keysToRender.push_back(seg.contentKey);
-                }
-                // 记录本次观察基线：render gate 以可用 F0 数据为准，可用即归一化为 Ready。
-                seg.lastObservedF0State = hasUsableOriginalF0 ? OriginalF0State::Ready : f0State;
-
-                ++it;
-            }
-        }
-
-        if (bindings_.requestFullRender) {
-            for (const auto& key : keysToRender)
-                bindings_.requestFullRender(key);
-        }
-
-    }
+    // Pending captures that became Processing on the F0 completion event are rendered
+    // by requestFullContentRender there; render completion calls onRenderComplete.
 
     if (anyChange)
         publishSegmentsView();
@@ -883,18 +866,15 @@ void CaptureSession::publishSegmentsView()
     auto view = std::make_shared<SegmentsView>();
     {
         std::lock_guard<std::mutex> lock(mutableMutex_);
-        view->snapshot.reserve(mutableSegments_.size());
-        view->owners.reserve(mutableSegments_.size());
+        // Replacement entries freeze the published source and its fixed geometry
+        // into the same view publication. Each slot is bound to its segment index;
+        // the audio callback reads it directly and never re-resolves a source.
+        view->replacements.reserve(mutableSegments_.size());
         for (const auto& seg : mutableSegments_) {
             view->owners.push_back(seg);
             view->snapshot.push_back(seg.get());
-        }
+            view->replacements.push_back(std::nullopt);
 
-        // Replacement entries freeze the published source and its fixed geometry
-        // into the same view publication. The audio callback reads this entry
-        // directly and never re-resolves a source from another coordinate domain.
-        view->replacements.reserve(mutableSegments_.size());
-        for (const auto& seg : mutableSegments_) {
             if (!seg->content || seg->captureSampleRate <= 0.0 || currentSampleRate_ <= 0.0)
                 continue;
             const int64_t start = seg->hostStartSample.load(std::memory_order_acquire);
@@ -903,9 +883,9 @@ void CaptureSession::publishSegmentsView()
                 continue;
 
             SegmentsView::Replacement replacement;
-            replacement.contentKey = seg->contentKey;
             if (!bindings_.getPlaybackReadSource
-                || !bindings_.getPlaybackReadSource(seg->contentKey, replacement.source)
+                || !bindings_.getPlaybackReadSource(seg->contentKey, currentSampleRate_,
+                                                    replacement.source)
                 || replacement.source.contentSnapshot == nullptr)
                 continue;
 
@@ -924,7 +904,7 @@ void CaptureSession::publishSegmentsView()
                 TimeCoordinate::samplesToSeconds(start + count, seg->captureSampleRate),
                 sourceStartSeconds);
             replacement.outputAnchorSeconds = outputAnchorSeconds;
-            view->replacements.push_back(std::move(replacement));
+            view->replacements.back() = std::move(replacement);
         }
 
     }
@@ -1224,10 +1204,8 @@ void CaptureSession::trimOverlappedSegments(const std::vector<std::pair<int64_t,
 
                 TrimPiece piece;
                 piece.hasCurve = newSeg->content->content().analysis.pitchCurve != nullptr;
-                // A Processing piece with a sliced curve is submitted by the callback
-                // below; record the baseline so tick() does not submit it a second time.
-                if (state == SegmentState::Processing && piece.hasCurve)
-                    newSeg->lastObservedF0State = OriginalF0State::Ready;
+                // A Processing piece with a sliced curve is submitted once by the
+                // requestFullRender callback below.
                 piece.segment = std::move(newSeg);
                 action.pieces.push_back(std::move(piece));
             }

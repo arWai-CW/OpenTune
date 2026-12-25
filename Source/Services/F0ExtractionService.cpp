@@ -721,7 +721,7 @@ void F0ExtractionService::executeAraTask(F0InferenceService& inference, const Ar
         data.data(), data.size(), sampleRate, task.owner, config, frozen.model,
         result.hopSize, result.f0SampleRate, actualBackend, [&task](float progress) {
             task.owner->analysisProgress.setMilestone(juce::roundToInt(progress * 100.0f));
-        }, &result.referenceHarmony);
+        }, &result.referenceHarmony, &result.gpuInferenceFailed);
     if (!extraction.ok()) {
         result.errorMessage = extraction.error().fullMessage();
         if (extraction.error().code == ErrorCode::OperationCancelled)

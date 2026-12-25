@@ -2,6 +2,7 @@
 #include "F0AnalysisProgress.h"
 #include "Reference/ReferenceHarmony.h"
 #include "Utils/TimeCoordinate.h"
+#include "Utils/F0Timeline.h"
 #include "../DSP/ResamplingManager.h"
 #include "../Utils/AppLogger.h"
 #include <cmath>
@@ -13,11 +14,9 @@ namespace OpenTune {
 FCPEExtractor::FCPEExtractor(
     std::unique_ptr<Ort::Session> session,
     std::shared_ptr<ResamplingManager> resampler,
-    std::function<std::unique_ptr<Ort::Session>()> cpuSessionFactory,
     bool dmlActive)
     : session_(std::move(session))
     , resampler_(resampler)
-    , cpuSessionFactory_(std::move(cpuSessionFactory))
     , dmlActive_(dmlActive)
     , forwardFFT_(static_cast<int>(std::log2(N_FFT)))
 {
@@ -317,8 +316,8 @@ std::vector<float> FCPEExtractor::extractF0(
     // 官方 Mel 模块同为 center=False，规整发生在 Wav2MelModule：目标行数为
     // N // hop + 1（N 为 16k 样本数），不足复制末行、超出截断。
     // 本地 Mel 行数即 STFT 原始行数（通常少 1 行），按同一规则规整后再建 ONNX 输入。
-    const int targetFrames = static_cast<int>(
-        static_cast<int64_t>(audio16k.size()) / HOP + 1);
+    const int targetFrames =
+        inferenceFrameCountForSamples(static_cast<int64_t>(audio16k.size()), HOP);
     if (static_cast<int>(mel.size()) < targetFrames)
     {
         const auto lastRow = mel.back(); // 拷贝末行，避免 resize 重分配后引用悬垂
@@ -367,53 +366,7 @@ std::vector<float> FCPEExtractor::extractF0(
         return result;
     };
 
-    std::vector<Ort::Value> outputTensors;
-    try {
-        outputTensors = runWithDiagnostics("primary");
-    } catch (const Ort::Exception& e) {
-        // Windows DirectML one-shot CPU retry:
-        // - only ORT_EP_FAIL (EP internal failure), not other error codes
-        // - never retry an intentional SetTerminate() cancellation
-        constexpr char kTerminateMessage[] =
-            "Exiting due to terminate flag being set to true.";
-#if defined(_WIN32)
-        const bool isTerminate = std::string(e.what()).find(kTerminateMessage)
-                                 != std::string::npos;
-        const bool isDmlEpFail = dmlActive_ && !dmlRunFailed_
-                                 && e.GetOrtErrorCode() == ORT_EP_FAIL
-                                 && !isTerminate;
-        if (isDmlEpFail && cpuSessionFactory_) {
-            dmlRunFailed_ = true;
-            // 重试前经授权回调（runMutex_ 下）确认 lease 仍有效；这是
-            // CPU 重试与 terminateActiveRun 的线性化顺序。回调拒绝
-            // （owner 已 terminate）时以取消语义抛出，绝不建立 CPU session。
-            if (cpuRetryAuthorize_ && !cpuRetryAuthorize_()) {
-                AppLogger::warn("[FCPEExtractor] CPU retry denied: run terminated before authorization");
-                throw RetryCancelled();
-            }
-            AppLogger::warn(std::string("[FCPEExtractor] DirectML Run failure (ORT_EP_FAIL): ")
-                            + e.what() + "; retrying once on CPU");
-            // Drop the DML session before building the CPU one; reuse the
-            // already-computed mel input tensor and the same RunOptions.
-            session_.reset();
-            auto cpuSession = cpuSessionFactory_();
-            if (cpuSession) {
-                dmlActive_ = false;
-                session_ = std::move(cpuSession);
-                AppLogger::info("[FCPEExtractor] CPU session created; retrying Run on CPU");
-                outputTensors = runWithDiagnostics("cpu_retry");
-            } else {
-                AppLogger::error("[FCPEExtractor] CPU session creation failed after DML Run failure");
-                throw;
-            }
-        } else {
-            throw;
-        }
-#else
-        (void)kTerminateMessage;
-        throw;
-#endif
-    }
+    std::vector<Ort::Value> outputTensors = runWithDiagnostics("primary");
 
     if (analysisProgress_ != nullptr)
         analysisProgress_->finishRun();

@@ -32,6 +32,7 @@
    `ControlServer`、`ControlSocket`、`ControlDiscovery`、`ControlLogTail`）。
 2. **方法表**：`ControlDispatcher` 是监听器的请求处理器，`Ops/OpsRegistry` 是方法表与共享的读取助手。
    参数在连接线程上按形状与范围校验；产品状态只在消息线程上访问，`ControlOpContext` 拒绝其他线程。
+   参数约束只由本目录的解析器定义一次；`Integrations/opentune-mcp` 的工具 schema 只描述成员名、类型、必填与说明，不重复范围和组合约束。
 3. **作业注册表**：`ControlJobs` 只保存 id、种类、状态、进度、结果、取消标记与保留期。
 4. **适配**：`Ops/**` 与 `Edit/**` 把协议参数换成一个产品命令调用，再把返回值、撤销身份和写入信封
    转成 wire 结果。适配层调用产品共享规划器与命令，不排队、不重试。
@@ -87,7 +88,7 @@
 
 ## 七、线程与时间
 
-- 连接线程：认证、帧、参数形状校验、回复发送。
+- 连接线程：认证、帧、参数形状校验、响应编码与发送（socket 的唯一写者）。
 - 消息线程：唯一能读改产品状态的地方（`ControlOpContext` 强制），也是作业推进的地方。
 - 本目录自建的线程只有监听器与连接线程（`ControlServer`：一个 accept 线程，每条连接一个线程）和
   `ControlMessageThread` 的 deadline worker。消息线程方法（schema `x-otcp.mainThread` 为 true）由连接线程
@@ -98,8 +99,10 @@
   `INTERNAL`。解码、分析、渲染、保存的线程都属于产品。
 - `steady_clock` 计量本目录的一切期限：排队期限、作业保留期、握手的 `limits.helloTimeoutMs`、连接的
   `limits.idleTimeoutMs` 与关闭时的冲刷期限；作业对象里的时间是墙上时间。
-- 网络层按 `kPollIntervalMs` 有界轮询：accept 循环与每条连接的 socket 等待都以它醒来。作业前进的信号只有
-  产品事件与 `job.cancel` 的取消请求。
+- 网络层是事件驱动的：监听线程无期限等待监听 socket 与唤醒 socket；每条连接线程等待 socket 可读/可写、
+  握手或空闲的绝对期限以及唤醒 socket。`stop()`、回复入队与回复就绪向唤醒 socket 写一个字节，由连接线程
+  完成整行响应编码与发送；没有周期轮询、固定 sleep 或 timer。作业前进的信号只有产品事件与 `job.cancel`
+  的取消请求。
 
 ## 八、启用、文件与入口
 

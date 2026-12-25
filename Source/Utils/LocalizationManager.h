@@ -465,6 +465,8 @@ constexpr const char* kOriginalF0ExtractionFailed = "OriginalF0 extraction faile
 constexpr const char* kOriginalF0FailureTitle = "Original Pitch Analysis Failed";
 constexpr const char* kOriginalF0FailureDetail = "Analysis failed for content {0} in domain {1}.\nReason: {2}";
 constexpr const char* kOriginalF0FailureReasonUnavailable = "Failure reason is unavailable.";
+constexpr const char* kGpuRenderingFailedTitle = "GPU Rendering Failed";
+constexpr const char* kGpuRenderingFailedSwitchToCpu = "Switch to CPU-first rendering?";
 constexpr const char* kOriginalF0NotReadyForClip = "OriginalF0 is not ready for this clip.";
 constexpr const char* kAutoQueued = "AUTO has been queued.";
 constexpr const char* kAutoNeedsPitchCurve = "AUTO needs an active pitch curve. Run audio analysis first.";
@@ -493,7 +495,12 @@ constexpr const char* kProjectWriteFailed = "Failed to write project file: {0}";
 constexpr const char* kProjectNoMediaDirectory = "Cannot copy media: no media directory";
 constexpr const char* kProjectMediaDirectoryCreateFailed = "Failed to create media directory: {0}";
 constexpr const char* kProjectSourceFileNotFoundForCopy = "Source file not found for copy: {0}";
+constexpr const char* kProjectSkippedMedia = "References retained for missing or unreadable media:";
 constexpr const char* kProjectMediaCopyFailed = "Failed to copy media file: {0} -> {1}";
+constexpr const char* kProjectSaveCoreStoresUnavailable = "Cannot save project: core stores unavailable";
+constexpr const char* kProjectSavePlacementUnreadable = "Cannot save project: placement on track {0} index {1} cannot be read";
+constexpr const char* kProjectSaveContentMissing = "Cannot save project: content {0} is missing";
+constexpr const char* kProjectSaveSourceMissing = "Cannot save project: source {0} is missing";
 constexpr const char* kEraser = "Eraser";
 
         constexpr const char* kClose = "Close";
@@ -850,6 +857,8 @@ inline juce::String get(Language lang, const char* key)
         { Keys::kOriginalF0FailureTitle, "Original Pitch Analysis Failed", "原始音高分析失败", "元のピッチの解析に失敗しました", "Не удалось проанализировать исходную высоту тона", "Falló el análisis del tono original" },
         { Keys::kOriginalF0FailureDetail, "Analysis failed for content {0} in domain {1}.\nReason: {2}", "内容 {0}（域 {1}）的分析失败。\n原因：{2}", "ドメイン {1} のコンテンツ {0} の解析に失敗しました。\n理由：{2}", "Не удалось проанализировать объект {0} в домене {1}.\nПричина: {2}", "Falló el análisis del contenido {0} en el dominio {1}.\nMotivo: {2}" },
         { Keys::kOriginalF0FailureReasonUnavailable, "Failure reason is unavailable.", "失败原因不可用。", "失敗理由を取得できません。", "Причина ошибки недоступна.", "El motivo del fallo no está disponible." },
+        { Keys::kGpuRenderingFailedTitle, "GPU Rendering Failed", "GPU渲染失败", "GPU レンダリングに失敗しました", "Сбой GPU-рендеринга", "Error de renderizado con GPU" },
+        { Keys::kGpuRenderingFailedSwitchToCpu, "Switch to CPU-first rendering?", "是否切换到CPU渲染优先？", "CPU 優先のレンダリングに切り替えますか？", "Переключиться на приоритетный рендеринг на CPU?", "¿Cambiar a renderizado con prioridad de CPU?" },
         { Keys::kOriginalF0NotReadyForClip, "Original Pitch is not ready for this clip.", "此片段的原始音高尚未就绪。", "このクリップの元のピッチはまだ準備できていません。", "Исходная высота тона для этого клипа не готова.", "El tono original no está listo para este clip." },
         { Keys::kAutoQueued, "AUTO has been queued.", "AUTO 已加入队列。", "AUTOをキューに追加しました。", "AUTO добавлен в очередь.", "AUTO se ha añadido a la cola." },
         { Keys::kAutoNeedsPitchCurve, "AUTO needs an active pitch curve. Run audio analysis first.", "AUTO 需要活动的音高曲线。请先运行音频分析。", "AUTOにはアクティブなピッチカーブが必要です。先にオーディオ解析を実行してください。", "Для AUTO нужна активная кривая высоты тона. Сначала выполните анализ аудио.", "AUTO necesita una curva de tono activa. Primero ejecuta el análisis de audio." },
@@ -1137,7 +1146,12 @@ inline juce::String get(Language lang, const char* key)
         { Keys::kProjectNoMediaDirectory, "Cannot copy media: no media directory", "无法复制媒体：没有媒体目录", "メディアをコピーできません：メディアディレクトリがありません", "Нельзя скопировать медиа: каталог медиа отсутствует", "No se puede copiar el contenido multimedia: no hay directorio multimedia" },
         { Keys::kProjectMediaDirectoryCreateFailed, "Failed to create media directory: {0}", "创建媒体目录失败：{0}", "メディアディレクトリの作成に失敗しました：{0}", "Не удалось создать каталог медиа: {0}", "No se pudo crear el directorio multimedia: {0}" },
         { Keys::kProjectSourceFileNotFoundForCopy, "Source file not found for copy: {0}", "找不到要复制的源文件：{0}", "コピーするソースファイルが見つかりません：{0}", "Исходный файл для копирования не найден: {0}", "No se encontró el archivo de origen para copiar: {0}" },
+        { Keys::kProjectSkippedMedia, "References retained for missing or unreadable media:", "以下媒体缺失或无法读取，工程已保留相关引用：", "次のメディアは見つからないか読み取れません。参照は保持されています：", "Ссылки на отсутствующие или недоступные для чтения медиафайлы сохранены:", "Se conservaron las referencias a los siguientes archivos ausentes o ilegibles:" },
         { Keys::kProjectMediaCopyFailed, "Failed to copy media file: {0} -> {1}", "复制媒体文件失败：{0} -> {1}", "メディアファイルのコピーに失敗しました：{0} -> {1}", "Не удалось скопировать медиафайл: {0} -> {1}", "No se pudo copiar el archivo multimedia: {0} -> {1}" },
+        { Keys::kProjectSaveCoreStoresUnavailable, "Cannot save project: core stores unavailable", "无法保存工程：核心存储不可用", "プロジェクトを保存できません：コアストアを利用できません", "Нельзя сохранить проект: основные хранилища недоступны", "No se puede guardar el proyecto: los almacenes principales no están disponibles" },
+        { Keys::kProjectSavePlacementUnreadable, "Cannot save project: placement on track {0} index {1} cannot be read", "无法保存工程：轨道 {0} 上索引为 {1} 的片段无法读取", "プロジェクトを保存できません：トラック{0}のインデックス{1}の配置を読み取れません", "Нельзя сохранить проект: размещение на дорожке {0} с индексом {1} не читается", "No se puede guardar el proyecto: no se puede leer la colocación en la pista {0} índice {1}" },
+        { Keys::kProjectSaveContentMissing, "Cannot save project: content {0} is missing", "无法保存工程：内容 {0} 缺失", "プロジェクトを保存できません：コンテンツ{0}が見つかりません", "Нельзя сохранить проект: содержимое {0} отсутствует", "No se puede guardar el proyecto: falta el contenido {0}" },
+        { Keys::kProjectSaveSourceMissing, "Cannot save project: source {0} is missing", "无法保存工程：源 {0} 缺失", "プロジェクトを保存できません：ソース{0}が見つかりません", "Нельзя сохранить проект: источник {0} отсутствует", "No se puede guardar el proyecto: falta el origen {0}" },
         { Keys::kImportFailed, "Import Failed", "导入失败", "インポートに失敗しました", "Ошибка импорта", "Error de importación" },
         { "Export Complete", "Export Complete", "导出完成", "エクスポート完了", "Экспорт завершён", "Exportación completada" },
         { " has been exported to: ", " has been exported to: ", " 已导出到: ", " のエクスポート先：", " экспортирован в: ", " se ha exportado a: " },

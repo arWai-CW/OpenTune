@@ -22,6 +22,21 @@ struct ArrangementViewComponentTestProbe
     // 相机与瓦片观测：转发既有成员，不复制范围/几何公式。
     static juce::Rectangle<int> contentViewport(const ArrangementViewComponent& view) { return view.getContentViewportBounds(); }
     static int visibleTileCount(const ArrangementViewComponent& view) { return static_cast<int>(view.compositeCache_.getTileCount()); }
+    // 波形源集合同步与前景场景签名的观测探针（只转发既有成员）。
+    static uint64_t sourceSyncCount(const ArrangementViewComponent& view) { return view.waveformSourceSyncCount_; }
+    static const WaveformMipmap* mipmap(const ArrangementViewComponent& view, ContentKey key)
+    {
+        return view.waveformMipmapCache_.get(key);
+    }
+    static bool mipmapSourceCurrent(const ArrangementViewComponent& view, ContentKey key,
+                                    const std::shared_ptr<const EditableContentSnapshot>& snapshot)
+    {
+        const auto* mipmap = view.waveformMipmapCache_.get(key);
+        return mipmap != nullptr && snapshot != nullptr
+            && !mipmap->isSourceChanged(snapshot->audioBuffer, snapshot->audioRevision);
+    }
+    static ForegroundGenerationSignature foregroundSignature(const ArrangementViewComponent& view) { return view.makeForegroundSignature(); }
+    static void advanceWaveformBuild(ArrangementViewComponent& view) { std::set<ContentKey> completed; view.buildWaveformCaches(0.75, completed); }
     static juce::Image capture(ArrangementViewComponent& view)
     {
         juce::Image frame(juce::Image::ARGB, view.getWidth(), view.getHeight(), true);
@@ -216,6 +231,132 @@ void runStopEdgePresentation()
            "g: paused seek commits the new dirty rect");
 }
 
+// 波形源集合同步只由内容修订变化驱动；内容/波形构建进度不改变前景场景签名。
+void runWaveformSourceSyncAndSceneVersion()
+{
+    TestSupport::ProcessorFixture fixture(4);
+    auto& processor = fixture.processor;
+
+    ArrangementViewComponent view(processor);
+    view.setSize(kWidth, kHeight);
+    (void) ArrangementViewComponentTestProbe::capture(view);
+
+    const uint64_t baselineSyncs = ArrangementViewComponentTestProbe::sourceSyncCount(view);
+    const auto signatureBefore = ArrangementViewComponentTestProbe::foregroundSignature(view);
+
+    view.requestContentRedraw();
+    view.requestContentRedraw();
+    ArrangementViewComponentTestProbe::advanceWaveformBuild(view);
+    ArrangementViewComponentTestProbe::advanceWaveformBuild(view);
+    expect(ArrangementViewComponentTestProbe::sourceSyncCount(view) == baselineSyncs,
+           "h: 无内容变化的重绘与心跳构建不得同步源集合");
+
+    StandaloneArrangement::Placement placement;
+    placement.contentKey = ContentKey{DomainKind::StandaloneClip, 777, 0};
+    placement.timelineStartSeconds = 1.0;
+    placement.durationSeconds = 1.0;
+    placement.name = "probe";
+    expect(processor.getStandaloneArrangement()->insertPlacement(0, placement),
+           "h: 探针 placement 应插入成功");
+    view.requestContentRedraw();
+
+    const auto signatureAfter = ArrangementViewComponentTestProbe::foregroundSignature(view);
+    expect(ArrangementViewComponentTestProbe::sourceSyncCount(view) == baselineSyncs + 1,
+           "h: 内容变化后源集合只同步一次");
+    expect(signatureAfter == signatureBefore,
+           "h: 内容变化与波形进度不改变前景场景签名");
+
+    view.requestContentRedraw();
+    ArrangementViewComponentTestProbe::advanceWaveformBuild(view);
+    expect(ArrangementViewComponentTestProbe::sourceSyncCount(view) == baselineSyncs + 1,
+           "h: 同一内容重复重绘与心跳构建不再同步源集合");
+}
+
+// 重开同工程：ContentKey/几何/名称相同，仅音频 buffer 身份变化（同长度、audioRevision
+// 从 1 重新计数）也必须触发一次源同步，且 mipmap 切到新音频。
+void runReopenedContentWithNewAudioResyncs()
+{
+    TestSupport::ProcessorFixture fixture(4);
+    auto& processor = fixture.processor;
+
+    ArrangementViewComponent view(processor);
+    view.setSize(kWidth, kHeight);
+    (void) ArrangementViewComponentTestProbe::capture(view);
+
+    auto* arrangement = processor.getStandaloneArrangement();
+    auto* repository = processor.getStandaloneContentRepository();
+    expect(arrangement != nullptr && repository != nullptr, "i: arrangement 与内容仓库应存在");
+    if (arrangement == nullptr || repository == nullptr)
+        return;
+
+    const uint64_t baselineSyncs = ArrangementViewComponentTestProbe::sourceSyncCount(view);
+
+    constexpr int numSamples = 4096;
+    const auto makeAudio = [numSamples](float value) {
+        auto audio = std::make_shared<juce::AudioBuffer<float>>(1, numSamples);
+        for (int i = 0; i < numSamples; ++i)
+            audio->setSample(0, i, value);
+        return audio;
+    };
+
+    const auto key = repository->createClip();
+    auto* clip = repository->findClip(key);
+    expect(key.isValid() && clip != nullptr, "i: 应创建 clip 内容");
+    if (clip == nullptr)
+        return;
+    clip->applyAudioBuffer(makeAudio(1.0f), 44100.0);
+
+    StandaloneArrangement::Placement placement;
+    placement.contentKey = key;
+    placement.timelineStartSeconds = 1.0;
+    placement.durationSeconds = 1.0;
+    placement.name = "reopen";
+    expect(arrangement->insertPlacement(0, placement), "i: placement 应插入成功");
+
+    view.requestContentRedraw();
+    const uint64_t afterInitialSync = ArrangementViewComponentTestProbe::sourceSyncCount(view);
+    expect(afterInitialSync == baselineSyncs + 1, "i: 新内容应同步一次源集合");
+
+    const auto snapshotA = processor.getContentSnapshot(key);
+    expect(snapshotA != nullptr && snapshotA->audioRevision == 1,
+           "i: 首次音频 audioRevision 应从 1 计数");
+    expect(ArrangementViewComponentTestProbe::mipmapSourceCurrent(view, key, snapshotA),
+           "i: 首次同步后 mipmap 源应为当前快照");
+
+    // 模拟重开同工程：内容仓库重建，同 ContentKey/几何/名称，新 buffer 同长度，
+    // audioRevision 从 1 重新计数。
+    repository->clear();
+    const auto reopenedKey = repository->createClip(key.objectId);
+    auto* reopenedClip = repository->findClip(reopenedKey);
+    expect(reopenedKey == key && reopenedClip != nullptr, "i: 重开应保留相同 ContentKey");
+    if (reopenedClip == nullptr)
+        return;
+    reopenedClip->applyAudioBuffer(makeAudio(-1.0f), 44100.0);
+
+    const auto snapshotB = processor.getContentSnapshot(reopenedKey);
+    expect(snapshotB != nullptr && snapshotB->audioRevision == 1,
+           "i: 重开新音频的 audioRevision 应从 1 重新计数");
+
+    view.requestContentRedraw();
+    expect(ArrangementViewComponentTestProbe::sourceSyncCount(view) == afterInitialSync + 1,
+           "i: 同长度新 buffer 只改变内容身份，也应同步源集合一次");
+    expect(ArrangementViewComponentTestProbe::mipmapSourceCurrent(view, reopenedKey, snapshotB),
+           "i: 重开后 mipmap 源应切到新音频快照");
+
+    const auto* mipmap = ArrangementViewComponentTestProbe::mipmap(view, reopenedKey);
+    const auto peakB = mipmap != nullptr
+        ? mipmap->queryExactPeak(0, numSamples) : std::optional<PeakSample>{};
+    PeakSample expectedB;
+    expectedB.setRange(-1.0f, -1.0f);
+    expect(peakB.has_value() && peakB->min == expectedB.min && peakB->max == expectedB.max,
+           "i: queryExactPeak 应反映新音频 B");
+
+    view.requestContentRedraw();
+    ArrangementViewComponentTestProbe::advanceWaveformBuild(view);
+    expect(ArrangementViewComponentTestProbe::sourceSyncCount(view) == afterInitialSync + 1,
+           "i: 重开后同一内容重复重绘与构建不再同步源集合");
+}
+
 } // namespace
 } // namespace OpenTune
 
@@ -225,6 +366,8 @@ int main()
     OpenTune::runCommitAssertions();
     OpenTune::runPausedPresentationBaseline();
     OpenTune::runStopEdgePresentation();
+    OpenTune::runWaveformSourceSyncAndSceneVersion();
+    OpenTune::runReopenedContentWithNewAudioResyncs();
     if (OpenTune::failureCount != 0)
     {
         std::fprintf(stderr, "ArrangementPlayheadCommitTests failed with %d assertion(s)\n",

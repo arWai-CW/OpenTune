@@ -23,6 +23,8 @@
 #include "MCP/EditorService.h"
 #include "Reference/StandaloneVocalAlignment.h"
 #include "Utils/ProjectSession.h"
+#include "Utils/PreferenceApplyOperation.h"
+#include "Standalone/ProjectOperation.h"
 #include "Utils/PlatformFileDialogs.h"
 #include "Utils/IosFormFactor.h"
 #if JUCE_IOS
@@ -43,6 +45,7 @@
 #include "Utils/PitchShiftEditAction.h"
 #include "Editor/PitchShiftDialogContent.h"
 #include "Editor/ConfirmDialogContent.h"
+#include "Editor/GpuInferenceFailurePrompt.h"
 #include "Editor/AboutDialogContent.h"
 #include "Editor/ComponentListenerSubscription.h"
 #include "StandaloneAudioDeviceSync.h"
@@ -915,7 +918,7 @@ OpenTuneAudioProcessorEditor::OpenTuneAudioProcessorEditor(OpenTuneAudioProcesso
         [this](AudioEditingScheme::Scheme scheme) {
             ProcessingPreferencePatch patch;
             patch.audioEditingScheme = scheme;
-            applyProcessingPreferencePatch(appPreferences_, patch,
+            PreferenceApplyOperation::apply(appPreferences_, patch,
                 processorRef_.getProcessingPreferenceRuntimeOperations(),
                 [this] { syncSharedAppPreferences(); });
         },
@@ -1148,25 +1151,9 @@ bool OpenTuneAudioProcessorEditor::rejectProjectOperationIfBusy()
     return true;
 }
 
-ProjectSession::SaveTask OpenTuneAudioProcessorEditor::prepareProjectSave(
-    const juce::File& file, ProjectSession::SaveTask::Mode mode)
+void OpenTuneAudioProcessorEditor::settlePendingProjectEdits()
 {
     parameterPanel_.commitPendingEdits();
-    return projectSession_.prepareSave(file, mode);
-}
-
-void OpenTuneAudioProcessorEditor::commitProjectSave(
-    const juce::File& file, ProjectSession::SaveTask::Mode mode, uint64_t snapshotGeneration)
-{
-    projectSession_.commitSave(file, mode, snapshotGeneration);
-    if (mode == ProjectSession::SaveTask::Mode::Save)
-        finishProjectSave();
-}
-
-ProjectSession::OpenCommitPolicy OpenTuneAudioProcessorEditor::prepareProjectOpen(bool discardUnsaved)
-{
-    parameterPanel_.commitPendingEdits();
-    return projectSession_.captureOpenCommitPolicy(discardUnsaved);
 }
 
 void OpenTuneAudioProcessorEditor::finishProjectSave()
@@ -1197,37 +1184,57 @@ void OpenTuneAudioProcessorEditor::saveProject(juce::File targetFile,
     const auto path = targetFile != juce::File{}
         ? targetFile
         : projectSession_.getCurrentProjectFile();
-    auto task = prepareProjectSave(path, ProjectSession::SaveTask::Mode::Save);
+    auto operation = std::make_shared<ProjectOperation>(
+        projectSession_, projectWorkerPool_, [this] { settlePendingProjectEdits(); });
+    ProjectOperation::SaveRequest request;
+    request.target = path;
+    request.mode = ProjectSession::SaveTask::Mode::Save;
+    request.policy = ProjectSession::SavePolicy::Replace;
+    const auto prepared = operation->prepareSave(request);
+    if (!prepared.ok()) {
+        ConfirmDialogContent::launch(
+            new ConfirmDialogContent(
+                LOC_RAW("Save Project Failed"),
+                projectErrorMessage(prepared.error()),
+                { { LOC(kOK), nullptr, true } }),
+            &contentRoot_);
+        return;
+    }
     projectOperationBusy_ = true;
-    const uint64_t generation = task.dirtyGeneration;
+    projectOperation_ = operation;
 
-    projectWorkerPool_.addJob(
-        [safeThis = juce::Component::SafePointer<OpenTuneAudioProcessorEditor>(this),
-         task = std::move(task), generation, path,
-         openChooserAfterSave,
-         openAfterSave = std::move(openAfterSave),
-         onSaved = std::move(onSaved)]() mutable {
-        auto result = ProjectSession::executeSaveToFile(task, ProjectSession::SavePolicy::Replace);
-        juce::MessageManager::callAsync(
-            [safeThis, result, generation, path,
-             openChooserAfterSave,
-             openAfterSave = std::move(openAfterSave),
-             onSaved = std::move(onSaved)]() mutable {
+    auto safeThis = juce::Component::SafePointer<OpenTuneAudioProcessorEditor>(this);
+    std::weak_ptr<ProjectOperation> weakOperation = operation;
+    operation->begin(
+        [safeThis, weakOperation] {
+            juce::MessageManager::callAsync([safeThis, weakOperation] {
+                if (safeThis == nullptr)
+                    return;
+                auto operation = weakOperation.lock();
+                if (operation == nullptr)
+                    return;
+                if (operation->advance() == ProjectOperation::Advance::Ready)
+                    operation->commit();
+            });
+        },
+        [safeThis, openChooserAfterSave, openAfterSave = std::move(openAfterSave),
+         onSaved = std::move(onSaved)](const ProjectOperation::Result& result) mutable {
             if (safeThis == nullptr)
                 return;
+            safeThis->projectOperation_.reset();
 
-            if (!result.ok()) {
+            if (result.outcome != ProjectOperation::Outcome::Succeeded) {
                 ConfirmDialogContent::launch(
                     new ConfirmDialogContent(
                         LOC_RAW("Save Project Failed"),
-                        projectErrorMessage(result.error()),
+                        projectErrorMessage(result.error),
                         { { LOC(kOK), nullptr, true } }),
                     &safeThis->contentRoot_);
                 safeThis->projectOperationBusy_ = false;
                 return;
             }
 
-            safeThis->commitProjectSave(path, ProjectSession::SaveTask::Mode::Save, generation);
+            safeThis->finishProjectSave();
 
             if (openAfterSave != juce::File{}) {
                 safeThis->startOpenProject(openAfterSave);
@@ -1240,7 +1247,6 @@ void OpenTuneAudioProcessorEditor::saveProject(juce::File targetFile,
             if (onSaved)
                 onSaved();
         });
-    });
 }
 
 void OpenTuneAudioProcessorEditor::openProjectFile(const juce::File& file, bool discardUnsaved)
@@ -1447,37 +1453,35 @@ void OpenTuneAudioProcessorEditor::endDemoTour()
 
 void OpenTuneAudioProcessorEditor::startOpenProject(const juce::File& file, bool discardUnsaved)
 {
-    const auto safeThis = juce::Component::SafePointer<OpenTuneAudioProcessorEditor>(this);
-    const auto openLanguage = LocalizationManager::getInstance().resolveLanguage();
-    const auto openPolicy = prepareProjectOpen(discardUnsaved);
-    projectWorkerPool_.addJob(
-        [safeThis, file, openLanguage, openPolicy]() {
-        auto preparedResult = std::make_shared<Result<ProjectSession::PreparedOpen>>(
-            ProjectSession::prepareOpen(file, openLanguage));
-        juce::MessageManager::callAsync([safeThis, preparedResult, openPolicy]() mutable {
+    auto operation = std::make_shared<ProjectOperation>(
+        projectSession_, projectWorkerPool_, [this] { settlePendingProjectEdits(); });
+    operation->prepareOpen({file, discardUnsaved});
+    projectOperation_ = operation;
+
+    auto safeThis = juce::Component::SafePointer<OpenTuneAudioProcessorEditor>(this);
+    std::weak_ptr<ProjectOperation> weakOperation = operation;
+    operation->begin(
+        [safeThis, weakOperation] {
+            juce::MessageManager::callAsync([safeThis, weakOperation] {
+                if (safeThis == nullptr)
+                    return;
+                auto operation = weakOperation.lock();
+                if (operation == nullptr)
+                    return;
+                if (operation->advance() == ProjectOperation::Advance::Ready)
+                    operation->commit();
+            });
+        },
+        [safeThis](const ProjectOperation::Result& result) mutable {
             if (safeThis == nullptr)
                 return;
+            safeThis->projectOperation_.reset();
 
-            if (!preparedResult->ok()) {
+            if (result.outcome != ProjectOperation::Outcome::Succeeded) {
                 ConfirmDialogContent::launch(
                     new ConfirmDialogContent(
                         LOC_RAW("Open Project Failed"),
-                        projectErrorMessage(preparedResult->error()),
-                        { { LOC(kOK), nullptr, true } }),
-                    &safeThis->contentRoot_);
-                safeThis->projectOperationBusy_ = false;
-                safeThis->maybeStartOnboarding();
-                safeThis->updateDemoTour();
-                return;
-            }
-
-            auto commitResult = safeThis->projectSession_.commitPreparedOpen(
-                std::move(*preparedResult).value(), openPolicy);
-            if (!commitResult.ok()) {
-                ConfirmDialogContent::launch(
-                    new ConfirmDialogContent(
-                        LOC_RAW("Open Project Failed"),
-                        projectErrorMessage(commitResult.error()),
+                        projectErrorMessage(result.error),
                         { { LOC(kOK), nullptr, true } }),
                     &safeThis->contentRoot_);
                 safeThis->projectOperationBusy_ = false;
@@ -1487,11 +1491,17 @@ void OpenTuneAudioProcessorEditor::startOpenProject(const juce::File& file, bool
             }
 
             safeThis->finishProjectOpen();
+            const auto& skipped = result.facts.skippedMedia;
+            if (!skipped.empty()) {
+                juce::String message = LOC(kProjectSkippedMedia);
+                for (const auto& item : skipped)
+                    message << "\n" << item.path;
+                ConfirmDialogContent::showMessage(&safeThis->contentRoot_, LOC(kOpenProjectDialog), message);
+            }
             safeThis->projectOperationBusy_ = false;
             safeThis->maybeStartOnboarding();
             safeThis->updateDemoTour();
         });
-    });
 }
 
 bool OpenTuneAudioProcessorEditor::keyPressed(const juce::KeyPress& key)
@@ -2081,23 +2091,14 @@ void OpenTuneAudioProcessorEditor::timerCallback()
 // Playhead position: each component reads presented position from PlayHeadState projection
     transportBar_.setPositionSeconds(currentPositionSeconds);
 
-    for (const auto& f0FailureEvent : processorRef_.takeOriginalF0FailureEvents()) {
-        const auto reason = f0FailureEvent.reason.isNotEmpty()
-            ? f0FailureEvent.reason
-            : LOC(kOriginalF0FailureReasonUnavailable);
-        const auto summary = Loc::format(
-            LOC(kOriginalF0FailureDetail),
-            juce::String(static_cast<juce::int64>(f0FailureEvent.contentKey.objectId)),
-            getDomainKindName(f0FailureEvent.contentKey.domainKind), reason);
-        ConfirmDialogContent::showDiagnostic(
-            &contentRoot_, LOC(kOriginalF0FailureTitle), summary,
-            AppLogger::makeDiagnosticText(
-                "OriginalF0/FCPE domain="
-                    + juce::String(getDomainKindName(f0FailureEvent.contentKey.domainKind))
-                    + " contentKey="
-                    + juce::String(static_cast<juce::int64>(f0FailureEvent.contentKey.objectId)),
-                reason));
-    }
+    showOriginalF0FailureEvents(
+        &contentRoot_, appPreferences_,
+        processorRef_.getProcessingPreferenceRuntimeOperations(),
+        [this] { syncSharedAppPreferences(); },
+        processorRef_.takeOriginalF0FailureEvents(),
+        [processor = &processorRef_](const ContentKey& key) {
+            processor->retryOriginalF0(key);
+        });
 
     // 离散产品状态：唯一一次消费（processor 位 | 编辑器本地位）；稳态（无置位）零查询。
     const std::uint32_t dirty = processorRef_.consumeEditorDiscreteDirty()
@@ -2749,6 +2750,10 @@ void OpenTuneAudioProcessorEditor::saveAndReturnRequested()
                                           LOC(kExternalEditNeedsAudio));
         return;
     }
+
+    if (!ExternalEditSession::notifyReturned(externalEditSessionDir_))
+        AppLogger::warn("External edit: failed to notify plugin of returned session "
+                        + externalEditSessionDir_.getFullPathName());
 
     // The one Standalone exit coordinator saves the plug-in state once, destroys the window, holder and processor
     // on the message thread, and ends the application after the process runtime's final close. It defers its work

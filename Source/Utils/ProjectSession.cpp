@@ -10,6 +10,7 @@
 #include "AppPreferences.h"
 #include "AtomicFileCommit.h"
 #include "ProjectPersistence.h"
+#include "SilentGapDetector.h"
 #include "LocalizationManager.h"
 #include "PlaybackSampleGeometry.h"
 #include "VisibleTrackCount.h"
@@ -66,28 +67,10 @@ void ProjectSession::clearDirty() { dirty_ = false; }
 // 快照抓取
 // ============================================================================
 
-ProjectSnapshot ProjectSession::captureSnapshot(SaveTask::Mode mode) const
+Result<ProjectSnapshot> ProjectSession::captureSnapshot(SaveTask::Mode mode) const
 {
+    const auto language = LocalizationManager::getInstance().resolveLanguage();
     ProjectSnapshot snap;
-
-    // Header
-    snap.header.appVersion = OPENTUNE_VERSION;
-    snap.header.projectName = getProjectName();
-
-    // SaveCopy gets a complete identity in its file without initializing the active session's identity.
-    auto projectId = cachedProjectId_;
-    auto createdAt = cachedCreatedAt_;
-    if (projectId.isEmpty()) {
-        projectId = ProjectSnapshot::generateProjectId();
-        createdAt = ProjectSnapshot::generateTimestamp();
-        if (mode == SaveTask::Mode::Save) {
-            cachedProjectId_ = projectId;
-            cachedCreatedAt_ = createdAt;
-        }
-    }
-    snap.header.projectId = projectId;
-    snap.header.createdAt = createdAt;
-    snap.header.lastSavedAt = ProjectSnapshot::generateTimestamp();
 
     // Core stores
     auto* sourceStore = processorRef_.getSourceStore();
@@ -97,17 +80,24 @@ ProjectSnapshot ProjectSession::captureSnapshot(SaveTask::Mode mode) const
     // All three stores are essential for a valid snapshot
     if (!sourceStore || !contentRepo || !arrangement) {
         AppLogger::error("ProjectSession: Cannot capture snapshot —one or more core stores are unavailable");
-        return ProjectSnapshot{};  // Empty snapshot
+        return Result<ProjectSnapshot>::failure(Error::fromCode(ErrorCode::UnknownError,
+            Loc::get(language, Loc::Keys::kProjectSaveCoreStoresUnavailable).toStdString()));
     }
 
     // Clips (from StandaloneContentRepository) —collect all ContentKeys referenced by placements
+    const auto placementUnreadable = [&](int trackId, int placementIndex) {
+        return Result<ProjectSnapshot>::failure(Error::fromCode(ErrorCode::UnknownError,
+            Loc::format(Loc::get(language, Loc::Keys::kProjectSavePlacementUnreadable),
+                        juce::String(trackId), juce::String(placementIndex)).toStdString()));
+    };
     std::set<ContentKey> activeContentKeys;
     int numTracks = arrangement->getNumTracks();
     for (int trackId = 0; trackId < numTracks; ++trackId) {
         const int numPlacements = arrangement->getNumPlacements(trackId);
         for (int pi = 0; pi < numPlacements; ++pi) {
             StandaloneArrangement::Placement placement;
-            if (!arrangement->getPlacementByIndex(trackId, pi, placement)) { continue; }
+            if (!arrangement->getPlacementByIndex(trackId, pi, placement))
+                return placementUnreadable(trackId, pi);
             if (placement.isRetired) { continue; }
             if (placement.contentKey.domainKind != DomainKind::StandaloneClip) { continue; }
             activeContentKeys.insert(placement.contentKey);
@@ -116,7 +106,11 @@ ProjectSnapshot ProjectSession::captureSnapshot(SaveTask::Mode mode) const
 
     for (const auto& key : activeContentKeys) {
         auto* clip = contentRepo->findClip(key);
-        if (!clip) { continue; }
+        if (!clip) {
+            return Result<ProjectSnapshot>::failure(Error::fromCode(ErrorCode::UnknownError,
+                Loc::format(Loc::get(language, Loc::Keys::kProjectSaveContentMissing),
+                            juce::String(static_cast<juce::int64>(key.objectId))).toStdString()));
+        }
 
         const auto& content = clip->content();
 
@@ -189,6 +183,8 @@ ProjectSnapshot ProjectSession::captureSnapshot(SaveTask::Mode mode) const
             gapEntry.minLevel_dB = gap.minLevel_dB;
             entry.silentGaps.push_back(gapEntry);
         }
+        // 分析完成真值：未完成的工程保存时写出 false，读取端不得视为已完成。
+        entry.silentGapsAnalyzed = content.analysis.silentGapsAnalyzed;
 
         // Reference features
         entry.referenceFeatures.status = static_cast<uint8_t>(content.analysis.referenceFeatures.status);
@@ -198,6 +194,8 @@ ProjectSnapshot ProjectSession::captureSnapshot(SaveTask::Mode mode) const
         snap.contents.push_back(std::move(entry));
     }
 
+    snap.contents.insert(snap.contents.end(), unloaded_.contents.begin(), unloaded_.contents.end());
+
     // Sources (from SourceStore), limited to the SourceWindows in this snapshot's clips.
     std::set<uint64_t> sourceIds;
     for (const auto& content : snap.contents) {
@@ -205,9 +203,21 @@ ProjectSnapshot ProjectSession::captureSnapshot(SaveTask::Mode mode) const
             sourceIds.insert(content.sourceWindow.sourceId);
     }
 
+    std::set<uint64_t> unloadedSourceIds;
+    for (const auto& source : unloaded_.sources)
+        unloadedSourceIds.insert(source.sourceId);
+
+    std::set<uint64_t> capturedSources;
     for (const auto sourceId : sourceIds) {
         SourceStore::SourceSnapshot srcSnap;
-        if (!sourceStore->getSnapshot(sourceId, srcSnap)) { continue; }
+        if (!sourceStore->getSnapshot(sourceId, srcSnap)) {
+            // 重开时记录在 unloaded_ 里的缺失媒体引用按既有语义保留（mediaMissing=true），其余缺失源为失败。
+            if (unloadedSourceIds.count(sourceId) != 0)
+                continue;
+            return Result<ProjectSnapshot>::failure(Error::fromCode(ErrorCode::UnknownError,
+                Loc::format(Loc::get(language, Loc::Keys::kProjectSaveSourceMissing),
+                            juce::String(sourceId)).toStdString()));
+        }
 
         ProjectSourceEntry entry;
         entry.sourceId = srcSnap.sourceId;
@@ -216,7 +226,12 @@ ProjectSnapshot ProjectSession::captureSnapshot(SaveTask::Mode mode) const
             ? srcSnap.sourceFilePath
             : srcSnap.displayName;
 
+        capturedSources.insert(sourceId);
         snap.sources.push_back(entry);
+    }
+    for (const auto& source : unloaded_.sources) {
+        if (capturedSources.insert(source.sourceId).second)
+            snap.sources.emplace_back(source).mediaMissing = true;
     }
 
     // Tracks and Placements (from StandaloneArrangement)
@@ -232,7 +247,8 @@ ProjectSnapshot ProjectSession::captureSnapshot(SaveTask::Mode mode) const
         const int numPlacements = arrangement->getNumPlacements(trackId);
         for (int pi = 0; pi < numPlacements; ++pi) {
             StandaloneArrangement::Placement placement;
-            if (!arrangement->getPlacementByIndex(trackId, pi, placement)) { continue; }
+            if (!arrangement->getPlacementByIndex(trackId, pi, placement))
+                return placementUnreadable(trackId, pi);
             if (placement.isRetired) { continue; }
 
             ProjectPlacementEntry pEntry;
@@ -248,6 +264,8 @@ ProjectSnapshot ProjectSession::captureSnapshot(SaveTask::Mode mode) const
             trackEntry.placements.push_back(pEntry);
         }
 
+        if (auto it = unloaded_.placements.find(trackId); it != unloaded_.placements.end())
+            trackEntry.placements.insert(trackEntry.placements.end(), it->second.begin(), it->second.end());
         snap.tracks.push_back(trackEntry);
     }
 
@@ -260,7 +278,26 @@ ProjectSnapshot ProjectSession::captureSnapshot(SaveTask::Mode mode) const
     snap.settings.timeSignatureNumerator = processorRef_.getTimeSigNumerator();
     snap.settings.timeSignatureDenominator = processorRef_.getTimeSigDenominator();
 
-    return snap;
+    // Header：快照全部校验通过后才生成身份并固化到会话，失败路径不改变头字段。
+    snap.header.appVersion = OPENTUNE_VERSION;
+    snap.header.projectName = getProjectName();
+
+    // SaveCopy gets a complete identity in its file without initializing the active session's identity.
+    auto projectId = cachedProjectId_;
+    auto createdAt = cachedCreatedAt_;
+    if (projectId.isEmpty()) {
+        projectId = ProjectSnapshot::generateProjectId();
+        createdAt = ProjectSnapshot::generateTimestamp();
+        if (mode == SaveTask::Mode::Save) {
+            cachedProjectId_ = projectId;
+            cachedCreatedAt_ = createdAt;
+        }
+    }
+    snap.header.projectId = projectId;
+    snap.header.createdAt = createdAt;
+    snap.header.lastSavedAt = ProjectSnapshot::generateTimestamp();
+
+    return Result<ProjectSnapshot>::success(std::move(snap));
 }
 
 // ============================================================================
@@ -322,6 +359,38 @@ static std::shared_ptr<const juce::AudioBuffer<float>> cropCanonicalRange(
 
     return rangeBuffer;
 }
+
+struct WindowedCanonicalAudio
+{
+    std::shared_ptr<const juce::AudioBuffer<float>> buffer;
+    int64_t canonicalBegin{0};
+};
+
+// canonical 窗口切片：后台检测与提交安装共用同一几何。
+static WindowedCanonicalAudio windowCanonicalAudio(
+    const OpenTuneAudioProcessor::PreparedImport& prepared,
+    const SourceWindow& sourceWindow)
+{
+    const double canonicalRate = prepared.canonicalSampleRate;
+    // 与 prepareImport 保持相同的最小存储长度：正时长窗口至少保留一个
+    // canonical 样本。全覆盖由 cropCanonicalRange 共享 prepared 存储；秒值保持原样。
+    const auto canonicalSpan = PlaybackSampleGeometry::canonicalSampleSpan(
+        sourceWindow.sourceStartSeconds, sourceWindow.sourceEndSeconds, canonicalRate);
+    const int64_t canonicalBegin = canonicalSpan.begin - prepared.canonicalFirstSample;
+    const int64_t canonicalEnd = canonicalSpan.end - prepared.canonicalFirstSample;
+    return {cropCanonicalRange(prepared.canonicalAudioBuffer, canonicalBegin, canonicalEnd),
+            canonicalBegin};
+}
+
+static const ProjectSession::PreparedProjectSource* findPreparedSource(
+    const std::vector<ProjectSession::PreparedProjectSource>& sources, uint64_t sourceId)
+{
+    const auto it = std::find_if(sources.begin(), sources.end(),
+        [sourceId](const ProjectSession::PreparedProjectSource& source) {
+            return source.sourceId == sourceId;
+        });
+    return it == sources.end() ? nullptr : &*it;
+}
 } // namespace
 
 Result<ProjectSession::PreparedOpen> ProjectSession::prepareOpen(const juce::File& file, Language language)
@@ -358,11 +427,36 @@ Result<ProjectSession::PreparedOpen> ProjectSession::prepareOpen(const juce::Fil
 
         PreparedProjectSource preparedSource;
         preparedSource.sourceId = sourceEntry.sourceId;
-        preparedSource.displayName = sourceEntry.displayName;
-        preparedSource.sourceFilePath = audioFile.getFullPathName();
-        preparedSource.audioBuffer = std::move(audioBuffer);
-        preparedSource.sampleRate = loadedSampleRate;
+        const auto sourceFilePath = audioFile.getFullPathName();
+        if (!OpenTuneAudioProcessor::prepareImport(
+                std::move(*audioBuffer), loadedSampleRate, sourceEntry.displayName,
+                sourceFilePath, preparedSource.preparedImport, "project-open", false)) {
+            // 文件读到了，但运行时准备拒绝了这个源：媒体事实里记为不可读。
+            preparedOpen.skippedMedia.push_back({sourceFilePath, false});
+            AppLogger::log("ProjectSession: prepareImport rejected source "
+                + juce::String(sourceEntry.sourceId) + " (" + sourceEntry.displayName + "), skipping");
+            continue;
+        }
         preparedOpen.sources.push_back(std::move(preparedSource));
+    }
+
+    // 静音段分析未完成的 clip 在后台按自身 canonical 窗口检测一次；
+    // 已完成（含零静音段）的 clip 直接沿用存档结果。
+    for (auto& contentEntry : preparedOpen.snapshot.contents) {
+        if (contentEntry.silentGapsAnalyzed)
+            continue;
+        if (contentEntry.sourceId == 0 || !contentEntry.sourceWindow.isValid())
+            continue;
+        const auto* source = findPreparedSource(preparedOpen.sources, contentEntry.sourceId);
+        if (source == nullptr)
+            continue;
+        const auto windowed = windowCanonicalAudio(source->preparedImport, contentEntry.sourceWindow);
+        if (windowed.buffer == nullptr)
+            continue;
+        contentEntry.silentGaps.clear();
+        for (const auto& gap : SilentGapDetector::detectAllGapsAdaptive(*windowed.buffer))
+            contentEntry.silentGaps.push_back({gap.startSample, gap.endSampleExclusive, gap.minLevel_dB});
+        contentEntry.silentGapsAnalyzed = true;
     }
 
     return Result<PreparedOpen>::success(std::move(preparedOpen));
@@ -398,19 +492,6 @@ Result<ProjectSession::OpenedProjectFacts> ProjectSession::commitPreparedOpen(Pr
                 Loc::get(preparedOpen.language, Loc::Keys::kProjectCoreStoresUnavailable).toStdString()));
     }
 
-    for (auto& preparedSource : preparedOpen.sources) {
-        preparedSource.importPrepared = processorRef_.prepareImport(
-            std::move(*preparedSource.audioBuffer), preparedSource.sampleRate,
-            preparedSource.displayName, preparedSource.sourceFilePath,
-            preparedSource.preparedImport, "project-open");
-        if (!preparedSource.importPrepared) {
-            // 文件读到了，但运行时准备拒绝了这个源：媒体事实里记为不可读。
-            preparedOpen.skippedMedia.push_back({preparedSource.sourceFilePath, false});
-            AppLogger::log("ProjectSession: prepareImport rejected source "
-                + juce::String(preparedSource.sourceId) + " (" + preparedSource.displayName + "), skipping");
-        }
-    }
-
     if (auto* crs = processorRef_.getContentRenderService())
         crs->drainRenderWorker();
 
@@ -426,31 +507,36 @@ Result<ProjectSession::OpenedProjectFacts> ProjectSession::commitPreparedOpen(Pr
         crs->clearAll();
     processorRef_.clearContentTransientState();
 
-    // 1. 重建 Sources（SourceStore 始终保存原率原始 PCM 与实际采样率）
+    unloaded_ = {};
+    // 1. 重建 Sources（SourceStore 只保存源身份/元数据与实际采样率，不持有 PCM）
     for (auto& preparedSource : preparedOpen.sources) {
-        if (!preparedSource.importPrepared)
-            continue;
         auto& prepared = preparedSource.preparedImport;
 
         SourceStore::CreateSourceRequest req;
         req.displayName = prepared.displayName;
         req.sourceFilePath = prepared.sourceFilePath;
-        req.audioBuffer = prepared.nativeSource.buffer;
         req.sampleRate = prepared.nativeSource.sampleRate;
 
         if (sourceStore->createSource(req, preparedSource.sourceId) == 0) {
+            preparedOpen.skippedMedia.push_back({prepared.sourceFilePath, false});
             AppLogger::log("ProjectSession: Failed to create source "
                 + juce::String(preparedSource.sourceId) + " (" + prepared.displayName + "), skipping");
             continue;
         }
     }
+    for (auto& source : snapshot.sources) {
+        if (!sourceStore->containsSource(source.sourceId)) {
+            sourceStore->reserveSourceId(source.sourceId);
+            unloaded_.sources.push_back(std::move(source));
+        }
+    }
 
     // 2. 重建 Clips (from StandaloneContentRepository)
-    for (auto& contentEntry : snapshot.contents) {
+    const auto restoreClip = [&](ProjectContentEntry& contentEntry) -> bool {
         if (contentEntry.sourceId == 0 || !contentEntry.sourceWindow.isValid()) {
             AppLogger::log("ProjectSession: Invalid source window for clip "
                 + juce::String(static_cast<juce::int64>(contentEntry.contentKey.objectId)) + ", skipping");
-            continue;
+            return false;
         }
 
         SourceStore::SourceSnapshot sourceSnapshot;
@@ -459,57 +545,42 @@ Result<ProjectSession::OpenedProjectFacts> ProjectSession::commitPreparedOpen(Pr
             AppLogger::log("ProjectSession: Source " + juce::String(contentEntry.sourceId)
                 + " not found for clip "
                 + juce::String(static_cast<juce::int64>(contentEntry.contentKey.objectId)) + ", skipping");
-            continue;
+            return false;
         }
 
-        // 复用 prepareImport 准备好的 per-source canonical，而不是每个 clip 重做整段 SRC。
-        const auto preparedIt = std::find_if(
-            preparedOpen.sources.begin(), preparedOpen.sources.end(),
-            [&contentEntry](const PreparedProjectSource& source) {
-                return source.sourceId == contentEntry.sourceId && source.importPrepared;
-            });
-        if (preparedIt == preparedOpen.sources.end()
-            || preparedIt->preparedImport.canonicalAudioBuffer == nullptr
-            || preparedIt->preparedImport.canonicalSampleRate <= 0.0) {
+        // 复用后台阶段准备好的 per-source canonical，而不是每个 clip 重做整段 SRC。
+        const auto* preparedSource = findPreparedSource(preparedOpen.sources, contentEntry.sourceId);
+        if (preparedSource == nullptr
+            || preparedSource->preparedImport.canonicalAudioBuffer == nullptr
+            || preparedSource->preparedImport.canonicalSampleRate <= 0.0) {
             AppLogger::log("ProjectSession: Prepared audio missing for source "
                 + juce::String(contentEntry.sourceId) + ", skipping");
-            continue;
+            return false;
         }
 
-        const auto& prepared = preparedIt->preparedImport;
+        const auto& prepared = preparedSource->preparedImport;
         const double canonicalRate = prepared.canonicalSampleRate;
 
-        // 与 prepareImport 保持相同的最小存储长度：正时长窗口至少保留一个
-        // canonical 样本。全覆盖由 cropCanonicalRange 共享 prepared 存储；秒值保持原样。
-        const int64_t canonicalBegin =
-            TimeCoordinate::secondsToSamplesNearest(
-                contentEntry.sourceWindow.sourceStartSeconds, canonicalRate)
-            - prepared.canonicalFirstSample;
-        const int64_t canonicalEnd = std::max(canonicalBegin + 1,
-            TimeCoordinate::secondsToSamplesNearest(
-                contentEntry.sourceWindow.sourceEndSeconds, canonicalRate)
-            - prepared.canonicalFirstSample);
-        auto windowedBuffer = cropCanonicalRange(
-            prepared.canonicalAudioBuffer, canonicalBegin, canonicalEnd);
-        if (windowedBuffer == nullptr) {
+        const auto windowed = windowCanonicalAudio(prepared, contentEntry.sourceWindow);
+        if (windowed.buffer == nullptr) {
             AppLogger::log("ProjectSession: Invalid source window for clip "
                 + juce::String(static_cast<juce::int64>(contentEntry.contentKey.objectId)) + ", skipping");
-            continue;
+            return false;
         }
 
         ContentKey clipKey = contentRepo->createClip(contentEntry.contentKey.objectId);
         if (!clipKey.isValid()) {
             AppLogger::log("ProjectSession: Failed to create clip " + juce::String(static_cast<juce::int64>(contentEntry.contentKey.objectId)));
-            continue;
+            return false;
         }
 
         auto* clip = contentRepo->findClip(clipKey);
-        if (!clip) { continue; }
+        if (!clip) return false;
 
         // 应用存储元数据与音频数据（保存的窗口秒值与 native 来源原样恢复）
         clip->applyImportedSource(contentEntry.sourceWindow, prepared.nativeSource,
-                                  prepared.canonicalFirstSample + canonicalBegin);
-        clip->applyAudioBuffer(windowedBuffer, canonicalRate);
+                                  prepared.canonicalFirstSample + windowed.canonicalBegin);
+        clip->applyAudioBuffer(windowed.buffer, canonicalRate);
 
         // 应用 notes（持久化 topology 状态随 notes 提交一并恢复）
         clip->applyNotes(contentEntry.notes, contentEntry.noteTopologyInitialized);
@@ -600,7 +671,7 @@ Result<ProjectSession::OpenedProjectFacts> ProjectSession::commitPreparedOpen(Pr
             gap.minLevel_dB = gapEntry.minLevel_dB;
             silentGaps.push_back(gap);
         }
-        clip->applySilentGaps(std::move(silentGaps));
+        clip->applySilentGaps(std::move(silentGaps), contentEntry.silentGapsAnalyzed);
 
         // 恢复 Reference features
         ReferenceFeatureSet refFeatures;
@@ -608,6 +679,13 @@ Result<ProjectSession::OpenedProjectFacts> ProjectSession::commitPreparedOpen(Pr
         refFeatures.inputFingerprint = contentEntry.referenceFeatures.inputFingerprint;
         refFeatures.onsetSeconds = contentEntry.referenceFeatures.onsetSeconds;
         clip->applyReferenceFeatures(refFeatures);
+        return true;
+    };
+    for (auto& content : snapshot.contents) {
+        if (!restoreClip(content)) {
+            contentRepo->reserveClipId(content.contentKey.objectId);
+            unloaded_.contents.push_back(std::move(content));
+        }
     }
 
     // 3. 重建 Tracks & Placements
@@ -620,13 +698,13 @@ Result<ProjectSession::OpenedProjectFacts> ProjectSession::commitPreparedOpen(Pr
         if (trackEntry.name.isNotEmpty())
             arrangement->setTrackName(trackId, trackEntry.name);
 
-        for (const auto& pEntry : trackEntry.placements) {
+        const auto restorePlacement = [&](const ProjectPlacementEntry& pEntry) {
             // Verify clip exists
             if (!contentRepo->findClip(pEntry.contentKey)) {
                 AppLogger::log("ProjectSession: Clip "
                     + juce::String(static_cast<juce::int64>(pEntry.contentKey.objectId))
                     + " not found for placement " + juce::String(pEntry.placementId) + ", skipping");
-                continue;
+                return false;
             }
 
             StandaloneArrangement::Placement placement;
@@ -640,7 +718,13 @@ Result<ProjectSession::OpenedProjectFacts> ProjectSession::commitPreparedOpen(Pr
             placement.clipInSeconds = pEntry.clipInSeconds;
             placement.name = pEntry.name;
 
-            arrangement->insertPlacement(trackId, placement);
+            return arrangement->insertPlacement(trackId, placement);
+        };
+        for (const auto& placement : trackEntry.placements) {
+            if (!restorePlacement(placement)) {
+                arrangement->reservePlacementId(placement.placementId);
+                unloaded_.placements[trackId].push_back(placement);
+            }
         }
     }
 
@@ -717,10 +801,14 @@ Result<ProjectSession::OpenedProjectFacts> ProjectSession::commitPreparedOpen(Pr
 // 分步保存
 // ============================================================================
 
-ProjectSession::SaveTask ProjectSession::prepareSave(const juce::File& targetFile, SaveTask::Mode mode)
+Result<ProjectSession::SaveTask> ProjectSession::prepareSave(const juce::File& targetFile, SaveTask::Mode mode)
 {
+    auto snapshot = captureSnapshot(mode);
+    if (!snapshot.ok())
+        return Result<SaveTask>::failure(snapshot.error());
+
     SaveTask task;
-    task.snapshot = captureSnapshot(mode);
+    task.snapshot = std::move(snapshot).value();
     task.snapshot.header.projectName = targetFile.getFileNameWithoutExtension();
     task.targetFile = targetFile;
 #if JUCE_IOS
@@ -734,7 +822,7 @@ ProjectSession::SaveTask ProjectSession::prepareSave(const juce::File& targetFil
     task.language = LocalizationManager::getInstance().resolveLanguage();
     task.mode = mode;
     task.dirtyGeneration = dirtyGeneration_;
-    return task;
+    return Result<SaveTask>::success(std::move(task));
 }
 
 void ProjectSession::commitSave(const juce::File& file, SaveTask::Mode mode, uint64_t snapshotGeneration)
@@ -783,18 +871,11 @@ Result<void> ProjectSession::executeSaveToFile(SaveTask& task, SavePolicy policy
 // 媒体复制
 // ============================================================================
 
-juce::String ProjectSession::generateMediaFileName(const ProjectSourceEntry& source)
+juce::String ProjectSession::generateMediaFileName(const ProjectSourceEntry& source, uint64_t hash)
 {
-    // Stable naming: sourceId + sanitized display name extension
-    juce::String base = juce::String(source.sourceId);
-
-    juce::String extension = ".wav";
-    if (source.originalImportPath.isNotEmpty()) {
-        extension = juce::File(source.originalImportPath).getFileExtension();
-        if (extension.isEmpty()) { extension = ".wav"; }
-    }
-
-    return base + extension;
+    const auto extension = juce::File(source.originalImportPath).getFileExtension();
+    return juce::String(source.sourceId) + "_" + juce::String::toHexString(hash).paddedLeft('0', 16)
+        + (extension.isEmpty() ? ".wav" : extension);
 }
 
 Result<void> ProjectSession::copyMediaToProjectDirectory(ProjectSnapshot& snapshot,
@@ -815,6 +896,7 @@ Result<void> ProjectSession::copyMediaToProjectDirectory(ProjectSnapshot& snapsh
     }
 
     for (auto& srcEntry : snapshot.sources) {
+        if (srcEntry.mediaMissing) continue;
         juce::File sourceFile;
 
         if (srcEntry.originalImportPath.isNotEmpty()) {
@@ -828,22 +910,29 @@ Result<void> ProjectSession::copyMediaToProjectDirectory(ProjectSnapshot& snapsh
                                 srcEntry.originalImportPath).toStdString()));
         }
 
-        const auto destFileName = generateMediaFileName(srcEntry);
+        const auto copyFailed = [&](const juce::File& destination) {
+            return Result<void>::failure(Error::fromCode(ErrorCode::UnknownError,
+                Loc::format(Loc::get(language, Loc::Keys::kProjectMediaCopyFailed),
+                            sourceFile.getFullPathName(), destination.getFullPathName()).toStdString()));
+        };
+        juce::FileInputStream input(sourceFile);
+        if (!input.openedOk()) return copyFailed(mediaDir);
+        uint64_t hash = 14695981039346656037ULL;
+        unsigned char block[65536];
+        while (const int count = input.read(block, sizeof(block))) {
+            if (count < 0) return copyFailed(mediaDir);
+            for (int i = 0; i < count; ++i)
+                hash = (hash ^ block[i]) * 1099511628211ULL;
+        }
+        if (input.getStatus().failed() || input.getPosition() != input.getTotalLength())
+            return copyFailed(mediaDir);
+
+        const auto destFileName = generateMediaFileName(srcEntry, hash);
         const auto destFile = mediaDir.getChildFile(destFileName);
-
-        if (sourceFile != destFile) {
+        if (!destFile.existsAsFile()) {
             juce::TemporaryFile temporaryFile(destFile);
-            const auto& tempFile = temporaryFile.getFile();
-            const auto copied = sourceFile.copyFileTo(tempFile);
-            const auto replaced = copied && temporaryFile.overwriteTargetFileWithTemporary();
-
-            if (!replaced) {
-                return Result<void>::failure(
-                    Error::fromCode(ErrorCode::UnknownError,
-                        Loc::format(Loc::get(language, Loc::Keys::kProjectMediaCopyFailed),
-                                    sourceFile.getFullPathName(),
-                                    destFile.getFullPathName()).toStdString()));
-            }
+            if (!sourceFile.copyFileTo(temporaryFile.getFile()) || !temporaryFile.overwriteTargetFileWithTemporary())
+                return copyFailed(destFile);
         }
 
         srcEntry.relativeMediaPath = mediaDir.getFileName() + "/" + destFileName;

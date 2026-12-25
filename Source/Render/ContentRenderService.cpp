@@ -1,6 +1,7 @@
 #include "ContentRenderService.h"
 
 #include "RenderChunkPlanner.h"
+#include "Stage2Request.h"
 #include "../Inference/SoundTouchStretcher.h"
 #include "../Runtime/ProcessRenderRuntime.h"
 #include "../Utils/TimeCoordinate.h"
@@ -15,31 +16,41 @@ ContentRenderService::~ContentRenderService()
     collectPlaybackSnapshots();
 }
 
-bool ContentRenderService::enqueueStage2RebuildWhenCanonicalSettled(
-    ContentKey contentKey,
-    std::shared_ptr<const EditableContentSnapshot> contentSnapshot,
-    std::shared_ptr<const juce::AudioBuffer<float>> audioBuffer,
-    double audioSampleRate)
+bool ContentRenderService::enqueueStage2RebuildWhenCanonicalSettled(ContentKey contentKey)
 {
-    if (!contentKey.isValid()
-        || contentSnapshot == nullptr
-        || contentSnapshot->timeGrid == nullptr
-        || contentSnapshot->timeGrid->empty()
-        || audioBuffer == nullptr
-        || audioSampleRate <= 0.0)
+    if (!contentKey.isValid())
         return false;
 
     auto renderCache = getRenderCache(contentKey);
-    if (renderCache == nullptr || !renderCache->isCanonicalSettled())
+    if (renderCache == nullptr)
+        return false;
+
+    if (!renderCache->isCanonicalSettled())
+    {
+        pendingStage2Keys_.insert(contentKey);
+        return true;
+    }
+    return flushStage2RebuildRequest(contentKey);
+}
+
+bool ContentRenderService::flushStage2RebuildRequest(ContentKey contentKey)
+{
+    pendingStage2Keys_.erase(contentKey);
+
+    PlaybackReadSource source;
+    if (!getPlaybackReadSource(contentKey, source))
+        return false;
+    const auto request = makeStage2Request(contentKey, source);
+    if (!request || request->contentSnapshot->timeGrid->isIdentity())
         return false;
 
     RenderJob job;
     job.kind = RenderJob::Kind::Stage2Rebuild;
-    job.contentKey = contentKey;
-    job.contentSnapshot = std::move(contentSnapshot);
-    job.contentRevision = job.contentSnapshot->contentRevision;
-    job.audioBuffer = std::move(audioBuffer);
-    job.audioSampleRate = audioSampleRate;
+    job.contentKey = request->contentKey;
+    job.contentRevision = request->contentSnapshot->contentRevision;
+    job.contentSnapshot = request->contentSnapshot;
+    job.audioBuffer = request->audioBuffer;
+    job.audioSampleRate = request->audioSampleRate;
     return renderWorker_.enqueue(std::move(job));
 }
 
@@ -71,7 +82,9 @@ void ContentRenderService::publishPlaybackSource(ContentKey key, PlaybackReadSou
         || source.contentSnapshot->timeGrid->empty())
         return;
     source.renderCache->setCanonicalSource(
-        source.canonicalBuffer, source.firstCanonicalSample, source.nativeSource);
+        source.canonicalBuffer, source.firstCanonicalSample, source.nativeSource,
+        source.contentSnapshot->timeGrid->isIdentity());
+    source.timeStretchCache = &timeStretchCache_;
     playbackSources_.publish(key, source);
 }
 
@@ -96,6 +109,19 @@ bool ContentRenderService::republishPlaybackSource(
 bool ContentRenderService::getPlaybackReadSource(ContentKey key, PlaybackReadSource& out) const
 {
     return playbackSources_.get(key, out);
+}
+
+bool ContentRenderService::getPlaybackReadSourceForRate(
+    ContentKey key, double targetSampleRate, PlaybackReadSource& out) const
+{
+    if (!playbackSources_.getForRate(key, targetSampleRate, out))
+        return false;
+    // Identity views only: on-demand rate view for content whose cache was
+    // created after the last bulk preparePlaybackSampleRate. Return value means
+    // the source resolved; readiness is reported by renderCache->isPreparedRateReady.
+    if (out.contentSnapshot->timeGrid->isIdentity())
+        out.renderCache->prepareForPlaybackSampleRate(targetSampleRate);
+    return true;
 }
 
 bool ContentRenderService::resolveRenderSource(ContentKey key, PlaybackReadSource& out) const
@@ -127,6 +153,7 @@ bool ContentRenderService::submitRenderRequest(
 
 void ContentRenderService::removePlaybackSource(ContentKey key)
 {
+    pendingStage2Keys_.erase(key);
     playbackSources_.remove(key);
 }
 
@@ -142,6 +169,7 @@ std::shared_ptr<RenderCache> ContentRenderService::getRenderCache(ContentKey key
 
 void ContentRenderService::removeRenderCache(ContentKey key)
 {
+    pendingStage2Keys_.erase(key);
     auto cache = renderCaches_.get(key);
     if (cache != nullptr)
         renderWorker_.discardStage1Queue(cache.get());
@@ -338,6 +366,7 @@ void ContentRenderService::removeStretcher(ContentKey key)
 void ContentRenderService::clearAll()
 {
     playbackSources_.clear();
+    pendingStage2Keys_.clear();
     renderWorker_.discardStage1Queue(nullptr);
     renderCaches_.clear();
     stretchers_.clear();
@@ -347,9 +376,8 @@ void ContentRenderService::clearAll()
 
 void ContentRenderService::preparePlaybackSampleRate(double targetSr)
 {
-    if (!renderCaches_.preparePlaybackSampleRate(targetSr))
-        return;
-    playbackSources_.setPlaybackSampleRate(targetSr);
+    for (const auto& cache : renderCaches_.getCaches())
+        cache->prepareForPlaybackSampleRate(targetSr);
     timeStretchCache_.prepareForPlaybackSampleRate(targetSr);
     collectPlaybackSnapshots();
 }

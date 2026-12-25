@@ -13,7 +13,7 @@
 
 #include "AudioEditingScheme.h"
 #include "CursorTheme.h"
-#include "../Inference/IF0Extractor.h"
+#include "../Inference/F0Model.h"
 #include "KeyShortcutConfig.h"
 #include "LocalizationManager.h"
 #include "MouseTrailConfig.h"
@@ -303,6 +303,9 @@ struct ProcessingPreferenceApplyResult
     ProcessingPreferenceDelta delta;
     Status status = Status::NoChange;
     juce::String failureReason;
+    /** True when this apply requested a priority change, had a runtime completion callback, and the runtime
+        accepted the command: the completion event still has to arrive. */
+    bool runtimeCompletionRequested = false;
 
     bool succeeded() const noexcept
     {
@@ -313,12 +316,5 @@ struct ProcessingPreferenceApplyResult
 ProcessingPreferenceState readProcessingPreferenceState(const AppPreferences& preferences);
 ProcessingPreferenceDelta computeProcessingPreferenceDelta(const ProcessingPreferenceState& state,
                                                            const ProcessingPreferencePatch& patch);
-/** Shared product entry for the preferences UI and prefs.set. Message-thread only. */
-ProcessingPreferenceApplyResult applyProcessingPreferencePatch(
-    AppPreferences& preferences,
-    const ProcessingPreferencePatch& patch,
-    const ProcessingPreferenceRuntimeOperations& runtimeOperations,
-    std::function<void()> onPreferencesChanged = {},
-    std::function<void(ProcessingPreferenceRuntimeCompletion)> onRuntimeCompletion = {});
 
 } // namespace OpenTune

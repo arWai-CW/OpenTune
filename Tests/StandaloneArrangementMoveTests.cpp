@@ -250,6 +250,94 @@ bool testPlaybackBorrowRetainsOldViewAndCollectsLatest()
     return latest->epoch == initialEpoch + 12 && near(latest->tracks[0].volume, 3.0);
 }
 
+// 增益/淡入淡出/静音/独奏/音量只发布混音快照，复用同一几何；播放在这些编辑后逐值不变。
+bool testMixChangesReusePlaybackGeometry()
+{
+    ProcessorFixture fixture(2);
+    auto& processor = fixture.processor;
+    auto* arrangement = processor.getStandaloneArrangement();
+    if (!expect(arrangement != nullptr, "mix snapshot fixture arrangement unavailable"))
+        return false;
+
+    juce::AudioBuffer<float> source(1, 44100);
+    juce::FloatVectorOperations::fill(source.getWritePointer(0), 0.2f, source.getNumSamples());
+    OpenTune::OpenTuneAudioProcessor::PreparedImport prepared;
+    if (!expect(OpenTune::OpenTuneAudioProcessor::prepareImport(std::move(source), 44100.0, "mix.wav", {}, prepared),
+                "mix snapshot fixture prepareImport failed"))
+        return false;
+    const auto imported = processor.commitPreparedImportAsPlacement(std::move(prepared), {0, 0.0}, false);
+    if (!expect(imported.isValid(), "mix snapshot fixture commit failed"))
+        return false;
+    processor.refreshStandalonePlaybackSnapshot();
+
+    const auto initial = arrangement->loadPlaybackSnapshot();
+    if (!expect(initial && initial->geometry && initial->geometry->tracks[0].size() == 1
+                    && initial->tracks[0].placements.size() == 1
+                    && initial->geometry->tracks[0][0].hasPlayableView(),
+                "mix snapshot fixture must publish one playable geometry placement"))
+        return false;
+    const auto* geometryBefore = initial->geometry.get();
+    const auto initialEpoch = initial->epoch;
+
+    bool ok = true;
+    ok = check(arrangement->setPlacementGain(0, imported.placementId, 0.5f), "placement gain change") && ok;
+    {
+        const auto snapshot = arrangement->loadPlaybackSnapshot();
+        ok = check(snapshot->epoch == initialEpoch + 1 && snapshot->geometry.get() == geometryBefore
+                       && snapshot->tracks[0].placements[0].gain == 0.5f,
+                   "gain change publishes mix only and reuses geometry") && ok;
+    }
+    ok = check(arrangement->setPlacementFade(0, imported.placementId, 0.01, 0.02), "placement fade change") && ok;
+    {
+        const auto snapshot = arrangement->loadPlaybackSnapshot();
+        ok = check(snapshot->epoch == initialEpoch + 2 && snapshot->geometry.get() == geometryBefore
+                       && near(snapshot->tracks[0].placements[0].fadeInDuration, 0.01)
+                       && near(snapshot->tracks[0].placements[0].fadeOutDuration, 0.02),
+                   "fade change publishes mix only and reuses geometry") && ok;
+    }
+    ok = check(arrangement->setTrackVolume(0, 0.5f), "track volume change") && ok;
+    {
+        const auto snapshot = arrangement->loadPlaybackSnapshot();
+        ok = check(snapshot->epoch == initialEpoch + 3 && snapshot->geometry.get() == geometryBefore
+                       && snapshot->tracks[0].volume == 0.5f,
+                   "track volume publishes mix only and reuses geometry") && ok;
+    }
+    ok = check(arrangement->setTrackMuted(0, true), "track mute change") && ok;
+    {
+        const auto snapshot = arrangement->loadPlaybackSnapshot();
+        ok = check(snapshot->epoch == initialEpoch + 4 && snapshot->geometry.get() == geometryBefore
+                       && snapshot->tracks[0].isMuted,
+                   "mute publishes mix only and reuses geometry") && ok;
+    }
+    ok = check(arrangement->setTrackSolo(0, true) && arrangement->setTrackSolo(0, false)
+                   && arrangement->setTrackMuted(0, false),
+               "restore unmuted unsoloed mix") && ok;
+
+    // 播放结果逐值不变：恒定源 0.2 × 轨道音量 0.5 × 放置增益 0.5 = 0.05。
+    processor.setPosition(0.0);
+    processor.play();
+    juce::AudioBuffer<float> audio(2, 512);
+    juce::MidiBuffer midi;
+    for (int block = 0; block < 20; ++block) {
+        audio.clear();
+        processor.processBlock(audio, midi);
+    }
+    ok = check(std::abs(audio.getSample(0, 511) - 0.05f) < 1e-6f,
+               "mix-only edits keep playback output equal") && ok;
+
+    // 几何变化（移动）才重建几何快照。
+    ok = check(arrangement->applyPlacementMoves({{0, 0, imported.placementId, 0.5}})
+                   == StandaloneArrangement::PlacementMoveResult::Applied,
+               "move placement") && ok;
+    {
+        const auto snapshot = arrangement->loadPlaybackSnapshot();
+        ok = check(snapshot->geometry.get() != geometryBefore && snapshot->geometry->tracks[0].size() == 1
+                       && near(snapshot->geometry->tracks[0][0].timelineStartSeconds, 0.5),
+                   "position change rebuilds geometry") && ok;
+    }
+    return ok;
+}
+
 bool testSelectionSnapshotFollowsTrackIdentityAfterDelete()
 {
     StandaloneArrangement arrangement;
@@ -567,10 +655,16 @@ bool testSplitMergeHistorySurvivesBothReplayDirections()
     if (!commitGain(processor, 0, original.placementId, 0.5, "could not commit pre-split gain"))
         return false;
     const auto snapshot = processor.getContentSnapshot(original.contentKey);
+    // 规划确定 F0 帧边界（2.0 s = 1.0 s 偏移 → 帧 100），执行直接使用该边界。
+    const auto splitPlan = OpenTune::planPlacementSplit(original, *snapshot, 2.0);
+    if (!expect(splitPlan.issue == OpenTune::PlacementSplitIssue::None
+                    && splitPlan.frameBoundary == 100
+                    && near(splitPlan.timelineSeconds, 2.0),
+                "split plan must carry the F0 frame boundary"))
+        return false;
     OpenTune::SplitOutcome splitOutcome;
     if (!expect(OpenTune::performPlacementSplit(processor, 0, original.placementId,
-                                                OpenTune::planPlacementSplit(original, *snapshot, 2.0),
-                                                splitOutcome).undoEntryId != 0,
+                                                splitPlan, splitOutcome).undoEntryId != 0,
                 "could not split the original placement"))
         return false;
 
@@ -578,6 +672,43 @@ bool testSplitMergeHistorySurvivesBothReplayDirections()
     if (!expect(arrangement->getPlacementById(0, splitOutcome.leadingPlacementId, leading)
                     && arrangement->getPlacementById(0, splitOutcome.trailingPlacementId, trailing),
                 "split must create both child placements"))
+        return false;
+    const auto leadingSnapshot = processor.getContentSnapshot(leading.contentKey);
+    const auto trailingSnapshot = processor.getContentSnapshot(trailing.contentKey);
+    const auto splitPlayback = arrangement->loadPlaybackSnapshot();
+    if (!expect(leadingSnapshot && trailingSnapshot
+                    && near(leading.timelineStartSeconds, 1.0) && near(leading.durationSeconds, 1.0)
+                    && near(leading.clipInSeconds, 0.0) && near(leading.fadeOutDuration, 0.0)
+                    && near(trailing.timelineStartSeconds, 2.0) && near(trailing.durationSeconds, 1.0)
+                    && near(trailing.clipInSeconds, 0.0) && near(trailing.fadeInDuration, 0.0)
+                    && near(leadingSnapshot->sourceWindow.sourceStartSeconds, 0.0)
+                    && near(leadingSnapshot->sourceWindow.sourceEndSeconds, 1.0)
+                    && near(trailingSnapshot->sourceWindow.sourceStartSeconds, 1.0)
+                    && near(trailingSnapshot->sourceWindow.sourceEndSeconds, 2.0)
+                    && leadingSnapshot->audioBuffer != nullptr
+                    && leadingSnapshot->audioBuffer->getNumSamples() == 44100
+                    && trailingSnapshot->audioBuffer != nullptr
+                    && trailingSnapshot->audioBuffer->getNumSamples() == 44100
+                    && leadingSnapshot->firstCanonicalSample == 0
+                    && trailingSnapshot->firstCanonicalSample == 44100
+                    && leadingSnapshot->timeGrid != nullptr && leadingSnapshot->timeGrid->isIdentity()
+                    && trailingSnapshot->timeGrid != nullptr && trailingSnapshot->timeGrid->isIdentity()
+                    && near(leadingSnapshot->timeGrid->totalDurationSeconds(), 1.0)
+                    && near(trailingSnapshot->timeGrid->totalDurationSeconds(), 1.0)
+                    && leadingSnapshot->pitchCurve != nullptr && trailingSnapshot->pitchCurve != nullptr
+                    && leadingSnapshot->pitchCurve->getOriginalF0().size() == 100
+                    && trailingSnapshot->pitchCurve->getOriginalF0().size() == 100
+                    && near(leadingSnapshot->pitchCurve->getOriginSeconds(), 0.0)
+                    && near(trailingSnapshot->pitchCurve->getOriginSeconds(), 0.0)
+                    && splitPlayback && splitPlayback->geometry
+                    && splitPlayback->geometry->tracks[0].size() == 2
+                    && near(splitPlayback->geometry->tracks[0][0].timelineStartSeconds, 1.0)
+                    && near(splitPlayback->geometry->tracks[0][0].durationSeconds, 1.0)
+                    && near(splitPlayback->geometry->tracks[0][1].timelineStartSeconds, 2.0)
+                    && near(splitPlayback->geometry->tracks[0][1].durationSeconds, 1.0)
+                    && splitPlayback->geometry->tracks[0][0].hasPlayableView()
+                    && splitPlayback->geometry->tracks[0][1].hasPlayableView(),
+                "split children must carry exact boundary, position and content snapshots"))
         return false;
     OpenTune::MergeOutcome mergeOutcome;
     if (!expect(OpenTune::performPlacementMerge(processor, OpenTune::planPlacementMerge(
@@ -775,7 +906,7 @@ bool testNoteCorrectionUsesStoredVibratoParameters()
     };
 
     const auto correction = OpenTune::ContentEditCommands::planNoteCorrectionInRanges(
-        *before, before->notes, body, noteRanges, 0.15f);
+        *before, before->notes, *before->noteIndex, body, noteRanges, 0.15f);
     if (!expect(correction.has_value() && !correction->segments.empty(),
                 "NoteBased correction must produce segments"))
         return false;
@@ -794,8 +925,9 @@ bool testNoteCorrectionUsesStoredVibratoParameters()
 
     auto flatNotes = before->notes;
     flatNotes[0].vibratoDepth = 0.0f;
+    const OpenTune::NoteIndex flatNotesIndex = OpenTune::NoteIndex::build(flatNotes);
     const auto flatCorrection = OpenTune::ContentEditCommands::planNoteCorrectionInRanges(
-        *before, flatNotes, body, noteRanges, 0.15f);
+        *before, flatNotes, flatNotesIndex, body, noteRanges, 0.15f);
     const float flatSpread = flatCorrection ? peakToPeak(*flatCorrection) : -1.0f;
     return expect(flatSpread >= 0.0f && flatSpread < 0.1f * vibratoSpread,
                   "zero stored vibrato must leave the recomputed curve nearly flat");
@@ -845,7 +977,7 @@ bool testSegmentSnapshotsFollowOwningNote()
     const std::vector<OpenTune::NoteRangeSeconds> noteRanges{
         {noteA.startTime, noteA.endTime}, {noteB.startTime, noteB.endTime}};
     const auto onlyA = OpenTune::ContentEditCommands::planNoteCorrectionInRanges(
-        *before, before->notes, bodiesA, noteRanges, 0.15f);
+        *before, before->notes, *before->noteIndex, bodiesA, noteRanges, 0.15f);
     if (!expect(onlyA.has_value() && onlyA->segments.size() == 1,
                 "A-only correction must produce one committed segment"))
         return false;
@@ -862,7 +994,7 @@ bool testSegmentSnapshotsFollowOwningNote()
     //    快照是 B 的 70（不是两段都 70）。
     const std::vector<OpenTune::F0FrameRange> bothWrites{{20, 23}, {24, 27}};
     const auto split = OpenTune::ContentEditCommands::planNoteCorrectionInRanges(
-        *before, before->notes, bothWrites, noteRanges, 0.15f);
+        *before, before->notes, *before->noteIndex, bothWrites, noteRanges, 0.15f);
     if (!expect(split.has_value() && split->segments.size() == 2,
                 "two disjoint writes must commit two segments"))
         return false;
@@ -910,11 +1042,12 @@ bool testDisjointWritesPreserveContextFrames()
 
     auto notes = before->notes;
     notes[0].retuneSpeed = 0.9f;
+    const OpenTune::NoteIndex notesIndex = OpenTune::NoteIndex::build(notes);
     const auto bodies = OpenTune::ContentEditCommands::noteFrameRanges(*before->pitchCurve, notes, {0});
     const std::vector<OpenTune::NoteRangeSeconds> noteRanges{
         {notes[0].startTime, notes[0].endTime}};
     const auto correction = OpenTune::ContentEditCommands::planNoteCorrectionInRanges(
-        *before, notes, bodies, noteRanges,
+        *before, notes, notesIndex, bodies, noteRanges,
         OpenTune::PitchControlConfig::kDefaultRetuneSpeedNormalized);
     if (!expect(correction.has_value() && correction->writes.size() == 1
                     && correction->writes.front().startFrame == 100
@@ -1321,6 +1454,15 @@ bool testNoteBasedCorrectionDraftTransaction()
     const auto baseline = processor.getContentSnapshot(key);
     auto working = baseline->notes;
     working[0].pitchOffset = 3.0f;
+    const OpenTune::NoteIndex workingIndex = OpenTune::NoteIndex::build(working);
+    // 唯一一次规划：提交消费的就是这份计划。
+    const auto plan = OpenTune::ContentEditCommands::planNoteCorrectionInRanges(
+        *baseline, working, workingIndex, std::vector<OpenTune::F0FrameRange>{{0, 128}},
+        std::vector<OpenTune::NoteRangeSeconds>{
+            {baseline->notes[0].startTime, baseline->notes[0].endTime}},
+        1.0f);
+    if (!expect(plan.has_value() && !plan->writes.empty(), "correction draft fixture planned nothing"))
+        return false;
 
     // A newer note edit supersedes the stale correction draft: the newer edit
     // and its history entry survive untouched.
@@ -1333,29 +1475,36 @@ bool testNoteBasedCorrectionDraftTransaction()
             {baseline->notes[0].startTime, baseline->notes[0].endTime}},
         "External edit");
     const auto* expectedUndo = history.peekUndo();
-    const OpenTune::NoteGeneratorParams params;
-    const std::vector<OpenTune::F0FrameRange> ranges{{0, 128}};
-    const auto stale = processor.commitNoteBasedCorrectionDraft(
-        key, baseline->notesRevision, working, ranges, params, "Old pitch draft");
+    const auto stale = processor.commitNoteCorrectionPlan(
+        key, baseline->notesRevision, baseline->contentRevision, working, *plan, "Old pitch draft");
     if (!expect(stale.status == OpenTune::OpenTuneAudioProcessor::NoteDraftCommitStatus::StaleRevision
                     && stale.contentSnapshot->notes[0].pitch == 330.0f
                     && stale.contentSnapshot->pitchRevision == newer.snapshot->pitchRevision
                     && history.peekUndo() == expectedUndo && history.size() == 1,
                 "a full correction draft must preserve the newer edit and its history"))
         return false;
+    // 内容版本旧（音符版本已是最新）同样是 stale：两个 revision 都要校验。
+    const auto staleContent = processor.commitNoteCorrectionPlan(
+        key, newer.snapshot->notesRevision, baseline->contentRevision, working, *plan,
+        "Old content revision");
+    if (!expect(staleContent.status == OpenTune::OpenTuneAudioProcessor::NoteDraftCommitStatus::StaleRevision
+                    && history.size() == 1,
+                "a correction draft with an old content revision must not commit"))
+        return false;
 
     history.undo();
     const auto undone = processor.getContentSnapshot(key);
     const auto* expectedRedo = history.peekRedo();
-    const auto unchanged = processor.commitNoteBasedCorrectionDraft(
-        key, undone->notesRevision, undone->notes, ranges, params, "Unchanged pitch draft");
+    const auto unchanged = processor.commitNoteCorrectionPlan(
+        key, undone->notesRevision, undone->contentRevision, undone->notes,
+        OpenTune::ContentCorrectionRangesPlan{}, "Unchanged pitch draft");
     if (!expect(unchanged.status == OpenTune::OpenTuneAudioProcessor::NoteDraftCommitStatus::NoChange
                     && history.cursor() == 0 && history.peekRedo() == expectedRedo,
                 "an unchanged correction draft must preserve redo"))
         return false;
 
-    const auto applied = processor.commitNoteBasedCorrectionDraft(
-        key, undone->notesRevision, working, ranges, params, "Pitch draft");
+    const auto applied = processor.commitNoteCorrectionPlan(
+        key, undone->notesRevision, undone->contentRevision, working, *plan, "Pitch draft");
     if (!expect(applied.status == OpenTune::OpenTuneAudioProcessor::NoteDraftCommitStatus::Applied && history.size() == 1
                     && applied.contentSnapshot->notes[0].pitchOffset == 3.0f
                     && !applied.contentSnapshot->pitchCurve->getCorrectionSegments().empty(),
@@ -1416,17 +1565,20 @@ bool testProjectAnalysisFileAndSessionRoundTrip()
     open.projectFile = file.getFile();
     auto& source = open.sources.emplace_back();
     source.sourceId = 1;
-    source.sampleRate = 44100.0;
-    source.displayName = "analysis-test.wav";
-    source.audioBuffer = std::make_shared<juce::AudioBuffer<float>>(1, 4410);
-    source.audioBuffer->clear();
+    juce::AudioBuffer<float> analysisAudio(1, 4410);
+    analysisAudio.clear();
+    if (!expect(OpenTuneAudioProcessor::prepareImport(std::move(analysisAudio), 44100.0, "analysis-test.wav", {},
+                                                      source.preparedImport),
+                "prepare analysis source")) return false;
     if (!expect(session.commitPreparedOpen(std::move(open), session.captureOpenCommitPolicy(true)).ok(),
                 "commit v9 analysis file")) return false;
     // requestContentRefresh sets Extracting synchronously; the message loop hasn't run.
     const auto restored = fixture.processor.getContentSnapshot(entry.contentKey);
     if (!expect(restored && restored->originalF0State == OriginalF0State::Ready,
                 "restored content must not request F0 extraction")) return false;
-    const auto saved = session.captureSnapshot();
+    auto prepared = session.captureSnapshot();
+    if (!expect(prepared.ok(), "capture restored analysis")) return false;
+    const auto& saved = prepared.value();
     if (!expect(saved.contents.size() == 1 && saved.contents[0].pitchAnalysis.has_value(),
                 "capture restored analysis")) return false;
     const auto& result = saved.contents.front();
@@ -1496,10 +1648,107 @@ bool testProjectPersistencePitchOriginRoundTrip()
                   "a chained-slice origin must reopen unchanged");
 }
 
+// D6 旧档迁移黄金用例：v9 工程里“非单位移调 + 手工段”的 baseF0Data 仍是移调前基线
+// （旧版移调只缩放 f0Data，baseF0Data 保持旧值）。读取 formatVersion < 10 的工程时，
+// 在该 content 唯一的反序列化入口把正的有声 baseF0Data 乘以存档移调比率
+// PitchShiftSettings::getPitchRatio()，f0Data 保持存档原值；v10 数据已处于同一坐标系，
+// 不再迁移（禁止二次缩放）；单位移调旧档比率 1，不变。
+bool testProjectPersistenceLegacyPitchShiftBaseF0Migration()
+{
+    OpenTune::ProjectPersistence persistence;
+    const auto makeSnapshot = [](int semitone, int cents,
+                                 const std::vector<float>& f0Data,
+                                 const std::vector<float>& baseF0Data) {
+        OpenTune::ProjectSnapshot snapshot;
+        snapshot.header.projectName = "LegacyPitchShift";
+        snapshot.settings.timeSignatureNumerator = 4;
+        snapshot.settings.timeSignatureDenominator = 4;
+        auto& entry = snapshot.contents.emplace_back();
+        entry.contentKey = {DomainKind::StandaloneClip, 1, 0};
+        entry.sourceId = 1;
+        entry.sourceWindow = OpenTune::SourceWindow{1, {}, 0.0, 2.0};
+        entry.pitchShiftSettings.semitone = semitone;
+        entry.pitchShiftSettings.cents = cents;
+        entry.timeGrid.handles.push_back({1, static_cast<uint8_t>(OpenTune::HandleKind::ClipStart), 0.0, 0.0, 0});
+        entry.timeGrid.handles.push_back({2, static_cast<uint8_t>(OpenTune::HandleKind::ClipEnd), 2.0, 2.0, 0});
+        auto& seg = entry.correctionSegments.emplace_back();
+        seg.startFrame = 0;
+        seg.endFrame = static_cast<int>(f0Data.size());
+        seg.source = 2;
+        seg.f0Data = f0Data;
+        seg.baseF0Data = baseF0Data;
+        seg.parametersAuthored = true;
+        return snapshot;
+    };
+    // 旧档形态：版本 9，零静音段不写 SilentGaps 节点（旧写入端语义）。
+    const auto legacyTree = [&persistence](OpenTune::ProjectSnapshot snapshot) {
+        auto tree = persistence.toValueTree(snapshot);
+        tree.setProperty(OpenTune::ProjectPersistence::kProjectFormatVersionAttr, 9, nullptr);
+        auto contentNode = tree.getChildWithName("Contents").getChildWithName("Content");
+        contentNode.removeChild(contentNode.getChildWithName("SilentGaps"), nullptr);
+        return tree;
+    };
+
+    const std::vector<float> archivedF0{440.0f, 0.0f};
+    const std::vector<float> archivedBase{400.0f, 0.0f};
+    const double ratio = std::pow(2.0, 2.0 / 12.0);
+    const float migratedBase = 400.0f * static_cast<float>(ratio);
+
+    const auto legacyLoaded = persistence.fromValueTree(
+        legacyTree(makeSnapshot(2, 0, archivedF0, archivedBase)));
+    if (!expect(legacyLoaded.ok() && legacyLoaded.value().contents.size() == 1
+                    && legacyLoaded.value().contents[0].correctionSegments.size() == 1,
+                "v9 non-identity pitch-shift project loads"))
+        return false;
+    const auto& migratedSegment = legacyLoaded.value().contents[0].correctionSegments.front();
+    if (!expect(migratedSegment.f0Data == archivedF0
+                    && migratedSegment.baseF0Data.size() == 2
+                    && migratedSegment.baseF0Data[1] == 0.0f
+                    && std::abs(migratedSegment.baseF0Data[0] - migratedBase) <= 1e-4f,
+                "v9 legacy baseF0Data migrates by the archived pitch ratio while f0Data is unchanged"))
+        return false;
+
+    // 保存为 v10 后再读：不再二次缩放。
+    juce::TemporaryFile migratedFile(juce::File::getCurrentWorkingDirectory()
+                                         .getChildFile("legacy-pitch-shift-migrated.otproj"));
+    if (!expect(persistence.writeProjectFile(legacyLoaded.value(), migratedFile.getFile()),
+                "write migrated project as v10"))
+        return false;
+    const auto reopened = persistence.readProjectFile(migratedFile.getFile());
+    if (!expect(reopened.ok() && reopened.value().contents.size() == 1
+                    && reopened.value().contents[0].correctionSegments.size() == 1,
+                "migrated v10 project reopens"))
+        return false;
+    const auto& reopenedSegment = reopened.value().contents[0].correctionSegments.front();
+    if (!expect(reopenedSegment.f0Data == archivedF0
+                    && reopenedSegment.baseF0Data.size() == 2
+                    && std::abs(reopenedSegment.baseF0Data[0] - migratedBase) <= 1e-4f,
+                "v10 reopen does not scale baseF0Data a second time"))
+        return false;
+
+    // 单位移调旧档：比率 1，原样保留。
+    const auto identityLoaded = persistence.fromValueTree(
+        legacyTree(makeSnapshot(0, 0, archivedF0, archivedBase)));
+    if (!expect(identityLoaded.ok() && identityLoaded.value().contents.size() == 1
+                    && identityLoaded.value().contents[0].correctionSegments.front().baseF0Data == archivedBase,
+                "identity pitch-shift legacy baseF0Data is unchanged"))
+        return false;
+
+    // v10 新数据：读取不迁移。
+    const auto v10Tree = persistence.toValueTree(makeSnapshot(2, 0, archivedF0, archivedBase));
+    const auto v10Loaded = persistence.fromValueTree(v10Tree);
+    if (!expect(v10Loaded.ok() && v10Loaded.value().contents.size() == 1
+                    && v10Loaded.value().contents[0].correctionSegments.front().baseF0Data == archivedBase,
+                "v10 baseF0Data is not migrated again"))
+        return false;
+
+    return true;
+}
+
 bool testProjectPersistenceReferenceFeaturesProducerVocabulary()
 {
-    if (!expect(OpenTune::ProjectPersistence::kCurrentProjectFormatVersion == 9,
-                "project format version must stay 9"))
+    if (!expect(OpenTune::ProjectPersistence::kCurrentProjectFormatVersion == 10,
+                "project format version must stay 10"))
         return false;
 
     OpenTune::ProjectSnapshot snapshot;
@@ -1651,14 +1900,14 @@ bool testProjectSwitchDropsQueuedF0Completion()
     placement.timelineDurationSeconds = 0.1;
     auto& source = oldOpen.sources.emplace_back();
     source.sourceId = 1;
-    source.sampleRate = 44100.0;
-    source.displayName = "old.wav";
-    source.audioBuffer = std::make_shared<juce::AudioBuffer<float>>(1, 4410);
-    source.audioBuffer->clear();
+    juce::AudioBuffer<float> oldAudio(1, 4410);
+    oldAudio.clear();
+    if (!expect(OpenTuneAudioProcessor::prepareImport(std::move(oldAudio), 44100.0, "old.wav", {},
+                                                      source.preparedImport),
+                "prepare old source")) return false;
     oldOpen.projectFile = juce::File::getCurrentWorkingDirectory().getChildFile("old.otproj");
 
     auto newOpen = oldOpen;
-    newOpen.sources.front().audioBuffer = std::make_shared<juce::AudioBuffer<float>>(*source.audioBuffer);
     newOpen.projectFile = oldOpen.projectFile.getSiblingFile("new.otproj");
     auto& ready = newOpen.snapshot.contents.front();
     constexpr double origin = -0.004;
@@ -1744,6 +1993,126 @@ bool testProjectPersistenceRejectsInvalidTimeSignatures()
     settings.setProperty("timeSignatureNumerator", 64, nullptr);
     settings.setProperty("timeSignatureDenominator", 64, nullptr);
     return expect(persistence.fromValueTree(tree).ok(), "64/64 must remain valid");
+}
+
+bool testMissingMediaRoundTrip()
+{
+    using namespace OpenTune;
+    ProcessorFixture fixture(4);
+    auto& processor = fixture.processor;
+    ProjectSession session(processor, processor.getAppPreferences());
+    ProjectPersistence persistence;
+    juce::TemporaryFile temporary(juce::File::getCurrentWorkingDirectory().getChildFile("project-test"));
+    const auto directory = temporary.getFile();
+    if (!directory.createDirectory().wasOk()) return false;
+    const auto file = directory.getChildFile("missing.otproj");
+    ProjectSnapshot project;
+    auto& source = project.sources.emplace_back();
+    source.sourceId = 17;
+    source.displayName = "voice";
+    source.originalImportPath = directory.getChildFile("voice.wav").getFullPathName();
+    source.relativeMediaPath = "missing_Media/17.wav";
+    auto& content = project.contents.emplace_back();
+    content.contentKey = {DomainKind::StandaloneClip, 23, 0};
+    content.sourceId = 17;
+    content.sourceWindow = SourceWindow{17, {}, 0.0, 1.0};
+    auto& track = project.tracks.emplace_back();
+    track.trackId = 1;
+    auto& placement = track.placements.emplace_back();
+    placement.contentKey = content.contentKey;
+    placement.placementId = 31;
+    placement.timelineDurationSeconds = 1.0;
+    if (!expect(persistence.writeProjectFile(project, file), "write missing media project")) return false;
+    auto prepared = ProjectSession::prepareOpen(file, Language::English);
+    if (!expect(prepared.ok(), "prepare missing media project")) return false;
+    auto opened = session.commitPreparedOpen(std::move(prepared).value(), session.captureOpenCommitPolicy(true));
+    if (!expect(opened.ok() && opened.value().skippedMedia.size() == 1, "report missing media")) return false;
+    const auto retained = [&](const ProjectSnapshot& snap) {
+        return snap.sources.size() == 1 && snap.sources.front().sourceId == 17
+            && snap.sources.front().relativeMediaPath == source.relativeMediaPath
+            && snap.sources.front().originalImportPath == source.originalImportPath
+            && snap.sources.front().displayName == source.displayName
+            && snap.contents.size() == 1 && snap.contents.front().contentKey == content.contentKey
+            && snap.contents.front().sourceId == 17 && snap.tracks.size() > 1
+            && snap.tracks[1].trackId == 1 && snap.tracks[1].placements.size() == 1
+            && snap.tracks[1].placements.front().placementId == 31
+            && snap.tracks[1].placements.front().contentKey == content.contentKey;
+    };
+    auto preparedTask = session.prepareSave(file, ProjectSession::SaveTask::Mode::Save);
+    if (!expect(preparedTask.ok(), "prepare save with missing media")) return false;
+    auto task = std::move(preparedTask).value();
+    if (!expect(retained(task.snapshot) && task.snapshot.sources.front().mediaMissing,
+                "retain unloaded references in snapshot")) return false;
+    if (!expect(ProjectSession::executeSaveToFile(task, ProjectSession::SavePolicy::Replace).ok(),
+                "save project with missing media")) return false;
+    auto saved = persistence.readProjectFile(file);
+    if (!expect(saved.ok() && retained(saved.value()) && !saved.value().sources.front().mediaMissing,
+                "persist references without runtime flag")) return false;
+    SourceStore::CreateSourceRequest request;
+    request.sampleRate = 44100.0;
+    const auto id = processor.getSourceStore()->createSource(request);
+    StandaloneArrangement::Placement added;
+    added.contentKey = processor.getStandaloneContentRepository()->createClip();
+    added.durationSeconds = 1.0;
+    return expect(id > 17 && added.contentKey.objectId > 23
+                  && processor.getStandaloneArrangement()->insertPlacement(1, added) && added.placementId > 31,
+                  "reserve all unloaded IDs");
+}
+
+bool testImmutableProjectMedia()
+{
+    using namespace OpenTune;
+    juce::TemporaryFile temporary(juce::File::getCurrentWorkingDirectory().getChildFile("project-test"));
+    const auto directory = temporary.getFile();
+    ProjectSession::SaveTask task;
+    task.targetFile = directory.getChildFile("song.otproj");
+    task.mediaDirectory = directory.getChildFile("song_Media");
+    if (!task.mediaDirectory.createDirectory().wasOk()) return false;
+    const auto original = task.mediaDirectory.getChildFile("1.wav");
+    const auto replacement = directory.getChildFile("new.wav");
+    const auto writeAudio = [](const juce::File& file, float value) {
+        juce::WavAudioFormat wav;
+        std::unique_ptr<juce::OutputStream> stream = file.createOutputStream();
+        auto writer = wav.createWriterFor(stream, juce::AudioFormatWriterOptions{}
+            .withSampleRate(44100.0).withNumChannels(1).withBitsPerSample(16));
+        juce::AudioBuffer<float> audio(1, 44100);
+        audio.clear();
+        audio.setSample(0, 44099, value);
+        return writer && writer->writeFromAudioSampleBuffer(audio, 0, audio.getNumSamples());
+    };
+    if (!expect(writeAudio(original, 0.25f) && writeAudio(replacement, 0.75f), "write distinct WAVs")) return false;
+    auto& source = task.snapshot.sources.emplace_back();
+    source.sourceId = 1;
+    source.relativeMediaPath = "song_Media/1.wav";
+    ProjectPersistence persistence;
+    juce::MemoryBlock xml, wav;
+    if (!expect(persistence.writeProjectFile(task.snapshot, task.targetFile)
+                && task.targetFile.loadFileAsData(xml) && original.loadFileAsData(wav), "capture legacy project")) return false;
+    source.originalImportPath = replacement.getFullPathName();
+    if (!expect(!ProjectSession::executeSaveToFile(task, ProjectSession::SavePolicy::NoReplace).ok(),
+                "reject existing project")) return false;
+    juce::MemoryBlock savedXml, savedWav;
+    const auto path = source.relativeMediaPath;
+    const auto copied = directory.getChildFile(path);
+    if (!expect(task.targetFile.loadFileAsData(savedXml) && savedXml == xml
+                && original.loadFileAsData(savedWav) && savedWav == wav && copied != original
+                && copied.existsAsFile() && copied.hasIdenticalContentTo(replacement), "preserve legacy bytes")) return false;
+    const auto opens = [&](const juce::String& expected) {
+        auto result = ProjectSession::prepareOpen(task.targetFile, Language::English);
+        return result.ok() && result.value().sources.size() == 1 && result.value().skippedMedia.empty()
+            && result.value().snapshot.sources.front().relativeMediaPath == expected
+            && result.value().sources.front().preparedImport.sourceFilePath == directory.getChildFile(expected).getFullPathName();
+    };
+    if (!expect(opens("song_Media/1.wav"), "open unchanged legacy project")) return false;
+    for (int i = 0; i < 2; ++i) {
+        source.relativeMediaPath.clear();
+        if (!expect(ProjectSession::executeSaveToFile(task, ProjectSession::SavePolicy::Replace).ok()
+                    && source.relativeMediaPath == path && opens(path), "reuse immutable media path")) return false;
+    }
+    source.originalImportPath = original.getFullPathName();
+    return expect(ProjectSession::executeSaveToFile(task, ProjectSession::SavePolicy::Replace).ok()
+                  && source.relativeMediaPath != path && copied.hasIdenticalContentTo(replacement),
+                  "distinct content gets distinct immutable path");
 }
 
 bool testImportFileErrors()
@@ -1912,11 +2281,274 @@ bool testImportErrorMessages()
     return true;
 }
 
+bool testArrangementRevisionOwnership()
+{
+    bool ok = true;
+    StandaloneArrangement arrangement;
+    const auto structure0 = arrangement.getStructureRevision();
+    const auto trackState0 = arrangement.getTrackStateRevision();
+
+    // Insert bumps structure only and assigns a geometry revision.
+    auto first = makePlacement(1, 1.0);
+    auto second = makePlacement(2, 3.0);
+    ok = check(arrangement.insertPlacement(0, first), "insert first") && ok;
+    ok = check(arrangement.getStructureRevision() == structure0 + 1, "insert bumps structureRevision") && ok;
+    ok = check(arrangement.getTrackStateRevision() == trackState0, "insert leaves trackStateRevision") && ok;
+    ok = check(first.placementId != 0 && first.geometryRevision != 0, "insert assigns geometryRevision") && ok;
+    ok = check(arrangement.insertPlacement(0, second), "insert second") && ok;
+    ok = check(arrangement.getStructureRevision() == structure0 + 2, "second insert bumps structureRevision") && ok;
+    ok = check(second.geometryRevision != first.geometryRevision, "each inserted placement gets a new geometryRevision") && ok;
+
+    // Bulk insert bumps once and assigns each placement.
+    auto bulkA = makePlacement(3, 5.0);
+    auto bulkB = makePlacement(4, 6.0);
+    const auto beforeBulk = arrangement.getStructureRevision();
+    std::vector<StandaloneArrangement::Placement> bulk{bulkA, bulkB};
+    ok = check(arrangement.insertPlacements(1, bulk), "bulk insert") && ok;
+    ok = check(arrangement.getStructureRevision() == beforeBulk + 1, "bulk insert bumps structureRevision once") && ok;
+    ok = check(bulk[0].geometryRevision != 0 && bulk[1].geometryRevision != 0
+                   && bulk[0].geometryRevision != bulk[1].geometryRevision,
+               "bulk insert assigns geometry revisions") && ok;
+
+    // Track writes: no-op does not bump; change bumps trackState only.
+    const auto trackState1 = arrangement.getTrackStateRevision();
+    ok = check(arrangement.setTrackMuted(0, false), "mute no-op succeeds") && ok;
+    ok = check(arrangement.getTrackStateRevision() == trackState1, "no-op mute leaves revision") && ok;
+    ok = check(arrangement.setTrackMuted(0, true), "mute change") && ok;
+    ok = check(arrangement.getTrackStateRevision() == trackState1 + 1, "mute bumps trackStateRevision") && ok;
+    ok = check(arrangement.setTrackMuted(0, true), "mute same value") && ok;
+    ok = check(arrangement.getTrackStateRevision() == trackState1 + 1, "repeated mute does not bump") && ok;
+    ok = check(arrangement.setTrackSolo(0, true), "solo change") && ok;
+    ok = check(arrangement.setTrackSolo(0, true), "solo same value") && ok;
+    ok = check(arrangement.getTrackStateRevision() == trackState1 + 2, "solo bumps once") && ok;
+    ok = check(arrangement.setTrackVolume(0, 0.5), "volume change") && ok;
+    ok = check(arrangement.setTrackVolume(0, 0.5), "volume same value") && ok;
+    ok = check(arrangement.getTrackStateRevision() == trackState1 + 3, "volume clamps compare") && ok;
+    ok = check(arrangement.setTrackVolume(0, -1.0), "volume clamps to zero") && ok;
+    ok = check(arrangement.getTrackStateRevision() == trackState1 + 4, "clamped volume change bumps") && ok;
+    ok = check(arrangement.setTrackVolume(0, -5.0), "volume clamp no-op") && ok;
+    ok = check(arrangement.getTrackStateRevision() == trackState1 + 4, "same clamped volume does not bump") && ok;
+    ok = check(arrangement.setTrackColour(0, juce::Colour(0xff112233)), "colour change") && ok;
+    ok = check(arrangement.setTrackColour(0, juce::Colour(0xff112233)), "colour same value") && ok;
+    ok = check(arrangement.getTrackStateRevision() == trackState1 + 5, "colour bumps once") && ok;
+    const auto structureAfterTracks = arrangement.getStructureRevision();
+    const auto visibleBefore = arrangement.getVisibleTrackCount();
+    arrangement.setVisibleTrackCount(visibleBefore + 1);
+    ok = check(arrangement.getTrackStateRevision() == trackState1 + 6, "visible count change bumps trackState") && ok;
+    arrangement.setVisibleTrackCount(visibleBefore + 1);
+    ok = check(arrangement.getTrackStateRevision() == trackState1 + 6, "same visible count does not bump") && ok;
+    arrangement.setVisibleTrackCount(visibleBefore);
+    ok = check(arrangement.getTrackStateRevision() == trackState1 + 7, "visible count restore bumps") && ok;
+    ok = check(arrangement.getStructureRevision() == structureAfterTracks, "visible count leaves structureRevision") && ok;
+
+    // Delete bumps structure; rejected delete does not.
+    const auto structureBeforeDelete = arrangement.getStructureRevision();
+    ok = check(!arrangement.deletePlacementById(0, 999999), "unknown delete fails") && ok;
+    ok = check(arrangement.getStructureRevision() == structureBeforeDelete, "failed delete does not bump") && ok;
+    const auto secondId = second.placementId;
+    ok = check(arrangement.deletePlacementById(0, secondId), "delete second") && ok;
+    ok = check(arrangement.getStructureRevision() == structureBeforeDelete + 1, "delete bumps structureRevision") && ok;
+
+    // Moves: Unchanged does not bump; Applied bumps structure and reassigns geometry for moved placements only.
+    StandaloneArrangement::Placement firstBefore;
+    StandaloneArrangement::Placement bulkBefore;
+    ok = check(arrangement.getPlacementById(0, first.placementId, firstBefore), "read first") && ok;
+    ok = check(arrangement.getPlacementById(1, bulk[0].placementId, bulkBefore), "read bulk") && ok;
+    const auto structureBeforeMove = arrangement.getStructureRevision();
+    ok = check(arrangement.applyPlacementMoves({{0, 0, first.placementId, firstBefore.timelineStartSeconds}})
+                   == StandaloneArrangement::PlacementMoveResult::Unchanged,
+               "same position move is Unchanged") && ok;
+    ok = check(arrangement.getStructureRevision() == structureBeforeMove, "Unchanged move does not bump") && ok;
+    ok = check(arrangement.applyPlacementMoves({{0, 0, first.placementId, 4.0}})
+                   == StandaloneArrangement::PlacementMoveResult::Applied,
+               "move applies") && ok;
+    StandaloneArrangement::Placement firstMoved;
+    StandaloneArrangement::Placement bulkAfterMove;
+    ok = check(arrangement.getPlacementById(0, first.placementId, firstMoved), "read moved") && ok;
+    ok = check(arrangement.getPlacementById(1, bulk[0].placementId, bulkAfterMove), "read untouched") && ok;
+    ok = check(arrangement.getStructureRevision() == structureBeforeMove + 1, "move bumps structureRevision") && ok;
+    ok = check(firstMoved.geometryRevision != firstBefore.geometryRevision, "move reassigns geometryRevision") && ok;
+    ok = check(bulkAfterMove.geometryRevision == bulkBefore.geometryRevision, "move leaves untouched geometryRevision") && ok;
+
+    // Gain: structure only, clamped compare.
+    const auto structureBeforeGain = arrangement.getStructureRevision();
+    ok = check(arrangement.setPlacementGain(0, first.placementId, 1.0f), "gain same value") && ok;
+    ok = check(arrangement.getStructureRevision() == structureBeforeGain, "same gain does not bump") && ok;
+    ok = check(arrangement.setPlacementGain(0, first.placementId, 0.5f), "gain change") && ok;
+    StandaloneArrangement::Placement firstAfterGain;
+    ok = check(arrangement.getPlacementById(0, first.placementId, firstAfterGain), "read gain") && ok;
+    ok = check(arrangement.getStructureRevision() == structureBeforeGain + 1, "gain bumps structureRevision") && ok;
+    ok = check(firstAfterGain.geometryRevision == firstMoved.geometryRevision, "gain leaves geometryRevision") && ok;
+    ok = check(arrangement.setPlacementGain(0, first.placementId, 0.5f), "gain no-op") && ok;
+    ok = check(arrangement.getStructureRevision() == structureBeforeGain + 1, "no-op gain does not bump") && ok;
+
+    // Fade: structure only, idempotent no-op.
+    const auto structureBeforeFade = arrangement.getStructureRevision();
+    ok = check(arrangement.setPlacementFade(0, first.placementId, 0.1, 0.2), "fade change") && ok;
+    ok = check(arrangement.getStructureRevision() == structureBeforeFade + 1, "fade bumps structureRevision") && ok;
+    ok = check(arrangement.setPlacementFade(0, first.placementId, 0.1, 0.2), "fade no-op") && ok;
+    ok = check(arrangement.getStructureRevision() == structureBeforeFade + 1, "no-op fade does not bump") && ok;
+    StandaloneArrangement::Placement firstAfterFade;
+    ok = check(arrangement.getPlacementById(0, first.placementId, firstAfterFade), "read fade") && ok;
+    ok = check(firstAfterFade.geometryRevision == firstMoved.geometryRevision, "fade leaves geometryRevision") && ok;
+
+    // Trim: geometry change reassigns geometryRevision and bumps structure; no-op does not.
+    const auto structureBeforeTrim = arrangement.getStructureRevision();
+    ok = check(arrangement.setPlacementTrim(0, first.placementId, firstAfterFade.clipInSeconds,
+                                            firstAfterFade.durationSeconds),
+               "trim no-op") && ok;
+    ok = check(arrangement.getStructureRevision() == structureBeforeTrim, "no-op trim does not bump") && ok;
+    ok = check(arrangement.setPlacementTrim(0, first.placementId, 0.2, 1.5), "trim change") && ok;
+    StandaloneArrangement::Placement firstAfterTrim;
+    ok = check(arrangement.getPlacementById(0, first.placementId, firstAfterTrim), "read trim") && ok;
+    ok = check(arrangement.getStructureRevision() == structureBeforeTrim + 1, "trim bumps structureRevision") && ok;
+    ok = check(firstAfterTrim.geometryRevision != firstAfterFade.geometryRevision,
+               "trim reassigns geometryRevision") && ok;
+    ok = check(arrangement.setPlacementTrim(0, first.placementId, 0.2, 1.5), "trim same values") && ok;
+    ok = check(arrangement.getStructureRevision() == structureBeforeTrim + 1, "same trim does not bump") && ok;
+
+    // TrimAndTimelineStart: no-op does not bump; geometry change reassigns geometryRevision.
+    const auto structureBeforeTrimStart = arrangement.getStructureRevision();
+    ok = check(arrangement.setPlacementTrimAndTimelineStart(0, first.placementId, 0.2, 1.5,
+                                                            firstAfterTrim.timelineStartSeconds),
+               "trim+start no-op") && ok;
+    ok = check(arrangement.getStructureRevision() == structureBeforeTrimStart, "no-op trim+start does not bump") && ok;
+    ok = check(arrangement.setPlacementTrimAndTimelineStart(0, first.placementId, 0.2, 1.5,
+                                                            firstAfterTrim.timelineStartSeconds + 1.0),
+               "trim+start change") && ok;
+    StandaloneArrangement::Placement firstAfterStart;
+    ok = check(arrangement.getPlacementById(0, first.placementId, firstAfterStart), "read trim+start") && ok;
+    ok = check(arrangement.getStructureRevision() == structureBeforeTrimStart + 1,
+               "trim+start bumps structureRevision") && ok;
+    ok = check(firstAfterStart.geometryRevision != firstAfterTrim.geometryRevision,
+               "trim+start reassigns geometryRevision") && ok;
+
+    // TrimState: fade-only change bumps structure but keeps geometry; geometry change reassigns geometry.
+    const auto structureBeforeState = arrangement.getStructureRevision();
+    ok = check(arrangement.setPlacementTrimState(0, first.placementId, firstAfterStart.clipInSeconds,
+                                                 firstAfterStart.durationSeconds,
+                                                 firstAfterStart.timelineStartSeconds,
+                                                 firstAfterStart.fadeInDuration,
+                                                 firstAfterStart.fadeOutDuration),
+               "trimState no-op") && ok;
+    ok = check(arrangement.getStructureRevision() == structureBeforeState, "no-op trimState does not bump") && ok;
+    ok = check(arrangement.setPlacementTrimState(0, first.placementId, firstAfterStart.clipInSeconds,
+                                                 firstAfterStart.durationSeconds,
+                                                 firstAfterStart.timelineStartSeconds,
+                                                 firstAfterStart.fadeInDuration + 0.05,
+                                                 firstAfterStart.fadeOutDuration),
+               "trimState fade change") && ok;
+    StandaloneArrangement::Placement firstAfterFadeState;
+    ok = check(arrangement.getPlacementById(0, first.placementId, firstAfterFadeState), "read fadeState") && ok;
+    ok = check(arrangement.getStructureRevision() == structureBeforeState + 1,
+               "fade-only trimState bumps structureRevision") && ok;
+    ok = check(firstAfterFadeState.geometryRevision == firstAfterStart.geometryRevision,
+               "fade-only trimState keeps geometryRevision") && ok;
+    ok = check(arrangement.setPlacementTrimState(0, first.placementId, firstAfterFadeState.clipInSeconds + 0.1,
+                                                 firstAfterFadeState.durationSeconds,
+                                                 firstAfterFadeState.timelineStartSeconds,
+                                                 firstAfterFadeState.fadeInDuration,
+                                                 firstAfterFadeState.fadeOutDuration),
+               "trimState geometry change") && ok;
+    StandaloneArrangement::Placement firstAfterGeometryState;
+    ok = check(arrangement.getPlacementById(0, first.placementId, firstAfterGeometryState),
+               "read geometryState") && ok;
+    ok = check(arrangement.getStructureRevision() == structureBeforeState + 2,
+               "geometry trimState bumps structureRevision") && ok;
+    ok = check(firstAfterGeometryState.geometryRevision != firstAfterFadeState.geometryRevision,
+               "geometry trimState reassigns geometryRevision") && ok;
+
+    // Retire/revive bump structure and keep geometryRevision.
+    const auto structureBeforeRetire = arrangement.getStructureRevision();
+    ok = check(arrangement.retirePlacement(0, first.placementId), "retire") && ok;
+    ok = check(!arrangement.retirePlacement(0, first.placementId), "repeated retire rejected") && ok;
+    ok = check(arrangement.getStructureRevision() == structureBeforeRetire + 1, "retire bumps structureRevision") && ok;
+    ok = check(arrangement.revivePlacement(0, first.placementId), "revive") && ok;
+    ok = check(arrangement.getStructureRevision() == structureBeforeRetire + 2, "revive bumps structureRevision") && ok;
+    StandaloneArrangement::Placement revived;
+    ok = check(arrangement.getPlacementById(0, first.placementId, revived), "read revived") && ok;
+    ok = check(revived.geometryRevision == firstAfterGeometryState.geometryRevision,
+               "retire/revive keep geometryRevision") && ok;
+
+    // Remove track and shift bumps structure and trackState and reassigns geometry of shifted placements.
+    StandaloneArrangement nested;
+    auto a = makePlacement(7, 1.0);
+    auto b = makePlacement(8, 2.0);
+    ok = check(nested.insertPlacement(0, a) && nested.insertPlacement(1, b), "nested inserts") && ok;
+    StandaloneArrangement::Placement bBefore;
+    ok = check(nested.getPlacementById(1, b.placementId, bBefore), "read b") && ok;
+    const auto nestedStructure = nested.getStructureRevision();
+    const auto nestedTrackState = nested.getTrackStateRevision();
+    ok = check(!nested.removeTrackAndShift(1, 1), "invalid visibleCount rejected") && ok;
+    ok = check(nested.removeTrackAndShift(0, 2), "remove track and shift") && ok;
+    StandaloneArrangement::Placement bShifted;
+    ok = check(nested.getPlacementById(0, b.placementId, bShifted), "b shifted to track 0") && ok;
+    ok = check(nested.getStructureRevision() == nestedStructure + 1, "removeTrackAndShift bumps structureRevision") && ok;
+    ok = check(nested.getTrackStateRevision() == nestedTrackState + 1, "removeTrackAndShift bumps trackStateRevision") && ok;
+    ok = check(bShifted.geometryRevision != bBefore.geometryRevision, "shift reassigns geometryRevision") && ok;
+
+    // Clear bumps both revisions unconditionally.
+    const auto clearStructure = nested.getStructureRevision();
+    const auto clearTrackState = nested.getTrackStateRevision();
+    nested.clear();
+    ok = check(nested.getStructureRevision() == clearStructure + 1, "clear bumps structureRevision") && ok;
+    ok = check(nested.getTrackStateRevision() == clearTrackState + 1, "clear bumps trackStateRevision") && ok;
+    return ok;
+}
+
+bool testRetryOriginalF0DispatchesStandaloneRefresh()
+{
+    using namespace OpenTune;
+    ProcessorFixture fixture;
+    auto& processor = fixture.processor;
+
+    const ContentKey invalid;
+    if (!expect(!processor.retryOriginalF0(invalid),
+                "retryOriginalF0 must reject an invalid content key")) return false;
+
+    auto* repository = processor.getStandaloneContentRepository();
+    if (!expect(repository != nullptr, "standalone content repository is available")) return false;
+    const auto key = repository->createClip();
+    auto* content = repository->findClip(key);
+    if (!expect(content != nullptr, "created standalone clip exists")) return false;
+    auto audio = std::make_shared<juce::AudioBuffer<float>>(1, 4410);
+    audio->clear();
+    content->applyAudioBuffer(audio, 44100.0);
+    content->applyOriginalF0State(OriginalF0State::Failed);
+
+    auto& extraction = PluginProcessorARALifecycleTestAccess::extraction(processor);
+    juce::WaitableEvent fenceStarted;
+    juce::WaitableEvent releaseFence;
+    const auto fence = extraction.submit(
+        { { DomainKind::StandaloneClip, 999, 0 } },
+        [&](const auto&) {
+            fenceStarted.signal();
+            releaseFence.wait();
+            return F0ExtractionService::Result{};
+        },
+        [](F0ExtractionService::Result&&) {});
+    if (!expect(fence == F0ExtractionService::SubmitResult::Accepted,
+                "enqueue F0 worker fence before retry")) return false;
+    fenceStarted.wait();
+
+    const bool retried = processor.retryOriginalF0(key);
+    const auto snapshot = processor.getContentSnapshot(key);
+    const bool extracting = snapshot && snapshot->originalF0State == OriginalF0State::Extracting;
+    extraction.cancel(F0RequestKey{key});
+    releaseFence.signal();
+
+    if (!expect(retried, "retryOriginalF0 must dispatch the standalone refresh path")) return false;
+    return expect(extracting, "retryOriginalF0 must enter Extracting synchronously");
+}
+
 } // namespace
 
 int main()
 {
     bool passed = testImportErrorMessages()
+        && testArrangementRevisionOwnership()
+        && testMissingMediaRoundTrip()
+        && testImmutableProjectMedia()
         && testImportFileErrors()
         && testExportRejectsUnavailableClip()
         && testExportAbortsOnReadFailure()
@@ -1927,6 +2559,7 @@ int main()
         && testMoveRevealsTheTargetTrack()
         && testTrackVolumeUsesSharedBounds()
         && testPlaybackBorrowRetainsOldViewAndCollectsLatest()
+        && testMixChangesReusePlaybackGeometry()
         && testSelectionSnapshotFollowsTrackIdentityAfterDelete()
         && testTrackDeletionReconcilesPlacementHistory()
         && testDeletedMoveSourceClipsGainHistory()
@@ -1949,7 +2582,9 @@ int main()
         && testProjectPersistenceReferenceFeaturesProducerVocabulary()
         && testProjectAnalysisFileAndSessionRoundTrip()
         && testProjectPersistencePitchOriginRoundTrip()
-        && testProjectSwitchDropsQueuedF0Completion();
+        && testProjectPersistenceLegacyPitchShiftBaseF0Migration()
+        && testProjectSwitchDropsQueuedF0Completion()
+        && testRetryOriginalF0DispatchesStandaloneRefresh();
     if (!passed)
         std::cerr << "StandaloneArrangementMoveTests failed\n";
     return passed ? 0 : 1;

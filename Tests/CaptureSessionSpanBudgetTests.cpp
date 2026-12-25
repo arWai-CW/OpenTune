@@ -2,6 +2,8 @@
 // arm -> processBlock -> tick and inspects the finalized segments' content.
 
 #include "../Source/Plugin/Capture/CaptureSession.h"
+#include "../Source/Utils/PlaybackSampleGeometry.h"
+#include "../Source/Utils/TimeCoordinate.h"
 
 #include <algorithm>
 #include <atomic>
@@ -325,7 +327,8 @@ ProcessorBindings replacementBindings(Counters& counters, OpenTune::PlaybackRead
                                       int& replacements)
 {
     auto bindings = countingBindings(counters);
-    bindings.getPlaybackReadSource = [&source](ContentKey key, OpenTune::PlaybackReadSource& out) {
+    bindings.getPlaybackReadSource = [&source](ContentKey key, double,
+                                               OpenTune::PlaybackReadSource& out) {
         if (key != source.contentKey)
             return false;
         out = source;
@@ -451,7 +454,7 @@ bool testReclaimWaitsForPublishedViewReaders()
 
     OpenTune::PlaybackReadSource source;
     ProcessorBindings bindings;
-    bindings.getPlaybackReadSource = [&source](ContentKey key,
+    bindings.getPlaybackReadSource = [&source](ContentKey key, double,
                                                OpenTune::PlaybackReadSource& out) {
         if (key != source.contentKey || source.contentSnapshot == nullptr)
             return false;
@@ -534,7 +537,7 @@ bool testEditedStillReplacesPlaybackWhileProcessingDoesNot()
     int replaceCalls = 0;
     OpenTune::PlaybackReadSource source;
     ProcessorBindings b;
-    b.getPlaybackReadSource = [&source](ContentKey key,
+    b.getPlaybackReadSource = [&source](ContentKey key, double,
                                         OpenTune::PlaybackReadSource& out) {
         if (key != source.contentKey || source.contentSnapshot == nullptr)
             return false;
@@ -574,6 +577,68 @@ bool testEditedStillReplacesPlaybackWhileProcessingDoesNot()
     const int before = replaceCalls;
     session.processBlock(buffer, 48000 * 2, 48000.0, true);
     return replaceCalls == before;
+}
+
+// replacement 条目按 segment 索引绑定到发布视图：中间的非 Edited 段不会让后续段
+// 错位；多个 Edited 段按创建顺序覆盖，结果与旧线性查找逐值相等。
+bool testReplacementBoundToSegmentIndex()
+{
+    OpenTune::PlaybackReadSource sourceFirst;
+    OpenTune::PlaybackReadSource sourceProcessing;
+    OpenTune::PlaybackReadSource sourceSecond;
+    ProcessorBindings b;
+    b.getPlaybackReadSource = [&](ContentKey key, double,
+                                  OpenTune::PlaybackReadSource& out) {
+        if (key.objectId == 1) { out = sourceFirst; return sourceFirst.contentSnapshot != nullptr; }
+        if (key.objectId == 2) { out = sourceProcessing; return sourceProcessing.contentSnapshot != nullptr; }
+        if (key.objectId == 3) { out = sourceSecond; return sourceSecond.contentSnapshot != nullptr; }
+        return false;
+    };
+    b.replaceWithRendered = [](juce::AudioBuffer<float>& buffer, int start, int count,
+                               const OpenTune::PlaybackReadSource& frozen,
+                               int64_t readStart, double, double) {
+        buffer.copyFrom(0, start, *frozen.canonicalBuffer, 0,
+                        static_cast<int>(readStart), count);
+    };
+    CaptureSession session(std::move(b));
+    session.prepareToPlay(1000.0, 128, 1);
+
+    const auto makePcm = [](int samples, float value) {
+        auto pcm = std::make_shared<juce::AudioBuffer<float>>(1, samples);
+        std::fill_n(pcm->getWritePointer(0), samples, value);
+        return pcm;
+    };
+    session.testInjectEditedSegment(0.0, 0.125, 1, makePcm(125, 0.25f), 1000.0);
+    session.testInjectProcessingSegment(0.032, 0.032, 2, makePcm(32, 0.9f), 1000.0);
+    session.testInjectEditedSegment(0.032, 0.064, 3, makePcm(64, 0.75f), 1000.0);
+
+    const auto bindSource = [&session](uint64_t id, OpenTune::PlaybackReadSource& source) {
+        const auto* seg = findById(session, id);
+        if (seg == nullptr || !seg->content)
+            return false;
+        source.contentKey = seg->contentKey;
+        source.contentSnapshot = seg->content->snapshotContent();
+        source.nativeSource = source.contentSnapshot->nativeSource;
+        source.canonicalBuffer = source.contentSnapshot->audioBuffer;
+        source.canonicalSampleRate = source.contentSnapshot->audioSampleRate;
+        source.firstCanonicalSample = source.contentSnapshot->firstCanonicalSample;
+        return true;
+    };
+    if (!bindSource(1, sourceFirst) || !bindSource(2, sourceProcessing)
+        || !bindSource(3, sourceSecond))
+        return false;
+    session.refreshPublishedReplacementGeometry();
+
+    juce::AudioBuffer<float> buffer(1, 128);
+    for (int s = 0; s < 128; ++s)
+        buffer.setSample(0, s, 0.5f);
+    session.processBlock(buffer, 0, 1000.0, true);
+    for (int s = 0; s < 128; ++s) {
+        const float expected = s < 32 ? 0.25f : (s < 96 ? 0.75f : (s < 125 ? 0.25f : 0.5f));
+        if (buffer.getSample(0, s) != expected)
+            return false;
+    }
+    return true;
 }
 
 bool testStopRequestSurvivesActiveWriter()
@@ -1012,6 +1077,7 @@ bool testProcessingWithCurveCallbacksDiscardOldKey()
         return false;
 
     // 新 key 正常完成 F0 提交后 tick 推进。
+    const int fullRenderAfterTrim = counters.fullRender;
     auto committed = std::make_shared<OpenTune::PitchCurve>();
     committed->setHopSize(64);
     committed->setSampleRate(48000.0);
@@ -1020,7 +1086,8 @@ bool testProcessingWithCurveCallbacksDiscardOldKey()
         return false;
     session.tick();
 
-    return counters.fullRender > 0 && kept->getState() != SegmentState::Failed;
+    return fullRenderAfterTrim > 0 && counters.fullRender == fullRenderAfterTrim
+        && kept->getState() != SegmentState::Failed;
 }
 
 bool testProcessingWithoutCurveRefreshesNewKey()
@@ -1219,6 +1286,611 @@ bool testApplyExternalEditCombinesAllOwners()
     return true;
 }
 
+// Event-driven advance: audio latches / stopCapture wake exactly once, and the
+// message-thread tick that consumes the latch produces the same taken content.
+bool testEventDrivenLatchAndStopWakes()
+{
+    Counters counters;
+    std::atomic<int> wakes{0};
+    ProcessorBindings bindings = countingBindings(counters);
+    bindings.requestAdvance = [&wakes] { wakes.fetch_add(1, std::memory_order_relaxed); };
+    CaptureSession session(std::move(bindings));
+    session.prepareToPlay(48000.0, 256, 2);
+    if (!session.armNewCapture() || wakes.load() != 0)
+        return false;
+
+    // Rewind overlap: last write per host sample wins after event-driven stop.
+    feedBlock(session, 256, 0, true, 0.25f, -0.5f);
+    feedBlock(session, 256, 0, true, 0.75f, 0.125f);
+    const int publishesAfterArm = counters.publishCount;
+    session.stopCapture();
+    if (wakes.load() != 1)
+        return false;  // successful stop wakes once
+    if (counters.publishCount != publishesAfterArm)
+        return false;  // stopCapture transitions; tick publishes
+    session.stopCapture();
+    if (wakes.load() != 1)
+        return false;  // idle stop does not signal
+
+    session.tick();
+    CaptureSegment* seg = nullptr;
+    for (auto& candidate : session.testSegments()) {
+        if (candidate->getState() == SegmentState::Processing)
+            seg = candidate.get();
+    }
+    if (seg == nullptr || !seg->content)
+        return false;
+    const ContentKey key = seg->contentKey;
+    const auto* audio = publishedAudio(*seg);
+    if (audio == nullptr || audio->getNumSamples() != 256)
+        return false;
+    for (int s = 0; s < audio->getNumSamples(); ++s) {
+        if (audio->getSample(0, s) != 0.75f || audio->getSample(1, s) != 0.125f)
+            return false;
+    }
+    const int publishesAfterFinalize = counters.publishCount;
+    if (publishesAfterFinalize <= publishesAfterArm)
+        return false;
+
+    // Render completion event moves Processing -> Edited without a timer.
+    session.onRenderComplete(key);
+    seg = findById(session, key.objectId);
+    if (seg == nullptr || seg->getState() != SegmentState::Edited)
+        return false;
+
+    // Host sample-rate change latches once (writer released first) and tick ends the take.
+    wakes.store(0);
+    if (!session.armNewCapture())
+        return false;
+    feedBlock(session, 256, 10000, true, 0.5f, 0.5f, 48000.0);
+    feedBlock(session, 256, 10256, true, 0.5f, 0.5f, 44100.0);
+    if (wakes.load() != 1)
+        return false;
+    feedBlock(session, 256, 10512, true, 0.5f, 0.5f, 44100.0);
+    if (wakes.load() != 1)
+        return false;
+    session.tick();
+    for (auto& candidate : session.testSegments()) {
+        if (candidate->getState() == SegmentState::Capturing
+            || candidate->getState() == SegmentState::Pending)
+            return false;
+    }
+
+    // Host stop transition latches once without any timer.
+    wakes.store(0);
+    if (!session.armNewCapture())
+        return false;
+    feedBlock(session, 256, 20000, true, 0.5f, 0.5f, 48000.0);
+    feedBlock(session, 256, 20256, false, 0.5f, 0.5f, 48000.0);
+    if (wakes.load() != 1)
+        return false;
+    feedBlock(session, 256, 20512, false, 0.5f, 0.5f, 48000.0);
+    if (wakes.load() != 1)
+        return false;
+    session.tick();
+    for (auto& candidate : session.testSegments()) {
+        if (candidate->getState() == SegmentState::Capturing
+            || candidate->getState() == SegmentState::Pending)
+            return false;
+    }
+
+    // Zero-sample stop block still latches the host stop transition before any
+    // buffer-size early return; a later stop block must not signal again.
+    wakes.store(0);
+    if (!session.armNewCapture())
+        return false;
+    feedBlock(session, 256, 30000, true, 0.5f, 0.5f, 48000.0);
+    juce::AudioBuffer<float> emptyStop(2, 0);
+    session.processBlock(emptyStop, 30256, 48000.0, false);
+    if (wakes.load() != 1)
+        return false;
+    feedBlock(session, 256, 30256, false, 0.5f, 0.5f, 48000.0);
+    if (wakes.load() != 1)
+        return false;
+    session.tick();
+    for (auto& candidate : session.testSegments()) {
+        if (candidate->getState() == SegmentState::Capturing
+            || candidate->getState() == SegmentState::Pending)
+            return false;
+    }
+
+    // Span budget exhaustion latches once; stopCapture on the exhausted take does not signal.
+    Counters budgetCounters;
+    std::atomic<int> budgetWakes{0};
+    ProcessorBindings budgetBindings = countingBindings(budgetCounters);
+    budgetBindings.requestAdvance = [&budgetWakes] { budgetWakes.fetch_add(1, std::memory_order_relaxed); };
+    CaptureSession budgetSession(std::move(budgetBindings));
+    budgetSession.prepareToPlay(48000.0, 512, 2);
+    budgetSession.testSetSpanCapacityOverride(2);
+    if (!budgetSession.armNewCapture())
+        return false;
+    feedBlock(budgetSession, 512, 0, true);
+    feedBlock(budgetSession, 512, 100000, true);
+    feedBlock(budgetSession, 512, 200000, true);
+    if (budgetWakes.load() != 1)
+        return false;
+    feedBlock(budgetSession, 512, 200512, true);
+    budgetSession.stopCapture();
+    if (budgetWakes.load() != 1)
+        return false;
+    budgetSession.tick();
+    for (auto& candidate : budgetSession.testSegments()) {
+        if (candidate->getState() == SegmentState::Capturing
+            || candidate->getState() == SegmentState::Pending)
+            return false;
+    }
+    return budgetCounters.publishCount == 0;
+}
+
+// ─── E5 旧 timerCallback oracle ────────────────────────────────────────────
+// 旧实现原样（git 1c57cb7f^ Source/PluginProcessor.cpp:3117-3133）：
+//   void OpenTuneAudioProcessor::syncProcessorTimer()
+//   {
+//       const bool shouldRun = (captureSession_ != nullptr) || externalEditSessionActive();
+//       if (shouldRun && !isTimerRunning()) startTimerHz(30);
+//       else if (!shouldRun && isTimerRunning()) stopTimer();
+//   }
+//   void OpenTuneAudioProcessor::timerCallback()
+//   {
+//       collectPlaybackSnapshots();
+//       if (auto* session = getCaptureSession())
+//           session->tick();
+//       pollReturnedExternalEdit();
+//   }
+// 30Hz timer 每周期无条件推进采集会话，不依赖 latch；collectPlaybackSnapshots() 只发布
+// 播放快照，pollReturnedExternalEdit() 只处理外部编辑返回，二者都不进入 CaptureSession，
+// 所以逐值对拍只保留旧回调里“存在会话即 tick()”的控制流。
+void legacyVst3TimerCallbackTick(CaptureSession* session)
+{
+    if (auto* captureSession = session)
+        captureSession->tick();
+}
+
+struct CaptureObservation
+{
+    struct Segment
+    {
+        ContentKey key;
+        SegmentState state = SegmentState::Pending;
+        int64_t hostStart = 0;
+        int64_t hostSampleCount = 0;
+        std::vector<float> channel0;
+        std::vector<float> channel1;
+
+        bool operator==(const Segment& rhs) const
+        {
+            return key == rhs.key && state == rhs.state && hostStart == rhs.hostStart
+                && hostSampleCount == rhs.hostSampleCount && channel0 == rhs.channel0
+                && channel1 == rhs.channel1;
+        }
+    };
+
+    std::vector<Segment> segments;
+    std::vector<std::pair<ContentKey, bool>> publishedReplacements;
+
+    bool operator==(const CaptureObservation& rhs) const
+    {
+        return segments == rhs.segments && publishedReplacements == rhs.publishedReplacements;
+    }
+};
+
+CaptureObservation observeCapture(const CaptureSession& session)
+{
+    CaptureObservation observation;
+    for (const auto& seg : session.testSegments()) {
+        CaptureObservation::Segment item;
+        item.key = seg->contentKey;
+        item.state = seg->getState();
+        item.hostStart = seg->hostStartSample.load(std::memory_order_acquire);
+        item.hostSampleCount = seg->hostSampleCount.load(std::memory_order_acquire);
+        if (seg->content) {
+            const auto& buffer = seg->content->content().audioBuffer;
+            if (buffer != nullptr) {
+                if (buffer->getNumChannels() > 0)
+                    item.channel0.assign(buffer->getReadPointer(0),
+                                         buffer->getReadPointer(0) + buffer->getNumSamples());
+                if (buffer->getNumChannels() > 1)
+                    item.channel1.assign(buffer->getReadPointer(1),
+                                         buffer->getReadPointer(1) + buffer->getNumSamples());
+            }
+        }
+        observation.segments.push_back(std::move(item));
+    }
+
+    auto reader = session.testHoldPublishedView();
+    if (reader) {
+        for (size_t i = 0; i < reader->snapshot.size(); ++i)
+            observation.publishedReplacements.emplace_back(
+                reader->snapshot[i]->contentKey, reader->replacements[i].has_value());
+    }
+    return observation;
+}
+
+// 旧 30Hz timer 的无条件 tick 与新事件推进（latch -> requestAdvance -> 阻塞唤醒线程
+// -> 消息线程 tick）逐值对拍：旧实现驱动期望，覆盖播放中 / 停止 / 后台处理中 /
+// 渲染完成 / 采样率变化 / 零样本停止块 / 预算耗尽。
+bool testLegacyTimerCallbackOracleMatchesEventAdvance()
+{
+    Counters oracleCounters;
+    Counters eventCounters;
+    ProcessorBindings oracleBindings = countingBindings(oracleCounters);
+    ProcessorBindings eventBindings = countingBindings(eventCounters);
+
+    std::atomic<bool> advancePending{false};
+    std::atomic<int> eventWakes{0};
+    eventBindings.requestAdvance = [&] {
+        advancePending.store(true, std::memory_order_release);
+        eventWakes.fetch_add(1, std::memory_order_relaxed);
+    };
+
+    CaptureSession oracleSession(std::move(oracleBindings));
+    CaptureSession eventSession(std::move(eventBindings));
+    oracleSession.prepareToPlay(48000.0, 256, 2);
+    eventSession.prepareToPlay(48000.0, 256, 2);
+
+    // 旧路径：每个 30Hz 周期无条件运行旧 timerCallback 的采集分支。
+    // 新路径：requestAdvance 只置位推进事件；真实插件由 CaptureAdvanceWake 阻塞线程唤醒后
+    // 经 scheduleCaptureAdvanceOnMessageThread() 投递回消息线程，这里在消息线程消费事件并 tick。
+    const auto deliverMessageThreadAdvance = [&] {
+        if (advancePending.exchange(false, std::memory_order_acq_rel))
+            eventSession.tick();
+    };
+    const auto periodicTick = [&] {
+        legacyVst3TimerCallbackTick(&oracleSession);
+        deliverMessageThreadAdvance();
+    };
+    const auto observationsMatch = [&] {
+        return observeCapture(oracleSession) == observeCapture(eventSession)
+            && oracleCounters.publishCount == eventCounters.publishCount;
+    };
+    const auto armBoth = [&] { return oracleSession.armNewCapture() && eventSession.armNewCapture(); };
+    const auto feedBoth = [&](int numSamples, int64_t hostSample, bool playing,
+                              float left, float right, double rate = 48000.0) {
+        feedBlock(oracleSession, numSamples, hostSample, playing, left, right, rate);
+        feedBlock(eventSession, numSamples, hostSample, playing, left, right, rate);
+    };
+
+    // 1) 播放中：无 latch，新路径每周期无 tick；旧路径无条件 tick，二者一致。
+    if (!armBoth())
+        return false;
+    for (int i = 0; i < 4; ++i) {
+        feedBoth(256, i * 256, true, 0.25f + 0.1f * i, -0.5f - 0.05f * i);
+        periodicTick();
+    }
+    if (eventWakes.load() != 0 || !observationsMatch())
+        return false;
+
+    // 2) 宿主停止：latch 只唤醒一次；tick 后新路径与旧周期逐值一致。
+    feedBoth(256, 1024, false, 0.75f, 0.125f);
+    if (eventWakes.load() != 1 || !observationsMatch())
+        return false;
+    periodicTick();
+    if (!observationsMatch())
+        return false;
+    feedBoth(256, 1280, false, 0.5f, 0.5f);
+    if (eventWakes.load() != 1)
+        return false;
+    periodicTick();
+    if (!observationsMatch())
+        return false;
+
+    // 3) 渲染完成：真实插件在 onRenderComplete 后调用 scheduleCaptureAdvanceOnMessageThread()
+    //    投递消息线程事件（不是音频线程直接 tick）；这里置位同一推进事件后由消息线程消费。
+    ContentKey completedKey;
+    for (const auto& seg : oracleSession.testSegments()) {
+        if (seg->getState() == SegmentState::Processing)
+            completedKey = seg->contentKey;
+    }
+    if (!completedKey.isValid())
+        return false;
+    oracleSession.onRenderComplete(completedKey);
+    eventSession.onRenderComplete(completedKey);
+    advancePending.store(true, std::memory_order_release);
+    periodicTick();
+    if (!observationsMatch())
+        return false;
+    bool edited = false;
+    for (const auto& seg : oracleSession.testSegments())
+        edited = edited || seg->getState() == SegmentState::Edited;
+    if (!edited)
+        return false;
+
+    // 4) 后台处理中：用户停止先进入 Pending，下一次 tick 才 finalize。
+    if (!armBoth())
+        return false;
+    eventWakes.store(0);
+    feedBoth(256, 5000, true, 0.25f, -0.25f);
+    periodicTick();
+    if (!observationsMatch())
+        return false;
+    oracleSession.stopCapture();
+    eventSession.stopCapture();
+    if (eventWakes.load() != 1 || !observationsMatch())
+        return false;
+    periodicTick();
+    if (!observationsMatch())
+        return false;
+
+    // 5) 采样率变化：latch 一次，tick 结束 take。
+    if (!armBoth())
+        return false;
+    eventWakes.store(0);
+    feedBoth(256, 10000, true, 0.5f, 0.5f, 48000.0);
+    feedBoth(256, 10256, true, 0.5f, 0.5f, 44100.0);
+    if (eventWakes.load() != 1)
+        return false;
+    periodicTick();
+    if (!observationsMatch())
+        return false;
+    feedBoth(256, 10512, true, 0.5f, 0.5f, 44100.0);
+    if (eventWakes.load() != 1)
+        return false;
+
+    // 6) 零样本宿主停止块：tick 前先 latch，一次且后续停止块不再唤醒。
+    if (!armBoth())
+        return false;
+    eventWakes.store(0);
+    feedBoth(256, 20000, true, 0.25f, -0.5f);
+    {
+        juce::AudioBuffer<float> emptyStop(2, 0);
+        oracleSession.processBlock(emptyStop, 20256, 48000.0, false);
+        eventSession.processBlock(emptyStop, 20256, 48000.0, false);
+    }
+    if (eventWakes.load() != 1)
+        return false;
+    feedBoth(256, 20256, false, 0.5f, 0.5f);
+    if (eventWakes.load() != 1)
+        return false;
+    periodicTick();
+    if (!observationsMatch())
+        return false;
+
+    // 7) 预算耗尽：latch 一次，整段丢弃，旧周期与新推进结果一致。
+    oracleSession.testSetSpanCapacityOverride(2);
+    eventSession.testSetSpanCapacityOverride(2);
+    if (!armBoth())
+        return false;
+    eventWakes.store(0);
+    feedBoth(256, 30000, true, 0.5f, 0.5f);
+    feedBoth(256, 130000, true, 0.5f, 0.5f);
+    feedBoth(256, 230000, true, 0.5f, 0.5f);
+    if (eventWakes.load() != 1)
+        return false;
+    periodicTick();
+    if (!observationsMatch())
+        return false;
+    oracleSession.stopCapture();
+    eventSession.stopCapture();
+    if (eventWakes.load() != 1)
+        return false;
+    periodicTick();
+    return observationsMatch();
+}
+
+// ─── E2 旧 contentKey 线性查找 oracle ───────────────────────────────────────
+// 旧实现原样（git 1c57cb7f^ Source/Plugin/Capture/CaptureSession.cpp:295-337）：
+//   if (!bindings_.replaceWithRendered || view->replacements.empty())
+//       return;
+//   for (auto* seg : view->snapshot) {
+//       if (seg->getState() != SegmentState::Edited)
+//           continue;
+//       const SegmentsView::Replacement* replacement = nullptr;
+//       for (const auto& entry : view->replacements) {
+//           if (entry.contentKey == seg->contentKey) {
+//               replacement = &entry;
+//               break;
+//           }
+//       }
+//       if (replacement == nullptr || replacement->placement.playbackRate != hostSampleRate)
+//           continue;
+//       ... 区间求交、replaceWithRendered ...
+//   }
+// 旧视图的 replacements 是带 contentKey 的扁平条目：发布时不按状态过滤，因此 Processing
+// 等有来源的段也会出现在条目里，由旧查找逐个按 key 命中；新实现改为 snapshot 同索引槽位。
+struct LegacyReplacementEntry
+{
+    ContentKey contentKey;
+    OpenTune::Capture::SegmentsView::Replacement replacement;
+};
+
+void legacyApplyReplacementPass(const OpenTune::Capture::SegmentsView& view,
+                                const std::vector<LegacyReplacementEntry>& entries,
+                                juce::AudioBuffer<float>& buffer,
+                                int64_t blockStart,
+                                int64_t blockEnd,
+                                double hostSampleRate,
+                                const std::function<void(juce::AudioBuffer<float>&, int, int,
+                                                         const OpenTune::PlaybackReadSource&,
+                                                         int64_t, double, double)>& renderReplacement)
+{
+    if (entries.empty())
+        return;
+
+    for (auto* seg : view.snapshot) {
+        if (seg->getState() != SegmentState::Edited)
+            continue;
+
+        const LegacyReplacementEntry* replacement = nullptr;
+        for (const auto& entry : entries) {
+            if (entry.contentKey == seg->contentKey) {
+                replacement = &entry;
+                break;
+            }
+        }
+        if (replacement == nullptr
+            || replacement->replacement.placement.playbackRate != hostSampleRate)
+            continue;
+
+        const auto overlap = OpenTune::PlaybackSampleGeometry::intersect(
+            OpenTune::PlaybackSampleGeometry::hostPlaybackSpan(
+                replacement->replacement.placement),
+            {blockStart, blockEnd});
+        if (overlap.empty())
+            continue;
+
+        const int destStart = static_cast<int>(overlap.begin - blockStart);
+        const int overlapNumSamples = static_cast<int>(overlap.end - overlap.begin);
+        const int64_t readStartSample =
+            overlap.begin - replacement->replacement.placement.offsetSamples;
+        const double outputStartSeconds = replacement->replacement.outputAnchorSeconds
+            + OpenTune::TimeCoordinate::samplesToSeconds(
+                overlap.begin - replacement->replacement.placement.playbackBeginSample,
+                hostSampleRate);
+        renderReplacement(buffer, destStart, overlapNumSamples, replacement->replacement.source,
+                          readStartSample, outputStartSeconds, hostSampleRate);
+    }
+}
+
+bool testReplacementIndexMatchesLinearKeyLookupOracle()
+{
+    OpenTune::PlaybackReadSource sourceFirst;
+    OpenTune::PlaybackReadSource sourceProcessing;
+    OpenTune::PlaybackReadSource sourceSecond;
+    OpenTune::PlaybackReadSource sourceLast;
+
+    const auto renderReplacement = [](juce::AudioBuffer<float>& buffer, int start, int count,
+                                      const OpenTune::PlaybackReadSource& frozen,
+                                      int64_t readStart, double, double) {
+        buffer.copyFrom(0, start, *frozen.canonicalBuffer, 0,
+                        static_cast<int>(readStart), count);
+    };
+
+    ProcessorBindings b;
+    b.getPlaybackReadSource = [&](ContentKey key, double,
+                                  OpenTune::PlaybackReadSource& out) {
+        if (key.objectId == 1) { out = sourceFirst; return sourceFirst.contentSnapshot != nullptr; }
+        if (key.objectId == 2) { out = sourceProcessing; return sourceProcessing.contentSnapshot != nullptr; }
+        if (key.objectId == 3) { out = sourceSecond; return sourceSecond.contentSnapshot != nullptr; }
+        if (key.objectId == 5) { out = sourceLast; return sourceLast.contentSnapshot != nullptr; }
+        return false;  // id 4: Edited without a playable source -> miss
+    };
+    b.replaceWithRendered = renderReplacement;
+    CaptureSession session(std::move(b));
+    session.prepareToPlay(1000.0, 128, 1);
+
+    const auto makePcm = [](int samples, float value) {
+        auto pcm = std::make_shared<juce::AudioBuffer<float>>(1, samples);
+        std::fill_n(pcm->getWritePointer(0), samples, value);
+        return pcm;
+    };
+    session.testInjectEditedSegment(0.0, 0.125, 1, makePcm(125, 0.25f), 1000.0);
+    session.testInjectProcessingSegment(0.032, 0.032, 2, makePcm(32, 0.9f), 1000.0);
+    session.testInjectEditedSegment(0.032, 0.064, 3, makePcm(64, 0.75f), 1000.0);
+    session.testInjectEditedSegment(0.064, 0.064, 4, makePcm(64, 0.6f), 1000.0);
+    session.testInjectEditedSegment(0.128, 0.064, 5, makePcm(64, 0.4f), 1000.0);
+
+    const auto bindSource = [&session](uint64_t id, OpenTune::PlaybackReadSource& source) {
+        const auto* seg = findById(session, id);
+        if (seg == nullptr || !seg->content)
+            return false;
+        source.contentKey = seg->contentKey;
+        source.contentSnapshot = seg->content->snapshotContent();
+        source.nativeSource = source.contentSnapshot->nativeSource;
+        source.canonicalBuffer = source.contentSnapshot->audioBuffer;
+        source.canonicalSampleRate = source.contentSnapshot->audioSampleRate;
+        source.firstCanonicalSample = source.contentSnapshot->firstCanonicalSample;
+        return true;
+    };
+    if (!bindSource(1, sourceFirst) || !bindSource(2, sourceProcessing)
+        || !bindSource(3, sourceSecond) || !bindSource(5, sourceLast))
+        return false;
+    session.refreshPublishedReplacementGeometry();
+
+    auto view = session.testHoldPublishedView();
+    if (!view)
+        return false;
+
+    // 旧扁平条目按 segment 身份配对（不依赖新实现的槽位顺序），覆盖命中、未命中、
+    // 多 content、非 Edited 跳过四类。
+    std::vector<LegacyReplacementEntry> legacyEntries;
+    int hits = 0;
+    int misses = 0;
+    int skippedNonEdited = 0;
+    for (const auto& seg : session.testSegments()) {
+        const auto slot = std::find(view->snapshot.begin(), view->snapshot.end(), seg.get());
+        if (slot == view->snapshot.end())
+            return false;
+        const size_t index = static_cast<size_t>(slot - view->snapshot.begin());
+        if (seg->getState() == SegmentState::Edited) {
+            if (view->replacements[index])
+                ++hits;
+            else
+                ++misses;
+        } else {
+            ++skippedNonEdited;
+        }
+        if (view->replacements[index])
+            legacyEntries.push_back({seg->contentKey, *view->replacements[index]});
+    }
+    if (hits != 3 || misses != 1 || skippedNonEdited != 1)
+        return false;
+
+    // 逐值对拍：旧线性查找驱动期望 buffer，新索引槽位由生产 processBlock 输出。
+    const auto compareBlock = [&](int64_t blockStart, int numSamples, double hostSampleRate) {
+        juce::AudioBuffer<float> expected(1, numSamples);
+        juce::AudioBuffer<float> actual(1, numSamples);
+        for (int s = 0; s < numSamples; ++s) {
+            expected.setSample(0, s, 0.5f);
+            actual.setSample(0, s, 0.5f);
+        }
+        legacyApplyReplacementPass(*view, legacyEntries, expected, blockStart,
+                                   blockStart + numSamples, hostSampleRate, renderReplacement);
+        session.processBlock(actual, blockStart, hostSampleRate, true);
+        for (int s = 0; s < numSamples; ++s) {
+            if (actual.getSample(0, s) != expected.getSample(0, s))
+                return false;
+        }
+        // 场景非空转：命中样本被来源值覆盖、未命中与空隙保留输入。
+        if (hostSampleRate == 1000.0 && blockStart == 0) {
+            // id1 0..125；id3 32..96 覆盖前者；id4 64..128 无来源未命中，
+            // 100/126 仍显示 id1 尾部与空隙输入。
+            if (expected.getSample(0, 0) != 0.25f || expected.getSample(0, 50) != 0.75f
+                || expected.getSample(0, 100) != 0.25f || expected.getSample(0, 126) != 0.5f)
+                return false;
+        }
+        if (hostSampleRate == 1000.0 && blockStart == 96) {
+            // id1 尾部 96..125 仍覆盖；id4 无来源未命中；id5 从 128 起命中。
+            if (expected.getSample(0, 0) != 0.25f || expected.getSample(0, 28) != 0.25f
+                || expected.getSample(0, 32) != 0.4f)
+                return false;
+        }
+        return true;
+    };
+
+    // 边界：整块覆盖、跨段起点/终点、段尾半开区间、速率不匹配全部跳过。
+    if (!compareBlock(0, 128, 1000.0) || !compareBlock(96, 96, 1000.0)
+        || !compareBlock(0, 128, 2000.0))
+        return false;
+
+    // 空条目：所有 Edited 段都没有可播放来源时旧实现提前返回，结果等于输入。
+    ProcessorBindings emptyBindings;
+    emptyBindings.replaceWithRendered = renderReplacement;
+    CaptureSession emptySession(std::move(emptyBindings));
+    emptySession.prepareToPlay(1000.0, 128, 1);
+    emptySession.testInjectEditedSegment(0.0, 0.125, 7, makePcm(125, 0.25f), 1000.0);
+    emptySession.refreshPublishedReplacementGeometry();
+    auto emptyView = emptySession.testHoldPublishedView();
+    if (!emptyView)
+        return false;
+    if (std::any_of(emptyView->replacements.begin(), emptyView->replacements.end(),
+                    [](const auto& slot) { return slot.has_value(); }))
+        return false;
+    juce::AudioBuffer<float> emptyExpected(1, 128);
+    juce::AudioBuffer<float> emptyActual(1, 128);
+    for (int s = 0; s < 128; ++s) {
+        emptyExpected.setSample(0, s, 0.5f);
+        emptyActual.setSample(0, s, 0.5f);
+    }
+    legacyApplyReplacementPass(*emptyView, {}, emptyExpected, 0, 128, 1000.0, renderReplacement);
+    emptySession.processBlock(emptyActual, 0, 1000.0, true);
+    for (int s = 0; s < 128; ++s) {
+        if (emptyActual.getSample(0, s) != emptyExpected.getSample(0, s)
+            || emptyActual.getSample(0, s) != 0.5f)
+            return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -1260,6 +1932,10 @@ int main()
     }
     if (!testEditedStillReplacesPlaybackWhileProcessingDoesNot()) {
         std::fputs("FAIL: Edited replaces playback, Processing does not\n", stderr);
+        ++failed;
+    }
+    if (!testReplacementBoundToSegmentIndex()) {
+        std::fputs("FAIL: replacement is bound to segment index\n", stderr);
         ++failed;
     }
     if (!testConcurrentArmStopProcessStress()) {
@@ -1316,6 +1992,20 @@ int main()
     }
     if (!testApplyExternalEditCombinesAllOwners()) {
         std::fputs("FAIL: applyExternalEdit combines all owners in one commit\n", stderr);
+        ++failed;
+    }
+    if (!testEventDrivenLatchAndStopWakes()) {
+        std::fputs("FAIL: event-driven latch/stop wakes once and tick matches old path\n", stderr);
+        ++failed;
+    }
+    if (!testLegacyTimerCallbackOracleMatchesEventAdvance()) {
+        std::fputs("FAIL: legacy 30Hz timerCallback oracle matches event-driven advance\n",
+                   stderr);
+        ++failed;
+    }
+    if (!testReplacementIndexMatchesLinearKeyLookupOracle()) {
+        std::fputs("FAIL: replacement index lookup matches legacy linear contentKey oracle\n",
+                   stderr);
         ++failed;
     }
     if (failed == 0) {

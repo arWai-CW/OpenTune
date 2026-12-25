@@ -258,6 +258,46 @@ std::unordered_map<juce::String, BackupAnalysisEvidence> loadNewestBackupAnalysi
 
         for (int i = 0; i < bindingCount; ++i)
         {
+            if (version >= AraContentArchive::kVersion)
+            {
+                const int idLength = buffered.readInt();
+                if (buffered.isExhausted() || idLength <= 0
+                    || idLength > maxEvidenceBytes)
+                    break;
+                juce::MemoryBlock idBytes(static_cast<size_t>(idLength));
+                if (buffered.read(idBytes.getData(), idLength) != idLength)
+                    break;
+                const auto archivedId = juce::String::fromUTF8(
+                    static_cast<const char*>(idBytes.getData()), idLength);
+                const int payloadLength = buffered.readInt();
+                if (payloadLength < 0 || payloadLength > maxEvidenceBytes)
+                    break;
+                juce::MemoryBlock payload(static_cast<size_t>(payloadLength));
+                if (buffered.read(payload.getData(), payloadLength) != payloadLength)
+                    break;
+                auto decoded = AraContentArchive::restoreAudioModificationContentBinary(payload);
+                if (!decoded.has_value())
+                    continue;
+                BackupAnalysisEvidence evidence;
+                evidence.parentSourcePersistentId = decoded->window.sourcePersistentId;
+                evidence.windowStartSeconds = decoded->window.startSeconds;
+                evidence.windowEndSeconds = decoded->window.endSeconds;
+                const auto f0State = decoded->content.analysis.originalF0State;
+                evidence.analysisEvidence = decoded->analysisContinuationPending
+                    || f0State == OriginalF0State::Extracting
+                    || f0State == OriginalF0State::Ready;
+                if (decoded->originalF0InputStamp.has_value())
+                {
+                    evidence.numSamples = decoded->originalF0InputStamp->numSamples;
+                    evidence.numChannels = decoded->originalF0InputStamp->numChannels;
+                    evidence.sourceSampleRate = decoded->originalF0InputStamp->sourceSampleRate;
+                }
+                if (archivedId.isNotEmpty() && evidence.analysisEvidence
+                    && evidence.parentSourcePersistentId.isNotEmpty())
+                    result[archivedId] = evidence;
+                continue;
+            }
+
             const auto archivedId = buffered.readString();
             const auto xmlString = buffered.readString();
             if (buffered.isExhausted())

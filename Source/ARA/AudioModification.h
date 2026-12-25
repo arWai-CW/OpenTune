@@ -4,6 +4,7 @@
 #include "../Content/ContentKey.h"
 #include "../Content/ContentState.h"
 #include "../Content/EditableContentSnapshot.h"
+#include "../Content/NoteIndex.h"
 #include "../Content/OriginalF0InputStamp.h"
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <cstdint>
@@ -18,6 +19,7 @@ enum class AudioModificationBirthState
 {
     Empty,
     WaitingForSource,
+    Materializing,
     Ready,
     Failed
 };
@@ -36,6 +38,8 @@ struct AudioModification
     std::optional<ContentState> content;
     std::optional<OriginalF0InputStamp> originalF0InputStamp;
     std::optional<bool> referenceHarmony;
+    // 跨权限/undo 中断或 F0-only 恢复期间保留 F0 欠账的继续标记；仅完整 birth
+    // 进入 Extracting、F0 完成/失败、clearOriginalAnalysis（含内容/形状失效）时清零。
     bool analysisContinuationPending{false};
     // 本輪分析是否由使用者顯式觸發（重新分析 / Read）。sticky：只在
     // commitF0Completion 落地時清除，內部的 continuation re-birth 不清除，
@@ -52,7 +56,11 @@ struct AudioModification
     // 内容保持缺席，由下一次 source 属性更新重试。
     void attachSource(const AudioSource& source);
     void revokeAnalysisReception() noexcept;
+    // 权限/undo 挂起接收：保留“F0 仍欠账”的继续标记，供重新授权后继续分析。
+    void suspendAnalysisReception() noexcept;
     void clearOriginalAnalysis();
+    /** Restores archived content in place (content replacement): drops caches keyed on the old content. */
+    void adoptRestoredContent(ContentState restored);
     void registerNoteTopologyInitialization(bool notesPrimary) noexcept;
     bool hasReadyOriginalF0() const;
     bool isRenderable() const noexcept;
@@ -77,6 +85,8 @@ public:
     void submitSilentGaps(std::vector<SilentGap> gaps);
     void applyOriginalF0State(OriginalF0State state);
     void applyOriginalF0FailureReason(std::string reason);
+
+    mutable NoteIndexCache noteIndexCache_;
 };
 
 } // namespace OpenTune

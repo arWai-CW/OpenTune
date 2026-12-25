@@ -48,11 +48,6 @@ public:
         config.modelDirectory = modelDir_;
         config.backend = AccelerationDetector::getInstance().getSelection();
         config.selectionRevision = selectionRevision_;
-        if (cpuFallbackSticky_)
-        {
-            config.backend.backend = AccelerationDetector::AccelBackend::CPU;
-            config.backend.dmlAdapterIndex = 0;
-        }
         return config;
     }
 
@@ -67,8 +62,12 @@ public:
         int* actualHopSize = nullptr,
         int* actualSampleRate = nullptr,
         std::string* actualBackend = nullptr,
-        bool* referenceHarmony = nullptr)
+        bool* referenceHarmony = nullptr,
+        bool* gpuInferenceFailed = nullptr)
     {
+        if (gpuInferenceFailed != nullptr)
+            *gpuInferenceFailed = false;
+
         // 同一 Session 只允许一次 Run。已取消的 waiter 不占用执行槽位。
         auto lease = std::make_shared<RunLease>();
         lease->ownerState = std::move(ownerState);
@@ -128,13 +127,10 @@ public:
             extractorModel_ = model;
         }
 
-        auto* fcpe = dynamic_cast<FCPEExtractor*>(extractor.get());
-        const auto backendInUse = [&] {
-            return fcpe != nullptr && !fcpe->isGpuActive()
-                ? AccelerationDetector::AccelBackend::CPU : config.backend.backend;
-        };
+        const auto runBackend = !extractor->isGpuActive()
+            ? AccelerationDetector::AccelBackend::CPU : config.backend.backend;
         if (actualBackend != nullptr)
-            *actualBackend = AccelerationDetector::backendName(backendInUse());
+            *actualBackend = AccelerationDetector::backendName(runBackend);
 
         const int hopSize = extractor->getHopSize();
         const int targetSampleRate = extractor->getTargetSampleRate();
@@ -159,49 +155,26 @@ public:
         extractor->setF0Min(config.f0Min);
         extractor->setF0Max(config.f0Max);
 
-        // 回调只属于本次 Run。DML 失败即切换后续请求，即使 CPU 重试被拒绝或抛错。
-        const juce::ScopeGuard finishRetry{[this, fcpe] {
-            if (fcpe == nullptr)
+        const juce::ScopeGuard finishAnalysis{[&extractor] {
+            if (!extractor)
                 return;
-            fcpe->setCpuRetryAuthorize({});
-            fcpe->setReferenceHarmonyResult(nullptr);
-            fcpe->setAnalysisProgress(nullptr);
-            if (fcpe->didDmlRunFail()) {
-                std::lock_guard<std::mutex> lock(extractorMutex_);
-                if (!cpuFallbackSticky_) {
-                    cpuFallbackSticky_ = true;
-                    ++selectionRevision_;
-                }
-            }
+            extractor->setReferenceHarmonyResult(nullptr);
+            extractor->setAnalysisProgress(nullptr);
         }};
 
         try {
-            if (fcpe != nullptr) {
-                fcpe->setReferenceHarmonyResult(referenceHarmony);
-                if (requestedConfig != nullptr)
-                    fcpe->setAnalysisProgress(&lease->ownerState->analysisProgress);
-                fcpe->setCpuRetryAuthorize([this, lease] {
-                    std::lock_guard<std::mutex> lock(runMutex_);
-                    return activeLease_ == lease
-                        && !lease->ownerState->closed.load(std::memory_order_acquire);
-                });
-            }
+            extractor->setReferenceHarmonyResult(referenceHarmony);
+            if (requestedConfig != nullptr)
+                extractor->setAnalysisProgress(&lease->ownerState->analysisProgress);
             auto f0 = extractor->extractF0(audio, length, sampleRate, runOptions_, progressCallback);
-            const auto backend = backendInUse();
-            if (actualBackend != nullptr)
-                *actualBackend = AccelerationDetector::backendName(backend);
 
             // ARA 可按旧快照执行，但只保留与当前配置和实际后端一致的实例。
-            if (backend == config.backend.backend && sameConfig(config, snapshotExtractionConfig())) {
+            if (runBackend == config.backend.backend && sameConfig(config, snapshotExtractionConfig())) {
                 std::lock_guard<std::mutex> lock(runMutex_);
                 if (!lease->ownerState->closed.load(std::memory_order_acquire))
                     extractor_ = std::move(extractor);
             }
             return Result<std::vector<float>>::success(std::move(f0));
-        } catch (const FCPEExtractor::RetryCancelled&) {
-            AppLogger::warn("[F0InferenceService] F0 run cancelled before CPU retry");
-            return Result<std::vector<float>>::failure(
-                ErrorCode::OperationCancelled, "F0 run terminated before CPU retry");
         } catch (const Ort::Exception& e) {
             // 仅 ONNX 标准的 SetTerminate() 消息映射为取消，其它异常保留原始诊断。
             constexpr char kTerminateMessage[] = "Exiting due to terminate flag being set to true.";
@@ -209,6 +182,10 @@ public:
                 AppLogger::warn("[F0InferenceService] F0 run terminated via RunOptions");
                 return Result<std::vector<float>>::failure(
                     ErrorCode::OperationCancelled, "F0 run terminated: " + std::string(e.what()));
+            }
+            if (gpuInferenceFailed != nullptr
+                && runBackend != AccelerationDetector::AccelBackend::CPU) {
+                *gpuInferenceFailed = true;
             }
             AppLogger::error("[F0InferenceService] ORT exception during F0 extraction: "
                 + juce::String(e.what()));
@@ -280,7 +257,6 @@ private:
 
     std::shared_ptr<Ort::Env> env_;
     std::shared_ptr<ResamplingManager> resamplingManager_;
-    bool cpuFallbackSticky_{false};
     F0ModelType currentModelType_{F0ModelType::FCPE};
     std::string modelDir_;
     mutable std::mutex extractorMutex_;   // guards config fields (no session)
@@ -290,7 +266,7 @@ private:
     int f0SampleRate_{16000};
 
     // 仅活跃 lease 可以取用、替换或归还 extractor。配置锁不保护会话寿命。
-    std::unique_ptr<IF0Extractor> extractor_;
+    std::unique_ptr<FCPEExtractor> extractor_;
     F0ExtractionConfigSnapshot extractorConfig_;
     F0ModelVersion extractorModel_;
 
@@ -324,9 +300,11 @@ Result<std::vector<float>> F0InferenceService::extractF0(
     const float* audio,
     size_t length,
     int sampleRate,
-    std::shared_ptr<F0RunOwnerState> ownerState)
+    std::shared_ptr<F0RunOwnerState> ownerState,
+    bool* gpuInferenceFailed)
 {
-    return pImpl_->extractF0(audio, length, sampleRate, std::move(ownerState), {});
+    return pImpl_->extractF0(audio, length, sampleRate, std::move(ownerState), {},
+                             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, gpuInferenceFailed);
 }
 
 F0ExtractionConfigSnapshot F0InferenceService::snapshotExtractionConfig() const
@@ -345,11 +323,13 @@ Result<std::vector<float>> F0InferenceService::extractF0ForAnalysis(
     int& actualSampleRate,
     std::string& actualBackend,
     std::function<void(float)> progressCallback,
-    bool* referenceHarmony)
+    bool* referenceHarmony,
+    bool* gpuInferenceFailed)
 {
     return pImpl_->extractF0(audio, length, sampleRate, std::move(ownerState),
                              std::move(progressCallback),
-                             &config, &model, &actualHopSize, &actualSampleRate, &actualBackend, referenceHarmony);
+                             &config, &model, &actualHopSize, &actualSampleRate, &actualBackend,
+                             referenceHarmony, gpuInferenceFailed);
 }
 
 void F0InferenceService::terminateActiveRun(const std::shared_ptr<F0RunOwnerState>& ownerState) {

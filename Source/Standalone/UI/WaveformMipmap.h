@@ -26,7 +26,6 @@ struct PeakSample
     
     float getMin() const noexcept { return min / 127.0f; }
     float getMax() const noexcept { return max / 127.0f; }
-    float getMagnitude() const noexcept { return static_cast<float>(juce::jmax(std::abs(min), std::abs(max))) / 127.0f; }
     bool isZero() const noexcept { return min == 0 && max == 0; }
 
     // int8 域 min/max 合并。所有峰值聚合（多通道、缓存区块、PCM 边缘）都走同一
@@ -42,7 +41,6 @@ class WaveformMipmap
 {
 public:
     static constexpr int kNumLevels = 6;
-    static constexpr int kBaseSampleRate = 44100;
     
     static constexpr int kSamplesPerPeak[kNumLevels] = {
         32,     // Level 0: 每32采样一个峰值
@@ -90,12 +88,11 @@ public:
 
     WaveformMipmap() = default;
 
-    void setAudioSource(std::shared_ptr<const juce::AudioBuffer<float>> buffer);
+    void setAudioSource(std::shared_ptr<const juce::AudioBuffer<float>> buffer, uint64_t audioRevision);
     bool hasSource() const noexcept { return audioBuffer_ != nullptr; }
-    bool isSourceChanged(std::shared_ptr<const juce::AudioBuffer<float>> buffer) const noexcept;
-
-    int64_t getNumSamples() const noexcept { return numSamples_; }
-    int getNumChannels() const noexcept { return numChannels_; }
+    /// 源变化判据：buffer 身份或内容 audioRevision 任一不同即变化。
+    bool isSourceChanged(std::shared_ptr<const juce::AudioBuffer<float>> buffer,
+                         uint64_t audioRevision) const noexcept;
 
     Level& getLevel(int level) { return levels_[level]; }
     const Level& getLevel(int level) const { return levels_[level]; }
@@ -123,7 +120,7 @@ public:
     /// 精确查询真实 PCM 在样本区间 [startSample, endSampleExclusive) 上的峰值。
     /// 样本索引属于 setAudioSource 传入 buffer 的域，时间→样本换算由调用方按
     /// 实际 buffer sampleRate 与 PianoRollTimeMap 完成。
-    /// 空区间约定：区间先与 [0, getNumSamples()) 求交集，交集为空
+    /// 空区间约定：区间先与 [0, 源 buffer 样本数) 求交集，交集为空
     /// （endSampleExclusive <= startSample，或区间与音频不重叠）返回 std::nullopt；
     /// 有效交集返回该区间 int8 域 min/max，静音也是数据（min == max == 0 的有效值）。
     /// 完整覆盖的缓存区块直接复用，边缘与未建区块逐级下沉到真实 PCM 聚合；
@@ -134,6 +131,7 @@ public:
 
 private:
     std::shared_ptr<const juce::AudioBuffer<float>> audioBuffer_;
+    uint64_t audioRevision_ = 0;
     int64_t numSamples_ = 0;
     int numChannels_ = 0;
     Level levels_[kNumLevels];
@@ -177,12 +175,13 @@ private:
 class WaveformMipmapCache
 {
 public:
-    bool setAudioSource(ContentKey contentKey, std::shared_ptr<const juce::AudioBuffer<float>> buffer);
+    bool setAudioSource(ContentKey contentKey, std::shared_ptr<const juce::AudioBuffer<float>> buffer,
+                        uint64_t audioRevision);
     void remove(ContentKey contentKey);
     void prune(const std::set<ContentKey>& alive);
-    void clear();
 
-    bool buildIncremental(double timeBudgetMs);
+    /// 返回是否产生进度（有新 level 完成）；completedContents 非空时记录本轮层级变化的 key。
+    bool buildIncremental(double timeBudgetMs, std::set<ContentKey>* completedContents = nullptr);
     bool isComplete() const noexcept { return allMipmapsComplete_; }
 
     /// 按 key 置预热欠债（窗口为该 key 音频的样本域）；mipmap 不存在或无源时不置债。

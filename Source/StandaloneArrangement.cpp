@@ -86,7 +86,7 @@ StandaloneArrangement::StandaloneArrangement()
     }
 
     const juce::ScopedWriteLock lock(stateLock_);
-    publishPlaybackSnapshotLocked();
+    publishPlaybackGeometryLocked();
 }
 
 StandaloneArrangement::~StandaloneArrangement() = default;
@@ -142,13 +142,13 @@ void StandaloneArrangement::configurePlaybackSources(ContentRenderService* rende
 
     playbackSourceService_ = renderService;
     playbackSampleRate_ = playbackSampleRate;
-    publishPlaybackSnapshotLocked();
+    publishPlaybackGeometryLocked();
 }
 
 void StandaloneArrangement::refreshPlaybackSnapshot()
 {
     const juce::ScopedWriteLock lock(stateLock_);
-    publishPlaybackSnapshotLocked();
+    publishPlaybackGeometryLocked();
 }
 
 int StandaloneArrangement::getActiveTrackId() const
@@ -175,8 +175,12 @@ bool StandaloneArrangement::setTrackMuted(int trackId, bool muted)
     }
 
     const juce::ScopedWriteLock lock(stateLock_);
-    tracks_[static_cast<size_t>(trackId)].isMuted = muted;
-    publishPlaybackSnapshotLocked();
+    auto& track = tracks_[static_cast<size_t>(trackId)];
+    if (track.isMuted == muted)
+        return true;
+    track.isMuted = muted;
+    bumpTrackStateLocked();
+    publishPlaybackMixLocked();
     return true;
 }
 
@@ -197,8 +201,12 @@ bool StandaloneArrangement::setTrackSolo(int trackId, bool solo)
     }
 
     const juce::ScopedWriteLock lock(stateLock_);
-    tracks_[static_cast<size_t>(trackId)].isSolo = solo;
-    publishPlaybackSnapshotLocked();
+    auto& track = tracks_[static_cast<size_t>(trackId)];
+    if (track.isSolo == solo)
+        return true;
+    track.isSolo = solo;
+    bumpTrackStateLocked();
+    publishPlaybackMixLocked();
     return true;
 }
 
@@ -219,9 +227,13 @@ bool StandaloneArrangement::setTrackVolume(int trackId, double volume)
     }
 
     const juce::ScopedWriteLock lock(stateLock_);
-    tracks_[static_cast<size_t>(trackId)].volume = static_cast<float>(
-        std::clamp(volume, 0.0, static_cast<double>(kMaxTrackVolumeLinear)));
-    publishPlaybackSnapshotLocked();
+    auto& track = tracks_[static_cast<size_t>(trackId)];
+    const float clamped = static_cast<float>(std::clamp(volume, 0.0, static_cast<double>(kMaxTrackVolumeLinear)));
+    if (track.volume == clamped)
+        return true;
+    track.volume = clamped;
+    bumpTrackStateLocked();
+    publishPlaybackMixLocked();
     return true;
 }
 
@@ -511,6 +523,12 @@ bool StandaloneArrangement::setSelectionState(const SelectionState& state)
     return true;
 }
 
+void StandaloneArrangement::reservePlacementId(uint64_t id)
+{
+    const juce::ScopedWriteLock lock(stateLock_);
+    nextPlacementId_ = juce::jmax(nextPlacementId_, id + 1);
+}
+
 void StandaloneArrangement::clear()
 {
     const juce::ScopedWriteLock lock(stateLock_);
@@ -532,7 +550,9 @@ void StandaloneArrangement::clear()
         track.currentRmsDb.store(-100.0f, std::memory_order_relaxed);
     }
 
-    publishPlaybackSnapshotLocked();
+    ++structureRevision_;
+    bumpTrackStateLocked();
+    publishPlaybackGeometryLocked();
 }
 
 bool StandaloneArrangement::insertPlacement(int trackId, Placement& placement)
@@ -578,11 +598,13 @@ bool StandaloneArrangement::insertPlacement(int trackId, int insertIndex, Placem
             break;
         ++activeIndex;
     }
+    placement.geometryRevision = assignGeometryRevisionLocked();
     track.placements.insert(track.placements.begin() + rawInsertIndex, placement);
+    ++structureRevision_;
     if (track.selectedPlacementId == 0) {
         track.selectedPlacementId = placement.placementId;
     }
-    publishPlaybackSnapshotLocked();
+    publishPlaybackGeometryLocked();
     return true;
 }
 
@@ -614,11 +636,13 @@ bool StandaloneArrangement::insertPlacements(int trackId, std::vector<Placement>
             nextPlacementId_ = juce::jmax(nextPlacementId_, placement.placementId + 1);
         }
         placement.isRetired = false;
+        placement.geometryRevision = assignGeometryRevisionLocked();
         track.placements.push_back(placement);
     }
+    ++structureRevision_;
     if (track.selectedPlacementId == 0)
         track.selectedPlacementId = track.placements[track.placements.size() - placements.size()].placementId;
-    publishPlaybackSnapshotLocked();
+    publishPlaybackGeometryLocked();
     return true;
 }
 
@@ -656,7 +680,8 @@ bool StandaloneArrangement::deletePlacementById(int trackId,
                                      selectIndexAfterErase(currentSelectedIndex,
                                                            deletedIndex,
                                                            static_cast<int>(track.placements.size())));
-    publishPlaybackSnapshotLocked();
+    ++structureRevision_;
+    publishPlaybackGeometryLocked();
     return true;
 }
 
@@ -733,6 +758,7 @@ StandaloneArrangement::PlacementMoveResult StandaloneArrangement::applyPlacement
         const auto& move = moves[i];
         auto& placement = movedPlacements[i];
         placement.timelineStartSeconds = std::max(0.0, move.newTimelineStartSeconds);
+        placement.geometryRevision = assignGeometryRevisionLocked();
         if (move.sourceTrackId == move.targetTrackId) {
             const int index = findPlacementIndexUnlocked(move.sourceTrackId, move.placementId);
             tracks_[static_cast<size_t>(move.sourceTrackId)].placements[static_cast<size_t>(index)] = std::move(placement);
@@ -744,7 +770,8 @@ StandaloneArrangement::PlacementMoveResult StandaloneArrangement::applyPlacement
         }
     }
     selectedPlacements_ = std::move(movedSelection);
-    publishPlaybackSnapshotLocked();
+    ++structureRevision_;
+    publishPlaybackGeometryLocked();
     return PlacementMoveResult::Applied;
 }
 
@@ -760,8 +787,13 @@ bool StandaloneArrangement::setPlacementGain(int trackId, uint64_t placementId, 
         return false;
     }
 
-    tracks_[static_cast<size_t>(trackId)].placements[static_cast<size_t>(index)].gain = std::max(0.0f, gain);
-    publishPlaybackSnapshotLocked();
+    auto& placement = tracks_[static_cast<size_t>(trackId)].placements[static_cast<size_t>(index)];
+    const float newGain = std::max(0.0f, gain);
+    if (placement.gain == newGain)
+        return true;
+    placement.gain = newGain;
+    ++structureRevision_;
+    publishPlaybackMixLocked();
     return true;
 }
 
@@ -773,20 +805,30 @@ bool StandaloneArrangement::setPlacementTrim(int trackId, uint64_t placementId, 
     if (index < 0) return false;
 
     auto& placement = tracks_[static_cast<size_t>(trackId)].placements[static_cast<size_t>(index)];
-    if (clipInSeconds < 0.0) clipInSeconds = 0.0;
-    if (durationSeconds < 0.01) durationSeconds = 0.01;
-
-    placement.clipInSeconds = clipInSeconds;
-    placement.durationSeconds = durationSeconds;
+    const double newClipIn = std::max(0.0, clipInSeconds);
+    const double newDuration = std::max(0.01, durationSeconds);
 
     // Re-clamp fade durations after trim — existing fades may exceed 90% of new duration
-    {
-        const double maxFade = placement.durationSeconds * 0.9;
-        if (placement.fadeInDuration > maxFade) placement.fadeInDuration = maxFade;
-        if (placement.fadeOutDuration > maxFade) placement.fadeOutDuration = maxFade;
-    }
+    const double maxFade = newDuration * 0.9;
+    const double newFadeIn = std::min(placement.fadeInDuration, maxFade);
+    const double newFadeOut = std::min(placement.fadeOutDuration, maxFade);
+    const bool geometryChanged = placement.clipInSeconds != newClipIn || placement.durationSeconds != newDuration;
+    const bool fadeChanged = placement.fadeInDuration != newFadeIn || placement.fadeOutDuration != newFadeOut;
+    if (!geometryChanged && !fadeChanged)
+        return true;
 
-    publishPlaybackSnapshotLocked();
+    placement.clipInSeconds = newClipIn;
+    placement.durationSeconds = newDuration;
+    placement.fadeInDuration = newFadeIn;
+    placement.fadeOutDuration = newFadeOut;
+    if (geometryChanged)
+        placement.geometryRevision = assignGeometryRevisionLocked();
+    ++structureRevision_;
+
+    if (geometryChanged)
+        publishPlaybackGeometryLocked();
+    else
+        publishPlaybackMixLocked();
     return true;
 }
 
@@ -809,7 +851,8 @@ bool StandaloneArrangement::setPlacementFade(int trackId, uint64_t placementId, 
 
     placement.fadeInDuration = fadeInDuration;
     placement.fadeOutDuration = fadeOutDuration;
-    publishPlaybackSnapshotLocked();
+    ++structureRevision_;
+    publishPlaybackMixLocked();
     return true;
 }
 
@@ -850,13 +893,15 @@ bool StandaloneArrangement::setPlacementTrimAndTimelineStart(int trackId,
     // Re-clamp fades if they exceed 90% of new duration
     {
         const double maxFade = placement.durationSeconds * 0.9;
-        if (placement.fadeInDuration > maxFade) placement.fadeInDuration = maxFade;
-        if (placement.fadeOutDuration > maxFade) placement.fadeOutDuration = maxFade;
+        placement.fadeInDuration = std::min(placement.fadeInDuration, maxFade);
+        placement.fadeOutDuration = std::min(placement.fadeOutDuration, maxFade);
     }
 
     placement.timelineStartSeconds = clampedTimelineStartSeconds;
+    placement.geometryRevision = assignGeometryRevisionLocked();
+    ++structureRevision_;
 
-    publishPlaybackSnapshotLocked();
+    publishPlaybackGeometryLocked();
     return true;
 }
 
@@ -888,12 +933,20 @@ bool StandaloneArrangement::setPlacementTrimState(int trackId, uint64_t placemen
         && placement.fadeInDuration == newFadeIn && placement.fadeOutDuration == newFadeOut)
         return true;
 
+    const bool geometryChanged = placement.clipInSeconds != newClipIn || placement.durationSeconds != newDuration
+        || placement.timelineStartSeconds != newTimelineStart;
     placement.clipInSeconds = newClipIn;
     placement.durationSeconds = newDuration;
     placement.timelineStartSeconds = newTimelineStart;
     placement.fadeInDuration = newFadeIn;
     placement.fadeOutDuration = newFadeOut;
-    publishPlaybackSnapshotLocked();
+    if (geometryChanged)
+        placement.geometryRevision = assignGeometryRevisionLocked();
+    ++structureRevision_;
+    if (geometryChanged)
+        publishPlaybackGeometryLocked();
+    else
+        publishPlaybackMixLocked();
     return true;
 }
 
@@ -1037,20 +1090,18 @@ void StandaloneArrangement::buildPlaybackGeometry(std::vector<PlaybackPlacement>
     }
 }
 
-void StandaloneArrangement::publishPlaybackSnapshotLocked()
+void StandaloneArrangement::publishPlaybackGeometryLocked()
 {
-    playbackSnapshot_.collect();
-    auto snapshot = std::make_shared<PlaybackSnapshot>();
-    snapshot->epoch = nextPlaybackEpoch_++;
+    auto geometry = std::make_shared<PlaybackGeometry>();
 
     for (int trackId = 0; trackId < kTrackCount; ++trackId) {
         const auto& sourceTrack = tracks_[static_cast<size_t>(trackId)];
-        auto& publishedTrack = snapshot->tracks[static_cast<size_t>(trackId)];
-        publishedTrack.isMuted = sourceTrack.isMuted;
-        publishedTrack.isSolo = sourceTrack.isSolo;
-        publishedTrack.volume = sourceTrack.volume;
-        publishedTrack.placements.reserve(sourceTrack.placements.size());
-        for (const auto& p : sourceTrack.placements) {
+        auto& placements = geometry->tracks[static_cast<size_t>(trackId)];
+        auto& sourceIndices = geometry->sourcePlacementIndices[static_cast<size_t>(trackId)];
+        placements.reserve(sourceTrack.placements.size());
+        sourceIndices.reserve(sourceTrack.placements.size());
+        for (std::size_t sourceIndex = 0; sourceIndex < sourceTrack.placements.size(); ++sourceIndex) {
+            const auto& p = sourceTrack.placements[sourceIndex];
             if (p.isRetired) {
                 continue;
             }
@@ -1060,15 +1111,13 @@ void StandaloneArrangement::publishPlaybackSnapshotLocked()
             projected.timelineStartSeconds = p.timelineStartSeconds;
             projected.durationSeconds = p.durationSeconds;
             projected.clipInSeconds = p.clipInSeconds;
-            projected.gain = p.gain;
-            projected.fadeInDuration = p.fadeInDuration;
-            projected.fadeOutDuration = p.fadeOutDuration;
 
-            // Freeze the immutable source view. Geometry is assigned below at
-            // the current playback rate by the shared segment builder.
+            // Freeze the immutable source view for the current playback rate.
+            // Geometry is assigned below at that rate by the shared segment builder.
             if (playbackSourceService_ != nullptr) {
                 PlaybackReadSource view;
-                if (playbackSourceService_->getPlaybackReadSource(p.contentKey, view)
+                if (playbackSourceService_->getPlaybackReadSourceForRate(
+                        p.contentKey, playbackSampleRate_, view)
                     && view.hasAudio()
                     && view.contentSnapshot != nullptr
                     && view.contentSnapshot->timeGrid != nullptr) {
@@ -1076,9 +1125,41 @@ void StandaloneArrangement::publishPlaybackSnapshotLocked()
                 }
             }
 
-            publishedTrack.placements.push_back(std::move(projected));
+            placements.push_back(std::move(projected));
+            sourceIndices.push_back(sourceIndex);
         }
-        buildPlaybackGeometry(publishedTrack.placements, playbackSampleRate_);
+        buildPlaybackGeometry(placements, playbackSampleRate_);
+    }
+
+    playbackGeometry_ = std::move(geometry);
+    publishPlaybackMixLocked();
+}
+
+void StandaloneArrangement::publishPlaybackMixLocked()
+{
+    jassert(playbackGeometry_ != nullptr);
+    playbackSnapshot_.collect();
+    auto snapshot = std::make_shared<PlaybackSnapshot>();
+    snapshot->epoch = nextPlaybackEpoch_++;
+    snapshot->geometry = playbackGeometry_;
+
+    for (int trackId = 0; trackId < kTrackCount; ++trackId) {
+        const auto& sourceTrack = tracks_[static_cast<size_t>(trackId)];
+        auto& publishedTrack = snapshot->tracks[static_cast<size_t>(trackId)];
+        publishedTrack.isMuted = sourceTrack.isMuted;
+        publishedTrack.isSolo = sourceTrack.isSolo;
+        publishedTrack.volume = sourceTrack.volume;
+        const auto& sourceIndices =
+            playbackGeometry_->sourcePlacementIndices[static_cast<size_t>(trackId)];
+        publishedTrack.placements.reserve(sourceIndices.size());
+        for (const auto sourceIndex : sourceIndices) {
+            const auto& p = sourceTrack.placements[sourceIndex];
+            PlaybackPlacementMix mix;
+            mix.gain = p.gain;
+            mix.fadeInDuration = p.fadeInDuration;
+            mix.fadeOutDuration = p.fadeOutDuration;
+            publishedTrack.placements.push_back(mix);
+        }
         snapshot->anySoloed = snapshot->anySoloed || sourceTrack.isSolo;
     }
 
@@ -1118,7 +1199,8 @@ bool StandaloneArrangement::retirePlacement(int trackId, uint64_t placementId)
     auto& track = tracks_[static_cast<size_t>(trackId)];
     if (track.selectedPlacementId == placementId)
         track.selectedPlacementId = 0;
-    publishPlaybackSnapshotLocked();
+    ++structureRevision_;
+    publishPlaybackGeometryLocked();
     return true;
 }
 
@@ -1131,7 +1213,8 @@ bool StandaloneArrangement::revivePlacement(int trackId, uint64_t placementId)
     auto& placement = tracks_[static_cast<size_t>(trackId)].placements[static_cast<size_t>(index)];
     if (!placement.isRetired) return false;
     placement.isRetired = false;
-    publishPlaybackSnapshotLocked();
+    ++structureRevision_;
+    publishPlaybackGeometryLocked();
     return true;
 }
 
@@ -1233,7 +1316,14 @@ bool StandaloneArrangement::removeTrackAndShift(int trackId, int visibleCount)
     }
     selectedPlacements_ = std::move(shiftedSelection);
 
-    publishPlaybackSnapshotLocked();
+    // 移位后的 placement 在新槽位上重新获得几何版本。
+    for (int i = trackId; i < visibleCount - 1; ++i)
+        for (auto& placement : tracks_[static_cast<size_t>(i)].placements)
+            placement.geometryRevision = assignGeometryRevisionLocked();
+    ++structureRevision_;
+    bumpTrackStateLocked();
+
+    publishPlaybackGeometryLocked();
     return true;
 }
 
@@ -1241,7 +1331,22 @@ void StandaloneArrangement::setVisibleTrackCount(int count)
 {
     const int clamped = juce::jlimit(1, kTrackCount, count);
     const juce::ScopedWriteLock lock(stateLock_);
+    if (visibleTrackCount_ == clamped)
+        return;
     visibleTrackCount_ = clamped;
+    bumpTrackStateLocked();
+}
+
+uint64_t StandaloneArrangement::getStructureRevision() const
+{
+    const juce::ScopedReadLock lock(stateLock_);
+    return structureRevision_;
+}
+
+uint64_t StandaloneArrangement::getTrackStateRevision() const
+{
+    const juce::ScopedReadLock lock(stateLock_);
+    return trackStateRevision_;
 }
 
 int StandaloneArrangement::getVisibleTrackCount() const
@@ -1254,7 +1359,11 @@ bool StandaloneArrangement::setTrackColour(int trackId, juce::Colour colour)
 {
     if (!isValidTrackId(trackId)) return false;
     const juce::ScopedWriteLock lock(stateLock_);
-    tracks_[static_cast<size_t>(trackId)].colour = colour;
+    auto& track = tracks_[static_cast<size_t>(trackId)];
+    if (track.colour == colour)
+        return true;
+    track.colour = colour;
+    bumpTrackStateLocked();
     return true;
 }
 

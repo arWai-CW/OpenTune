@@ -29,21 +29,20 @@ std::shared_ptr<const juce::AudioBuffer<float>> makeTrackedPcm(juce::AudioBuffer
 TimeStretchCache::TimeStretchCache() = default;
 TimeStretchCache::~TimeStretchCache() { clear(); }
 
-// Rebuilds one entry's prepared PCM from the complete Stage2 output with the
-// shared range SRC contract and the explicit output-domain origin.
-void TimeStretchCache::prepareEntry(Entry& entry, double targetSr)
+// Builds one target-rate prepared output from the complete Stage2 output with
+// the shared range SRC contract and the explicit output-domain origin.
+TimeStretchCache::PreparedOutput TimeStretchCache::prepareOutputForRate(
+    const Entry& entry, double targetSr)
 {
-    entry.preparedAudio.reset();
-    entry.preparedSampleRate = 0.0;
-    entry.firstPreparedOutputSample = entry.firstCanonicalOutputSample;
+    PreparedOutput output;
+    output.firstPreparedOutputSample = entry.firstCanonicalOutputSample;
     if (!entry.canonicalAudio || entry.canonicalAudio->getNumSamples() == 0
         || entry.sampleRate <= 0.0 || targetSr <= 0.0)
-        return;
+        return output;
 
     if (targetSr == entry.sampleRate) {
-        entry.preparedAudio = entry.canonicalAudio;
-        entry.preparedSampleRate = targetSr;
-        return;
+        output.audio = entry.canonicalAudio;
+        return output;
     }
 
     const int64_t canonicalLength = entry.canonicalAudio->getNumSamples();
@@ -55,7 +54,7 @@ void TimeStretchCache::prepareEntry(Entry& entry, double targetSr)
     const int64_t outputLength = preparedEnd - preparedBegin;
     if (outputLength <= 0
         || outputLength > static_cast<int64_t>(std::numeric_limits<int>::max()))
-        return;
+        return output;
 
     juce::AudioBuffer<float> prepared(entry.canonicalAudio->getNumChannels(),
                                       static_cast<int>(outputLength));
@@ -66,9 +65,9 @@ void TimeStretchCache::prepareEntry(Entry& entry, double targetSr)
             preparedBegin, prepared.getNumSamples());
         prepared.copyFrom(ch, 0, channel.data(), prepared.getNumSamples());
     }
-    entry.preparedAudio = makeTrackedPcm(std::move(prepared));
-    entry.preparedSampleRate = targetSr;
-    entry.firstPreparedOutputSample = preparedBegin;
+    output.audio = makeTrackedPcm(std::move(prepared));
+    output.firstPreparedOutputSample = preparedBegin;
+    return output;
 }
 
 uint32_t TimeStretchCache::beginBuild(ContentKey key)
@@ -125,7 +124,8 @@ void TimeStretchCache::storeBuffer(ContentKey key,
     entry->sampleRate = sampleRate;
     entry->firstCanonicalOutputSample = firstCanonicalOutputSample;
     entry->published = true;
-    prepareEntry(*entry, targetSampleRate_);
+    for (const double rate : activeRates_)
+        entry->preparedOutputs.emplace(rate, prepareOutputForRate(*entry, rate));
 
     entries_[key] = std::move(entry);
     publishReaderMapLocked();
@@ -146,23 +146,19 @@ void TimeStretchCache::prepareForPlaybackSampleRate(double targetSr)
     if (targetSr <= 0.0) return;
 
     std::lock_guard<std::mutex> lg(mutex_);
+    if (activeRates_.count(targetSr) != 0)
+        return;
     readerMap_.collect();
 
-    targetSampleRate_ = targetSr;
+    activeRates_.insert(targetSr);
 
     for (auto& [key, entry] : entries_) {
         juce::ignoreUnused(key);
         if (!entry || !entry->published || !entry->canonicalAudio) continue;
         if (entry->sampleRate <= 0.0) continue;
 
-        auto newEntry = std::make_shared<Entry>();
-        newEntry->canonicalAudio = entry->canonicalAudio;
-        newEntry->contentRevision = entry->contentRevision;
-        newEntry->timeGridRevision = entry->timeGridRevision;
-        newEntry->sampleRate = entry->sampleRate;
-        newEntry->firstCanonicalOutputSample = entry->firstCanonicalOutputSample;
-        newEntry->published = true;
-        prepareEntry(*newEntry, targetSr);
+        auto newEntry = std::make_shared<Entry>(*entry);
+        newEntry->preparedOutputs.emplace(targetSr, prepareOutputForRate(*entry, targetSr));
         entry = std::move(newEntry);
     }
 
@@ -199,33 +195,35 @@ int TimeStretchCache::sliceForOutputRange(ContentKey key,
     if (it == snap->end() || !it->second || !it->second->published) return 0;
 
     const auto& e = *it->second;
-    if (!e.preparedAudio) return 0;
 
     if (e.contentRevision != contentRevision
         || e.timeGridRevision != timeGridRevision)
         return 0;
 
-    if (e.preparedSampleRate != targetSampleRate) return 0;
+    const auto outputIt = e.preparedOutputs.find(targetSampleRate);
+    if (outputIt == e.preparedOutputs.end()) return 0;
+    const auto& output = outputIt->second;
+    if (!output.audio || output.audio->getNumSamples() == 0) return 0;
 
     // Integer intersection on the explicit playback grid: a negative read start
     // keeps its valid suffix, and the leading clipped offset places the copied
     // PCM at its correct destination position.
     const auto span = PlaybackSampleGeometry::intersect(
         { readStartSample, readStartSample + writableSamples },
-        { e.firstPreparedOutputSample,
-          e.firstPreparedOutputSample
-              + e.preparedAudio->getNumSamples() });
+        { output.firstPreparedOutputSample,
+          output.firstPreparedOutputSample
+              + output.audio->getNumSamples() });
     if (span.empty()) return 0;
 
     const int leading = static_cast<int>(span.begin - readStartSample);
     const int copied = static_cast<int>(span.end - span.begin);
-    const int sourceOffset = static_cast<int>(span.begin - e.firstPreparedOutputSample);
+    const int sourceOffset = static_cast<int>(span.begin - output.firstPreparedOutputSample);
     if (copied <= 0 || sourceOffset < 0) return 0;
 
     destination.clear(destinationStartSample, writableSamples);
     for (int ch = 0; ch < destinationChannels; ++ch) {
-        destination.copyFrom(ch, destinationStartSample + leading, *e.preparedAudio,
-                             ch % e.preparedAudio->getNumChannels(), sourceOffset, copied);
+        destination.copyFrom(ch, destinationStartSample + leading, *output.audio,
+                             ch % output.audio->getNumChannels(), sourceOffset, copied);
     }
 
     // Returned extent includes the clipped leading zero prefix.

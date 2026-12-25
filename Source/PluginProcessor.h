@@ -181,6 +181,8 @@ class StandaloneProcessorControl;
 namespace Capture {
     class CaptureSession;  // forward decl; full type in Source/Plugin/Capture/CaptureSession.h
 }
+class CaptureAdvanceWake;
+class ExternalEditReturnServer;
 #endif
 
 /**
@@ -194,8 +196,6 @@ struct ExternalEditDocument;
 class OpenTuneAudioProcessor : public juce::AudioProcessor
 #if JucePlugin_Build_Standalone
                              , public juce::AsyncUpdater
-#else
-                             , public juce::Timer
 #endif
 #if JucePlugin_Enable_ARA
                            , public juce::AudioProcessorARAExtension
@@ -260,12 +260,10 @@ public:
     // Standalone arrangement reclaim sweep completes on the message thread.
     void handleAsyncUpdate() override;
 #endif
-#if !JucePlugin_Build_Standalone
-    // Host-plugin Capture and external edit tick.
-    void timerCallback() override;
-#endif
 
     double getSampleRate() const { return currentSampleRate_.load(std::memory_order_relaxed); }
+    /// Keyboard audition output rate: the ARA document's mixer rate, otherwise this processor's rate.
+    double getKeyboardAuditionSampleRate() const;
     
     // 音频以固定 44.1kHz 存储，用于存储音频数据的采样-时间转换
     // 注意：此采样率用于音频数据存储，与设备采样率（currentSampleRate_）可能不同
@@ -293,6 +291,8 @@ public:
         double canonicalSampleRate{0.0};
         int64_t canonicalFirstSample{0};
         std::vector<SilentGap> silentGaps;
+        // detectSilentGaps=true 时静音段分析已完成；false 时 silentGaps 为空且未分析。
+        bool silentGapsAnalyzed{false};
         SourceWindow sourceWindow;
     };
 
@@ -322,12 +322,14 @@ public:
         this is the one source of the rule. */
     static constexpr int kMaxImportChannels = 2;
 
+    /** detectSilentGaps=false 只做转换，静音段由调用方在需要时另行检测。 */
     static bool prepareImport(juce::AudioBuffer<float>&& inBuffer,
                               double inSampleRate,
                               const juce::String& displayName,
                               const juce::String& sourceFilePath,
                               PreparedImport& out,
-                              const char* entrySourceTag = "standalone-import");
+                              const char* entrySourceTag = "standalone-import",
+                              bool detectSilentGaps = true);
 
     CommittedPlacement commitPreparedImportAsPlacement(PreparedImport&& prepared,
                                                        const ImportPlacement& placement,
@@ -362,6 +364,10 @@ public:
 
     bool requestContentRefresh(const ContentRefreshRequest& request);
 
+    /** 重试一次失败的原曲 F0：非 ARA 走 requestContentRefresh，ARA 回到
+        DocumentController 的 Read 入口。仅由用户确认切到 CPU 后调用。 */
+    bool retryOriginalF0(const ContentKey& contentKey);
+
 private:
     static BusesProperties makeBuses();
 
@@ -369,6 +375,7 @@ private:
     int currentBlockSize_ = 512;
 
     friend struct PluginProcessorARALifecycleTestAccess;
+    friend struct PluginProcessorExternalEditReturnTestAccess;
 
     juce::AudioBuffer<float> doublePrecisionScratch_;
     juce::AudioBuffer<float> trackMixScratch_;
@@ -464,10 +471,16 @@ private:
     // insert instances; didBindToARA tears down any instance created before binding.
     // nullptr in Standalone instances and plugin instances bound to ARA.
     std::unique_ptr<Capture::CaptureSession> captureSession_;
+    // Event-driven capture advance: the audio thread latches a stop/end condition
+    // and signals this lock-free event; one blocked thread wakes and posts the
+    // message-thread tick. No timer or polling.
+    std::unique_ptr<CaptureAdvanceWake> captureAdvanceWake_;
+    // Localhost return notification listener for the external edit session.
+    std::unique_ptr<ExternalEditReturnServer> externalEditReturnServer_;
 
     // External edit session state (message thread only). Lives on the processor
     // so the check-and-apply flow survives editor destruction (host closing the
-    // plugin window) and keeps the processor timer active until the session ends.
+    // plugin window) until the returned session is applied or cleared.
     juce::File externalEditSessionDir_;
     ContentKey externalEditContentKey_;
     bool externalEditCorruptCurveShown_ = false;
@@ -499,12 +512,12 @@ private:
 
     // ---- Transport ramp (audio-thread only writes) ----
     static constexpr double kTransportRampDurationSeconds = 0.2;
-    int64_t audioReadCursor_{0};                                 // 下一段尚未生成的设备样本位置
-    int64_t transportCursor_{0};                                 // UI 冻结/恢复/最终落点
+    int64_t audioReadCursor_{0};                                 // 下一段尚未生成的设备样本读取地址
+    double  transportSeconds_{0.0};                             // 当前块的绝对呈现秒
     float   currentOutputGain_{0.0f};                            // 块首样本增益
     float   targetOutputGain_{0.0f};                             // ramp 目标增益（0 淡出，1 淡入）
     int     rampSamplesRemaining_{0};                            // ramp 剩余样本数
-    int64_t transitionCompletionCursor_{0};                      // transition 完成落点
+    double  transitionCompletionSeconds_{0.0};                   // transition 完成落点的绝对秒
     RuntimePhase transitionCompletionPhase_{RuntimePhase::Stopped}; // transition 完成后的 phase
     bool    transitionActive_{false};                            // 是否处于 transition
     double  preparedPlaybackSampleRate_{0.0};                    // 首次 prepare 或真实采样率变化触发 CRS prepare
@@ -535,10 +548,12 @@ private:
                               double completionSeconds, RuntimePhase terminalPhase);
 
     // 块首命令转移：六命令 × 四状态的唯一实现。
-    void applyTransportTransition(TransportCommand cmd, int64_t presentationSample,
-                                  int64_t completionSample, RuntimePhase terminalPhase, int rampTotal);
+    void applyTransportTransition(TransportCommand cmd, double presentationSeconds,
+                                  double completionSeconds, RuntimePhase terminalPhase,
+                                  int rampTotal, double deviceSampleRate);
+    void alignTransportToSeconds(double seconds, double deviceSampleRate) noexcept;
 
-    // 淡出中：读前沿继续推进、冻结游标不动、增益目标为 0。
+    // 淡出中：读前沿继续推进、呈现秒冻结、增益目标为 0。
     bool isFadingOut() const noexcept { return transitionActive_ && targetOutputGain_ == 0.0f; }
 
     // 对外呈现的播放态：淡出中由完成态决定，否则由音频相位决定。
@@ -630,8 +645,9 @@ private:
     void analysisFinished(const ReferenceAnalysisService::AnalysisJobKey& jobKey,
                           const ReferenceFeatureSet& result);
 
-    /** 始终混入 pianoKeyAudition_。ARA 模式另混入文档键盘试听，移调试听由
-        OpenTuneEditorRenderer 负责。非 ARA 模式混入本地 noteAudition_，
+    /** ARA 绑定后只由 editor renderer 在 mixDocumentAuditions 里混文档级的
+        NoteAudition 与 PianoKeyAudition（移调试听由 OpenTuneEditorRenderer 负责）。
+        非 ARA 模式混入本地 pianoKeyAudition_ 与 noteAudition_，
         移调试听仅使用当前实时块已领取的租约。 */
     void mixAuditions(juce::AudioBuffer<float>& buffer, int numSamples, double sampleRate,
                       NotePitchAudition::LocalBlock* localAudition = nullptr);
@@ -718,7 +734,7 @@ public:
 
     // ── External edit session ownership (message thread only) ──────────────────
     // 会话状态唯一真相在 Processor：Editor 销毁（宿主关窗）不清会话，返回检查与
-    // 应用由会话驱动的 30Hz tick 执行；绑定 ARA 或析构时清理会话。
+    // 应用由返回通知及再次请求外部编辑驱动；绑定 ARA 或析构时清理会话。
     // 启动会话 / 按钮可用性仍由 Editor 委托到 Processor。
     bool externalEditSessionActive() const noexcept
     {
@@ -730,9 +746,12 @@ public:
     bool externalEditLaunchRequested(ContentKey key, const EditableContentSnapshot& snapshot);
 
 private:
-    void syncProcessorTimer();
+    void stopCaptureAdvanceWake() noexcept;
+    void scheduleCaptureAdvanceOnMessageThread();
+    void advanceCaptureSessionOnMessageThread();
     void clearExternalEditSession();
-    /** 30Hz timer 内的返回检查与应用（消息线程唯一所有权）。 */
+    bool launchExternalEditSession(ContentKey key, const EditableContentSnapshot& snapshot);
+    /** 返回通知（IPC 回调投递到消息线程）或再次请求外部编辑触发的返回检查与应用（消息线程唯一所有权）。 */
     void pollReturnedExternalEdit();
 public:
     /** RT-safe host metadata generation counter: bumped by the audio thread in
@@ -788,11 +807,7 @@ public:
     void clearContentTransientState();
 
 private:
-    void enqueueStage2WhenCanonicalSettled(
-        ContentKey key,
-        std::shared_ptr<const EditableContentSnapshot> snapshot,
-        std::shared_ptr<const juce::AudioBuffer<float>> audioBuffer,
-        double audioSampleRate);
+    void enqueueStage2WhenCanonicalSettled(ContentKey key);
     // 纯数据 StandardAuto 特征生产（static：不访问 processor 状态，worker 只读提交时
     // 捕获的不可变 snapshot）。
     static ReferenceFeatureSet buildStandardAutoReferenceFeatureSet(
@@ -818,11 +833,7 @@ public:
     // change. Reached once per change through the CRS execution lease.
     void handleSharedBackendChanged();
 
-    void handleStage1ChunkSettled(
-        ContentKey key,
-        std::shared_ptr<const EditableContentSnapshot> snapshot,
-        std::shared_ptr<const juce::AudioBuffer<float>> audioBuffer,
-        double audioSampleRate);
+    void handleStage1ChunkSettled(ContentKey key);
 
     // ── ContentKey-based mutation and snapshot APIs (Phase 4.3) ─────────────────
     std::shared_ptr<const EditableContentSnapshot> getContentSnapshot(ContentKey key) const;
@@ -907,6 +918,14 @@ public:
         NoteDraftCommitStatus status = NoteDraftCommitStatus::Failed;
         ContentCommitSnapshot contentSnapshot;
     };
+    // 手势已经算好的唯一一份修正计划：校验两个 revision 后原子提交，不再规划。
+    NoteDraftCommitResult commitNoteCorrectionPlan(
+        ContentKey key,
+        uint64_t expectedNotesRevision,
+        uint64_t plannedContentRevision,
+        std::vector<Note> workingNotes,
+        const ContentCorrectionRangesPlan& plan,
+        juce::String undoDescription);
     NoteDraftCommitResult commitNoteBasedCorrectionDraft(
         ContentKey key,
         uint64_t expectedNotesRevision,
@@ -1006,8 +1025,10 @@ public:
                                           const juce::String& description);
     bool setContentDetectedKey(ContentKey key, const DetectedKey& detectedKey);
     bool setContentOriginalF0State(ContentKey key, OriginalF0State state);
-    bool setContentOriginalF0FailureReason(ContentKey key, std::string reason);
-    void recordOriginalF0FailureEvent(ContentKey key, const juce::String& reason);
+    bool setContentOriginalF0FailureReason(ContentKey key, std::string reason,
+                                           bool gpuInferenceFailed = false);
+    void recordOriginalF0FailureEvent(ContentKey key, const juce::String& reason,
+                                      bool gpuInferenceFailed = false);
     std::deque<OriginalF0FailureEvent> takeOriginalF0FailureEvents();
     bool applyContentPitchShiftState(ContentKey key, const PitchShiftEditState& state);
     PitchShiftEditAction* commitPitchShiftEdit(
@@ -1037,7 +1058,8 @@ public:
 
 #if JucePlugin_Build_Standalone
     // 三个数据函数不发结构通知：调用方的产品命令在条目入栈后统一发一次。
-    std::optional<SplitOutcome> splitPlacementAtSeconds(int trackId, int placementIndex, double splitSeconds);
+    // frameBoundary 是规划确定的 F0 帧边界（规划与执行共用同一权威边界）。
+    std::optional<SplitOutcome> splitPlacementAtSeconds(int trackId, int placementIndex, int frameBoundary);
     std::optional<MergeOutcome> mergePlacements(int trackId, uint64_t leadingPlacementId, uint64_t trailingPlacementId, int targetPlacementIndex);
     std::optional<DeleteOutcome> deletePlacement(int trackId, int placementIndex);
     bool deleteTrack(int trackId, int visibleTrackCount);
@@ -1094,8 +1116,8 @@ public:
     {
         RuntimePhase phase{RuntimePhase::Stopped};
         int64_t audioReadCursor{0};
-        int64_t transportCursor{0};
-        int64_t transitionCompletionCursor{0};
+        double transportSeconds{0.0};
+        double transitionCompletionSeconds{0.0};
         RuntimePhase transitionCompletionPhase{RuntimePhase::Stopped};
         float currentOutputGain{0.0f};
         float targetOutputGain{0.0f};
@@ -1134,7 +1156,7 @@ public:
     const AppPreferences& getAppPreferences() const noexcept;
 
     UndoManager& getUndoManager() { return undoManager_; }
-    PianoKeyAudition& getPianoKeyAudition() { return pianoKeyAudition_; }
+    PianoKeyAudition& getPianoKeyAudition() { return *pianoKeyAudition_; }
     NoteAudition& getNoteAudition() { return *noteAudition_; }
     /** Message-thread terminal render notification (complete/failure/cancel). */
     using RenderTerminalCallback = std::function<void(ContentKey, bool)>;
@@ -1181,7 +1203,7 @@ private:
     void settleStandaloneHistory();
 #endif
     UndoManager undoManager_;
-    PianoKeyAudition pianoKeyAudition_;
+    std::shared_ptr<PianoKeyAudition> pianoKeyAudition_ = std::make_shared<PianoKeyAudition>();
     std::shared_ptr<NoteAudition> noteAudition_ = std::make_shared<NoteAudition>();
     std::unique_ptr<NotePitchAudition> localNotePitchAudition_;
     PlacementChangedCallback placementChangedCallback_;

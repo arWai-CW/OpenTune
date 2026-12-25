@@ -5,7 +5,8 @@
 
 namespace OpenTune {
 
-void WaveformMipmap::setAudioSource(std::shared_ptr<const juce::AudioBuffer<float>> buffer)
+void WaveformMipmap::setAudioSource(std::shared_ptr<const juce::AudioBuffer<float>> buffer,
+                                    uint64_t audioRevision)
 {
     if (!buffer || buffer->getNumSamples() == 0)
     {
@@ -14,24 +15,17 @@ void WaveformMipmap::setAudioSource(std::shared_ptr<const juce::AudioBuffer<floa
     }
     
     audioBuffer_ = buffer;
+    audioRevision_ = audioRevision;
     numSamples_ = buffer->getNumSamples();
     numChannels_ = buffer->getNumChannels();
     
     initializeLevels();
 }
 
-bool WaveformMipmap::isSourceChanged(std::shared_ptr<const juce::AudioBuffer<float>> buffer) const noexcept
+bool WaveformMipmap::isSourceChanged(std::shared_ptr<const juce::AudioBuffer<float>> buffer,
+                                     uint64_t audioRevision) const noexcept
 {
-    if (audioBuffer_.get() != buffer.get())
-        return true;
-    
-    if (buffer)
-    {
-        if (numSamples_ != buffer->getNumSamples() || numChannels_ != buffer->getNumChannels())
-            return true;
-    }
-    
-    return false;
+    return audioBuffer_ != buffer || audioRevision_ != audioRevision;
 }
 
 void WaveformMipmap::initializeLevels()
@@ -356,7 +350,8 @@ int WaveformMipmap::selectBestLevelIndex(double pixelsPerSecond) const
     
     for (int i = kNumLevels - 1; i >= 0; --i)
     {
-        const double secondsPerPeak = TimeCoordinate::samplesToSeconds(kSamplesPerPeak[i], kBaseSampleRate);
+        const double secondsPerPeak = TimeCoordinate::samplesToSeconds(
+            kSamplesPerPeak[i], TimeCoordinate::kRenderSampleRate);
 
         if (secondsPerPeak <= secondsPerPixel * 2.0 && levels_[i].fullyBuilt())
         {
@@ -502,6 +497,7 @@ PeakSample WaveformMipmap::scanPcmPeak(int64_t startSample, int64_t endSampleExc
 void WaveformMipmap::clear()
 {
     audioBuffer_.reset();
+    audioRevision_ = 0;
     numSamples_ = 0;
     numChannels_ = 0;
 
@@ -559,14 +555,9 @@ void WaveformMipmapCache::recomputeAllComplete()
     allMipmapsComplete_ = true;
 }
 
-void WaveformMipmapCache::clear()
-{
-    caches_.clear();
-    allMipmapsComplete_ = true;
-}
-
 bool WaveformMipmapCache::setAudioSource(ContentKey contentKey,
-                                        std::shared_ptr<const juce::AudioBuffer<float>> buffer)
+                                        std::shared_ptr<const juce::AudioBuffer<float>> buffer,
+                                        uint64_t audioRevision)
 {
     if (!buffer || buffer->getNumSamples() == 0)
     {
@@ -577,9 +568,9 @@ bool WaveformMipmapCache::setAudioSource(ContentKey contentKey,
     }
 
     auto& mipmap = getOrCreate(contentKey);
-    if (!mipmap.isSourceChanged(buffer))
+    if (!mipmap.isSourceChanged(buffer, audioRevision))
         return false;
-    mipmap.setAudioSource(std::move(buffer));
+    mipmap.setAudioSource(std::move(buffer), audioRevision);
     allMipmapsComplete_ = false;
     return true;
 }
@@ -613,7 +604,7 @@ void WaveformMipmapCache::clearPreheatDebt() noexcept
         kv.second->clearPreheat();
 }
 
-bool WaveformMipmapCache::buildIncremental(double timeBudgetMs)
+bool WaveformMipmapCache::buildIncremental(double timeBudgetMs, std::set<ContentKey>* completedContents)
 {
     if (timeBudgetMs <= 0.0)
         return false;
@@ -623,6 +614,11 @@ bool WaveformMipmapCache::buildIncremental(double timeBudgetMs)
 
     const double startMs = OpenTune::TimeCoordinate::monotonicMilliseconds();
     bool levelCompleted = false;
+    const auto recordProgress = [completedContents](const ContentKey& key, bool progressed) {
+        if (progressed && completedContents != nullptr)
+            completedContents->insert(key);
+        return progressed;
+    };
 
     // 三轮：第一轮把剩余预算均分给全部欠债 mipmap 的窗口通道（跨拍逐 key 都有
     // 进展，首个 key 的大窗口不占满整拍），第二轮欠债回填，第三轮按 key 序
@@ -646,7 +642,7 @@ bool WaveformMipmapCache::buildIncremental(double timeBudgetMs)
             if (remainAll <= 0.0)
                 break;
             const double share = remainAll / static_cast<double>(remainingDebtors);
-            if (kv.second->buildPreheatWindows(share))
+            if (recordProgress(kv.first, kv.second->buildPreheatWindows(share)))
                 levelCompleted = true;
             --remainingDebtors;
             if (remainingDebtors == 0)
@@ -660,7 +656,7 @@ bool WaveformMipmapCache::buildIncremental(double timeBudgetMs)
         const double remain = timeBudgetMs - (OpenTune::TimeCoordinate::monotonicMilliseconds() - startMs);
         if (remain <= 0.0)
             break;
-        if (kv.second->buildIncremental(remain))
+        if (recordProgress(kv.first, kv.second->buildIncremental(remain)))
             levelCompleted = true;
     }
     for (auto& kv : caches_)
@@ -670,7 +666,7 @@ bool WaveformMipmapCache::buildIncremental(double timeBudgetMs)
         const double remain = timeBudgetMs - (OpenTune::TimeCoordinate::monotonicMilliseconds() - startMs);
         if (remain <= 0.0)
             break;
-        if (kv.second->buildIncremental(remain))
+        if (recordProgress(kv.first, kv.second->buildIncremental(remain)))
             levelCompleted = true;
     }
 

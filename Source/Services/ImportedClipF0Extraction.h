@@ -4,6 +4,7 @@
 #include "../Content/EditableContentSnapshot.h"
 #include "../Inference/F0InferenceService.h"
 #include "../Utils/TimeCoordinate.h"
+#include "../Utils/F0Timeline.h"
 
 #include <cmath>
 #include <vector>
@@ -110,11 +111,12 @@ inline bool extractOriginalF0ForImportedClip(F0InferenceService& f0Service,
     // 期望帧数 = 重采样样本数 / hop + 1（torchfcpe N // hop + 1）。
     const int64_t resampledSampleCount = TimeCoordinate::sampleRateProject(
         static_cast<int64_t>(numSamples), internalSampleRate, static_cast<double>(f0SampleRate));
-    out.expectedInferenceFrameCount = static_cast<int>(
-        resampledSampleCount / juce::jmax(1, hopSize) + 1);
+    out.expectedInferenceFrameCount =
+        inferenceFrameCountForSamples(resampledSampleCount, hopSize);
 
     auto extraction = f0Service.extractF0(src, static_cast<size_t>(numSamples),
-                                          static_cast<int>(internalSampleRate), runOwnerState);
+                                          static_cast<int>(internalSampleRate), runOwnerState,
+                                          &out.gpuInferenceFailed);
     if (!extraction.ok()) {
         errorMessage = extraction.error().fullMessage();
         return false;

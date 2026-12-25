@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ContentKey.h"
+#include "NoteIndex.h"
 #include "../Utils/F0Timeline.h"
 #include "../Utils/Note.h"
 #include "../Utils/AudioEditingScheme.h"
@@ -14,6 +15,7 @@
 #include "../DSP/ReferenceFeatures.h"
 #include "../VocalCleanup/VocalCleanup.h"
 #include <juce_audio_basics/juce_audio_basics.h>
+#include <cstddef>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -176,16 +178,28 @@ public:
         const std::vector<Note>& notes,
         const std::vector<std::size_t>& positions);
 
+    // 目标帧区间的候选音符存储索引：以 PitchCurve::correctionCalculationRange
+    // 的唯一计算区为时间窗，向 notesIndex 查询后映射为存储索引（按查询位置顺序，
+    // 核心按存储索引升序归一）。notesIndex 必须描述与 curve 同帧轴的 notes 数组。
+    static std::vector<std::size_t> candidateNoteStorageIndicesForCorrection(
+        const NoteIndex& notesIndex,
+        const PitchCurveSnapshot& curve,
+        int startFrame,
+        int endFrameExclusive);
+
     // 逐段重算曲线：每个请求段独立在 scratch 曲线上重算，写区 W 就是该请求段本身，
     // 只投影范围内的修正段。段间空档保持原样。
     // noteRanges 是本次业务真实变动的音符秒区（旧值 ∪ 新值），由调用方显式传入：
     // planner 不再按写区扫描音符反推 N。纯曲线调用点传空。
+    // notesIndex 必须描述传入的 notes 数组（同规模、同起止/顺序）；值编辑可直接复用
+    // 快照索引。候选按每个 merged range 各自查询，不做远距离写区并集。
     // 音符自身存储参数是权威，planner 不施加任何参数覆盖；
     // followGlobalRetuneSpeed 只解析 retuneSpeed<0 的遗留哨兵。
     // SNAP 只授权本次明确指定的音符所生成的段。
     static std::optional<ContentCorrectionRangesPlan> planNoteCorrectionInRanges(
         const EditableContentSnapshot& before,
         const std::vector<Note>& notes,
+        const NoteIndex& notesIndex,
         const std::vector<F0FrameRange>& ranges,
         std::vector<NoteRangeSeconds> noteRanges,
         float followGlobalRetuneSpeed,
@@ -198,11 +212,13 @@ public:
 
     // F0 选区参数编辑：只命中已有修正段，更新段参数快照后从段自身重算。
     // 无段命中返回 NoCorrection，不创建任何修正段。
+    // displayedNotesIndex 必须描述 displayedNotes（同规模、同起止/顺序）。
     static ContentFrameParameterBakeResult commitSegmentParameterEdit(
         ContentEditCommands* commands,
         ContentKey key,
         std::shared_ptr<const PitchCurveSnapshot> displayedCurve,
         const std::vector<Note>& displayedNotes,
+        const NoteIndex& displayedNotesIndex,
         const std::vector<F0FrameRange>& ranges,
         AudioEditingScheme::ParameterId parameterId,
         float value,
@@ -265,8 +281,15 @@ public:
 
     // Whole-content notes-only command. The content owner submits the topology and
     // handles render, dirty and redo. Generating notes leaves corrections untouched.
-    virtual bool generateNotesOnly(ContentKey key, const NoteGeneratorParams& params) = 0;
-    virtual bool commitGeneratedNotesOnly(ContentKey key, ContentNoteRangePatch patch) = 0;
+    // The result is the content snapshot after the command; null when it changed nothing.
+    virtual ContentCommitSnapshot generateNotesOnly(ContentKey key, const NoteGeneratorParams& params) = 0;
+    virtual ContentCommitSnapshot commitGeneratedNotesOnly(ContentKey key, ContentNoteRangePatch patch) = 0;
+
+    // 唯一音符值编辑原语：按请求就地改音符字段并返回本次实际变化的索引。
+    static void applyNoteValueEditsInPlace(
+        std::vector<Note>& notes,
+        const ContentNoteValueEditRequest& request,
+        std::vector<std::size_t>& changedPositions);
 
     // Shared note-field rules used by editor tools and Control API operation planning.
     static ContentNoteValueEditPlan planNoteValueEdit(

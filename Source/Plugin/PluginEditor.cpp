@@ -5,6 +5,7 @@
 #include <utility>
 
 #include "Editor/ConfirmDialogContent.h"
+#include "Editor/GpuInferenceFailurePrompt.h"
 #include "Editor/AboutDialogContent.h"
 #include "Editor/Preferences/SharedPreferencePages.h"
 #include "Editor/Preferences/TabbedPreferencesDialog.h"
@@ -16,6 +17,7 @@
 #include "Utils/EditorUiSync.h"
 #include "Utils/KeyShortcutConfig.h"
 #include "Utils/ParameterPanelSync.h"
+#include "Utils/PreferenceApplyOperation.h"
 #include "Utils/PitchShiftEditAction.h"
 #include "Utils/PitchShiftSettings.h"
 #include "Utils/ScaleUiMapping.h"
@@ -323,7 +325,7 @@ OpenTuneAudioProcessorEditor::OpenTuneAudioProcessorEditor(OpenTuneAudioProcesso
         [this](AudioEditingScheme::Scheme scheme) {
             ProcessingPreferencePatch patch;
             patch.audioEditingScheme = scheme;
-            applyProcessingPreferencePatch(appPreferences_, patch,
+            PreferenceApplyOperation::apply(appPreferences_, patch,
                 processorRef_.getProcessingPreferenceRuntimeOperations(),
                 [this] { syncSharedAppPreferences(); });
         },
@@ -870,7 +872,7 @@ void OpenTuneAudioProcessorEditor::updateCapturePresentationFromDiscreteState()
     const bool hasCaptureSession = processorRef_.getCaptureSession() != nullptr;
     transportBar_.setExternalEditAvailable(hasCaptureSession);
 
-    // Non-ARA capture state is driven by the processor's own Timer (tick()).
+    // Non-ARA capture state advances on event-driven processor ticks, not this timer.
     // Editor only syncs UI state from the capture session.
     if (auto* session = processorRef_.getCaptureSession()) {
         // Sync record button visual state
@@ -1067,17 +1069,13 @@ void OpenTuneAudioProcessorEditor::syncPresentedContentRevisions(ContentKey key,
 
 void OpenTuneAudioProcessorEditor::showOriginalF0Failures(std::deque<OriginalF0FailureEvent> events)
 {
-    for (const auto& event : events) {
-        const auto reason = event.reason.isNotEmpty() ? event.reason : LOC(kOriginalF0FailureReasonUnavailable);
-        const auto summary = Loc::format(LOC(kOriginalF0FailureDetail),
-            juce::String(static_cast<juce::int64>(event.contentKey.objectId)),
-            getDomainKindName(event.contentKey.domainKind), reason);
-        OpenTune::ConfirmDialogContent::showDiagnostic(
-            &contentRoot_, LOC(kOriginalF0FailureTitle), summary,
-            AppLogger::makeDiagnosticText("OriginalF0/FCPE domain="
-                + juce::String(getDomainKindName(event.contentKey.domainKind)) + " contentKey="
-                + juce::String(static_cast<juce::int64>(event.contentKey.objectId)), reason));
-    }
+    showOriginalF0FailureEvents(
+        &contentRoot_, appPreferences_,
+        processorRef_.getProcessingPreferenceRuntimeOperations(),
+        [this] { syncSharedAppPreferences(); }, events,
+        [processor = &processorRef_](const ContentKey& key) {
+            processor->retryOriginalF0(key);
+        });
 }
 
 #if JucePlugin_Enable_ARA

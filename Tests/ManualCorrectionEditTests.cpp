@@ -1,8 +1,10 @@
 #include "Utils/ManualCorrectionEdit.h"
 #include "Utils/PitchCurve.h"
+#include "Content/ContentEditCommands.h"
 #include "PluginProcessor.h"
 #include "ProcessorFixture.h"
 #include "TestAssert.h"
+#include "NoteCompare.h"
 #include "Utils/NoteDraftEdit.h"
 #include "Utils/UndoManager.h"
 #include <algorithm>
@@ -366,6 +368,140 @@ bool sameF0Data(const std::vector<float>& left, const std::vector<float>& right)
     return true;
 }
 
+PitchCorrectionSegment makeLinearSegment(int startFrame, int endFrame, float value)
+{
+    std::vector<float> data(static_cast<std::size_t>(endFrame - startFrame));
+    for (std::size_t i = 0; i < data.size(); ++i)
+        data[i] = value + static_cast<float>(i);
+    return PitchCorrectionSegment(startFrame, endFrame, data,
+                                  PitchCorrectionSegment::Source::HandDraw);
+}
+
+// 提交多个写区时，整层段一次归并：结果与旧逐写区替换逐值相等。
+bool checkCommitContentMergesMultipleWrites()
+{
+    ProcessorFixture fixture;
+    auto& processor = fixture.processor;
+    const int frameCount = 100;
+    Note note;
+    note.startTime = 0.0;
+    note.endTime = 1.0;
+    note.pitch = note.originalPitch = 220.0f;
+    const auto key = createCurveClip(
+        processor, 10, 1000.0, frameCount,
+        std::vector<float>(static_cast<std::size_t>(frameCount), 220.0f),
+        {note},
+        {makeLinearSegment(0, 40, 100.0f), makeLinearSegment(50, 80, 200.0f)},
+        true, 7);
+    if (!key.isValid()) {
+        std::cerr << "multi-write commit fixture could not be created\n";
+        return false;
+    }
+
+    const auto committed = processor.commitContentNotesAndSegmentsInRanges(
+        key, {},
+        {makeLinearSegment(10, 30, 900.0f), makeLinearSegment(60, 70, 800.0f)},
+        {F0FrameRange{20, 25}, F0FrameRange{55, 65}}, {});
+    if (committed == nullptr || committed->pitchCurve == nullptr) {
+        std::cerr << "multi-write commit failed\n";
+        return false;
+    }
+
+    struct PieceExpectation { int start; int end; float base; int offset; };
+    const PieceExpectation expected[] = {
+        {0, 20, 100.0f, 0},
+        {20, 25, 900.0f, 10},
+        {25, 40, 100.0f, 25},
+        {50, 55, 200.0f, 0},
+        {60, 65, 800.0f, 0},
+        {65, 80, 200.0f, 15},
+    };
+    const auto& segments = committed->pitchCurve->getCorrectionSegments();
+    if (segments.size() != 6)
+        return false;
+    for (std::size_t i = 0; i < segments.size(); ++i) {
+        const auto& segment = segments[i];
+        if (segment.startFrame != expected[i].start
+            || segment.endFrame != expected[i].end
+            || !segment.baseF0Data.empty())
+            return false;
+        for (int frame = segment.startFrame; frame < segment.endFrame; ++frame) {
+            const float value = expected[i].base
+                + static_cast<float>(expected[i].offset + frame - segment.startFrame);
+            if (segment.f0Data[static_cast<std::size_t>(frame - segment.startFrame)] != value)
+                return false;
+        }
+    }
+    return true;
+}
+
+// 移调同时缩放生效数据与基线；移调后手工参数重算回到当前移调后的音高。
+bool checkPitchShiftKeepsManualBaselineAligned()
+{
+    ProcessorFixture fixture;
+    auto& processor = fixture.processor;
+    const int frameCount = 10;
+    const std::vector<float> manualData(static_cast<std::size_t>(frameCount), 300.0f);
+    PitchCorrectionSegment manual(
+        0, frameCount, manualData, PitchCorrectionSegment::Source::HandDraw);
+    manual.baseF0Data = manualData;
+    manual.parameterSnapshot.vibratoDepth = 0.0f;
+    manual.parameterSnapshot.vibratoRate = 5.0f;
+    Note note;
+    note.startTime = 0.0;
+    note.endTime = 0.1;
+    note.pitch = note.originalPitch = 220.0f;
+    const auto key = createCurveClip(
+        processor, 10, 1000.0, frameCount,
+        std::vector<float>(static_cast<std::size_t>(frameCount), 220.0f),
+        {note}, {manual}, true, 5);
+    if (!key.isValid()) {
+        std::cerr << "pitch-shift baseline fixture could not be created\n";
+        return false;
+    }
+
+    auto commands = processor.getContentCommands();
+    if (commands == nullptr
+        || commands->commitPitchShiftEdit(key, PitchShiftSettings{12, 0}) == nullptr) {
+        std::cerr << "pitch shift must commit\n";
+        return false;
+    }
+    const auto shifted = processor.getContentSnapshot(key);
+    if (shifted == nullptr || shifted->pitchCurve == nullptr) {
+        std::cerr << "pitch shift snapshot missing\n";
+        return false;
+    }
+    const auto& shiftedSegments = shifted->pitchCurve->getCorrectionSegments();
+    if (shiftedSegments.size() != 1
+        || shiftedSegments[0].baseF0Data.size() != manualData.size()
+        || !near(shiftedSegments[0].f0Data[0], 600.0f)
+        || !near(shiftedSegments[0].baseF0Data[0], 600.0f)) {
+        std::cerr << "pitch shift must scale both f0Data and baseF0Data\n";
+        return false;
+    }
+
+    const auto bake = ContentEditCommands::commitSegmentParameterEdit(
+        commands.get(), key, shifted->pitchCurve, shifted->notes,
+        NoteIndex::build(shifted->notes), {{2, 3}},
+        AudioEditingScheme::ParameterId::VibratoDepth, 50.0f,
+        static_cast<float>(shifted->pitchShiftSettings.getPitchRatio()), "Edit vibrato");
+    if (bake.status != ContentFrameParameterBakeResult::Status::Committed
+        || bake.commit.snapshot == nullptr || bake.commit.snapshot->pitchCurve == nullptr) {
+        std::cerr << "manual segment parameter recompute must commit\n";
+        return false;
+    }
+    const auto& recomputed = bake.commit.snapshot->pitchCurve->getCorrectionSegments();
+    if (recomputed.size() != 1
+        || recomputed[0].startFrame != 0 || recomputed[0].endFrame != frameCount
+        || recomputed[0].baseF0Data.size() != manualData.size()
+        || !near(recomputed[0].baseF0Data[0], 600.0f)
+        || !near(recomputed[0].f0Data[0], 600.0f)) {
+        std::cerr << "manual recompute must start from the shifted baseline\n";
+        return false;
+    }
+    return true;
+}
+
 bool checkManualCorrectionUndoRestoresWriteRegionF0()
 {
     ProcessorFixture fixture;
@@ -652,13 +788,7 @@ bool testFrameEmptyShortNoteParameterEditCommits()
     const auto& after = *edit.contentSnapshot;
     const auto& curveBefore = before->pitchCurve->getCorrectionSegments();
     const auto& curveAfter = after.pitchCurve->getCorrectionSegments();
-    const bool curveUntouched = curveBefore.size() == curveAfter.size()
-        && std::equal(curveBefore.begin(), curveBefore.end(), curveAfter.begin(),
-                      [](const PitchCorrectionSegment& left, const PitchCorrectionSegment& right) {
-                          return left.startFrame == right.startFrame
-                              && left.endFrame == right.endFrame
-                              && left.f0Data == right.f0Data;
-                      });
+    const bool curveUntouched = OpenTune::TestSupport::sameSegments(curveBefore, curveAfter);
     if (after.notes.size() != 1
         || after.notes[0].retuneSpeed != 0.8f
         || after.notesRevision != before->notesRevision + 1
@@ -677,6 +807,88 @@ bool testFrameEmptyShortNoteParameterEditCommits()
     return restored->notes.size() == 1
         && restored->notes[0].retuneSpeed == 0.15f
         && restored->notesRevision > after.notesRevision;
+}
+
+// 同值重算不落库（处理器级）：真实参数编辑后再用同值编辑，只报 Applied，不产生第二次提交。
+bool checkSameValueParameterEditDoesNotCommit(OpenTuneAudioProcessor& processor,
+                                             bool withCrossingManualSegment)
+{
+    const int frameCount = 100;
+    Note note;
+    note.startTime = 0.2;
+    note.endTime = 0.5;
+    note.pitch = note.originalPitch = 220.0f;
+    note.retuneSpeed = 0.15f;
+    note.vibratoDepth = 0.0f;
+    note.vibratoRate = 7.5f;
+    std::vector<PitchCorrectionSegment> segments;
+    if (withCrossingManualSegment) {
+        PitchCorrectionSegment manual(16, 30, std::vector<float>(14, 250.0f),
+                                      PitchCorrectionSegment::Source::HandDraw);
+        manual.baseF0Data = manual.f0Data;
+        segments.push_back(manual);
+    }
+    const auto key = createCurveClip(
+        processor, 10, 1000.0, frameCount,
+        std::vector<float>(static_cast<std::size_t>(frameCount), 220.0f),
+        {note}, segments, true, withCrossingManualSegment ? 13 : 11);
+    if (!key.isValid()) {
+        std::cerr << "same-value parameter fixture could not be created\n";
+        return false;
+    }
+
+    const auto before = processor.getContentSnapshot(key);
+    const auto first = processor.editSelectedNoteParameter(
+        key, {0}, before->notesRevision,
+        AudioEditingScheme::ParameterId::RetuneSpeed, 0.8f, 0.15f, "Edit note");
+    if (first.status != AudioEditingScheme::ParameterEditStatus::Applied
+        || !first.changed || first.contentSnapshot == nullptr
+        || first.contentSnapshot->notes[0].retuneSpeed != 0.8f) {
+        std::cerr << "first parameter edit must commit\n";
+        return false;
+    }
+    if (withCrossingManualSegment
+        && (first.affectedRanges.size() != 1
+            || first.affectedRanges[0].startFrame != 16
+            || first.affectedRanges[0].endFrameExclusive != 50)) {
+        std::cerr << "crossing manual segment must extend the write range to the whole segment\n";
+        return false;
+    }
+
+    auto& history = processor.getUndoManager();
+    const int undoSize = history.size();
+    const auto committed = processor.getContentSnapshot(key);
+    if (committed == nullptr)
+        return false;
+
+    // 同值编辑：字段不变、重算段与前像逐字段相同 → Applied 但没有提交。
+    const auto again = processor.editSelectedNoteParameter(
+        key, {0}, committed->notesRevision,
+        AudioEditingScheme::ParameterId::RetuneSpeed, 0.8f, 0.15f, "Edit note");
+    if (again.status != AudioEditingScheme::ParameterEditStatus::Applied
+        || again.changed || again.contentSnapshot != nullptr
+        || !again.affectedRanges.empty()) {
+        std::cerr << "same-value parameter edit must not report a change\n";
+        return false;
+    }
+    const auto current = processor.getContentSnapshot(key);
+    return current == committed
+        && history.size() == undoSize
+        && current->notesRevision == committed->notesRevision
+        && current->pitchRevision == committed->pitchRevision
+        && current->contentRevision == committed->contentRevision;
+}
+
+bool testSameValueParameterEditDoesNotCommit()
+{
+    ProcessorFixture fixture;
+    return checkSameValueParameterEditDoesNotCommit(fixture.processor, false);
+}
+
+bool testSameValueParameterEditWithManualSegmentDoesNotCommit()
+{
+    ProcessorFixture fixture;
+    return checkSameValueParameterEditDoesNotCommit(fixture.processor, true);
 }
 
 // ── 规划级数值语义：line-anchor 内核的数值契约 ──────────────────────────────────
@@ -986,6 +1198,14 @@ int main()
         std::cerr << "Manual correction undo write-region F0 check failed\n";
         return 1;
     }
+    if (!checkCommitContentMergesMultipleWrites()) {
+        std::cerr << "Multi-write commit merge check failed\n";
+        return 1;
+    }
+    if (!checkPitchShiftKeepsManualBaselineAligned()) {
+        std::cerr << "Pitch-shift manual baseline check failed\n";
+        return 1;
+    }
     if (!checkPureCurveCommitKeepsNoteDomain()) {
         std::cerr << "Manual correction pure-curve note domain check failed\n";
         return 1;
@@ -996,6 +1216,14 @@ int main()
     }
     if (!testFrameEmptyShortNoteParameterEditCommits()) {
         std::cerr << "Frame-empty short note parameter commit check failed\n";
+        return 1;
+    }
+    if (!testSameValueParameterEditDoesNotCommit()) {
+        std::cerr << "Same-value parameter edit commit check failed\n";
+        return 1;
+    }
+    if (!testSameValueParameterEditWithManualSegmentDoesNotCommit()) {
+        std::cerr << "Same-value parameter edit across manual segment check failed\n";
         return 1;
     }
     if (!testNoteDraftChangedRangesExcludeGaps()) {

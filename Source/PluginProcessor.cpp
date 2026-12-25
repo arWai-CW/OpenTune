@@ -46,6 +46,17 @@
 #include <iterator>
 #include <mutex>
 #include <numeric>
+#include <thread>
+#if JUCE_MAC || JUCE_IOS
+#include <dispatch/dispatch.h>
+#elif !JUCE_WINDOWS
+#include <cerrno>
+#include <semaphore.h>
+#endif
+#if !JucePlugin_Build_Standalone
+#include <juce_events/juce_events.h>
+#include "Utils/ExternalEditReturnServer.h"
+#endif
 
 #if JucePlugin_Enable_ARA
 #include "ARA/OpenTuneDocumentController.h"
@@ -59,6 +70,132 @@
 #endif
 
 namespace OpenTune {
+
+#if !JucePlugin_Build_Standalone
+namespace {
+
+// Minimal binary event for the audio-thread latch wake. signal() is lock-free,
+// allocation-free and non-blocking; wait() blocks without timeout until signal.
+class RealtimeEvent
+{
+public:
+    RealtimeEvent()
+    {
+       #if JUCE_WINDOWS
+        handle_ = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
+       #elif JUCE_MAC || JUCE_IOS
+        semaphore_ = dispatch_semaphore_create(0);
+       #else
+        semInitialized_ = ::sem_init(&sem_, 0, 0) == 0;
+       #endif
+    }
+
+    ~RealtimeEvent()
+    {
+       #if JUCE_WINDOWS
+        if (handle_ != nullptr)
+            ::CloseHandle(handle_);
+       #elif JUCE_MAC || JUCE_IOS
+        if (semaphore_ != nullptr)
+            dispatch_release(semaphore_);
+       #else
+        if (semInitialized_)
+            ::sem_destroy(&sem_);
+       #endif
+    }
+
+    RealtimeEvent(const RealtimeEvent&) = delete;
+    RealtimeEvent& operator=(const RealtimeEvent&) = delete;
+
+    void signal() noexcept
+    {
+       #if JUCE_WINDOWS
+        if (handle_ != nullptr)
+            ::SetEvent(handle_);
+       #elif JUCE_MAC || JUCE_IOS
+        if (semaphore_ != nullptr)
+            dispatch_semaphore_signal(semaphore_);
+       #else
+        if (semInitialized_)
+            ::sem_post(&sem_);
+       #endif
+    }
+
+    void wait() noexcept
+    {
+       #if JUCE_WINDOWS
+        if (handle_ != nullptr)
+            ::WaitForSingleObject(handle_, INFINITE);
+       #elif JUCE_MAC || JUCE_IOS
+        if (semaphore_ != nullptr)
+            dispatch_semaphore_wait(semaphore_, DISPATCH_TIME_FOREVER);
+       #else
+        if (semInitialized_)
+            while (::sem_wait(&sem_) != 0 && errno == EINTR) {}
+       #endif
+    }
+
+private:
+   #if JUCE_WINDOWS
+    HANDLE handle_ = nullptr;
+   #elif JUCE_MAC || JUCE_IOS
+    dispatch_semaphore_t semaphore_ = nullptr;
+   #else
+    sem_t sem_{};
+    bool semInitialized_ = false;
+   #endif
+};
+
+} // namespace
+
+// One blocked thread consuming capture latch wakes; it only posts the
+// message-thread advance. No timer, no polling; stop() signals once and joins.
+class CaptureAdvanceWake
+{
+public:
+    explicit CaptureAdvanceWake(std::function<void()> onAdvance)
+        : onAdvance_(std::move(onAdvance)) {}
+
+    ~CaptureAdvanceWake() { stop(); }
+
+    void start()
+    {
+        if (thread_.joinable())
+            return;
+        stopping_.store(false, std::memory_order_release);
+        thread_ = std::thread([this] { run(); });
+    }
+
+    void signal() noexcept { event_.signal(); }
+
+    void stop() noexcept
+    {
+        if (!thread_.joinable())
+            return;
+        stopping_.store(true, std::memory_order_release);
+        event_.signal();
+        thread_.join();
+    }
+
+private:
+    void run()
+    {
+        for (;;) {
+            event_.wait();
+            if (stopping_.load(std::memory_order_acquire))
+                break;
+            if (onAdvance_)
+                onAdvance_();
+        }
+    }
+
+    RealtimeEvent event_;
+    std::function<void()> onAdvance_;
+    std::atomic<bool> stopping_{false};
+    std::thread thread_;
+};
+
+#endif // !JucePlugin_Build_Standalone
 
 namespace {
 
@@ -553,21 +690,19 @@ void OpenTuneAudioProcessor::initializeRuntimeStateOnce()
             };
             completion.chunkSettled = [this](
                                           ContentKey key,
-                                          std::shared_ptr<const EditableContentSnapshot> snapshot,
-                                          std::shared_ptr<const juce::AudioBuffer<float>> audioBuffer,
-                                          double audioSampleRate) {
+                                          std::shared_ptr<const EditableContentSnapshot>,
+                                          std::shared_ptr<const juce::AudioBuffer<float>>,
+                                          double) {
                 // 每 chunk 结算（消息线程，已过 completion gate）：徽标 done/total 的
                 // 离散读取点，两个构建都生效。
                 markEditorDiscreteDirty(EditorDiscrete::RenderWork);
 #if JucePlugin_Build_Standalone
                 // Stage2 must enter the worker queue before the Runtime callback
-                // returns; export drain() cannot wait for a MessageManager hop
-                // while running on the render thread.
-                enqueueStage2WhenCanonicalSettled(
-                    key, snapshot, audioBuffer, audioSampleRate);
+                // returns; the callback already runs on the message thread through
+                // AsyncDelivery, so enqueue directly without another hop.
+                enqueueStage2WhenCanonicalSettled(key);
 #endif
-                handleStage1ChunkSettled(key, std::move(snapshot),
-                                         std::move(audioBuffer), audioSampleRate);
+                handleStage1ChunkSettled(key);
             };
             completion.chunkFailed = [this](ContentKey key, const juce::String& reason) {
                 notifyRenderTerminal(key, false);
@@ -686,34 +821,34 @@ void OpenTuneAudioProcessor::initializeRuntimeStateOnce()
             return result;
         }
 
-        bool generateNotesOnly(ContentKey key, const NoteGeneratorParams& params) override
+        ContentCommitSnapshot generateNotesOnly(ContentKey key, const NoteGeneratorParams& params) override
         {
 #if JucePlugin_Enable_ARA
             if (key.domainKind == DomainKind::ARAAudioModification) {
                 auto* dc = proc_.getDocumentController();
                 if (dc == nullptr || !dc->generateNotesOnly(key, params))
-                    return false;
+                    return {};
                 proc_.getUndoManager().clearRedo();
-                return true;
+                return proc_.getContentSnapshot(key);
             }
 #endif
             const auto snapshot = proc_.getContentSnapshot(key);
             if (snapshot == nullptr)
-                return false;
+                return {};
             auto patch = planGenerateNotesOnly(*snapshot, params);
-            return patch && commitGeneratedNotesOnly(key, std::move(*patch));
+            return patch ? commitGeneratedNotesOnly(key, std::move(*patch)) : ContentCommitSnapshot{};
         }
 
-        bool commitGeneratedNotesOnly(ContentKey key, ContentNoteRangePatch patch) override
+        ContentCommitSnapshot commitGeneratedNotesOnly(ContentKey key, ContentNoteRangePatch patch) override
         {
             const auto snapshot = proc_.getContentSnapshot(key);
             if (snapshot == nullptr || !proc_.replaceContentNotesForFullMutation(
                     key, mergeNotesRange(snapshot->notes, patch.affectedRange, patch.afterNotesInRange)))
-                return false;
+                return {};
             proc_.onContentFullMutationCompleted(key);
             proc_.getUndoManager().clearRedo();
             proc_.notifyContentEditCompleted(key);
-            return true;
+            return proc_.getContentSnapshot(key);
         }
 
         bool ensureTimeToolAnchorSeed(ContentKey key) override
@@ -788,9 +923,12 @@ void OpenTuneAudioProcessor::initializeRuntimeStateOnce()
             if (action == nullptr)
                 return {};
             auto* actionPtr = action.get();
+            ContentEditCommitResult result;
+            result.snapshot = std::move(committed);
+            result.undoAction = actionPtr;
             proc_.getUndoManager().addAction(std::move(action));
             proc_.notifyContentEditCompleted(key);
-            return {std::move(committed), actionPtr};
+            return result;
         }
 
         std::unique_ptr<PianoRollEditAction> createPianoRollEditAction(
@@ -889,7 +1027,7 @@ void OpenTuneAudioProcessor::initializeRuntimeStateOnce()
                 noteRanges = noteDraft.changedNoteRanges;
 
             const auto correction = planNoteCorrectionInRanges(
-                snapshot, calculationNotes, targetRanges, std::move(noteRanges), params.retuneSpeed, indices,
+                snapshot, calculationNotes, *snapshot.noteIndex, targetRanges, std::move(noteRanges), params.retuneSpeed, indices,
                 preserveManualOutsideEdits, nullptr, shiftManualWithPitchMoves);
             if (!correction) {
                 plan.status = ContentAutoSnapPlan::Status::EmptyRange;
@@ -987,9 +1125,10 @@ void OpenTuneAudioProcessor::initializeRuntimeStateOnce()
             readPlaybackAudio(req, buffer, destStart);
         };
 
-        bindings.getPlaybackReadSource = [this](ContentKey key, PlaybackReadSource& out) {
+        bindings.getPlaybackReadSource = [this](ContentKey key, double targetSampleRate,
+                                                PlaybackReadSource& out) {
             return contentRenderService_ != nullptr
-                && contentRenderService_->getPlaybackReadSource(key, out);
+                && contentRenderService_->getPlaybackReadSourceForRate(key, targetSampleRate, out);
         };
 
         bindings.retireSegment = [this](ContentKey segmentContentKey) {
@@ -1005,16 +1144,17 @@ void OpenTuneAudioProcessor::initializeRuntimeStateOnce()
         bindings.refreshSegment = [this](ContentKey segmentContentKey) {
             if (auto* captureSession = getCaptureSession()) {
                 auto* segment = captureSession->findSegmentByContentKey(segmentContentKey);
-                if (!segment || !segment->content)
+                if (!segment)
                     return;
                 const double duration = segment->durationSeconds;
                 if (duration <= 0.0)
                     return;
 
-                const auto snap = segment->content->snapshotContent();
-                auto audio = snap->audioBuffer;
-                double sr = snap->audioSampleRate > 0.0
-                    ? snap->audioSampleRate : segment->captureSampleRate;
+                PlaybackReadSource readSource;
+                if (!contentRenderService_->getPlaybackReadSource(segmentContentKey, readSource))
+                    return;
+                auto audio = readSource.canonicalBuffer;
+                const double sr = readSource.canonicalSampleRate;
                 ContentKey segContentKey = segment->contentKey;
                 auto gate = completionGate_;
 
@@ -1048,7 +1188,7 @@ void OpenTuneAudioProcessor::initializeRuntimeStateOnce()
                         const int numSamples = audio->getNumSamples();
                         auto extraction = f0Svc->extractF0(
                             src, static_cast<size_t>(numSamples),
-                            static_cast<int>(sr), runOwnerState);
+                            static_cast<int>(sr), runOwnerState, &result.gpuInferenceFailed);
                         if (!extraction.ok()) {
                             result.errorMessage = extraction.error().fullMessage();
                             return result;
@@ -1079,7 +1219,9 @@ void OpenTuneAudioProcessor::initializeRuntimeStateOnce()
                                     segContentKey, nullptr,
                                     OriginalF0State::Failed,
                                     reason);
-                                recordOriginalF0FailureEvent(segContentKey, juce::String(reason));
+                                recordOriginalF0FailureEvent(segContentKey, juce::String(reason),
+                                    result.gpuInferenceFailed);
+                                scheduleCaptureAdvanceOnMessageThread();
                                 return;
                             }
                             auto pitchCurve = std::make_shared<PitchCurve>();
@@ -1096,6 +1238,7 @@ void OpenTuneAudioProcessor::initializeRuntimeStateOnce()
                             }
                             if (pendingTimeToolSeedKeys_.count(segContentKey) != 0)
                                 ensureTimeToolAnchorSeed(segContentKey);
+                            scheduleCaptureAdvanceOnMessageThread();
                         }
                     },
                     [this, gate, segContentKey](F0ExtractionService::Result&& result) {
@@ -1108,10 +1251,13 @@ void OpenTuneAudioProcessor::initializeRuntimeStateOnce()
                         const auto reason = result.errorMessage.empty()
                             ? std::string("F0 completion dispatcher rejected the result without an error detail")
                             : result.errorMessage;
-                        if (auto* session = getCaptureSession())
+                        if (auto* session = getCaptureSession()) {
                             session->commitSegmentF0Result(
                                 segContentKey, nullptr, OriginalF0State::Failed, reason);
-                        recordOriginalF0FailureEvent(segContentKey, juce::String(reason));
+                            scheduleCaptureAdvanceOnMessageThread();
+                        }
+                        recordOriginalF0FailureEvent(segContentKey, juce::String(reason),
+                            result.gpuInferenceFailed);
                     });
                 if (submitResult != F0ExtractionService::SubmitResult::Accepted
                     && submitResult != F0ExtractionService::SubmitResult::AlreadyInProgress
@@ -1123,6 +1269,7 @@ void OpenTuneAudioProcessor::initializeRuntimeStateOnce()
                     {
                         session->commitSegmentF0Result(
                             segContentKey, nullptr, OriginalF0State::Failed, reason);
+                        scheduleCaptureAdvanceOnMessageThread();
                         recordOriginalF0FailureEvent(segContentKey, juce::String(reason));
                     }
                 }
@@ -1146,12 +1293,12 @@ void OpenTuneAudioProcessor::initializeRuntimeStateOnce()
             const double canonicalRate = TimeCoordinate::kRenderSampleRate;
             // Owner initialization established the authoritative source window:
             // both canonical boundaries project from its absolute seconds.
-            const int64_t firstCanonicalSample =
-                TimeCoordinate::secondsToSamplesNearest(snapshot->sourceWindow.sourceStartSeconds,
-                                                        canonicalRate);
-            const int64_t canonicalEndSample = std::max(firstCanonicalSample + 1,
-                TimeCoordinate::secondsToSamplesNearest(snapshot->sourceWindow.sourceEndSeconds,
-                                                        canonicalRate));
+            const auto canonicalSpan = PlaybackSampleGeometry::canonicalSampleSpan(
+                snapshot->sourceWindow.sourceStartSeconds,
+                snapshot->sourceWindow.sourceEndSeconds,
+                canonicalRate);
+            const int64_t firstCanonicalSample = canonicalSpan.begin;
+            const int64_t canonicalEndSample = canonicalSpan.end;
 
             const int canonicalLength = static_cast<int>(canonicalEndSample - firstCanonicalSample);
             int64_t canonicalFirstSample = firstCanonicalSample;
@@ -1192,7 +1339,7 @@ void OpenTuneAudioProcessor::initializeRuntimeStateOnce()
                 canonicalAudio = std::move(derived);
             }
 
-            if (snapshot->silentGaps.empty()
+            if (!snapshot->silentGapsAnalyzed
                 && canonicalAudio != nullptr
                 && canonicalAudio->getNumSamples() > 0)
             {
@@ -1223,6 +1370,13 @@ void OpenTuneAudioProcessor::initializeRuntimeStateOnce()
             markEditorDiscreteDirty(EditorDiscrete::Capture);
         };
 
+        // 音频线程 latch 首次置位（writer 已释放）/ stopCapture 成功：仅唤醒阻塞的
+        // advance 线程；消息线程 tick 由该线程投递。
+        bindings.requestAdvance = [this] {
+            if (captureAdvanceWake_ != nullptr)
+                captureAdvanceWake_->signal();
+        };
+
         capture = std::make_unique<Capture::CaptureSession>(std::move(bindings));
 
         // Log before publishing members so a throwing logger cannot leave partial state.
@@ -1248,10 +1402,13 @@ void OpenTuneAudioProcessor::initializeRuntimeStateOnce()
 #if !JucePlugin_Build_Standalone
     if (capture)
     {
+        auto wake = std::make_unique<CaptureAdvanceWake>(
+            [this] { scheduleCaptureAdvanceOnMessageThread(); });
+        wake->start();
+        captureAdvanceWake_ = std::move(wake);
         captureSession_ = std::move(capture);
         // CaptureSession 存在性变化：外部编辑可用性/录制按钮的唯一离散读取点。
         markEditorDiscreteDirty(EditorDiscrete::Capture);
-        syncProcessorTimer();
     }
 #endif
 
@@ -1290,22 +1447,30 @@ OpenTuneAudioProcessor::~OpenTuneAudioProcessor() {
 #endif
     );
 
-    // Stop the tick timer first — no more timerCallback after this point.
+    // Stop the event-driven advance thread first — no tick wakes after this point.
 #if !JucePlugin_Build_Standalone
-    stopTimer();
+    stopCaptureAdvanceWake();
 #endif
 
 #if JucePlugin_Enable_ARA
-    // Before noteAudition_ goes away: clear the routing atomics the audio callback reads.
+    // Before noteAudition_ / pianoKeyAudition_ go away: clear the routing atomics the
+    // audio callback reads. Under ARA the editor view publishes its instances here
+    // while it is alive; when it exits they are withdrawn here, but the document
+    // controller still retains both objects, so an in-flight audio callback that
+    // already loaded the pointer stays safe.
     if (auto* route = auditionRoute_.load(std::memory_order_acquire))
     {
         auto* expected = noteAudition_.get();
         route->keyboardAudition.compare_exchange_strong(expected, nullptr,
                                                         std::memory_order_acq_rel,
                                                         std::memory_order_relaxed);
+        auto* expectedPiano = pianoKeyAudition_.get();
+        route->pianoKeyAudition.compare_exchange_strong(expectedPiano, nullptr,
+                                                        std::memory_order_acq_rel,
+                                                        std::memory_order_relaxed);
         // Release the mixer claim only when this instance owns it; clearing it
         // unconditionally would let another renderer claim and mix the same
-        // NoteAudition while the owner's audio callback is still draining.
+        // keyboard sources while the owner's audio callback is still draining.
         if (auto* editorRenderer = getEditorRenderer())
         {
             auto* expectedMixer = editorRenderer;
@@ -1586,23 +1751,17 @@ void OpenTuneAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBloc
                    " firstPrepare=" + juce::String(firstPrepare ? "true" : "false") +
                    " realRateChange=" + juce::String(realRateChange ? "true" : "false"));
 
-    currentSampleRate_ = sampleRate;
+    // Rate change and route withdrawal are one critical section in NotePitchAudition:
+    // the local route is revoked before the new rate becomes visible to requestLocal.
+    if (localNotePitchAudition_ != nullptr)
+        localNotePitchAudition_->updateLocalPreparedSampleRate(currentSampleRate_, sampleRate);
+    else
+        currentSampleRate_ = sampleRate;
     currentBlockSize_ = samplesPerBlock;
 
-    if (localNotePitchAudition_ != nullptr)
-        localNotePitchAudition_->revokeAll();
-
-    // Real sample rate change: project transportCursor_ from old rate to new rate
-    if (realRateChange) {
-        const double oldRate = preparedPlaybackSampleRate_;
-        const int64_t oldCursor = transportCursor_;
-        transportCursor_ = TimeCoordinate::sampleRateProject(oldCursor, oldRate, sampleRate);
-        audioReadCursor_ = transportCursor_;
-        AppLogger::log("prepareToPlay: transportCursor projected from " + juce::String(oldCursor)
-                       + " to " + juce::String(transportCursor_));
-    } else {
-        audioReadCursor_ = transportCursor_;
-    }
+    // Keep the canonical seconds across device-rate changes; only the read address is quantized.
+    transportSeconds_ = playHeadState_.getCanonicalPositionSeconds();
+    audioReadCursor_ = TimeCoordinate::secondsToSamples(transportSeconds_, sampleRate);
 
     // Cancel any active transition; gain=0
     transitionActive_ = false;
@@ -1637,12 +1796,11 @@ void OpenTuneAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBloc
     // Transport reset on (re)prepare: clear play/loop flags; keep last known time/loop range
     playHeadState_.reset();
 
-    // Sync time mirror after projection
+    // Sync time mirror from canonical seconds.
     {
-        const double posSec = TimeCoordinate::samplesToSeconds(transportCursor_, sampleRate);
         const uint64_t controlSeq = controlSequence_.load(std::memory_order_acquire);
         const uint64_t epoch = playHeadState_.presentationEpoch.load(std::memory_order_relaxed);
-        playHeadState_.mirrorLocalTransport(posSec, false, controlSequence_, controlSeq, epoch);
+        playHeadState_.mirrorLocalTransport(transportSeconds_, false, controlSequence_, controlSeq, epoch);
     }
 
 #if JucePlugin_Enable_ARA
@@ -1651,7 +1809,7 @@ void OpenTuneAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBloc
                         getMainBusNumOutputChannels(),
                         getProcessingPrecision());
 #endif
-    pianoKeyAudition_.loadSamples();
+    pianoKeyAudition_->loadSamples();
 
     outputSpectrumAnalyzer_.prepare(sampleRate);
 
@@ -1666,12 +1824,13 @@ void OpenTuneAudioProcessor::releaseResources() {
         localNotePitchAudition_->revokeAll();
 
     const RuntimePhase entryPhase = phase_;  // snapshot before any mutation
-    // Cancel transition; align cursors, gain=0
+    // Cancel transition; align the read address to the transport seconds, gain=0
     transitionActive_ = false;
     currentOutputGain_ = 0.0f;
     targetOutputGain_ = 0.0f;
     rampSamplesRemaining_ = 0;
-    audioReadCursor_ = transportCursor_;
+    audioReadCursor_ = TimeCoordinate::secondsToSamples(
+        transportSeconds_, currentSampleRate_.load(std::memory_order_relaxed));
 
     phase_ = (entryPhase == RuntimePhase::Stopped) ? RuntimePhase::Stopped : RuntimePhase::Paused;
 
@@ -1731,34 +1890,72 @@ bool OpenTuneAudioProcessor::externalEditLaunchRequested(ContentKey key, const E
 {
     jassert(juce::MessageManager::existsAndIsCurrentThread());
 
-    // 已有活动会话：重新拉起独立编辑器窗口（不新建会话）。
+    // 已有活动会话：再次请求外部编辑是损坏返回的重查事件。返回文件已修复并应用则
+    // 清会话，随后以应用后的最新内容新开一次会话；未返回或仍损坏则按旧行为重新拉起。
     if (externalEditSessionActive()) {
-        ExternalEditSession::launchStandalone(externalEditSessionDir_);
-        return true;
+        const auto sessionKey = externalEditContentKey_;
+        pollReturnedExternalEdit();
+        if (externalEditSessionActive()) {
+            ExternalEditSession::launchStandalone(externalEditSessionDir_);
+            return true;
+        }
+        if (sessionKey.isValid())
+            key = sessionKey;
+        const auto freshSnapshot = getContentSnapshot(key);
+        if (freshSnapshot == nullptr)
+            return false;
+        return launchExternalEditSession(key, *freshSnapshot);
     }
+    return launchExternalEditSession(key, snapshot);
+}
 
+bool OpenTuneAudioProcessor::launchExternalEditSession(ContentKey key, const EditableContentSnapshot& snapshot)
+{
     if (!key.isValid() || snapshot.audioBuffer == nullptr
         || snapshot.audioBuffer->getNumSamples() <= 0)
         return false;
 
     const auto directory = ExternalEditSession::createSessionDirectory();
-    if (!ExternalEditSession::writeSession(directory, key, snapshot)
-        || !ExternalEditSession::launchStandalone(directory)) {
+    if (!ExternalEditSession::writeSession(directory, key, snapshot)) {
         directory.deleteRecursively();
         return false;
     }
 
+    // Return listener starts before the Standalone process can save/return;
+    // its bound localhost port travels with the session directory.
+    auto returnServer = std::make_unique<ExternalEditReturnServer>(
+        [this, gate = completionGate_] {
+            ProcessRenderRuntime::CompletionCallbackLease lease(gate);
+            if (lease)
+                pollReturnedExternalEdit();
+        });
+    if (!returnServer->start()
+        || !ExternalEditSession::writeReturnEndpoint(directory, returnServer->port())) {
+        directory.deleteRecursively();
+        AppLogger::warn("External edit: failed to start return listener");
+        return false;
+    }
+
+    if (!ExternalEditSession::launchStandalone(directory)) {
+        directory.deleteRecursively();
+        return false;
+    }
+
+    externalEditReturnServer_ = std::move(returnServer);
     externalEditSessionDir_ = directory;
     externalEditContentKey_ = key;
     externalEditCorruptCurveShown_ = false;
     externalEditEqCorruptShown_ = false;
-    syncProcessorTimer();
     AppLogger::log("External edit launched " + directory.getFullPathName());
     return true;
 }
 
 void OpenTuneAudioProcessor::clearExternalEditSession()
 {
+    if (externalEditReturnServer_ != nullptr) {
+        externalEditReturnServer_->stopAndRelease();
+        externalEditReturnServer_.reset();
+    }
     if (!externalEditSessionActive())
         return;
 
@@ -1803,6 +2000,15 @@ const PlayHeadState& OpenTuneAudioProcessor::getPlayHeadState() const noexcept
 }
 #endif // JucePlugin_Enable_ARA
 
+double OpenTuneAudioProcessor::getKeyboardAuditionSampleRate() const
+{
+#if JucePlugin_Enable_ARA
+    if (isBoundToARA())
+        return getDocumentController()->getKeyboardAuditionSampleRate();
+#endif
+    return getSampleRate();
+}
+
 #if JucePlugin_Enable_ARA
 void OpenTuneAudioProcessor::didBindToARA() noexcept
 {
@@ -1840,9 +2046,9 @@ void OpenTuneAudioProcessor::didBindToARA() noexcept
         contentRenderService_->clearAll();
     }
 #if !JucePlugin_Build_Standalone
+    stopCaptureAdvanceWake();
     captureSession_.reset();
     clearExternalEditSession();
-    syncProcessorTimer();
     markEditorDiscreteDirty(EditorDiscrete::Capture);
 #endif
     contentRenderService_.reset();
@@ -1859,11 +2065,15 @@ void OpenTuneAudioProcessor::didBindToARA() noexcept
         // CRS torn down above, the processor owns no render state at all when bound.
 
         if (isEditorView())
+        {
             dc->setKeyboardAuditionSource(noteAudition_);
+            dc->setPianoKeyAuditionSource(pianoKeyAudition_);
+        }
 
         // The route is only for keyboard audition. The editor view publishes
-        // and clears keyboardAudition; one editor renderer claims keyboardMixer
-        // and mixes that source. Only editor renderers publish transport.
+        // and clears keyboardAudition and pianoKeyAudition; one editor renderer
+        // claims keyboardMixer and mixes both sources. Only editor renderers
+        // publish transport.
         if (isEditorRenderer() || isEditorView())
             auditionRoute_.store(dc->getAuditionRoute(), std::memory_order_release);
         if (isEditorRenderer())
@@ -2076,6 +2286,17 @@ void OpenTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
     if (numSamples <= 0)
         return;
 
+#if JucePlugin_Build_Standalone
+    const double deviceSampleRate = currentSampleRate_.load();
+#else
+    const double deviceSampleRate = getSampleRate();
+#endif
+    NotePitchAudition::LocalBlock localAudition;
+    const juce::ScopeGuard finishAudioBlock{[&] {
+        mixAuditions(buffer, numSamples, deviceSampleRate, &localAudition);
+        outputSpectrumAnalyzer_.push(buffer);
+    }};
+
 #if JucePlugin_Enable_ARA
     if (isBoundToARA())
     {
@@ -2092,11 +2313,7 @@ void OpenTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
             updateHostTransportSnapshot(araPositionInfo);
 
         if (processBlockForARA(buffer, isRealtime(), araPositionInfo))
-        {
-            mixAuditions(buffer, numSamples, static_cast<double>(getSampleRate()));
-            outputSpectrumAnalyzer_.push(buffer);
             return;
-        }
     }
 #endif
 
@@ -2106,9 +2323,8 @@ void OpenTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
     // of truth for audio positioning. No fallback from timeInSeconds.
     if (auto* captureSession = getCaptureSession())
     {
-        const double rate = getSampleRate();
-        auto localAudition = (!isNonRealtime() && localNotePitchAudition_ != nullptr)
-            ? localNotePitchAudition_->beginLocalBlock(rate)
+        localAudition = (!isNonRealtime() && localNotePitchAudition_ != nullptr)
+            ? localNotePitchAudition_->beginLocalBlock(deviceSampleRate)
             : NotePitchAudition::LocalBlock{};
 
         if (hostPosOpt.hasValue())
@@ -2122,11 +2338,9 @@ void OpenTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
             isPlaying = hostPosOpt->getIsPlaying();
         }
 
-        captureSession->processBlock(buffer, hostAbsoluteSample, rate, isPlaying);
+        captureSession->processBlock(buffer, hostAbsoluteSample, deviceSampleRate, isPlaying);
         if (localAudition.isActive())
             buffer.clear();
-        mixAuditions(buffer, numSamples, rate, &localAudition);
-        outputSpectrumAnalyzer_.push(buffer);
         return;
     }
 
@@ -2135,8 +2349,6 @@ void OpenTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
     for (int i = 0; i < totalNumOutputChannels; ++i) {
         buffer.clear(i, 0, numSamples);
     }
-    mixAuditions(buffer, numSamples, static_cast<double>(getSampleRate()));
-    outputSpectrumAnalyzer_.push(buffer);
 #else
     // --- Standalone state machine ---
     // Clear output buffer
@@ -2144,11 +2356,10 @@ void OpenTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
         buffer.clear(i, 0, numSamples);
     }
 
-    const double deviceSampleRate = currentSampleRate_.load();
     const int rampTotal = static_cast<int>(TimeCoordinate::secondsToSamples(kTransportRampDurationSeconds, deviceSampleRate));
 
     // Capture the transport generation and command snapshot before consumption.
-    // A control write racing this block must not be followed by an old cursor
+    // A control write racing this block must not be followed by a stale position
     // mirror at block end.
     const uint64_t blockEpoch = playHeadState_.presentationEpoch.load(std::memory_order_acquire);
     const uint64_t blockControlSequence = controlSequence_.load(std::memory_order_acquire);
@@ -2167,10 +2378,7 @@ void OpenTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
         std::atomic_thread_fence(std::memory_order_acquire);
         if (controlSequence_.load(std::memory_order_acquire) == blockControlSequence) {
             appliedControlSequence_ = blockControlSequence;
-            applyTransportTransition(cmd,
-                                     TimeCoordinate::secondsToSamples(presTime, deviceSampleRate),
-                                     TimeCoordinate::secondsToSamples(compTime, deviceSampleRate),
-                                     termPhase, rampTotal);
+            applyTransportTransition(cmd, presTime, compTime, termPhase, rampTotal, deviceSampleRate);
         } else {
             controlSnapshotStable = false;
         }
@@ -2183,22 +2391,19 @@ void OpenTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
     // Determine read cursor for this block (fixed from audioReadCursor_)
     const int64_t blockStartSample = audioReadCursor_;
 
-    auto localAudition = (!isNonRealtime() && localNotePitchAudition_ != nullptr)
+    localAudition = (!isNonRealtime() && localNotePitchAudition_ != nullptr)
         ? localNotePitchAudition_->beginLocalBlock(deviceSampleRate)
         : NotePitchAudition::LocalBlock{};
 
     // Stopped/Paused with no active transition: auditions only.
     if (phase_ != RuntimePhase::Playing && !transitionActive_) {
-        mixAuditions(buffer, numSamples, deviceSampleRate, &localAudition);
-        outputSpectrumAnalyzer_.push(buffer);
         jassert(standaloneArrangement_ != nullptr);
         for (int trackId = 0; trackId < MAX_TRACKS; ++trackId) {
             standaloneArrangement_->setTrackRmsDb(trackId, -100.0f);
         }
         // 本块即块尾：镜像写的是无代际的公开位置与播放态，必须在提交门内复核
-        // 块首控制快照，否则本块期间受理的命令会被旧游标覆盖。
-        const double posSec = TimeCoordinate::samplesToSeconds(transportCursor_, deviceSampleRate);
-        playHeadState_.mirrorLocalTransport(posSec, shouldPresentAsPlaying(),
+        // 块首控制快照，否则本块期间受理的命令会被旧位置覆盖。
+        playHeadState_.mirrorLocalTransport(transportSeconds_, shouldPresentAsPlaying(),
                                             controlSequence_, blockControlSequence, blockEpoch);
         return;
     }
@@ -2210,8 +2415,8 @@ void OpenTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
 
     const double blockDurationSeconds =
         TimeCoordinate::samplesToSeconds(numSamples, deviceSampleRate);
-    const double currentPosSeconds = TimeCoordinate::samplesToSeconds(blockStartSample, deviceSampleRate);
-    const double blockEndSeconds = currentPosSeconds + blockDurationSeconds;
+    const double blockStartSeconds = transportSeconds_;
+    const double blockEndSeconds = blockStartSeconds + blockDurationSeconds;
     const int64_t blockEndSample = blockStartSample + static_cast<int64_t>(numSamples);
 
     // Publish projection: Playing (including fade-in), NOT during fade-out
@@ -2221,7 +2426,7 @@ void OpenTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
             && controlSnapshotHeldAtStart;
         if (publishProjection) {
             const double nowClock = TimeCoordinate::monotonicSeconds();
-            playHeadState_.presentationProjection.publish(currentPosSeconds, nowClock, blockEndSeconds, blockEpoch);
+            playHeadState_.presentationProjection.publish(blockStartSeconds, nowClock, blockEndSeconds, blockEpoch);
         }
     }
 
@@ -2234,6 +2439,7 @@ void OpenTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
             }
 
             const auto& track = playbackSnapshot->tracks[static_cast<size_t>(trackId)];
+            const auto& trackGeometry = playbackSnapshot->geometry->tracks[static_cast<size_t>(trackId)];
 
             bool shouldPlay = true;
             if (playbackSnapshot->anySoloed) {
@@ -2256,11 +2462,13 @@ void OpenTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
 
             bool trackHasOutput = false;
 
-            for (const auto& placement : track.placements) {
+            for (size_t placementIndex = 0; placementIndex < trackGeometry.size(); ++placementIndex) {
+                const auto& placement = trackGeometry[placementIndex];
+                const auto& placementMix = track.placements[placementIndex];
                 if (localAudition.isContentActive(placement.contentKey))
                     continue;
 
-                // 快照在 prepare/来源/TimeGrid/编排变化时冻结来源视图与固定几何；
+                // 快照在 prepare/来源/TimeGrid/编排几何变化时冻结来源视图与固定几何；
                 // 音频线程只做整数半开区间求交与地址平移。
                 if (!placement.hasPlayableView()
                     || placement.sampleGeometry.playbackRate != deviceSampleRate) {
@@ -2277,32 +2485,35 @@ void OpenTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
 
                 const int64_t samplesToCopy64 = overlap.end - overlap.begin;
                 const int64_t readStartSample = overlap.begin - geometry.offsetSamples;
-                const double outputStartSeconds = placement.outputAnchorSeconds
-                    + TimeCoordinate::samplesToSeconds(overlap.begin - geometry.playbackBeginSample, deviceSampleRate);
+                const double outputStartSeconds = PlaybackSampleGeometry::placementOutputSeconds(
+                    placement.outputAnchorSeconds, geometry, overlap.begin);
                 const int offsetInBlock = static_cast<int>(overlap.begin - blockStartSample);
                 const int samplesToCopy = static_cast<int>(samplesToCopy64);
 
-                const float placementGain = placement.gain * trackVolume;
-                const double fadeInSeconds = placement.fadeInDuration;
-                const double fadeOutSeconds = placement.fadeOutDuration;
+                const float placementGain = placementMix.gain * trackVolume;
+                const double fadeInSeconds = placementMix.fadeInDuration;
+                const double fadeOutSeconds = placementMix.fadeOutDuration;
+                const bool fadeActive = placementHasFade(fadeInSeconds, fadeOutSeconds);
 
                 ::OpenTune::PlaybackReadRequest readRequest(
                     placement.source, readStartSample, deviceSampleRate,
                     samplesToCopy, outputStartSeconds);
                 readRequest.cleanupEdgeFades = placement.cleanupEdgeFades;
 
-                clipReadScratch_.clear();
+                // readPlaybackAudio 在所有非零返回的路径上写满 [0, availableReadSamples)。
                 const int availableReadSamples = readPlaybackAudio(readRequest, clipReadScratch_, 0);
 
                 const auto* src = clipReadScratch_.getArrayOfReadPointers();
                 auto* dst = trackMixScratch_.getArrayOfWritePointers();
                 for (int s = 0; s < availableReadSamples; ++s) {
-                    const double fadeSeconds = TimeCoordinate::samplesToSeconds(
-                        overlap.begin + s - geometry.playbackBeginSample, deviceSampleRate);
-                    const float fade = placementFadeGain(fadeSeconds,
-                                                         placement.durationSeconds,
-                                                         fadeInSeconds,
-                                                         fadeOutSeconds);
+                    // 无淡变时 placementFadeGain 由 placementHasFade 早退返回 1.0f，
+                    // 不再在此复制 unity 返回值。
+                    const float fade = fadeActive
+                        ? placementFadeGain(PlaybackSampleGeometry::placementTimeAtHostSample(
+                                                geometry, overlap.begin + s),
+                                            placement.durationSeconds, fadeInSeconds, fadeOutSeconds)
+                        : placementFadeGain(0.0, placement.durationSeconds,
+                                            fadeInSeconds, fadeOutSeconds);
                     for (int ch = 0; ch < totalNumOutputChannels; ++ch)
                         dst[ch][offsetInBlock + s] += src[ch][s] * placementGain * fade;
                 }
@@ -2362,18 +2573,12 @@ void OpenTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
         }
     }
 
-    mixAuditions(buffer, numSamples, deviceSampleRate, &localAudition);
-
-    // Standalone 频谱分析：接收最终输出（含 pianoKeyAudition 混音）
-    outputSpectrumAnalyzer_.push(buffer);
-
-    // ==== Block-end: cursor advance (unconditional) ====
+    // ==== Block-end: advance the read address ====
     audioReadCursor_ = blockEndSample;
 
-    // Handle fade-out completion (land at completion cursor; start fade-in if terminal is Playing)
+    // Fade-out completion lands on the command's absolute completion seconds.
     if (fadeOutCompletedThisBlock) {
-        audioReadCursor_ = transitionCompletionCursor_;
-        transportCursor_ = transitionCompletionCursor_;
+        alignTransportToSeconds(transitionCompletionSeconds_, deviceSampleRate);
 
         if (transitionCompletionPhase_ == RuntimePhase::Playing) {
             phase_ = RuntimePhase::Playing;
@@ -2384,19 +2589,13 @@ void OpenTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
             phase_ = transitionCompletionPhase_;
             transitionActive_ = false;
         }
-    }
-
-    // Update transportCursor_: frozen during fade-out, follows audioReadCursor_ otherwise
-    if (!isFadingOut()) {
-        transportCursor_ = audioReadCursor_;
+    } else if (!isFadingOut()) {
+        transportSeconds_ = blockEndSeconds;
     }
 
     // UI mirror：块首控制快照在提交门内复核（见 mirrorLocalTransport）。
-    {
-        const double posSec = TimeCoordinate::samplesToSeconds(transportCursor_, deviceSampleRate);
-        playHeadState_.mirrorLocalTransport(posSec, shouldPresentAsPlaying(),
-                                            controlSequence_, blockControlSequence, blockEpoch);
-    }
+    playHeadState_.mirrorLocalTransport(transportSeconds_, shouldPresentAsPlaying(),
+                                        controlSequence_, blockControlSequence, blockEpoch);
 #endif // host-plugin / Standalone audio path
 }
 
@@ -2734,7 +2933,7 @@ int OpenTuneAudioProcessor::findPlacementIndexById(int trackId, uint64_t placeme
     return standaloneArrangement_->findPlacementIndexById(trackId, placementId);
 }
 
-std::optional<SplitOutcome> OpenTuneAudioProcessor::splitPlacementAtSeconds(int trackId, int placementIndex, double splitSeconds)
+std::optional<SplitOutcome> OpenTuneAudioProcessor::splitPlacementAtSeconds(int trackId, int placementIndex, int frameBoundary)
 {
     jassert(juce::MessageManager::existsAndIsCurrentThread());
     if (trackId < 0 || trackId >= MAX_TRACKS) {
@@ -2749,14 +2948,7 @@ std::optional<SplitOutcome> OpenTuneAudioProcessor::splitPlacementAtSeconds(int 
         return std::nullopt;
     }
     const auto selectionBefore = standaloneArrangement_->getSelectionState();
-
-    const double requestedOffsetSeconds = splitSeconds - originalPlacement.timelineStartSeconds;
     constexpr double minDurationSeconds = 0.1;
-    if (requestedOffsetSeconds <= minDurationSeconds
-        || requestedOffsetSeconds >= originalPlacement.durationSeconds - minDurationSeconds) {
-        AppLogger::log("Split rejected: split point out of valid placement range");
-        return std::nullopt;
-    }
 
     const auto originalSnapshot = getContentSnapshot(originalPlacement.contentKey);
     if (!originalSnapshot
@@ -2787,9 +2979,7 @@ std::optional<SplitOutcome> OpenTuneAudioProcessor::splitPlacementAtSeconds(int 
     const int f0FrameCount = static_cast<int>(f0Curve.getOriginalF0().size());
     const F0Timeline f0Timeline = F0Timeline::forCurve(f0Curve);
 
-    // identity grid：content-local source 秒 == output 秒。
-    const double requestedSourceSeconds = originalPlacement.clipInSeconds + requestedOffsetSeconds;
-    const int frameBoundary = f0Timeline.nearestFrameBoundary(requestedSourceSeconds);
+    // 规划确定唯一 F0 帧边界，执行直接使用；identity grid 下 content-local source 秒 == output 秒。
     if (frameBoundary <= 0 || frameBoundary >= f0FrameCount) {
         AppLogger::log("Split rejected: nearest F0 frame boundary has no frames on both sides");
         return std::nullopt;
@@ -2821,7 +3011,11 @@ std::optional<SplitOutcome> OpenTuneAudioProcessor::splitPlacementAtSeconds(int 
         return std::nullopt;
     }
 
-    ContentState leadingPayload = contentStateFromSnapshot(*originalSnapshot);
+    // 父状态只复制/派生一次，两个子内容从这一份基线分别切片。
+    ContentState parentPayload = contentStateFromSnapshot(*originalSnapshot);
+    ContentState leadingPayload = parentPayload;
+    ContentState trailingPayload = std::move(parentPayload);
+
     leadingPayload.sourceWindow = originalSnapshot->sourceWindow;
     leadingPayload.sourceWindow.sourceEndSeconds = boundarySourceSeconds;
     leadingPayload.audioBuffer = sliceAudioBuffer(originalSnapshot->audioBuffer, 0, leadingCanonicalSamples);
@@ -2837,10 +3031,10 @@ std::optional<SplitOutcome> OpenTuneAudioProcessor::splitPlacementAtSeconds(int 
     leadingPayload.vocalCleanup = VocalCleanup::slice(originalSnapshot->vocalCleanup, 0.0, splitSourceSeconds);
     leadingPayload.analysis.silentGaps = sliceSilentGaps(
         originalSnapshot->silentGaps, 0, leadingCanonicalSamples);
+    leadingPayload.analysis.silentGapsAnalyzed = originalSnapshot->silentGapsAnalyzed;
     // 派生特征绑定父 content/父绝对窗口，无可靠 slice：清空使其失效并可重新分析。
     leadingPayload.analysis.referenceFeatures.reset();
 
-    ContentState trailingPayload = contentStateFromSnapshot(*originalSnapshot);
     trailingPayload.sourceWindow = originalSnapshot->sourceWindow;
     trailingPayload.sourceWindow.sourceStartSeconds = boundarySourceSeconds;
     trailingPayload.audioBuffer = sliceAudioBuffer(
@@ -2860,6 +3054,7 @@ std::optional<SplitOutcome> OpenTuneAudioProcessor::splitPlacementAtSeconds(int 
         originalSnapshot->vocalCleanup, splitSourceSeconds, parentDurationSeconds);
     trailingPayload.analysis.silentGaps = sliceSilentGaps(
         originalSnapshot->silentGaps, leadingCanonicalSamples, totalCanonicalSamples);
+    trailingPayload.analysis.silentGapsAnalyzed = originalSnapshot->silentGapsAnalyzed;
     trailingPayload.analysis.referenceFeatures.reset();
 
     const ContentKey leadingKey = createStandaloneClipOwner(*standaloneContentRepository_,
@@ -3023,6 +3218,9 @@ std::optional<MergeOutcome> OpenTuneAudioProcessor::mergePlacements(int trackId,
     mergedPayload.noteTopologyInitialized = leadingSnapshot->noteTopologyInitialized
         || trailingSnapshot->noteTopologyInitialized;
     mergedPayload.analysis.silentGaps = mergeSilentGaps(leadingSnapshot->silentGaps, trailingSnapshot->silentGaps, leadingSamples);
+    // 合并后的静音段是两条完整分析结果的拼接，只有两侧都已完成时才是完整分析。
+    mergedPayload.analysis.silentGapsAnalyzed =
+        leadingSnapshot->silentGapsAnalyzed && trailingSnapshot->silentGapsAnalyzed;
     mergedPayload.pitchShiftSettings = leadingSnapshot->pitchShiftSettings;
     mergedPayload.volumeEnvelope = AutomationLane::mergeContiguous(
         leadingSnapshot->volumeEnvelope, trailingSnapshot->volumeEnvelope, leadingDurationSeconds);
@@ -3162,22 +3360,28 @@ void OpenTuneAudioProcessor::handleAsyncUpdate()
 #endif // JucePlugin_Build_Standalone
 
 #if !JucePlugin_Build_Standalone
-void OpenTuneAudioProcessor::syncProcessorTimer()
+void OpenTuneAudioProcessor::stopCaptureAdvanceWake() noexcept
 {
-    const bool shouldRun = (captureSession_ != nullptr) || externalEditSessionActive();
-    if (shouldRun && !isTimerRunning())
-        startTimerHz(30);
-    else if (!shouldRun && isTimerRunning())
-        stopTimer();
+    if (captureAdvanceWake_ != nullptr)
+        captureAdvanceWake_->stop();
 }
 
-void OpenTuneAudioProcessor::timerCallback()
+void OpenTuneAudioProcessor::scheduleCaptureAdvanceOnMessageThread()
 {
+    const auto gate = completionGate_;
+    juce::MessageManager::callAsync([this, gate] {
+        ProcessRenderRuntime::CompletionCallbackLease lease(gate);
+        if (lease)
+            advanceCaptureSessionOnMessageThread();
+    });
+}
+
+void OpenTuneAudioProcessor::advanceCaptureSessionOnMessageThread()
+{
+    JUCE_ASSERT_MESSAGE_THREAD
     collectPlaybackSnapshots();
     if (auto* session = getCaptureSession())
         session->tick();
-
-    pollReturnedExternalEdit();
 }
 
 void OpenTuneAudioProcessor::pollReturnedExternalEdit()
@@ -3191,9 +3395,9 @@ void OpenTuneAudioProcessor::pollReturnedExternalEdit()
         return;
 
     if (check.result == ExternalCurveCheckResult::CorruptCurve) {
-        // 一次性提示：返回的 curve.bin 存在却损坏。会话保持打开，外部修复后
-        // 重试（返回检查会再次运行）。使用无父组件依赖的异步消息框，插件窗口
-        // 关闭后提示仍然可见。
+        // 一次性提示：返回的 curve.bin 存在却损坏。会话保持打开；用户再次请求
+        // 外部编辑时作为重查事件，外部修复后即应用。使用无父组件依赖的异步消息框，
+        // 插件窗口关闭后提示仍然可见。
         if (!externalEditCorruptCurveShown_) {
             externalEditCorruptCurveShown_ = true;
             AppLogger::log("External edit: returned curve.bin is corrupt "
@@ -3210,8 +3414,8 @@ void OpenTuneAudioProcessor::pollReturnedExternalEdit()
 
     if (check.result == ExternalCurveCheckResult::CorruptEq) {
         // 一次性提示：返回的 edit.xml 里 EQ 非法（空链 / slot 缺失或非法 / type 越界）。
-        // 整份外部编辑退回，会话保持打开，外部修复后重试；与曲线损坏各用自己的一次性
-        // 标志，两类损坏不会互相压制提示。
+        // 整份外部编辑退回，会话保持打开；用户再次请求外部编辑时作为重查事件，
+        // 外部修复后即应用。与曲线损坏各用自己的一次性标志，两类损坏不会互相压制提示。
         if (!externalEditEqCorruptShown_) {
             externalEditEqCorruptShown_ = true;
             AppLogger::log("External edit: returned EQ settings are corrupt "
@@ -3231,7 +3435,6 @@ void OpenTuneAudioProcessor::pollReturnedExternalEdit()
     if (applied) {
         const auto completedPath = externalEditSessionDir_.getFullPathName();
         clearExternalEditSession();
-        syncProcessorTimer();
         ++externalEditAppliedCount_;
         // 外部编辑应用完成：编辑器心跳的唯一播报读取点。
         markEditorDiscreteDirty(EditorDiscrete::ExternalEdit);
@@ -3538,16 +3741,18 @@ void OpenTuneAudioProcessor::mixDocumentAuditions(juce::AudioBuffer<float>& buff
     if (route == nullptr || editorRenderer == nullptr)
         return;
 
+    // One mixer per document: a second one would advance every source twice per block.
+    juce::ARAEditorRenderer* expected = nullptr;
+    route->keyboardMixer.compare_exchange_strong(expected, editorRenderer,
+                                                 std::memory_order_acq_rel,
+                                                 std::memory_order_relaxed);
+    if (route->keyboardMixer.load(std::memory_order_acquire) != editorRenderer)
+        return;
+
     if (auto* audition = route->keyboardAudition.load(std::memory_order_acquire))
-    {
-        // One mixer per document: a second one would advance the clip twice per block.
-        juce::ARAEditorRenderer* expected = nullptr;
-        route->keyboardMixer.compare_exchange_strong(expected, editorRenderer,
-                                                     std::memory_order_acq_rel,
-                                                     std::memory_order_relaxed);
-        if (route->keyboardMixer.load(std::memory_order_acquire) == editorRenderer)
-            audition->mixIntoBuffer(buffer, numSamples, sampleRate);
-    }
+        audition->mixIntoBuffer(buffer, numSamples, sampleRate);
+    if (auto* pianoAudition = route->pianoKeyAudition.load(std::memory_order_acquire))
+        pianoAudition->mixIntoBuffer(buffer, numSamples, sampleRate);
 #else
     juce::ignoreUnused(buffer, numSamples, sampleRate);
 #endif
@@ -3556,7 +3761,6 @@ void OpenTuneAudioProcessor::mixDocumentAuditions(juce::AudioBuffer<float>& buff
 void OpenTuneAudioProcessor::mixAuditions(juce::AudioBuffer<float>& buffer, int numSamples, double sampleRate,
                                          NotePitchAudition::LocalBlock* localAudition)
 {
-    pianoKeyAudition_.mixIntoBuffer(buffer, numSamples, sampleRate);
 #if JucePlugin_Enable_ARA
     if (isBoundToARA())
     {
@@ -3564,9 +3768,10 @@ void OpenTuneAudioProcessor::mixAuditions(juce::AudioBuffer<float>& buffer, int 
         return;
     }
 #endif
+    pianoKeyAudition_->mixIntoBuffer(buffer, numSamples, sampleRate);
     noteAudition_->mixIntoBuffer(buffer, numSamples, sampleRate);
     if (localAudition != nullptr)
-        localAudition->mix(buffer, numSamples, sampleRate);
+        localAudition->mix(buffer, numSamples);
 }
 
 void OpenTuneAudioProcessor::auditionNotePitch(ContentKey key, double startSeconds, double endSeconds, float targetHz)
@@ -3604,8 +3809,10 @@ void OpenTuneAudioProcessor::auditionNotePitch(ContentKey key, double startSecon
         return;
     }
 #endif
+    // 请求在控制锁内读取准备率；prepareToPlay 在同一把锁内经
+    // updateLocalPreparedSampleRate 先撤回不匹配路由，再写率，音频侧不再保留第二份率判定。
     localNotePitchAudition_->requestLocal(std::move(source), startSeconds, endSeconds, targetHz,
-                                          static_cast<double>(getSampleRate()));
+                                          currentSampleRate_);
 }
 
 void OpenTuneAudioProcessor::stopNotePitchAudition()
@@ -3768,35 +3975,19 @@ void OpenTuneAudioProcessor::requestRenderForLocalMutationRanges(
                              appPreferences_->getState().shared.lightPitchCorrectionEnabled);
 }
 
-void OpenTuneAudioProcessor::enqueueStage2WhenCanonicalSettled(
-    ContentKey key,
-    std::shared_ptr<const EditableContentSnapshot> snapshot,
-    std::shared_ptr<const juce::AudioBuffer<float>> audioBuffer,
-    double audioSampleRate)
+void OpenTuneAudioProcessor::enqueueStage2WhenCanonicalSettled(ContentKey key)
 {
     if (key.domainKind == DomainKind::ARAAudioModification)
-        return;
-
-    if (snapshot == nullptr
-        || audioBuffer == nullptr
-        || snapshot->timeGrid == nullptr
-        || snapshot->timeGrid->empty()
-        || snapshot->timeGrid->isIdentity())
         return;
 
     auto* crs = resolveMutableLocalContentRenderService(key);
     if (crs == nullptr)
         return;
 
-    crs->enqueueStage2RebuildWhenCanonicalSettled(
-        key, std::move(snapshot), std::move(audioBuffer), audioSampleRate);
+    crs->enqueueStage2RebuildWhenCanonicalSettled(key);
 }
 
-void OpenTuneAudioProcessor::handleStage1ChunkSettled(
-    ContentKey key,
-    std::shared_ptr<const EditableContentSnapshot> snapshot,
-    std::shared_ptr<const juce::AudioBuffer<float>> audioBuffer,
-    double audioSampleRate)
+void OpenTuneAudioProcessor::handleStage1ChunkSettled(ContentKey key)
 {
     const auto cache = contentRenderService_ != nullptr
         ? contentRenderService_->getRenderCache(key) : nullptr;
@@ -3809,8 +4000,10 @@ void OpenTuneAudioProcessor::handleStage1ChunkSettled(
     // Only transition to Edited when ALL chunks are canonical settled.
     // Partial completion must not promote the segment prematurely.
     if (auto* session = getCaptureSession()) {
-        if (state.canonicalSettled)
+        if (state.canonicalSettled) {
             session->onRenderComplete(key);
+            scheduleCaptureAdvanceOnMessageThread();
+        }
     }
 #endif
 
@@ -3818,11 +4011,7 @@ void OpenTuneAudioProcessor::handleStage1ChunkSettled(
     if (contentRenderService_ != nullptr
         && key.domainKind != DomainKind::ARAAudioModification)
     {
-        enqueueStage2WhenCanonicalSettled(
-            key,
-            std::move(snapshot),
-            std::move(audioBuffer),
-            audioSampleRate);
+        enqueueStage2WhenCanonicalSettled(key);
     }
 #endif
 }
@@ -3839,8 +4028,8 @@ OpenTuneAudioProcessor::getTransportStateDiagnostics() const
     TransportStateDiagnostics diagnostics;
     diagnostics.phase = phase_;
     diagnostics.audioReadCursor = audioReadCursor_;
-    diagnostics.transportCursor = transportCursor_;
-    diagnostics.transitionCompletionCursor = transitionCompletionCursor_;
+    diagnostics.transportSeconds = transportSeconds_;
+    diagnostics.transitionCompletionSeconds = transitionCompletionSeconds_;
     diagnostics.transitionCompletionPhase = transitionCompletionPhase_;
     diagnostics.currentOutputGain = currentOutputGain_;
     diagnostics.targetOutputGain = targetOutputGain_;
@@ -3876,34 +4065,38 @@ void OpenTuneAudioProcessor::postTransportCommand(TransportCommand cmd, double p
     controlSequence_.fetch_add(1, std::memory_order_release);
 }
 
-void OpenTuneAudioProcessor::applyTransportTransition(TransportCommand cmd, int64_t presentationSample,
-                                                     int64_t completionSample, RuntimePhase terminalPhase,
-                                                     int rampTotal)
+void OpenTuneAudioProcessor::alignTransportToSeconds(double seconds, double deviceSampleRate) noexcept
+{
+    transportSeconds_ = seconds;
+    audioReadCursor_ = TimeCoordinate::secondsToSamples(seconds, deviceSampleRate);
+}
+
+void OpenTuneAudioProcessor::applyTransportTransition(TransportCommand cmd, double presentationSeconds,
+                                                      double completionSeconds, RuntimePhase terminalPhase,
+                                                      int rampTotal, double deviceSampleRate)
 {
     const auto continueFadeOut = [&] {
-        transportCursor_ = presentationSample;
-        transitionCompletionCursor_ = completionSample;
+        transportSeconds_ = presentationSeconds;
+        transitionCompletionSeconds_ = completionSeconds;
         transitionCompletionPhase_ = terminalPhase;
     };
     const auto startFadeOut = [&] {
-        transportCursor_ = presentationSample;
+        transportSeconds_ = presentationSeconds;
         targetOutputGain_ = 0.0f;
         rampSamplesRemaining_ = rampTotal;
-        transitionCompletionCursor_ = completionSample;
+        transitionCompletionSeconds_ = completionSeconds;
         transitionCompletionPhase_ = terminalPhase;
         transitionActive_ = true;
     };
     const auto startPlayback = [&] {
-        audioReadCursor_ = presentationSample;
-        transportCursor_ = presentationSample;
+        alignTransportToSeconds(presentationSeconds, deviceSampleRate);
         phase_ = RuntimePhase::Playing;
         targetOutputGain_ = 1.0f;
         rampSamplesRemaining_ = rampTotal;
         transitionActive_ = true;
     };
     const auto landNow = [&] {
-        audioReadCursor_ = completionSample;
-        transportCursor_ = completionSample;
+        alignTransportToSeconds(completionSeconds, deviceSampleRate);
         phase_ = terminalPhase;
         currentOutputGain_ = 0.0f;
         targetOutputGain_ = 0.0f;
@@ -3939,7 +4132,7 @@ void OpenTuneAudioProcessor::applyTransportTransition(TransportCommand cmd, int6
         break;
     case TransportCommand::PlayFromLastStart:
         // 从起点重新起播：淡出中只改落点与终态；淡入中与稳态播放从当前增益转淡出，
-        // 落到起点后再淡入；空闲直接对齐双游标并起播。
+        // 落到起点后再淡入；空闲直接以起点秒对齐读取地址并起播。
         if (isFadingOut())
             continueFadeOut();
         else if (transitionActive_ || phase_ == RuntimePhase::Playing)
@@ -4089,7 +4282,8 @@ bool OpenTuneAudioProcessor::prepareImport(juce::AudioBuffer<float>&& inBuffer,
                                            const juce::String& displayName,
                                            const juce::String& sourceFilePath,
                                            OpenTuneAudioProcessor::PreparedImport& out,
-                                           const char* entrySourceTag)
+                                           const char* entrySourceTag,
+                                           bool detectSilentGaps)
 {
     const int declaredChannels = inBuffer.getNumChannels();
 
@@ -4141,9 +4335,9 @@ bool OpenTuneAudioProcessor::prepareImport(juce::AudioBuffer<float>&& inBuffer,
     } else {
         ResamplingManager resampler;
         const int numChannels = nativeBuffer->getNumChannels();
-        const int canonicalLength = static_cast<int>(juce::jmax<int64_t>(
-            1,
-            TimeCoordinate::secondsToSamplesNearest(sourceDurationSeconds, canonicalRate)));
+        const auto canonicalSpan = PlaybackSampleGeometry::canonicalSampleSpan(
+            0.0, sourceDurationSeconds, canonicalRate);
+        const int canonicalLength = static_cast<int>(canonicalSpan.end - canonicalSpan.begin);
         auto canonicalBuffer = std::make_shared<juce::AudioBuffer<float>>(numChannels, canonicalLength);
         for (int ch = 0; ch < numChannels; ++ch) {
             const auto resampled = resampler.resampleRange(
@@ -4162,7 +4356,9 @@ bool OpenTuneAudioProcessor::prepareImport(juce::AudioBuffer<float>&& inBuffer,
     }
 
     // 静默段使用 canonical 离散访问坐标。
-    out.silentGaps = SilentGapDetector::detectAllGapsAdaptive(*out.canonicalAudioBuffer);
+    if (detectSilentGaps)
+        out.silentGaps = SilentGapDetector::detectAllGapsAdaptive(*out.canonicalAudioBuffer);
+    out.silentGapsAnalyzed = detectSilentGaps;
 
     return true;
 }
@@ -4171,11 +4367,10 @@ ContentKey OpenTuneAudioProcessor::ensureSourceAndCreateStandaloneClip(PreparedI
 {
     jassert(sourceStore_ != nullptr);
 
-    // SourceStore 始终保存原率原始 PCM 与媒体实际采样率。
+    // SourceStore 只保存源身份与元数据（含媒体实际采样率），不持有 PCM。
     SourceStore::CreateSourceRequest sourceRequest;
     sourceRequest.displayName = prepared.displayName;
     sourceRequest.sourceFilePath = prepared.sourceFilePath;
-    sourceRequest.audioBuffer = prepared.nativeSource.buffer;
     sourceRequest.sampleRate = prepared.nativeSource.sampleRate;
     sourceId = sourceStore_->createSource(std::move(sourceRequest));
     if (sourceId == 0) return {};
@@ -4194,6 +4389,7 @@ ContentKey OpenTuneAudioProcessor::ensureSourceAndCreateStandaloneClip(PreparedI
     ++payload.timeGridRevision;
     payload.analysis.setOriginalF0State(OriginalF0State::NotRequested);
     payload.analysis.silentGaps = std::move(prepared.silentGaps);
+    payload.analysis.silentGapsAnalyzed = prepared.silentGapsAnalyzed;
 
     const ContentKey key = createStandaloneClipOwner(*standaloneContentRepository_,
                                                      *contentRenderService_,
@@ -4393,7 +4589,8 @@ bool OpenTuneAudioProcessor::requestContentRefresh(const OpenTuneAudioProcessor:
                     capturedRequest.contentKey,
                     result.errorMessage.empty()
                         ? "F0 extraction failed without an error detail"
-                        : result.errorMessage);
+                        : result.errorMessage,
+                    result.gpuInferenceFailed);
                 return;
             }
 
@@ -4508,7 +4705,8 @@ bool OpenTuneAudioProcessor::requestContentRefresh(const OpenTuneAudioProcessor:
                 capturedRequest.contentKey,
                 result.errorMessage.empty()
                     ? "F0 completion dispatcher rejected the result without an error detail"
-                    : result.errorMessage);
+                    : result.errorMessage,
+                result.gpuInferenceFailed);
         });
 
     if (submitResult != F0ExtractionService::SubmitResult::Accepted) {
@@ -4527,6 +4725,38 @@ bool OpenTuneAudioProcessor::requestContentRefresh(const OpenTuneAudioProcessor:
     }
 
     return true;
+}
+
+bool OpenTuneAudioProcessor::retryOriginalF0(const ContentKey& contentKey)
+{
+    jassert(juce::MessageManager::getInstance()->isThisTheMessageThread());
+    if (!contentKey.isValid())
+        return false;
+
+#if JucePlugin_Enable_ARA
+    if (contentKey.domainKind == DomainKind::ARAAudioModification)
+    {
+        auto* documentController = getDocumentController();
+        if (documentController == nullptr)
+            return false;
+
+        const auto projections =
+            documentController->getPlaybackRegionProjectionsForContentKey(contentKey);
+        for (const auto& projection : projections)
+        {
+            if (projection.playbackRegion == nullptr)
+                continue;
+            return documentController->requestReadAudioForPlaybackRegion(
+                projection.playbackRegion) >= 0;
+        }
+        return false;
+    }
+#endif
+
+    ContentRefreshRequest request;
+    request.contentKey = contentKey;
+    request.preserveCorrectionsOutsideChangedRange = true;
+    return requestContentRefresh(request);
 }
 
 void OpenTuneAudioProcessor::updateContentKeyFromOriginalF0(ContentKey key)
@@ -5105,6 +5335,45 @@ OpenTuneAudioProcessor::PasteNotesResult OpenTuneAudioProcessor::pasteNotesAt(
     return result;
 }
 
+OpenTuneAudioProcessor::NoteDraftCommitResult OpenTuneAudioProcessor::commitNoteCorrectionPlan(
+    ContentKey key,
+    uint64_t expectedNotesRevision,
+    uint64_t plannedContentRevision,
+    std::vector<Note> workingNotes,
+    const ContentCorrectionRangesPlan& plan,
+    juce::String undoDescription)
+{
+    NoteDraftCommitResult result;
+    auto* messageManager = juce::MessageManager::getInstanceWithoutCreating();
+    jassert(messageManager != nullptr && messageManager->isThisTheMessageThread());
+    if (messageManager == nullptr || !messageManager->isThisTheMessageThread())
+        return result;
+
+    const auto snapshot = getContentSnapshot(key);
+    if (snapshot == nullptr || contentCommands_ == nullptr)
+        return result;
+
+    if (snapshot->notesRevision != expectedNotesRevision
+        || snapshot->contentRevision != plannedContentRevision) {
+        result.status = NoteDraftCommitStatus::StaleRevision;
+        result.contentSnapshot = snapshot;
+        return result;
+    }
+    if (plan.writes.empty() && plan.noteRanges.empty()) {
+        result.status = NoteDraftCommitStatus::NoChange;
+        result.contentSnapshot = snapshot;
+        return result;
+    }
+    const auto edit = contentCommands_->commitNotesAndSegmentsUndoableInRanges(
+        key, std::move(workingNotes), plan.segments, plan.writes, plan.noteRanges,
+        std::move(undoDescription));
+    if (edit.snapshot != nullptr && edit.undoAction != nullptr) {
+        result.status = NoteDraftCommitStatus::Applied;
+        result.contentSnapshot = edit.snapshot;
+    }
+    return result;
+}
+
 OpenTuneAudioProcessor::NoteDraftCommitResult OpenTuneAudioProcessor::commitNoteBasedCorrectionDraft(
     ContentKey key,
     uint64_t expectedNotesRevision,
@@ -5126,9 +5395,10 @@ OpenTuneAudioProcessor::NoteDraftCommitResult OpenTuneAudioProcessor::commitNote
     const auto snapshot = getContentSnapshot(key);
     if (snapshot == nullptr || contentCommands_ == nullptr)
         return result;
-    result.contentSnapshot = snapshot;
+
     if (snapshot->notesRevision != expectedNotesRevision) {
         result.status = NoteDraftCommitStatus::StaleRevision;
+        result.contentSnapshot = snapshot;
         return result;
     }
 
@@ -5140,14 +5410,16 @@ OpenTuneAudioProcessor::NoteDraftCommitResult OpenTuneAudioProcessor::commitNote
             && !manualReplacementRanges->empty();
         if (!clearManualOnly) {
             result.status = NoteDraftCommitStatus::NoChange;
+            result.contentSnapshot = snapshot;
             return result;
         }
     }
 
     // N = 真正变动记录（旧 ∪ 新）的各条秒区：未改动的间隙不进入 N。
     // 没有可重算的曲线写区时提交纯音符：N = changedNoteRanges，W 为空。
+    const auto workingIndex = NoteIndex::build(workingNotes);
     const auto correction = ContentEditCommands::planNoteCorrectionInRanges(
-        *snapshot, workingNotes, ranges, draftPlan.changedNoteRanges, params.retuneSpeed, {},
+        *snapshot, workingNotes, workingIndex, ranges, draftPlan.changedNoteRanges, params.retuneSpeed, {},
         preserveManualOutsideEdits, manualReplacementRanges, shiftManualWithPitchMoves);
     if (!correction && resetTimeGrid == nullptr) {
         const auto edit = contentCommands_->commitNotesAndSegmentsUndoableInRanges(
@@ -5188,14 +5460,14 @@ OpenTuneAudioProcessor::NoteDraftCommitResult OpenTuneAudioProcessor::commitNote
         result.status = NoteDraftCommitStatus::Applied;
         return result;
     }
+
     const auto edit = contentCommands_->commitNotesAndSegmentsUndoableInRanges(
         key, workingNotes, correction->segments, correction->writes, correction->noteRanges,
-        undoDescription);
-    if (edit.snapshot == nullptr || edit.undoAction == nullptr)
-        return result;
-
-    result.contentSnapshot = edit.snapshot;
-    result.status = NoteDraftCommitStatus::Applied;
+        std::move(undoDescription));
+    if (edit.snapshot != nullptr && edit.undoAction != nullptr) {
+        result.status = NoteDraftCommitStatus::Applied;
+        result.contentSnapshot = edit.snapshot;
+    }
     return result;
 }
 
@@ -5298,8 +5570,10 @@ OpenTuneAudioProcessor::NoteResizeCommitResult OpenTuneAudioProcessor::resizePia
         const auto ranges = affectedNoteFrameBodies(
             snapshot->notes, plan.afterNotes, timeline, plan.dirtyStartTime, plan.dirtyEndTime);
         if (!ranges.empty()) {
+            // afterNotes 顺序已变：本地构建与 plan.afterNotes 一致的读索引。
+            const auto afterIndex = NoteIndex::build(plan.afterNotes);
             const auto correction = ContentEditCommands::planNoteCorrectionInRanges(
-                *snapshot, plan.afterNotes, ranges, noteRanges, params.retuneSpeed);
+                *snapshot, plan.afterNotes, afterIndex, ranges, noteRanges, params.retuneSpeed);
             if (correction) {
                 segmentsToCommit = correction->segments;
                 writes.reserve(correction->writes.size());
@@ -5525,14 +5799,8 @@ ContentCommitSnapshot OpenTuneAudioProcessor::commitContentNotesAndSegmentsInter
     std::shared_ptr<PitchCurve> newCurve;
     if (writeCurve) {
         const auto& curve = *snap->pitchCurve;
-        auto mergedSegments = curve.getCorrectionSegments();
-        for (const auto& write : writes) {
-            mergedSegments = replaceSegmentsInFrameRange(
-                mergedSegments,
-                clipSegmentsToFrameRange(segments, write.startFrame, write.endFrameExclusive),
-                write.startFrame,
-                write.endFrameExclusive);
-        }
+        auto mergedSegments = replaceSegmentsInFrameRanges(
+            curve.getCorrectionSegments(), segments, writes);
 
         newCurve = PitchCurve::fromSnapshot(snap->pitchCurve);
         if (!originalF0InRange.empty())
@@ -5936,11 +6204,7 @@ bool OpenTuneAudioProcessor::setContentTimeGrid(ContentKey key,
             }
 #endif
             crs->getTimeStretchCache().invalidate(key);
-            PlaybackReadSource source;
-            if (crs->getPlaybackReadSource(key, source))
-                enqueueStage2WhenCanonicalSettled(
-                    key, std::move(snapshot),
-                    source.canonicalBuffer, source.canonicalSampleRate);
+            enqueueStage2WhenCanonicalSettled(key);
         }
     }
     return ok;
@@ -6099,7 +6363,8 @@ bool OpenTuneAudioProcessor::setContentOriginalF0State(ContentKey key, OriginalF
     return ok;
 }
 
-bool OpenTuneAudioProcessor::setContentOriginalF0FailureReason(ContentKey key, std::string reason)
+bool OpenTuneAudioProcessor::setContentOriginalF0FailureReason(ContentKey key, std::string reason,
+                                                               bool gpuInferenceFailed)
 {
 #if JucePlugin_Build_Standalone
     jassert(juce::MessageManager::getInstance()->isThisTheMessageThread());
@@ -6110,7 +6375,7 @@ bool OpenTuneAudioProcessor::setContentOriginalF0FailureReason(ContentKey key, s
         case DomainKind::StandaloneClip: {
             auto* clip = standaloneContentRepository_->findClip(key);
             if (!clip) return false;
-            recordOriginalF0FailureEvent(key, juce::String(reason));
+            recordOriginalF0FailureEvent(key, juce::String(reason), gpuInferenceFailed);
             clip->applyOriginalF0FailureReason(std::move(reason));
             ok = true;
             break;
@@ -6120,7 +6385,8 @@ bool OpenTuneAudioProcessor::setContentOriginalF0FailureReason(ContentKey key, s
         case DomainKind::ARAAudioModification: {
             auto* dc = getDocumentController();
             if (!dc) return false;
-            ok = dc->applyOriginalF0FailureReasonToModification(key, std::move(reason));
+            ok = dc->applyOriginalF0FailureReasonToModification(key, std::move(reason),
+                                                                gpuInferenceFailed);
             break;
         }
 #endif
@@ -6129,7 +6395,7 @@ bool OpenTuneAudioProcessor::setContentOriginalF0FailureReason(ContentKey key, s
             auto* session = getCaptureSession();
             auto* seg = session ? session->findSegmentByContentKey(key) : nullptr;
             if (!seg || !seg->content) return false;
-            recordOriginalF0FailureEvent(key, juce::String(reason));
+            recordOriginalF0FailureEvent(key, juce::String(reason), gpuInferenceFailed);
             seg->content->applyOriginalF0FailureReason(std::move(reason));
             ok = true;
             break;
@@ -6144,10 +6410,10 @@ bool OpenTuneAudioProcessor::setContentOriginalF0FailureReason(ContentKey key, s
 }
 
 void OpenTuneAudioProcessor::recordOriginalF0FailureEvent(
-    ContentKey key, const juce::String& reason)
+    ContentKey key, const juce::String& reason, bool gpuInferenceFailed)
 {
     jassert(juce::MessageManager::getInstance()->isThisTheMessageThread());
-    pendingF0FailureEvents_.push_back({key, reason});
+    pendingF0FailureEvents_.push_back({key, reason, gpuInferenceFailed});
 }
 
 std::deque<OriginalF0FailureEvent> OpenTuneAudioProcessor::takeOriginalF0FailureEvents()
@@ -6231,6 +6497,10 @@ PitchShiftEditAction* OpenTuneAudioProcessor::commitPitchShiftEdit(
         for (auto& f0 : segment.f0Data) {
             if (f0 > 0.0f)
                 f0 *= delta;
+        }
+        for (auto& baseF0 : segment.baseF0Data) {
+            if (baseF0 > 0.0f)
+                baseF0 *= delta;
         }
     }
 
@@ -6330,6 +6600,7 @@ ContentKey OpenTuneAudioProcessor::copyContentRange(ContentKey sourceContentKey,
     payload.notes = sliceNotesToLocalRange(sourceSnap->notes, localStartSeconds, localEndSeconds);
     payload.noteTopologyInitialized = sourceSnap->noteTopologyInitialized;
     payload.analysis.silentGaps = sliceSilentGaps(sourceSnap->silentGaps, cropBeginSample, cropEndSample);
+    payload.analysis.silentGapsAnalyzed = sourceSnap->silentGapsAnalyzed;
     payload.pitchShiftSettings = sourceSnap->pitchShiftSettings;
     payload.volumeEnvelope = AutomationLane::sliceToLocalRange(
         sourceSnap->volumeEnvelope, localStartSeconds, localEndSeconds);
@@ -6359,7 +6630,6 @@ ContentKey OpenTuneAudioProcessor::cloneContent(ContentKey sourceContentKey,
     }
 
     ContentState payload = contentStateFromSnapshot(*sourceSnap);
-    payload.audioBuffer = std::make_shared<juce::AudioBuffer<float>>(*sourceSnap->audioBuffer);
 
     const ContentKey newKey = createStandaloneClipOwner(*standaloneContentRepository_,
                                                         *contentRenderService_,

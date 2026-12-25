@@ -2,6 +2,7 @@
 #include "UIColors.h"
 #include "../../Utils/LocalizationManager.h"
 
+#include <algorithm>
 #include <utility>
 
 namespace OpenTune {
@@ -135,11 +136,79 @@ TrackPanelComponent::TrackPanelComponent()
 
 TrackPanelComponent::~TrackPanelComponent()
 {
+    stopTimer();
+    for (auto& ancestor : displayChain_)
+        if (auto* component = ancestor.getComponent())
+            component->removeComponentListener(this);
+    displayChain_.clear();
     // Clear LookAndFeel to avoid dangling pointers
     for (auto& track : tracks_)
     {
         track.volumeSlider.setLookAndFeel(nullptr);
     }
+}
+
+// 电平表唯一共享呈现节拍：面板实际显示时以 30Hz 运行，隐藏即停。
+void TrackPanelComponent::updateLevelMeterTimer()
+{
+    if (isShowing())
+    {
+        if (!isTimerRunning())
+            startTimerHz(30);
+    }
+    else
+    {
+        stopTimer();
+    }
+}
+
+void TrackPanelComponent::resubscribeDisplayChain()
+{
+    for (auto& ancestor : displayChain_)
+        if (auto* component = ancestor.getComponent())
+            component->removeComponentListener(this);
+    displayChain_.clear();
+
+    // 订阅父容器到顶层组件：父容器隐藏 / 顶层最小化都会广播可见性变化（含 peer 最小化）。
+    for (auto* component = getParentComponent(); component != nullptr; component = component->getParentComponent())
+    {
+        component->addComponentListener(this);
+        displayChain_.push_back(component);
+    }
+}
+
+void TrackPanelComponent::visibilityChanged()
+{
+    updateLevelMeterTimer();
+}
+
+void TrackPanelComponent::parentHierarchyChanged()
+{
+    resubscribeDisplayChain();
+    updateLevelMeterTimer();
+}
+
+void TrackPanelComponent::componentVisibilityChanged(juce::Component&)
+{
+    updateLevelMeterTimer();
+}
+
+void TrackPanelComponent::componentBeingDeleted(juce::Component& component)
+{
+    displayChain_.erase(std::remove_if(displayChain_.begin(), displayChain_.end(),
+                                       [&component](const auto& ancestor)
+                                       { return ancestor.getComponent() == &component; }),
+                        displayChain_.end());
+    component.removeComponentListener(this);
+    updateLevelMeterTimer();
+}
+
+void TrackPanelComponent::timerCallback()
+{
+    // 逐轨只推进可见的电平表；隐藏轨道不推进、不重绘。
+    for (auto& track : tracks_)
+        if (track.levelMeter.isVisible())
+            track.levelMeter.advance();
 }
 
 void TrackPanelComponent::applyTheme()

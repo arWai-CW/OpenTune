@@ -19,6 +19,7 @@
 
 #pragma once
 
+#include <map>
 #include <juce_core/juce_core.h>
 
 #include <memory>
@@ -95,8 +96,8 @@ public:
     /** 原子写的两种提交策略：Replace 覆盖已存在的目标，NoReplace 在目标已存在时失败（目标保持原样）。 */
     enum class SavePolicy { Replace, NoReplace };
 
-    /** 在消息线程调用：捕获目标文件快照。返回的 SaveTask 供后台线程使用。 */
-    SaveTask prepareSave(const juce::File& targetFile, SaveTask::Mode mode = SaveTask::Mode::Save);
+    /** 在消息线程调用：捕获目标文件快照。任何无法完整表达当前工程的情况都返回错误，不产生 SaveTask。 */
+    Result<SaveTask> prepareSave(const juce::File& targetFile, SaveTask::Mode mode = SaveTask::Mode::Save);
 
     /** 保存写入成功后在消息线程提交工程状态；Copy 只写文件，不改变当前工程。 */
     void commitSave(const juce::File& file, SaveTask::Mode mode, uint64_t snapshotGeneration);
@@ -110,12 +111,7 @@ public:
 
     struct PreparedProjectSource {
         uint64_t sourceId{0};
-        juce::String displayName;
-        juce::String sourceFilePath;
-        std::shared_ptr<juce::AudioBuffer<float>> audioBuffer;
-        double sampleRate{0.0};
         OpenTuneAudioProcessor::PreparedImport preparedImport;
-        bool importPrepared{false};
     };
 
     /** 工程引用的一个媒体文件没有装进工程：路径上没有文件（missing），或文件存在但读不出。 */
@@ -128,7 +124,7 @@ public:
         ProjectSnapshot snapshot;
         juce::File projectFile;
         std::vector<PreparedProjectSource> sources;
-        /** 读取阶段没装进来的媒体（提交时 prepareImport 拒绝的源会追加进来）。 */
+        /** 读取阶段没装进来的媒体（读取失败或 import 准备拒绝的源）。 */
         std::vector<SkippedMedia> skippedMedia;
         Language language = Language::Chinese;
     };
@@ -138,7 +134,7 @@ public:
         std::vector<SkippedMedia> skippedMedia;
     };
 
-    /** 在后台线程读取工程文件和媒体；运行时 import 准备在消息线程提交时执行。 */
+    /** 在后台线程读取工程文件和媒体，并完成转换与静音检测；消息线程只安装准备好的对象。 */
     static Result<PreparedOpen> prepareOpen(const juce::File& file, Language language);
 
     struct OpenCommitPolicy {
@@ -150,11 +146,11 @@ public:
     /** 在开始异步打开时的消息线程捕获，用于保留读取期间产生的新编辑。 */
     OpenCommitPolicy captureOpenCommitPolicy(bool discardUnsaved) const noexcept;
 
-    /** 在消息线程一次性提交已读取的工程数据，并在结果里报告没装进来的媒体。 */
+    /** 在消息线程一次性安装已准备好的工程数据，并在结果里报告没装进来的媒体。 */
     Result<OpenedProjectFacts> commitPreparedOpen(PreparedOpen&& preparedOpen, const OpenCommitPolicy& policy);
 
-    /** 从当前运行时状态抓取完整工程快照 */
-    ProjectSnapshot captureSnapshot(SaveTask::Mode mode = SaveTask::Mode::Save) const;
+    /** 从当前运行时状态抓取完整工程快照；任何核心数据不完整都返回错误，不产生截断快照。 */
+    Result<ProjectSnapshot> captureSnapshot(SaveTask::Mode mode = SaveTask::Mode::Save) const;
 
     // ============================================================================
     // 最近工程列表管理
@@ -167,6 +163,12 @@ public:
     std::vector<juce::File> getRecentProjects() const;
 
 private:
+    struct UnloadedReferences {
+        std::vector<ProjectSourceEntry> sources;
+        std::vector<ProjectContentEntry> contents;
+        std::map<int, std::vector<ProjectPlacementEntry>> placements;
+    } unloaded_;
+
     // ============================================================================
     // 媒体辅助
     // ============================================================================
@@ -177,7 +179,7 @@ private:
                                                      Language language);
 
     /** 生成媒体文件的稳定目标文件名 */
-    static juce::String generateMediaFileName(const ProjectSourceEntry& source);
+    static juce::String generateMediaFileName(const ProjectSourceEntry& source, uint64_t hash);
 
     // ============================================================================
     // 成员

@@ -787,7 +787,7 @@ set(OPENTUNE_COMMON_SOURCES
         Source/Inference/TimeStretchCache.cpp
         Source/Inference/TimeStretchCache.h
         # AI Model Interfaces
-        Source/Inference/IF0Extractor.h
+        Source/Inference/F0Model.h
         Source/Inference/VocoderInterface.h
         Source/Inference/OnnxVocoderBase.h
         Source/Inference/OnnxVocoderBase.cpp
@@ -803,7 +803,6 @@ set(OPENTUNE_COMMON_SOURCES
         Source/Inference/F0InferenceService.cpp
         Source/Runtime/ProcessF0Runtime.cpp
         Source/Runtime/ProcessRenderRuntime.cpp
-        Source/Inference/VocoderDomain.cpp
         Source/Inference/VocoderInferenceService.cpp
 
         # DSP
@@ -887,6 +886,7 @@ set(OPENTUNE_COMMON_SOURCES
         Source/Editor/OnboardingOverlayComponent.h
         Source/Editor/PitchShiftDialogContent.h
         Source/Editor/ConfirmDialogContent.h
+        Source/Editor/GpuInferenceFailurePrompt.h
         Source/Editor/AboutDialogContent.h
         Source/Editor/ShortcutCaptureDialogContent.h
         Source/Editor/ComponentListenerSubscription.h
@@ -924,6 +924,8 @@ set(OPENTUNE_COMMON_SOURCES
         Source/Utils/ChannelLayoutLogger.h
         Source/Utils/AppPreferences.cpp
         Source/Utils/AppPreferences.h
+        Source/Utils/PreferenceApplyOperation.cpp
+        Source/Utils/PreferenceApplyOperation.h
         Source/MCP/EditorCatalog.cpp
         Source/MCP/EditorService.cpp
         Source/MCP/EditTools.cpp
@@ -1011,6 +1013,8 @@ set(OPENTUNE_COMMON_SOURCES
         Source/Content/ContentSnapshotProjection.h
         Source/Content/ContentSnapshotProjection.cpp
         Source/Content/EditableContentSnapshot.h
+        Source/Content/NoteIndex.h
+        Source/Content/NoteIndex.cpp
         Source/Content/ContentPatchGeometry.h
 
         # Render Layer
@@ -1018,6 +1022,7 @@ set(OPENTUNE_COMMON_SOURCES
         Source/Render/PlaybackSourcePublisher.h
         Source/Render/PlaybackSourcePublisher.cpp
         Source/Render/RenderJob.h
+        Source/Render/Stage2Request.h
         Source/Render/RenderCacheRegistry.h
         Source/Render/RenderCacheRegistry.cpp
         Source/Render/RenderWorker.h
@@ -1064,6 +1069,8 @@ set(OPENTUNE_STANDALONE_SOURCES
         Source/Utils/ProjectPersistence.h
         Source/Utils/ProjectSession.cpp
         Source/Utils/ProjectSession.h
+        Source/Standalone/ProjectOperation.cpp
+        Source/Standalone/ProjectOperation.h
         Source/Utils/PlacementActions.cpp
         Source/Utils/PlacementActions.h
         Source/Utils/UndoActionNames.cpp
@@ -1184,6 +1191,8 @@ set(OPENTUNE_ARA_SOURCES
     Source/ARA/AudioSource.h
     Source/ARA/AudioModification.cpp
     Source/ARA/AudioModification.h
+    Source/ARA/AraSourceWorker.cpp
+    Source/ARA/AraSourceWorker.h
     Source/ARA/PlaybackRegion.cpp
     Source/ARA/PlaybackRegion.h
     Source/ARA/AraContentArchive.cpp
@@ -1866,6 +1875,9 @@ endif()
 message(STATUS "========================================")
 message(STATUS "")
 
+# Optional local Control API entry point for Standalone.
+option(OPENTUNE_ENABLE_CONTROL_API "Build the local control API (OTCP v2) into OpenTune Standalone" OFF)
+
 # ==============================================================================
 # Tests (optional; the state-codec test links JUCE Core only)
 # ==============================================================================
@@ -1969,6 +1981,14 @@ if(OPENTUNE_BUILD_TESTS)
         juce::juce_dsp)
     add_test(NAME PhaseVocoderPitchShifterTests COMMAND OpenTunePhaseVocoderPitchShifterTests)
 
+    add_executable(OpenTuneSilentGapDetectorTests
+        Tests/SilentGapDetectorTests.cpp
+        Source/Utils/SilentGapDetector.cpp
+    )
+    target_include_directories(OpenTuneSilentGapDetectorTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/Source)
+    target_link_libraries(OpenTuneSilentGapDetectorTests PRIVATE juce::juce_dsp)
+    add_test(NAME SilentGapDetectorTests COMMAND OpenTuneSilentGapDetectorTests)
+
     add_executable(OpenTuneNoteGeneratorTests
         Tests/NoteGeneratorTests.cpp
         Source/Utils/NoteGenerator.cpp
@@ -1983,6 +2003,8 @@ if(OPENTUNE_BUILD_TESTS)
         Tests/NotePitchAuditionTests.cpp
         Source/Audio/NotePitchAudition.cpp
         Source/DSP/PhaseVocoderPitchShifter.cpp
+        Source/DSP/ResamplingManager.cpp
+        Source/Utils/NoteAudition.cpp
         Source/Utils/TimeCoordinate.cpp
     )
     target_include_directories(OpenTuneNotePitchAuditionTests PRIVATE
@@ -1994,6 +2016,18 @@ if(OPENTUNE_BUILD_TESTS)
     target_compile_definitions(OpenTuneNotePitchAuditionTests PRIVATE
         OPENTUNE_AUDITION_TEST_HOOKS=1)
     add_test(NAME NotePitchAuditionTests COMMAND OpenTuneNotePitchAuditionTests)
+
+    add_executable(OpenTunePianoKeyAuditionTests
+        Tests/PianoKeyAuditionTests.cpp
+        Source/Utils/PianoKeyAudition.cpp
+    )
+    target_include_directories(OpenTunePianoKeyAuditionTests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/Source)
+    target_link_libraries(OpenTunePianoKeyAuditionTests PRIVATE
+        OpenTuneResources
+        juce::juce_audio_formats
+        juce::juce_audio_basics)
+    add_test(NAME PianoKeyAuditionTests COMMAND OpenTunePianoKeyAuditionTests)
 
     # 真实 include 生产 Note/PitchControlConfig/PitchUtils/AudioEditingScheme 的契约测试（纯标准库）：字段/常量漂移即编译失败
     add_executable(OpenTunePitchParameterContractTests
@@ -2368,6 +2402,25 @@ if(OPENTUNE_BUILD_TESTS)
         juce::juce_core)
     add_test(NAME TransportBarExternalEditLayoutTests COMMAND OpenTuneTransportBarExternalEditLayoutTests)
 
+    # UI-07: level meters share one panel tick — verify the meter owns no timer
+    # and advance() decay equals the legacy timerCallback.
+    add_executable(OpenTuneLevelMeterTickTests
+        Tests/LevelMeterTickTests.cpp
+    )
+    target_include_directories(OpenTuneLevelMeterTickTests
+        PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/Source
+            ${CMAKE_CURRENT_SOURCE_DIR}/Source/Standalone)
+    target_link_libraries(OpenTuneLevelMeterTickTests PRIVATE
+        OpenTuneResources
+        juce::juce_gui_basics
+        juce::juce_audio_processors
+        juce::juce_data_structures
+        juce::juce_graphics
+        juce::juce_events
+        juce::juce_core)
+    add_test(NAME LevelMeterTickTests COMMAND OpenTuneLevelMeterTickTests)
+
     # External edit session file contract: Pending / Ok / CorruptCurve detection.
     add_executable(OpenTuneExternalEditSessionTests
         Tests/ExternalEditSessionTests.cpp
@@ -2403,6 +2456,50 @@ if(OPENTUNE_BUILD_TESTS)
         OpenTuneResources
         juce::juce_core)
     add_test(NAME AppPreferencesEditorSizeTests COMMAND OpenTuneAppPreferencesEditorSizeTests)
+
+    # Product-level preference apply: the message-thread operation shared by UI and Control jobs.
+    add_executable(OpenTunePreferenceApplyOperationTests
+        Tests/PreferenceApplyOperationTests.cpp
+    )
+    target_include_directories(OpenTunePreferenceApplyOperationTests
+        PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/Source)
+    target_link_libraries(OpenTunePreferenceApplyOperationTests PRIVATE
+        OpenTune
+        OpenTuneResources
+        juce::juce_core)
+    add_test(NAME PreferenceApplyOperationTests COMMAND OpenTunePreferenceApplyOperationTests)
+
+    # GPU inference failure prompt policy: retry only after a live runtime switch.
+    add_executable(OpenTuneGpuInferenceFailurePromptTests
+        Tests/GpuInferenceFailurePromptTests.cpp
+    )
+    target_include_directories(OpenTuneGpuInferenceFailurePromptTests
+        PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/Source)
+    target_link_libraries(OpenTuneGpuInferenceFailurePromptTests PRIVATE
+        OpenTune
+        OpenTuneResources
+        juce::juce_gui_basics)
+    add_test(NAME GpuInferenceFailurePromptTests COMMAND OpenTuneGpuInferenceFailurePromptTests)
+
+    # Product-level project operation: the prepare/worker/commit/admission lifecycle shared by the editor
+    # and the Control API's project jobs.
+    add_executable(OpenTuneProjectOperationTests
+        Tests/ProjectOperationTests.cpp
+        Tests/HeadlessEditorFactory.cpp
+    )
+    target_include_directories(OpenTuneProjectOperationTests
+        PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/Source
+            ${CMAKE_CURRENT_SOURCE_DIR}/Source/Standalone
+            ${ONNXRUNTIME_INCLUDE_DIR})
+    target_link_libraries(OpenTuneProjectOperationTests PRIVATE
+        OpenTuneStandalone
+        OpenTuneResources
+        juce::juce_audio_basics
+        juce::juce_audio_formats
+        juce::juce_core)
+    target_compile_definitions(OpenTuneProjectOperationTests PRIVATE JucePlugin_Build_Standalone=1)
+    add_test(NAME ProjectOperationTests COMMAND OpenTuneProjectOperationTests)
 
     # Regression: a structurally valid CAPz archive may contain zero segments.
     add_executable(OpenTuneCapturePersistenceTests
@@ -2462,6 +2559,14 @@ if(OPENTUNE_BUILD_TESTS)
         juce::juce_core
     )
     add_test(NAME ContentSnapshotProjectionTests COMMAND OpenTuneContentSnapshotProjectionTests)
+
+    add_executable(OpenTuneNoteIndexTests
+        Tests/NoteIndexTests.cpp
+        Source/Content/NoteIndex.cpp
+    )
+    target_include_directories(OpenTuneNoteIndexTests
+        PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/Source)
+    add_test(NAME NoteIndexTests COMMAND OpenTuneNoteIndexTests)
 
     add_executable(OpenTuneStandaloneArrangementMoveTests
         Tests/StandaloneArrangementMoveTests.cpp
@@ -2621,6 +2726,43 @@ if(OPENTUNE_BUILD_TESTS)
     target_link_libraries(OpenTuneWaveformRangePeakTests PRIVATE juce::juce_audio_basics)
     add_test(NAME WaveformRangePeakTests COMMAND OpenTuneWaveformRangePeakTests)
 
+    # Note gesture W/N derivation (keyboard/double-click vs drag empty-write rules).
+    add_executable(OpenTuneNoteGestureRangesTests
+        Tests/NoteGestureRangesTests.cpp
+    )
+    target_include_directories(OpenTuneNoteGestureRangesTests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/Source
+        ${CMAKE_CURRENT_SOURCE_DIR}/Source/Standalone)
+    target_link_libraries(OpenTuneNoteGestureRangesTests PRIVATE
+        juce::juce_core)
+    add_test(NAME NoteGestureRangesTests COMMAND OpenTuneNoteGestureRangesTests)
+
+    # CT5 timeout race: late message-thread callback vs deadline worker (old reference in Tests).
+    add_executable(OpenTuneControlTimeoutRaceTests
+        Tests/ControlTimeoutRaceTests.cpp
+        Source/Control/ControlMessageThread.cpp
+    )
+    target_include_directories(OpenTuneControlTimeoutRaceTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/Source)
+    target_link_libraries(OpenTuneControlTimeoutRaceTests PRIVATE
+        juce::juce_events
+        juce::juce_core)
+    add_test(NAME ControlTimeoutRaceTests COMMAND OpenTuneControlTimeoutRaceTests)
+
+    # UI-07: panel level timer starts/stops from real showing state (parent hide / minimise).
+    add_executable(OpenTuneTrackPanelLevelTimerTests
+        Tests/TrackPanelLevelTimerTests.cpp
+    )
+    target_include_directories(OpenTuneTrackPanelLevelTimerTests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/Source
+        ${CMAKE_CURRENT_SOURCE_DIR}/Source/Standalone)
+    target_link_libraries(OpenTuneTrackPanelLevelTimerTests PRIVATE
+        OpenTuneStandalone
+        OpenTuneResources
+        juce::juce_gui_basics
+        juce::juce_audio_basics)
+    target_compile_definitions(OpenTuneTrackPanelLevelTimerTests PRIVATE JucePlugin_Build_Standalone=1)
+    add_test(NAME TrackPanelLevelTimerTests COMMAND OpenTuneTrackPanelLevelTimerTests)
+
     # 测试运行时 DLL 落地：两个 render 契约测试共用同一个输出目录，推理运行时由
     # 这一条自定义命令产出，构建图里只有唯一生产者，并行构建下不会两条 POST_BUILD
     # 同时写同一个 DLL。
@@ -2692,6 +2834,8 @@ if(OPENTUNE_BUILD_TESTS)
     # JUCE_PLUGINHOST_VST3.
     target_sources(ARALifecycleContractTests PRIVATE
         Tests/HeadlessEditorFactory.cpp
+        Tests/ArchiveLegacyXmlFixture.cpp
+        Tests/ExternalEditReturnNotifyTests.cpp
         "${ARA_SDK_PATH}/ARA_Library/Dispatch/ARAHostDispatch.cpp"
         "${ARA_SDK_PATH}/ARA_Library/Dispatch/ARAPlugInDispatch.cpp"
         "${ara_plugin_source}"
@@ -2707,8 +2851,36 @@ if(OPENTUNE_BUILD_TESTS)
     target_compile_definitions(ARALifecycleContractTests PRIVATE
         OPENTUNE_GOLDEN_ARA_ARCHIVE="${CMAKE_CURRENT_BINARY_DIR}/PreUpstreamAra.bin")
     target_link_libraries(ARALifecycleContractTests PRIVATE OpenTuneResources)
+
+    if(OPENTUNE_ENABLE_CONTROL_API)
+        foreach(control_test IN ITEMS
+                ControlDispatchTests
+                ControlJobSkeletonTests
+                ControlProjectJobTests
+                ControlMethodRegistryTests
+                ContentEditOpsTests
+                ContentReadOpsTests
+                ControlServerNetworkTests)
+            add_executable(OpenTune${control_test}
+                Tests/${control_test}.cpp
+                Tests/HeadlessEditorFactory.cpp)
+            target_include_directories(OpenTune${control_test} PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/Source
+                ${ONNXRUNTIME_INCLUDE_DIR})
+            target_compile_definitions(OpenTune${control_test} PRIVATE
+                JUCE_GLOBAL_MODULE_SETTINGS_INCLUDED=1 JUCE_USE_CURL=0
+                JucePlugin_Build_Standalone=1)
+            target_link_libraries(OpenTune${control_test} PRIVATE
+                OpenTuneStandalone
+                OpenTuneResources
+                juce::juce_audio_basics
+                juce::juce_gui_basics
+                juce::juce_core
+                juce::juce_events)
+            add_test(NAME ${control_test} COMMAND OpenTune${control_test})
+            set_tests_properties(${control_test} PROPERTIES TIMEOUT 60)
+        endforeach()
+    endif()
 endif()
 
-# Optional local Control API entry point for Standalone.
-option(OPENTUNE_ENABLE_CONTROL_API "Build the local control API (OTCP v2) into OpenTune Standalone" OFF)
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/OpenTuneControl.cmake")

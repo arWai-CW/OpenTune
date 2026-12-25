@@ -14,6 +14,7 @@
 #include "Utils/NoteGeneratorTypes.h"
 #include "Utils/PlacementFade.h"
 #include "Utils/PlaybackAudioReader.h"
+#include "Utils/PlaybackSampleGeometry.h"
 #include "Utils/TimeCoordinate.h"
 
 #include <juce_audio_formats/juce_audio_formats.h>
@@ -440,9 +441,9 @@ ExportClip exportClipOf(const StandaloneArrangement::Placement& placement, int t
     clip.playback.timelineStartSeconds = placement.timelineStartSeconds;
     clip.playback.durationSeconds = placement.durationSeconds;
     clip.playback.clipInSeconds = placement.clipInSeconds;
-    clip.playback.gain = placement.gain;
-    clip.playback.fadeInDuration = placement.fadeInDuration;
-    clip.playback.fadeOutDuration = placement.fadeOutDuration;
+    clip.mix.gain = placement.gain;
+    clip.mix.fadeInDuration = placement.fadeInDuration;
+    clip.mix.fadeOutDuration = placement.fadeOutDuration;
     return clip;
 }
 
@@ -565,10 +566,11 @@ bool sameExportClip(const ExportClip& lhs, const ExportClip& rhs)
     const auto& b = rhs.playback;
     return lhs.trackId == rhs.trackId && lhs.placementId == rhs.placementId && lhs.trackVolume == rhs.trackVolume
            && a.contentKey == b.contentKey && a.timelineStartSeconds == b.timelineStartSeconds
-           && a.durationSeconds == b.durationSeconds && a.clipInSeconds == b.clipInSeconds && a.gain == b.gain
+           && a.durationSeconds == b.durationSeconds && a.clipInSeconds == b.clipInSeconds
            && a.cleanupEdgeFades.fadeIn == b.cleanupEdgeFades.fadeIn
            && a.cleanupEdgeFades.fadeOut == b.cleanupEdgeFades.fadeOut
-           && a.fadeInDuration == b.fadeInDuration && a.fadeOutDuration == b.fadeOutDuration;
+           && lhs.mix.gain == rhs.mix.gain
+           && lhs.mix.fadeInDuration == rhs.mix.fadeInDuration && lhs.mix.fadeOutDuration == rhs.mix.fadeOutDuration;
 }
 
 bool sameExportPlanMix(const ExportPlan& lhs, const ExportPlan& rhs)
@@ -586,6 +588,7 @@ bool sameExportPlanMix(const ExportPlan& lhs, const ExportPlan& rhs)
 }
 
 bool renderExportPlacement(const StandaloneArrangement::PlaybackPlacement& placement,
+                           const StandaloneArrangement::PlaybackPlacementMix& mix,
                            float trackGain,
                            double outputOriginSeconds,
                            juce::AudioBuffer<float>& output,
@@ -615,14 +618,16 @@ bool renderExportPlacement(const StandaloneArrangement::PlaybackPlacement& place
     if (rendered <= 0)
         return false;
 
-    const float baseGain = trackGain * placement.gain;
+    const float baseGain = trackGain * mix.gain;
     for (int sample = 0; sample < rendered; ++sample) {
         const std::int64_t destination = destinationStart + sample;
         if (destination < 0 || destination >= outputLength)
             continue;
         const float gain = baseGain * placementFadeGain(
-            TimeCoordinate::samplesToSeconds(sample, sampleRate), placement.durationSeconds,
-            placement.fadeInDuration, placement.fadeOutDuration);
+            PlaybackSampleGeometry::placementTimeAtHostSample(
+                geometry, geometry.playbackBeginSample + sample),
+            placement.durationSeconds,
+            mix.fadeInDuration, mix.fadeOutDuration);
         for (int channel = 0; channel < output.getNumChannels(); ++channel)
             output.addSample(channel, static_cast<int>(destination), placementAudio.getSample(channel, sample) * gain);
     }
@@ -800,16 +805,19 @@ ExportPlan buildExportPlan(OpenTuneAudioProcessor& processor, const ExportTarget
             const auto snapshot = arrangement->loadPlaybackSnapshot();
             if (!snapshot)
                 break;
-            const int count = std::min(arrangement->getNumTracks(), static_cast<int>(snapshot->tracks.size()));
+            const int count = std::min(arrangement->getNumTracks(),
+                                       static_cast<int>(snapshot->geometry->tracks.size()));
             for (int trackId = 0; trackId < count; ++trackId) {
                 const auto& track = snapshot->tracks[static_cast<std::size_t>(trackId)];
+                const auto& trackGeometry = snapshot->geometry->tracks[static_cast<std::size_t>(trackId)];
                 std::vector<ExportClip> clips;
-                clips.reserve(track.placements.size());
-                for (const auto& placement : track.placements) {
+                clips.reserve(trackGeometry.size());
+                for (std::size_t i = 0; i < trackGeometry.size(); ++i) {
                     ExportClip clip;
                     clip.trackId = trackId;
                     clip.trackVolume = track.volume;
-                    clip.playback = placement;
+                    clip.playback = trackGeometry[i];
+                    clip.mix = track.placements[i];
                     clips.push_back(std::move(clip));
                 }
                 buildExportClips(processor, clips);
@@ -921,7 +929,7 @@ ExportFailure writeExportWav(const ExportPlan& plan,
     output.clear();
     const double outputOrigin = clip ? plan.clipStartSec : 0.0;
     for (const auto& clipPlan : plan.clips) {
-        if (!renderExportPlacement(clipPlan.playback, clipPlan.trackVolume, outputOrigin, output, outputLength)) {
+        if (!renderExportPlacement(clipPlan.playback, clipPlan.mix, clipPlan.trackVolume, outputOrigin, output, outputLength)) {
             error = Loc::get(language, "Placement audio is unavailable");
             return ExportFailure::ContentUnavailable;
         }

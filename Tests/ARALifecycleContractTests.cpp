@@ -11,17 +11,20 @@
 #include "../Source/Utils/PitchShiftEditAction.h"
 #include "../Source/Utils/TimeGridEditAction.h"
 #include "../Source/Render/ContentRenderService.h"
+#include "../Source/DSP/ResamplingManager.h"
 #include "../Source/Render/RenderChunkPlanner.h"
 #include "../Source/Runtime/ProcessF0Runtime.h"
 #include "../Source/Runtime/ProcessRenderRuntime.h"
 #include "../Source/Standalone/UI/PianoRoll/PianoRollRenderer.h"
 #include "../Source/Standalone/UI/PianoRollComponent.h"
 #include "../Source/Utils/RealtimeSnapshot.h"
+#include "../Source/Utils/SilentGapDetector.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
@@ -29,6 +32,8 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <numeric>
+#include <optional>
 #include <string>
 #include <thread>
 #include <type_traits>
@@ -66,11 +71,28 @@ struct PianoRollComponentTestProbe
     }
 };
 }
+#include "ArchiveLegacyXmlFixture.h"
 #include "LifecycleTestTrace.h"
 #include "LifecycleWatchdog.h"
 #include "TestAccess.h"
 
 extern const ARA::ARAFactory* JUCE_CALLTYPE createARAFactory();
+
+namespace OpenTuneTest {
+bool runExternalEditReturnServerTest();
+bool runExternalEditReturnNotifyTest();
+bool runExternalEditRetryOnRequestTest();
+}
+
+#if defined(__APPLE__)
+#include <CoreFoundation/CoreFoundation.h>
+#elif JUCE_WINDOWS || JUCE_LINUX || JUCE_BSD
+namespace juce::detail
+{
+// Pinned JUCE 8.0.12 dispatcher, matching ProcessRenderRuntime's platform split.
+bool dispatchNextMessageOnSystemQueue(bool returnIfNoPendingMessages);
+}
+#endif
 
 namespace OpenTune
 {
@@ -147,7 +169,7 @@ struct OpenTunePlaybackRendererTestAccess
 
         for (const auto& region : projections)
             if (region.regionId == 0 || std::none_of(latest->items.begin(), latest->items.end(),
-                                                     [&](const auto& item) { return item.regionId == region.regionId; }))
+                                                     [&](const auto& item) { return item->regionId == region.regionId; }))
                 return false;
 
         return true;
@@ -171,6 +193,18 @@ struct OpenTuneDocumentControllerTestAccess
     static bool collectionQueued(const OpenTuneDocumentController& controller)
     {
         return controller.isUpdatePending();
+    }
+
+    static const AudioSource* findSource(OpenTuneDocumentController& controller,
+                                         juce::ARAAudioSource* source)
+    {
+        return controller.findAudioSource(source);
+    }
+
+    static const AudioModification* findModification(OpenTuneDocumentController& controller,
+                                                     juce::ARAAudioModification* modification)
+    {
+        return controller.findAudioModification(modification);
     }
 
     static bool hostTransportRetriesRejectedPost()
@@ -213,6 +247,55 @@ struct OpenTuneDocumentControllerTestAccess
         worker.join();
     }
 
+    // Deterministic source-read drain: waits for the worker, then drains its
+    // mailbox directly on the message thread without pumping MessageManager,
+    // so queued F0 completions are not dispatched early.
+    static void flushSourceReads(OpenTuneDocumentController& controller)
+    {
+        do
+        {
+            controller.sourceWorker_->waitForIdleForTest();
+            controller.drainSourceReadResults();
+        } while (!controller.sourceReadJobs_.empty());
+    }
+
+    static void waitForSourceReadIdle(OpenTuneDocumentController& controller)
+    {
+        controller.sourceWorker_->waitForIdleForTest();
+    }
+
+    static bool sourceReadsPending(const OpenTuneDocumentController& controller)
+    {
+        return !controller.sourceReadJobs_.empty();
+    }
+
+    static bool sourceReadWakePosted(const OpenTuneDocumentController& controller)
+    {
+        return controller.sourceReadMailbox_->wakePosted.load(std::memory_order_acquire);
+    }
+
+    static void enqueueSourceReadResultForTest(
+        const std::shared_ptr<AraSourceReadMailbox>& mailbox, AraSourceReadJobResult result)
+    {
+        OpenTuneDocumentController::enqueueSourceReadResult(mailbox, std::move(result));
+    }
+
+    static std::optional<AraSourceReadJobResult> executeSourceReadJobForTest(
+        OpenTuneDocumentController& controller, AraSourceReadJob job)
+    {
+        return controller.sourceWorker_->execute(job);
+    }
+
+    static bool sourceReadCancelRequested(const OpenTuneDocumentController& controller)
+    {
+        auto* worker = controller.sourceWorker_.get();
+        if (worker == nullptr)
+            return false;
+        std::lock_guard<std::mutex> lock(worker->mutex_);
+        return worker->executingCancel_ != nullptr
+            && worker->executingCancel_->load(std::memory_order_acquire);
+    }
+
     // Real completion path: hands the document one render job exactly as the
     // installed lease would.
     static void processDocumentRenderJob(
@@ -252,7 +335,7 @@ struct OpenTuneDocumentControllerTestAccess
 
 struct AuditionRealtimeTestAccess
 {
-    static bool stagePitch(NotePitchAudition& audition, float value, double sampleRate)
+    static bool stagePitch(NotePitchAudition& audition, float value)
     {
         // The request has no source. Replace just the worker's DSP step.
         NotePitchAudition::Request work;
@@ -263,7 +346,7 @@ struct AuditionRealtimeTestAccess
             work.generation = audition.routeGeneration_;
             work.serial = audition.serial_;
         }
-        audition.publish(work, {std::vector<float>(2048, value), sampleRate});
+        audition.publish(work, std::vector<float>(2048, value));
         return work.generation != 0
             && NotePitchAudition::unpackGen(audition.ready_.load()) == work.generation;
     }
@@ -297,9 +380,9 @@ struct PluginProcessorARALifecycleTestAccess
         return processor.localNotePitchAudition_.get();
     }
 
-    static bool timerRunning(const OpenTuneAudioProcessor& processor)
+    static bool hasCaptureSession(const OpenTuneAudioProcessor& processor)
     {
-        return processor.isTimerRunning();
+        return processor.getCaptureSession() != nullptr;
     }
 
     static uint64_t session(const OpenTuneAudioProcessor& processor)
@@ -311,6 +394,12 @@ struct PluginProcessorARALifecycleTestAccess
     {
         return processor.auditionRoute_.load(std::memory_order_acquire);
     }
+
+    static void mixDocumentAuditions(OpenTuneAudioProcessor& processor,
+                                     juce::AudioBuffer<float>& buffer, double sampleRate)
+    {
+        processor.mixDocumentAuditions(buffer, buffer.getNumSamples(), sampleRate);
+    }
 };
 }
 
@@ -319,6 +408,53 @@ namespace
 struct HostAudioAccess final : ARA::Host::AudioAccessControllerInterface
 {
     static constexpr ARA::ARASamplePosition pcmSampleCount = 48000;
+
+    HostAudioAccess() : messageThread(std::this_thread::get_id()) {}
+
+    std::atomic<int> readCalls{0};
+    std::atomic<int> messageThreadReads{0};
+    std::atomic<int> readThreadChanges{0};
+    std::atomic<int> destroyCalls{0};
+    std::atomic<bool> insideRead{false};
+    std::atomic<bool> destroyedWhileReading{false};
+    std::thread::id messageThread;
+
+    void blockReadsUntilReleased()
+    {
+        std::lock_guard<std::mutex> lock(readGateMutex);
+        blockReads = true;
+        releaseReads = false;
+        readEntered = false;
+    }
+
+    void releaseBlockedRead()
+    {
+        std::lock_guard<std::mutex> lock(readGateMutex);
+        releaseReads = true;
+        readGateCv.notify_all();
+    }
+
+    void resetBlockingReads()
+    {
+        std::lock_guard<std::mutex> lock(readGateMutex);
+        blockReads = false;
+        releaseReads = false;
+        readEntered = false;
+        readGateCv.notify_all();
+    }
+
+    void resetDestroyProbe()
+    {
+        destroyCalls.store(0);
+        destroyedWhileReading.store(false);
+    }
+
+    bool waitForReadEntered()
+    {
+        std::unique_lock<std::mutex> lock(readGateMutex);
+        readGateCv.wait(lock, [this] { return readEntered; });
+        return readEntered;
+    }
 
     ARA::ARAAudioReaderHostRef createAudioReaderForSource(ARA::ARAAudioSourceHostRef,
                                                            bool) noexcept override
@@ -329,29 +465,84 @@ struct HostAudioAccess final : ARA::Host::AudioAccessControllerInterface
     bool readAudioSamples(ARA::ARAAudioReaderHostRef, ARA::ARASamplePosition samplePosition,
                           ARA::ARASampleCount samplesPerChannel, void* const buffers[]) noexcept override
     {
-        const auto sampleCount = static_cast<ARA::ARASamplePosition>(samplesPerChannel);
-        if (samplePosition < 0 || samplePosition + sampleCount > pcmSampleCount)
-            return false;
+        ++readCalls;
+        const auto currentThread = std::this_thread::get_id();
+        {
+            std::lock_guard<std::mutex> lock(readThreadMutex);
+            if (!hasReadThread)
+            {
+                firstReadThread = currentThread;
+                hasReadThread = true;
+            }
+            else if (firstReadThread != currentThread)
+            {
+                ++readThreadChanges;
+            }
+        }
+        if (currentThread == messageThread)
+            ++messageThreadReads;
 
-        std::fill_n(static_cast<float*>(buffers[0]), static_cast<size_t>(samplesPerChannel), 0.25f);
-        // Near Nyquist: the canonical 44.1 kHz path cannot preserve this 48 kHz signal.
-        for (auto i = (std::max)(ARA::ARASamplePosition{36000}, samplePosition); i < samplePosition + sampleCount; ++i)
-            static_cast<float*>(buffers[0])[i - samplePosition] += (i % 2 == 0 ? 0.125f : -0.125f);
-        return true;
+        insideRead.store(true, std::memory_order_release);
+        {
+            std::unique_lock<std::mutex> lock(readGateMutex);
+            readEntered = true;
+            readGateCv.notify_all();
+            if (blockReads)
+                readGateCv.wait(lock, [this] { return releaseReads; });
+        }
+
+        const auto sampleCount = static_cast<ARA::ARASamplePosition>(samplesPerChannel);
+        const bool inRange = samplePosition >= 0 && samplePosition + sampleCount <= pcmSampleCount;
+        if (inRange)
+        {
+            std::fill_n(static_cast<float*>(buffers[0]), static_cast<size_t>(samplesPerChannel), 0.25f);
+            // Near Nyquist: the canonical 44.1 kHz path cannot preserve this 48 kHz signal.
+            for (auto i = (std::max)(ARA::ARASamplePosition{36000}, samplePosition);
+                 i < samplePosition + sampleCount; ++i)
+                static_cast<float*>(buffers[0])[i - samplePosition] += (i % 2 == 0 ? 0.125f : -0.125f);
+        }
+        insideRead.store(false, std::memory_order_release);
+        return inRange;
     }
 
-    void destroyAudioReader(ARA::ARAAudioReaderHostRef) noexcept override {}
+    void destroyAudioReader(ARA::ARAAudioReaderHostRef) noexcept override
+    {
+        ++destroyCalls;
+        if (insideRead.load(std::memory_order_acquire))
+            destroyedWhileReading.store(true, std::memory_order_release);
+    }
+
+private:
+    std::mutex readThreadMutex;
+    std::thread::id firstReadThread;
+    bool hasReadThread{false};
+    std::mutex readGateMutex;
+    std::condition_variable readGateCv;
+    bool blockReads{false};
+    bool releaseReads{false};
+    bool readEntered{false};
 };
 
 struct HostArchiving final : ARA::Host::ArchivingControllerInterface
 {
+    struct ReadSpan
+    {
+        ARA::ARASize offset{0};
+        ARA::ARASize count{0};
+    };
+
     juce::MemoryBlock bytes;
     ARA::ARAPersistentID archiveId{};
+    std::atomic<uint64_t> bytesRead{0};
+    std::vector<ReadSpan> readSpans;
 
     ARA::ARASize getArchiveSize(ARA::ARAArchiveReaderHostRef) noexcept override { return bytes.getSize(); }
     bool readBytesFromArchive(ARA::ARAArchiveReaderHostRef, ARA::ARASize offset,
                               ARA::ARASize count, ARA::ARAByte destination[]) noexcept override
     {
+        bytesRead.fetch_add(static_cast<uint64_t>(count), std::memory_order_relaxed);
+        if (count > 0)
+            readSpans.push_back({offset, count});
         bytes.copyTo(destination, static_cast<int>(offset), count);
         return true;
     }
@@ -391,6 +582,227 @@ struct HostModelUpdates final : ARA::Host::ModelUpdateControllerInterface
     void notifyDocumentDataChanged() noexcept override {}
 };
 
+// Legacy render-plan oracle: verbatim HEAD implementation kept in Tests only.
+// Production code must never reference these symbols.
+using LegacyRenderItem = OpenTune::OpenTunePlaybackRenderer::PlaybackRegionRenderItem;
+
+bool legacyRenderItemBefore(const LegacyRenderItem& lhs,
+                            const LegacyRenderItem& rhs) noexcept
+{
+    if (lhs.startInPlaybackTime != rhs.startInPlaybackTime)
+        return lhs.startInPlaybackTime < rhs.startInPlaybackTime;
+    if (lhs.endInPlaybackTime != rhs.endInPlaybackTime)
+        return lhs.endInPlaybackTime < rhs.endInPlaybackTime;
+    if (lhs.startInModificationTime != rhs.startInModificationTime)
+        return lhs.startInModificationTime < rhs.startInModificationTime;
+    if (lhs.endInModificationTime != rhs.endInModificationTime)
+        return lhs.endInModificationTime < rhs.endInModificationTime;
+    return lhs.regionId < rhs.regionId;
+}
+
+bool legacySameContinuityProvenance(const OpenTune::PlaybackReadSource& lhs,
+                                    const OpenTune::PlaybackReadSource& rhs) noexcept
+{
+    // Full native identity: buffer, sampling rate, source grid origin, revision.
+    if (!(lhs.nativeSource == rhs.nativeSource))
+        return false;
+
+    if (lhs.contentSnapshot == nullptr || rhs.contentSnapshot == nullptr
+        || lhs.contentSnapshot->timeGrid == nullptr || rhs.contentSnapshot->timeGrid == nullptr)
+        return false;
+
+    const bool lhsIdentity = lhs.contentSnapshot->timeGrid->isIdentity();
+    const bool rhsIdentity = rhs.contentSnapshot->timeGrid->isIdentity();
+    if (lhsIdentity != rhsIdentity)
+        return false;
+
+    // Identity content maps source time directly, so the same native PCM is
+    // enough for slices from different modifications to share their fixed D.
+    if (lhsIdentity)
+        return true;
+
+    // Non-identity Stage2 output grids are content-local. Only one output
+    // domain may share a mapping; different content origins stay independent.
+    const auto& lhsWindow = lhs.contentSnapshot->sourceWindow;
+    const auto& rhsWindow = rhs.contentSnapshot->sourceWindow;
+    return lhs.contentKey == rhs.contentKey
+        && lhs.contentSnapshot->timeGrid == rhs.contentSnapshot->timeGrid
+        && lhsWindow.sourceStartSeconds == rhsWindow.sourceStartSeconds
+        && lhsWindow.sourceEndSeconds == rhsWindow.sourceEndSeconds;
+}
+
+void legacyAssignContinuityAndPlacements(std::vector<LegacyRenderItem>& items,
+                                         double targetSampleRate)
+{
+    std::sort(items.begin(), items.end(), legacyRenderItemBefore);
+    for (size_t index = 0; index < items.size(); ++index)
+    {
+        auto& item = items[index];
+        bool inheritedFromPredecessor = false;
+
+        // Other regions may overlap between a slice and its predecessor, so the
+        // predecessor is the nearest earlier item with matching provenance and
+        // exact shared playback/modification boundaries.
+        for (size_t earlier = index; earlier > 0; --earlier)
+        {
+            const auto& predecessor = items[earlier - 1];
+            if (!legacySameContinuityProvenance(predecessor.source, item.source)
+                || predecessor.endInPlaybackTime != item.startInPlaybackTime
+                || predecessor.endInModificationTime != item.startInModificationTime)
+                continue;
+
+            // A warped source boundary can move within the shared Stage2
+            // output domain. Its output anchor must also meet the actual
+            // playback boundary under the predecessor's translation.
+            if (!item.source.contentSnapshot->timeGrid->isIdentity()
+                && predecessor.startInPlaybackTime
+                    + (item.placementAnchorSeconds - predecessor.placementAnchorSeconds)
+                    != item.startInPlaybackTime)
+                continue;
+
+            item.placement = OpenTune::PlaybackSampleGeometry::makeContiguousSlice(
+                predecessor.placement,
+                item.startInPlaybackTime,
+                item.endInPlaybackTime);
+            inheritedFromPredecessor = true;
+            break;
+        }
+
+        if (inheritedFromPredecessor)
+            continue;
+
+        item.placement = OpenTune::PlaybackSampleGeometry::makePlacement(
+            targetSampleRate,
+            item.startInPlaybackTime,
+            item.endInPlaybackTime,
+            item.placementAnchorSeconds);
+    }
+}
+
+bool legacyRenderItemFieldsEqual(const LegacyRenderItem& lhs,
+                                 const LegacyRenderItem& rhs)
+{
+    return lhs.regionId == rhs.regionId
+        && lhs.startInPlaybackTime == rhs.startInPlaybackTime
+        && lhs.endInPlaybackTime == rhs.endInPlaybackTime
+        && lhs.startInModificationTime == rhs.startInModificationTime
+        && lhs.endInModificationTime == rhs.endInModificationTime
+        && lhs.placementAnchorSeconds == rhs.placementAnchorSeconds
+        && lhs.semanticAnchorSeconds == rhs.semanticAnchorSeconds
+        && lhs.placement.playbackRate == rhs.placement.playbackRate
+        && lhs.placement.offsetSamples == rhs.placement.offsetSamples
+        && lhs.placement.playbackBeginSample == rhs.placement.playbackBeginSample
+        && lhs.placement.playbackEndSample == rhs.placement.playbackEndSample
+        && lhs.source.contentKey == rhs.source.contentKey
+        && lhs.source.contentSnapshot == rhs.source.contentSnapshot
+        && lhs.source.renderCache == rhs.source.renderCache
+        && lhs.source.nativeSource == rhs.source.nativeSource
+        && lhs.source.canonicalBuffer == rhs.source.canonicalBuffer
+        && lhs.source.canonicalSampleRate == rhs.source.canonicalSampleRate
+        && lhs.source.firstCanonicalSample == rhs.source.firstCanonicalSample
+        && lhs.source.timeStretchCache == rhs.source.timeStretchCache
+        && lhs.source.preparedDry.sampleRate == rhs.source.preparedDry.sampleRate
+        && lhs.source.preparedDry.buffer == rhs.source.preparedDry.buffer
+        && lhs.source.preparedDry.firstPreparedSample == rhs.source.preparedDry.firstPreparedSample;
+}
+
+bool legacyRenderPlanMatches(const OpenTune::OpenTunePlaybackRenderer::RenderPlan& plan)
+{
+    std::vector<LegacyRenderItem> actual;
+    actual.reserve(plan.items.size());
+    for (const auto& handle : plan.items)
+        actual.push_back(*handle);
+    auto expected = actual;
+    legacyAssignContinuityAndPlacements(expected, plan.targetSampleRate);
+    if (expected.size() != actual.size())
+        return false;
+    for (size_t index = 0; index < actual.size(); ++index)
+        if (!legacyRenderItemFieldsEqual(actual[index], expected[index]))
+            return false;
+    return true;
+}
+
+// Legacy synchronous birth oracle: verbatim control flow of the pre-worker
+// message-thread birth conversion. Tests only; production must not reach it.
+struct LegacySynchronousBirthResult
+{
+    std::shared_ptr<const juce::AudioBuffer<float>> canonicalBuffer;
+    int64_t firstCanonicalSample{0};
+    std::vector<OpenTune::SilentGap> silentGaps;
+    std::vector<float> channel0;
+};
+
+LegacySynchronousBirthResult legacySynchronousBirthOracle(
+    const std::shared_ptr<const juce::AudioBuffer<float>>& nativeSourceBuffer,
+    double sourceSampleRate,
+    const OpenTune::SourceWindow& sourceWindow,
+    bool analysisRequested)
+{
+    LegacySynchronousBirthResult result;
+    constexpr int64_t firstSourceSample = 0;
+    const int numChannels = nativeSourceBuffer->getNumChannels();
+    const double canonicalRate = OpenTune::TimeCoordinate::kRenderSampleRate;
+    const int64_t firstCanonicalSample =
+        OpenTune::TimeCoordinate::secondsToSamplesNearest(sourceWindow.sourceStartSeconds, canonicalRate);
+    const int64_t canonicalEndSample = (std::max)(firstCanonicalSample + 1,
+        OpenTune::TimeCoordinate::secondsToSamplesNearest(sourceWindow.sourceEndSeconds, canonicalRate));
+    const int64_t canonicalLength = canonicalEndSample - firstCanonicalSample;
+    result.firstCanonicalSample = firstCanonicalSample;
+
+    std::shared_ptr<const juce::AudioBuffer<float>> canonicalBuffer;
+    if (sourceSampleRate == canonicalRate)
+    {
+        const int64_t localStart = firstCanonicalSample - firstSourceSample;
+        const int64_t available = nativeSourceBuffer->getNumSamples() - localStart;
+        const int64_t copyLength = (std::min)(canonicalLength, available);
+        if (localStart == 0 && copyLength == nativeSourceBuffer->getNumSamples())
+        {
+            canonicalBuffer = nativeSourceBuffer;
+        }
+        else
+        {
+            juce::AudioBuffer<float> sliced(numChannels, static_cast<int>(copyLength));
+            for (int ch = 0; ch < numChannels; ++ch)
+                sliced.copyFrom(ch, 0, *nativeSourceBuffer,
+                                ch % nativeSourceBuffer->getNumChannels(),
+                                static_cast<int>(localStart),
+                                static_cast<int>(copyLength));
+            canonicalBuffer = std::make_shared<const juce::AudioBuffer<float>>(std::move(sliced));
+        }
+    }
+    else
+    {
+        OpenTune::ResamplingManager resamplingManager;
+        juce::AudioBuffer<float> converted(numChannels, static_cast<int>(canonicalLength));
+        for (int ch = 0; ch < numChannels; ++ch)
+        {
+            auto resampledData = resamplingManager.resampleRange(
+                nativeSourceBuffer->getReadPointer(ch),
+                static_cast<size_t>(nativeSourceBuffer->getNumSamples()),
+                sourceSampleRate,
+                canonicalRate,
+                firstSourceSample,
+                firstCanonicalSample,
+                static_cast<int>(canonicalLength));
+            const int toCopy = juce::jmin(static_cast<int>(canonicalLength),
+                                          static_cast<int>(resampledData.size()));
+            converted.copyFrom(ch, 0, resampledData.data(), toCopy);
+        }
+        canonicalBuffer = std::make_shared<const juce::AudioBuffer<float>>(std::move(converted));
+    }
+    result.canonicalBuffer = canonicalBuffer;
+
+    if (analysisRequested)
+    {
+        const int f0Samples = canonicalBuffer->getNumSamples();
+        const float* ch0Read = canonicalBuffer->getReadPointer(0);
+        result.channel0.assign(ch0Read, ch0Read + f0Samples);
+    }
+    if (analysisRequested)
+        result.silentGaps = OpenTune::SilentGapDetector::detectAllGapsAdaptive(*canonicalBuffer);
+    return result;
+}
+
 bool check (bool value, const char* name)
 {
     if (! value)
@@ -398,20 +810,44 @@ bool check (bool value, const char* name)
     return value;
 }
 
-// Drains the queued render terminal deliveries and any AsyncUpdater they post.
+// Drains every queued message without terminating the dispatch loop: stopDispatchLoop
+// is one-shot per MessageManager and would block every later posted callback.
 void pumpMessageQueue()
 {
-    // JUCE 的 stopDispatchLoop 會永久锁存 quitMessagePosted/quitMessageReceived：
-    // 第一次之後所有 post() 被拒、runDispatchLoop 立即退出。這個測試需要多次
-    // pump，因此永遠不能投 quit 訊息。用兩層 callAsync 哨兵確保第一輪投遞裡
-    // triggerAsyncUpdate() 排入的 AsyncUpdater 也已執行完畢，再退出迴圈。
-    bool drained = false;
-    juce::MessageManager::callAsync([&drained] {
-        juce::MessageManager::callAsync([&drained] { drained = true; });
-    });
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
-    while (!drained && std::chrono::steady_clock::now() < deadline)
-        juce::MessageManager::getInstance()->runDispatchLoopUntil(10);
+   #if JUCE_MAC || JUCE_IOS
+    for (;;)
+    {
+        const auto runResult = CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.0, true);
+        if (runResult == kCFRunLoopRunTimedOut || runResult == kCFRunLoopRunFinished)
+            break;
+    }
+   #elif JUCE_WINDOWS || JUCE_LINUX || JUCE_BSD
+    while (juce::detail::dispatchNextMessageOnSystemQueue(true))
+    {
+    }
+   #else
+    jassertfalse;
+   #endif
+}
+
+int pumpMessageQueueCount()
+{
+    int dispatched = 0;
+   #if JUCE_MAC || JUCE_IOS
+    for (;;)
+    {
+        const auto runResult = CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.0, true);
+        if (runResult == kCFRunLoopRunTimedOut || runResult == kCFRunLoopRunFinished)
+            break;
+        ++dispatched;
+    }
+   #elif JUCE_WINDOWS || JUCE_LINUX || JUCE_BSD
+    while (juce::detail::dispatchNextMessageOnSystemQueue(true))
+        ++dispatched;
+   #else
+    jassertfalse;
+   #endif
+    return dispatched;
 }
 
 bool verifyNoteResetMenu(OpenTune::OpenTuneAudioProcessor& processor,
@@ -753,6 +1189,8 @@ bool runPlaybackRendererLifecycleRegression(ARA::ARADocumentControllerRef docume
         auto processor = std::make_unique<OpenTune::OpenTuneAudioProcessor>();
         processor->setRateAndBufferSizeDetails(rate, samples);
         processor->prepareToPlay(rate, samples);
+        expect(processor->getKeyboardAuditionSampleRate() == rate,
+               "unbound_keyboard_audition_rate_did_not_use_device_rate");
         auto* local = ProcessorAccess::localAudition(*processor);
         if (!expect(local != nullptr, "unbound_processor_missing_local_audition"))
             return false;
@@ -769,7 +1207,9 @@ bool runPlaybackRendererLifecycleRegression(ARA::ARADocumentControllerRef docume
             }
             return true;
         };
-        expect(local->requestLocal({}, 0, 1, 440.0f, rate) != 0 && PitchAccess::stagePitch(*local, 0.5f, rate),
+        std::atomic<double> localRate{rate};
+        expect(local->requestLocal({}, 0, 1, 440.0f, localRate) != 0
+                   && PitchAccess::stagePitch(*local, 0.5f),
                "local_processor_preview_not_published");
         processor->setNonRealtime(true);
         expect(processDry(0.2f) && PitchAccess::voiceCount(*local) == 0, "offline_block_consumed_local_preview");
@@ -784,12 +1224,12 @@ bool runPlaybackRendererLifecycleRegression(ARA::ARADocumentControllerRef docume
     {
         auto processor = std::make_unique<OpenTune::OpenTuneAudioProcessor>();
         processor->prepareToPlay(initialSampleRate, blockSize);
-        expect(ProcessorAccess::timerRunning(*processor), "unbound_capture_timer_missing");
+        expect(ProcessorAccess::hasCaptureSession(*processor), "unbound_capture_session_missing");
         processor->releaseResources();
         if (!expect(processor->bindToARA(documentControllerRef, playbackRole, playbackRole) != nullptr,
                     "late_timer_binding_failed"))
             return false;
-        expect(!ProcessorAccess::timerRunning(*processor), "prepare_then_bind_left_capture_timer_running");
+        expect(!ProcessorAccess::hasCaptureSession(*processor), "prepare_then_bind_left_capture_session");
     }
     {
         auto processor = std::make_unique<OpenTune::OpenTuneAudioProcessor>();
@@ -797,7 +1237,7 @@ bool runPlaybackRendererLifecycleRegression(ARA::ARADocumentControllerRef docume
                     "early_timer_binding_failed"))
             return false;
         processor->prepareToPlay(initialSampleRate, blockSize);
-        expect(!ProcessorAccess::timerRunning(*processor), "bind_then_prepare_started_ara_timer");
+        expect(!ProcessorAccess::hasCaptureSession(*processor), "bind_then_prepare_created_ara_capture_session");
         processor->releaseResources();
     }
 
@@ -857,6 +1297,7 @@ bool runPlaybackRendererLifecycleRegression(ARA::ARADocumentControllerRef docume
     expect(playbackRegion != nullptr
                && controller->requestReadAudioForPlaybackRegion(playbackRegion) >= 0,
            "fixed_pcm_playback_source_creation_failed");
+    OpenTune::OpenTuneDocumentControllerTestAccess::flushSourceReads(*controller);
     pumpRenderPlans();
 
     juce::AudioPlayHead::PositionInfo positionInfo;
@@ -1132,7 +1573,7 @@ bool runPlaybackRendererLifecycleRegression(ARA::ARADocumentControllerRef docume
     };
     const auto startFirst = [&] {
         const auto id = request(playbackRegion);
-        expect(id != 0 && PitchAccess::stagePitch(audition, 0.4f, initialSampleRate),
+        expect(id != 0 && PitchAccess::stagePitch(audition, 0.4f),
                "first_preview_publication_failed");
         expectAudible(*firstRenderer, "playing_first_dry_block_suppressed_early", false);
         expect(mix(firstEditor, blockSize) == 0.0f && suppression.suppressedRegion() == firstId,
@@ -1159,7 +1600,7 @@ bool runPlaybackRendererLifecycleRegression(ARA::ARADocumentControllerRef docume
     expect(request(playbackRegion) == 0, "unprepared_editor_accepted_request");
     prepare(firstEditor, initialSampleRate);
     expect(request(playbackRegion) != 0
-               && PitchAccess::stagePitch(audition, 0.4f, initialSampleRate),
+               && PitchAccess::stagePitch(audition, 0.4f),
            "pending_preview_setup_failed");
     firstInstance->editorRendererInterface->removePlaybackRegion(
         firstInstance->editorRendererRef, playbackRegionRef);
@@ -1178,7 +1619,7 @@ bool runPlaybackRendererLifecycleRegression(ARA::ARADocumentControllerRef docume
     expectFade();
 
     positionInfo.setIsPlaying(false);
-    expect(request(playbackRegion) != 0 && PitchAccess::stagePitch(audition, 0.4f, initialSampleRate)
+    expect(request(playbackRegion) != 0 && PitchAccess::stagePitch(audition, 0.4f)
                && mix(firstEditor, blockSize) == 0.4f && suppression.suppressedRegion() == firstId,
            "stopped_host_first_block_not_audible");
     positionInfo.setIsPlaying(true);
@@ -1231,7 +1672,23 @@ bool runPlaybackRendererLifecycleRegression(ARA::ARADocumentControllerRef docume
                && mix(firstEditor, 1) == 0.4f, "unrelated_update_stopped_previous_generation");
     expectSilent(*firstRenderer, "unrelated_update_released_suppression");
 
-    expect(PitchAccess::stagePitch(audition, 0.6f, initialSampleRate)
+    // 属性更新不是归属事件：宿主真实路径（beginEditing → updatePlaybackRegionProperties
+    // → endEditing）改无关 region 与活动 region 自身的属性，都不得撤销试听。这里只改
+    // 纯元数据字段 name，以免惊动固定 PCM 夹具；回调路径与改时长完全相同。
+    {
+        const auto updateGrant = PitchAccess::grant(firstEditor);
+        hostDocumentController.beginEditing();
+        regionProperties.name = "unrelated-region-rename";
+        hostDocumentController.updatePlaybackRegionProperties(otherRef, &regionProperties);
+        regionProperties.name = "target-region-rename";
+        hostDocumentController.updatePlaybackRegionProperties(playbackRegionRef, &regionProperties);
+        hostDocumentController.endEditing();
+        expect(updateGrant != 0 && PitchAccess::grant(firstEditor) == updateGrant
+                   && suppression.suppressedRegion() == firstId && mix(firstEditor, 1) == 0.4f,
+               "host_property_update_revoked_audition");
+    }
+
+    expect(PitchAccess::stagePitch(audition, 0.6f)
                && mix(firstEditor, 240) > 0.6f && PitchAccess::voiceCount(audition) == 2
                && suppression.suppressedRegion() == firstId, "same_region_crossfade_not_immediate");
     expectSilent(*firstRenderer, "same_region_crossfade_restored_dry_audio");
@@ -1243,7 +1700,7 @@ bool runPlaybackRendererLifecycleRegression(ARA::ARADocumentControllerRef docume
     const auto switchedSession = request(other);
     expect(switchedSession != 0 && !suppression.suppressedRegion(), "target_switch_kept_suppression");
     expectAudible(*firstRenderer, "target_switch_did_not_restore_previous_region", true);
-    expect(PitchAccess::stagePitch(audition, 0.6f, initialSampleRate)
+    expect(PitchAccess::stagePitch(audition, 0.6f)
                && mix(firstEditor, 128) == 0.0f && suppression.suppressedRegion() == otherId
                && mix(firstEditor, 128) == 0.6f && PitchAccess::voiceCount(audition) == 1,
            "same_renderer_new_target_kept_old_tail");
@@ -1253,7 +1710,7 @@ bool runPlaybackRendererLifecycleRegression(ARA::ARADocumentControllerRef docume
     mix(firstEditor, 512);
 
     startFirst();
-    expect(request(other) != 0 && PitchAccess::stagePitch(audition, 0.6f, initialSampleRate),
+    expect(request(other) != 0 && PitchAccess::stagePitch(audition, 0.6f),
            "same_renderer_replacement_setup_failed");
     firstInstance->editorRendererInterface->removePlaybackRegion(
         firstInstance->editorRendererRef, playbackRegionRef);
@@ -1271,7 +1728,7 @@ bool runPlaybackRendererLifecycleRegression(ARA::ARADocumentControllerRef docume
     const auto oldSession = startFirst();
     const auto newSession = request(other);
     expect(newSession > oldSession && !PitchAccess::grant(firstEditor) && PitchAccess::grant(secondEditor)
-               && PitchAccess::stagePitch(audition, 0.6f, switchedSampleRate),
+               && PitchAccess::stagePitch(audition, 0.6f),
            "second_editor_did_not_accept_its_region");
     expect(!suppression.suppressedRegion() && mix(firstEditor, 128) == 0.0f
                && mix(secondEditor, 128) == 0.0f && suppression.suppressedRegion() == otherId,
@@ -1336,7 +1793,7 @@ bool runPlaybackRendererLifecycleRegression(ARA::ARADocumentControllerRef docume
     const auto sequence = regionProperties.regionSequenceRef;
     secondInstance->editorRendererInterface->addRegionSequence(secondInstance->editorRendererRef, sequence);
     const auto startOther = [&](uint64_t regionId) {
-        expect(request(other) != 0 && PitchAccess::stagePitch(audition, 0.6f, switchedSampleRate)
+        expect(request(other) != 0 && PitchAccess::stagePitch(audition, 0.6f)
                    && mix(secondEditor, 128) == 0.0f && suppression.suppressedRegion() == regionId
                    && mix(secondEditor, 1) == 0.6f,
                "sequence_owner_did_not_start_audition");
@@ -1364,6 +1821,48 @@ bool runPlaybackRendererLifecycleRegression(ARA::ARADocumentControllerRef docume
     hostDocumentController.destroyRegionSequence(destination);
     hostDocumentController.endEditing();
     startOther(otherId);
+
+    // 归属判据必须是精确的“该 region 的 sequence 归此 renderer”，而不是“任何
+    // 变更都撤销”：活动目标移到同一 renderer 拥有的另一条 sequence 仍归其所有，
+    // 移回原 sequence、再摘掉已不包含该 region 的第二条 sequence，试听都不变。
+    hostDocumentController.beginEditing();
+    sequenceProperties.orderIndex = 2;
+    const auto secondOwnedSequence = hostDocumentController.createRegionSequence(nullptr, &sequenceProperties);
+    hostDocumentController.endEditing();
+    if (!expect(secondOwnedSequence != nullptr, "second_owned_sequence_create_failed"))
+        return false;
+    secondInstance->editorRendererInterface->addRegionSequence(secondInstance->editorRendererRef,
+                                                               secondOwnedSequence);
+    const auto sequenceOwnershipGrant = PitchAccess::grant(secondEditor);
+    if (!expect(sequenceOwnershipGrant != 0, "sequence_move_baseline_grant_missing"))
+        return false;
+
+    hostDocumentController.beginEditing();
+    regionProperties.regionSequenceRef = secondOwnedSequence;
+    hostDocumentController.updatePlaybackRegionProperties(otherRef, &regionProperties);
+    hostDocumentController.endEditing();
+    expect(PitchAccess::grant(secondEditor) == sequenceOwnershipGrant
+               && suppression.suppressedRegion() == otherId && mix(secondEditor, 1) == 0.6f,
+           "same_owner_sequence_move_revoked_audition");
+    expectSilent(*secondRenderer, "same_owner_sequence_move_restored_dry_audio");
+
+    hostDocumentController.beginEditing();
+    regionProperties.regionSequenceRef = sequence;
+    hostDocumentController.updatePlaybackRegionProperties(otherRef, &regionProperties);
+    hostDocumentController.endEditing();
+    expect(PitchAccess::grant(secondEditor) == sequenceOwnershipGrant
+               && suppression.suppressedRegion() == otherId && mix(secondEditor, 1) == 0.6f,
+           "same_owner_sequence_move_back_revoked_audition");
+
+    secondInstance->editorRendererInterface->removeRegionSequence(secondInstance->editorRendererRef,
+                                                                  secondOwnedSequence);
+    expect(PitchAccess::grant(secondEditor) == sequenceOwnershipGrant
+               && suppression.suppressedRegion() == otherId && mix(secondEditor, 1) == 0.6f,
+           "uninvolved_sequence_removal_revoked_audition");
+    expectSilent(*secondRenderer, "uninvolved_sequence_removal_restored_dry_audio");
+    hostDocumentController.beginEditing();
+    hostDocumentController.destroyRegionSequence(secondOwnedSequence);
+    hostDocumentController.endEditing();
 
     // Re-create the document wrapper at exactly the same SDK address, without
     // depending on the allocator to recycle an object after host destruction.
@@ -1404,37 +1903,46 @@ bool runPlaybackRendererLifecycleRegression(ARA::ARADocumentControllerRef docume
     firstRateChange.join();
     expectSilent(*firstRenderer, "renderer_rate_change_was_not_silent_before_update");
 
-    // A second renderer can prepare before the first pending plan is projected.
-    // Its request must not leave the first renderer with a permanently stale
-    // prepared source view. The second request is coalesced by the rate change
-    // below before that renderer's message-thread projection is consumed.
+    // Both renderers prepare at their own rates before either pending plan is
+    // projected: per-rate prepared views coexist and neither rate silences the other.
     std::thread secondReprepare([&] { prepare(*secondRenderer, initialSampleRate); });
     secondReprepare.join();
     firstRenderer->applyPendingSampleRateUpdate();
     expectAudible(*firstRenderer, "renderer_pcm_missing_after_rate_update", false);
+    secondRenderer->applyPendingSampleRateUpdate();
+    expectAudible(*secondRenderer, "second_renderer_pcm_missing_at_48k", true);
+    expectAudible(*firstRenderer, "first_renderer_muted_by_other_renderer_prepare", false);
 
-    // Only the first renderer has claimed this rate. Move its plan from the
-    // reader slot through the middle slot to the next slot to be overwritten.
+    // 44.1k dry is shared by (native identity, rate): switching back must reuse it.
     using RendererAccess = OpenTune::OpenTunePlaybackRendererTestAccess;
     const auto* switchedPlan = RendererAccess::claimPlanForBlock(*firstRenderer);
-    if (!expect(switchedPlan != nullptr && !switchedPlan->items.empty(), "rate_plan_missing"))
+    if (!expect(switchedPlan != nullptr && !switchedPlan->items.empty()
+                    && switchedPlan->targetSampleRate == switchedSampleRate
+                    && switchedPlan->sourceViewsPrepared
+                    && switchedPlan->items.front()->source.preparedDry.sampleRate
+                        == switchedSampleRate,
+                "rate_plan_missing"))
         return false;
-    const std::weak_ptr<const juce::AudioBuffer<float>> oldDry =
-        switchedPlan->items.front().source.preparedDry.buffer;
+    const std::weak_ptr<const juce::AudioBuffer<float>> dry44 =
+        switchedPlan->items.front()->source.preparedDry.buffer;
     prepare(*firstRenderer, initialSampleRate);
-    RendererAccess::claimPlanForBlock(*firstRenderer);
-    prepare(*firstRenderer, initialSampleRate);
-    expect(!oldDry.expired(), "prepared_dry_not_retained_by_plan_slot");
-    prepare(*firstRenderer, switchedSampleRate);
-    expect(oldDry.expired(), "overwritten_plan_slot_retained_prepared_dry");
+    expectAudible(*firstRenderer, "first_renderer_pcm_missing_at_48k", true);
+    expectAudible(*secondRenderer, "second_renderer_muted_by_48k_prepare", true);
 
     std::thread secondRateChange([&] { prepare(*secondRenderer, switchedSampleRate); });
     secondRateChange.join();
     expectSilent(*secondRenderer, "second_renderer_rate_change_not_silent_before_update");
     secondRenderer->applyPendingSampleRateUpdate();
     expectAudible(*secondRenderer, "second_renderer_pcm_missing_after_rate_update", false);
+    expectAudible(*firstRenderer, "first_renderer_muted_by_switched_second_renderer", true);
 
     prepare(*firstRenderer, switchedSampleRate);
+    const auto* finalSwitchedPlan = RendererAccess::claimPlanForBlock(*firstRenderer);
+    expect(finalSwitchedPlan != nullptr && !finalSwitchedPlan->items.empty()
+               && finalSwitchedPlan->sourceViewsPrepared
+               && !dry44.expired()
+               && finalSwitchedPlan->items.front()->source.preparedDry.buffer == dry44.lock(),
+           "same_identity_rate_dry_not_reused");
     expectAudible(*firstRenderer, "message_thread_prepare_did_not_publish_ready_plan", false);
 
     // The SDK role set is the single topology source: a region remove drops it
@@ -1515,6 +2023,293 @@ bool runPlaybackRendererLifecycleRegression(ARA::ARADocumentControllerRef docume
                "transaction_end_did_not_publish_a_plan");
     }
 
+    // A2: content-only publication refreshes only the affected key's item in
+    // place (regionId/placement/snapshot kept per key); presentation-only
+    // changes keep the plan version; layout changes still rebuild fully.
+    {
+        const auto samePlacement = [](const OpenTune::PlaybackSampleGeometry::Placement& lhs,
+                                      const OpenTune::PlaybackSampleGeometry::Placement& rhs) {
+            return lhs.playbackRate == rhs.playbackRate
+                && lhs.offsetSamples == rhs.offsetSamples
+                && lhs.playbackBeginSample == rhs.playbackBeginSample
+                && lhs.playbackEndSample == rhs.playbackEndSample;
+        };
+        ARA::ARAAudioModificationProperties incrementalModificationProperties {};
+        incrementalModificationProperties.structSize = sizeof(incrementalModificationProperties);
+        incrementalModificationProperties.persistentID = "modification-incremental-content";
+        ARA::ARAPlaybackRegionProperties incrementalRegionProperties = regionProperties;
+        incrementalRegionProperties.startInModificationTime = 0.0;
+        incrementalRegionProperties.durationInModificationTime = 1.0;
+        incrementalRegionProperties.startInPlaybackTime = 2.0;
+        incrementalRegionProperties.durationInPlaybackTime = 1.0;
+        ARA::ARAPlaybackRegionProperties afterRegionProperties = regionProperties;
+        afterRegionProperties.startInModificationTime = 0.0;
+        afterRegionProperties.durationInModificationTime = 1.0;
+        afterRegionProperties.startInPlaybackTime = 4.0;
+        afterRegionProperties.durationInPlaybackTime = 1.0;
+        hostDocumentController.beginEditing();
+        const auto incrementalModification = hostDocumentController.createAudioModification(
+            audioSource, nullptr, &incrementalModificationProperties);
+        const auto incrementalRegionRef = incrementalModification != nullptr
+            ? hostDocumentController.createPlaybackRegion(
+                incrementalModification, nullptr, &incrementalRegionProperties)
+            : nullptr;
+        const auto afterRegionRef = hostDocumentController.createPlaybackRegion(
+            modification, nullptr, &afterRegionProperties);
+        hostDocumentController.endEditing();
+        if (!expect(incrementalModification != nullptr && incrementalRegionRef != nullptr
+                        && afterRegionRef != nullptr,
+                    "incremental_content_setup_failed"))
+            return false;
+        auto* incrementalRegion = ARA::PlugIn::fromRef<juce::ARAPlaybackRegion>(incrementalRegionRef);
+        auto* afterRegion = ARA::PlugIn::fromRef<juce::ARAPlaybackRegion>(afterRegionRef);
+        const auto afterProjection =
+            controller->getPlaybackRegionProjectionsFor({afterRegion})[0];
+        const auto afterId = afterProjection.regionId;
+        const auto afterKey = afterProjection.contentKey;
+
+        firstInstance->playbackRendererInterface->addPlaybackRegion(
+            firstInstance->playbackRendererRef, incrementalRegionRef);
+        firstInstance->playbackRendererInterface->addPlaybackRegion(
+            firstInstance->playbackRendererRef, afterRegionRef);
+        const auto* beforeReadPlan = RendererAccess::claimPlanForBlock(*firstRenderer);
+        const auto* beforeReadSecondPlan = RendererAccess::claimPlanForBlock(*secondRenderer);
+        expect(beforeReadPlan != nullptr && beforeReadPlan->items.size() == 2
+                   && beforeReadPlan->items[0]->regionId == firstId
+                   && beforeReadPlan->items[1]->regionId == afterId,
+               "incremental_content_pre_read_plan_mismatch");
+        if (!expect(controller->requestReadAudioForPlaybackRegion(incrementalRegion) == 1,
+                    "incremental_content_read_failed"))
+            return false;
+        OpenTune::OpenTuneDocumentControllerTestAccess::flushSourceReads(*controller);
+        const auto projections = controller->getPlaybackRegionProjectionsFor({playbackRegion, incrementalRegion});
+        if (!expect(projections.size() == 2
+                        && projections.front().contentKey != projections.back().contentKey,
+                    "incremental_content_key_setup_failed"))
+            return false;
+        const auto baseKey = projections.front().contentKey;
+        const auto incrementalKey = projections.back().contentKey;
+        const auto incrementalId = projections.back().regionId;
+        const auto keyProjections = controller->getPlaybackRegionProjectionsForContentKey(incrementalKey);
+        expect(keyProjections.size() == 1 && keyProjections.front().regionId == incrementalId
+                   && keyProjections.front().contentKey == incrementalKey,
+               "content_key_region_lookup_mismatch");
+
+        const auto* beforePlan = RendererAccess::claimPlanForBlock(*firstRenderer);
+        const auto* beforeSecondPlan = RendererAccess::claimPlanForBlock(*secondRenderer);
+        if (!expect(beforePlan != nullptr && beforeSecondPlan != nullptr
+                        && beforePlan != beforeReadPlan
+                        && beforeSecondPlan == beforeReadSecondPlan
+                        && beforePlan->items.size() == 3
+                        && beforePlan->items[0]->regionId == firstId
+                        && beforePlan->items[1]->regionId == incrementalId
+                        && beforePlan->items[2]->regionId == afterId
+                        && beforePlan->items[0]->source.contentKey == baseKey
+                        && beforePlan->items[1]->source.contentKey == incrementalKey
+                        && beforePlan->items[2]->source.contentKey == afterKey
+                        && beforePlan->targetSampleRate == switchedSampleRate
+                        && beforeSecondPlan->items.size() == 1
+                        && beforeSecondPlan->items[0]->regionId == firstId,
+                    "incremental_content_initial_plan_mismatch"))
+            return false;
+        const auto beforeBaseHandle = beforePlan->items[0];
+        const auto beforeIncrementalHandle = beforePlan->items[1];
+        const auto beforeAfterHandle = beforePlan->items[2];
+        const bool beforeSourceViewsPrepared = beforePlan->sourceViewsPrepared;
+        const auto beforeBaseItem = *beforeBaseHandle;
+        const auto beforeIncrementalItem = *beforeIncrementalHandle;
+        const auto beforeAfterItem = *beforeAfterHandle;
+
+        controller->applyContentToModification(incrementalKey, std::vector<OpenTune::Note>{}, nullptr);
+        controller->republishPlaybackSourceForModification(incrementalKey);
+        const auto* afterPlan = RendererAccess::claimPlanForBlock(*firstRenderer);
+        if (!expect(afterPlan != nullptr && afterPlan != beforePlan
+                        && afterPlan->items.size() == 3
+                        && afterPlan->items[0]->regionId == firstId
+                        && afterPlan->items[1]->regionId == incrementalId
+                        && afterPlan->items[2]->regionId == afterId,
+                    "content_change_did_not_refresh_incremental_plan"))
+            return false;
+        expect(RendererAccess::claimPlanForBlock(*secondRenderer) == beforeSecondPlan,
+               "content_change_rebuilt_unaffected_renderer_plan");
+        expect(afterPlan->items[0]->source.contentSnapshot == beforeBaseItem.source.contentSnapshot
+                   && samePlacement(afterPlan->items[0]->placement, beforeBaseItem.placement)
+                   && afterPlan->items[0]->startInPlaybackTime == beforeBaseItem.startInPlaybackTime
+                   && afterPlan->items[0]->endInPlaybackTime == beforeBaseItem.endInPlaybackTime
+                   && afterPlan->items[0]->startInModificationTime == beforeBaseItem.startInModificationTime
+                   && afterPlan->items[0]->endInModificationTime == beforeBaseItem.endInModificationTime
+                   && afterPlan->items[1]->source.contentSnapshot != nullptr
+                   && afterPlan->items[1]->source.contentSnapshot != beforeIncrementalItem.source.contentSnapshot
+                   && afterPlan->items[1]->source.contentSnapshot->contentRevision
+                        > beforeIncrementalItem.source.contentSnapshot->contentRevision
+                   && samePlacement(afterPlan->items[1]->placement, beforeIncrementalItem.placement)
+                   && afterPlan->items[1]->startInPlaybackTime == beforeIncrementalItem.startInPlaybackTime
+                   && afterPlan->items[1]->endInPlaybackTime == beforeIncrementalItem.endInPlaybackTime
+                   && afterPlan->items[2]->source.contentSnapshot == beforeAfterItem.source.contentSnapshot
+                   && samePlacement(afterPlan->items[2]->placement, beforeAfterItem.placement),
+               "content_change_item_update_mismatch");
+        expect(afterPlan->items[0].get() == beforeBaseHandle.get()
+                   && afterPlan->items[1].get() != beforeIncrementalHandle.get()
+                   && afterPlan->items[2].get() == beforeAfterHandle.get(),
+               "content_change_item_handle_reuse_mismatch");
+        expect(std::is_sorted(afterPlan->items.begin(), afterPlan->items.end(),
+                              [](const auto& lhs, const auto& rhs) {
+                                  return legacyRenderItemBefore(*lhs, *rhs);
+                              }),
+               "incremental_content_plan_not_ordered");
+        expect(legacyRenderPlanMatches(*afterPlan),
+               "incremental_content_plan_oracle_mismatch");
+        expect(afterPlan->sourceViewsPrepared == beforeSourceViewsPrepared,
+               "incremental_content_source_view_readiness_changed");
+
+        positionInfo.setTimeInSamples(0);
+        expectAudible(*firstRenderer, "incremental_content_base_item_lost_pcm", false);
+        positionInfo.setTimeInSamples(2 * static_cast<int64_t>(switchedSampleRate));
+        expectAudible(*firstRenderer, "incremental_content_refreshed_item_missing_pcm", false);
+        positionInfo.setTimeInSamples(0);
+
+        const auto* beforePresentationPlan = RendererAccess::claimPlanForBlock(*firstRenderer);
+        controller->didUpdateRegionSequenceProperties(nullptr);
+        controller->applyOriginalF0StateToModification(incrementalKey, OpenTune::OriginalF0State::Extracting);
+        expect(RendererAccess::claimPlanForBlock(*firstRenderer) == beforePresentationPlan,
+               "presentation_only_change_replaced_plan");
+
+        firstInstance->playbackRendererInterface->removePlaybackRegion(
+            firstInstance->playbackRendererRef, incrementalRegionRef);
+        hostDocumentController.beginEditing();
+        hostDocumentController.destroyPlaybackRegion(incrementalRegionRef);
+        hostDocumentController.destroyAudioModification(incrementalModification);
+        hostDocumentController.endEditing();
+        const auto* afterRemovalPlan = RendererAccess::claimPlanForBlock(*firstRenderer);
+        expect(afterRemovalPlan != nullptr && afterRemovalPlan->items.size() == 2
+                   && afterRemovalPlan->items[0]->regionId == firstId
+                   && afterRemovalPlan->items[1]->regionId == afterId
+                   && controller->getPlaybackRegionProjectionsForContentKey(incrementalKey).empty()
+                   && controller->getPlaybackRegionProjectionsFor({playbackRegion}).size() == 1,
+               "layout_change_did_not_rebuild_full_plan");
+
+        firstInstance->playbackRendererInterface->removePlaybackRegion(
+            firstInstance->playbackRendererRef, afterRegionRef);
+        hostDocumentController.beginEditing();
+        hostDocumentController.destroyPlaybackRegion(afterRegionRef);
+        hostDocumentController.endEditing();
+    }
+
+    // A2 slice chain: refreshing a key rebuilds its slice item and recomputes
+    // the chain successor through the shared index; the successor placement
+    // still matches the legacy oracle and its handle is reused when unchanged.
+    {
+        ARA::ARAAudioModificationProperties chainAProperties {};
+        chainAProperties.structSize = sizeof(chainAProperties);
+        chainAProperties.persistentID = "modification-chain-a";
+        auto chainBProperties = chainAProperties;
+        chainBProperties.persistentID = "modification-chain-b";
+        ARA::ARAPlaybackRegionProperties chainARegionProperties = regionProperties;
+        chainARegionProperties.startInModificationTime = 0.0;
+        chainARegionProperties.durationInModificationTime = 0.5;
+        chainARegionProperties.startInPlaybackTime = 6.0;
+        chainARegionProperties.durationInPlaybackTime = 0.5;
+        ARA::ARAPlaybackRegionProperties chainBRegionProperties = regionProperties;
+        chainBRegionProperties.startInModificationTime = 0.5;
+        chainBRegionProperties.durationInModificationTime = 0.5;
+        chainBRegionProperties.startInPlaybackTime = 6.5;
+        chainBRegionProperties.durationInPlaybackTime = 0.5;
+
+        hostDocumentController.beginEditing();
+        const auto chainAModification = hostDocumentController.createAudioModification(
+            audioSource, nullptr, &chainAProperties);
+        const auto chainARegionRef = chainAModification != nullptr
+            ? hostDocumentController.createPlaybackRegion(
+                chainAModification, nullptr, &chainARegionProperties)
+            : nullptr;
+        hostDocumentController.endEditing();
+        if (!expect(chainAModification != nullptr && chainARegionRef != nullptr,
+                    "slice_chain_setup_a_failed"))
+            return false;
+        auto* chainARegion = ARA::PlugIn::fromRef<juce::ARAPlaybackRegion>(chainARegionRef);
+        firstInstance->playbackRendererInterface->addPlaybackRegion(
+            firstInstance->playbackRendererRef, chainARegionRef);
+        if (!expect(controller->requestReadAudioForPlaybackRegion(chainARegion) == 1,
+                    "slice_chain_read_a_failed"))
+            return false;
+        OpenTune::OpenTuneDocumentControllerTestAccess::flushSourceReads(*controller);
+
+        hostDocumentController.beginEditing();
+        const auto chainBModification = hostDocumentController.createAudioModification(
+            audioSource, nullptr, &chainBProperties);
+        const auto chainBRegionRef = chainBModification != nullptr
+            ? hostDocumentController.createPlaybackRegion(
+                chainBModification, nullptr, &chainBRegionProperties)
+            : nullptr;
+        hostDocumentController.endEditing();
+        if (!expect(chainBModification != nullptr && chainBRegionRef != nullptr,
+                    "slice_chain_setup_b_failed"))
+            return false;
+        auto* chainBRegion = ARA::PlugIn::fromRef<juce::ARAPlaybackRegion>(chainBRegionRef);
+        firstInstance->playbackRendererInterface->addPlaybackRegion(
+            firstInstance->playbackRendererRef, chainBRegionRef);
+        if (!expect(controller->requestReadAudioForPlaybackRegion(chainBRegion) == 1,
+                    "slice_chain_read_b_failed"))
+            return false;
+        OpenTune::OpenTuneDocumentControllerTestAccess::flushSourceReads(*controller);
+
+        const auto chainAKey =
+            controller->getPlaybackRegionProjectionsFor({chainARegion})[0].contentKey;
+        const auto chainBKey =
+            controller->getPlaybackRegionProjectionsFor({chainBRegion})[0].contentKey;
+        const auto chainAId =
+            controller->getPlaybackRegionProjectionsFor({chainARegion})[0].regionId;
+        const auto chainBId =
+            controller->getPlaybackRegionProjectionsFor({chainBRegion})[0].regionId;
+        expect(chainAKey != chainBKey, "slice_chain_keys_not_independent");
+
+        const auto* beforeChainPlan = RendererAccess::claimPlanForBlock(*firstRenderer);
+        if (!expect(beforeChainPlan != nullptr && beforeChainPlan->items.size() == 3
+                        && beforeChainPlan->items[0]->regionId == firstId
+                        && beforeChainPlan->items[1]->regionId == chainAId
+                        && beforeChainPlan->items[2]->regionId == chainBId
+                        && legacyRenderPlanMatches(*beforeChainPlan),
+                    "slice_chain_initial_plan_mismatch"))
+            return false;
+        const auto beforeChainAHandle = beforeChainPlan->items[1];
+        const auto beforeChainBHandle = beforeChainPlan->items[2];
+        const auto beforeChainBItem = *beforeChainBHandle;
+        const bool beforeChainPlacementMatches = beforeChainBItem.placement.offsetSamples
+            == beforeChainAHandle->placement.offsetSamples;
+        expect(beforeChainPlacementMatches, "slice_chain_successor_not_contiguous");
+
+        controller->applyContentToModification(chainAKey, std::vector<OpenTune::Note>{}, nullptr);
+        controller->republishPlaybackSourceForModification(chainAKey);
+        const auto* afterChainPlan = RendererAccess::claimPlanForBlock(*firstRenderer);
+        if (!expect(afterChainPlan != nullptr && afterChainPlan->items.size() == 3
+                        && afterChainPlan->items[0]->regionId == firstId
+                        && afterChainPlan->items[1]->regionId == chainAId
+                        && afterChainPlan->items[2]->regionId == chainBId,
+                    "slice_chain_refresh_changed_topology"))
+            return false;
+        expect(afterChainPlan->items[1].get() != beforeChainAHandle.get(),
+               "slice_chain_affected_handle_not_rebuilt");
+        expect(afterChainPlan->items[2].get() == beforeChainBHandle.get(),
+               "slice_chain_successor_handle_not_reused");
+        expect(afterChainPlan->items[2]->placement.offsetSamples
+                   == afterChainPlan->items[1]->placement.offsetSamples,
+               "slice_chain_successor_placement_mismatch");
+        expect(legacyRenderItemFieldsEqual(*afterChainPlan->items[2], beforeChainBItem)
+                   && legacyRenderPlanMatches(*afterChainPlan),
+               "slice_chain_successor_oracle_mismatch");
+
+        firstInstance->playbackRendererInterface->removePlaybackRegion(
+            firstInstance->playbackRendererRef, chainARegionRef);
+        firstInstance->playbackRendererInterface->removePlaybackRegion(
+            firstInstance->playbackRendererRef, chainBRegionRef);
+        hostDocumentController.beginEditing();
+        hostDocumentController.destroyPlaybackRegion(chainARegionRef);
+        hostDocumentController.destroyPlaybackRegion(chainBRegionRef);
+        hostDocumentController.destroyAudioModification(chainAModification);
+        hostDocumentController.destroyAudioModification(chainBModification);
+        hostDocumentController.endEditing();
+    }
+
     // W4 + N6, message-thread signals: a listener that unsubscribes inside its
     // callback gets no further signal while the other subscriber keeps
     // receiving them, a same-generation completion lands once, and a real
@@ -1569,6 +2364,115 @@ bool runPlaybackRendererLifecycleRegression(ARA::ARADocumentControllerRef docume
         controller->unsubscribeRenderTerminalCallback(dedupSubscription);
     }
 
+    // REAPER splits roles across instances: the editor view (playback + view roles)
+    // publishes the piano-key source, and the separate editor-renderer instance mixes
+    // it while the transport is paused.
+    {
+        auto& route = *controller->getAuditionRoute();
+        auto viewProcessor = std::make_unique<OpenTune::OpenTuneAudioProcessor>();
+        auto editorProcessor = std::make_unique<OpenTune::OpenTuneAudioProcessor>();
+        const auto allRoles = static_cast<ARA::ARAPlugInInstanceRoleFlags>(
+            ARA::kARAPlaybackRendererRole | ARA::kARAEditorRendererRole | ARA::kARAEditorViewRole);
+        const auto viewRoles = static_cast<ARA::ARAPlugInInstanceRoleFlags>(
+            ARA::kARAPlaybackRendererRole | ARA::kARAEditorViewRole);
+        const auto editorRoles =
+            static_cast<ARA::ARAPlugInInstanceRoleFlags>(ARA::kARAEditorRendererRole);
+        viewProcessor->setRateAndBufferSizeDetails(initialSampleRate, blockSize);
+        editorProcessor->setRateAndBufferSizeDetails(initialSampleRate, blockSize);
+        // A role that is unknown is created as well (ARAPlug.cpp:2758-2764), so the
+        // unassigned role must be declared known.
+        const auto* viewBound = viewProcessor->bindToARA(documentControllerRef, allRoles, viewRoles);
+        const auto* editorBound =
+            editorProcessor->bindToARA(documentControllerRef, allRoles, editorRoles);
+        if (expect(viewBound != nullptr && editorBound != nullptr
+                       && viewProcessor->isEditorView() && !viewProcessor->isEditorRenderer()
+                       && editorProcessor->isEditorRenderer() && !editorProcessor->isEditorView(),
+                   "piano_role_split_binding_failed"))
+        {
+            expect(route.pianoKeyAudition.load(std::memory_order_acquire)
+                       == &viewProcessor->getPianoKeyAudition(),
+                   "view_instance_did_not_publish_piano_key_source");
+            expect(&viewProcessor->getPianoKeyAudition() != &editorProcessor->getPianoKeyAudition(),
+                   "role_split_instances_unexpectedly_share_piano_engine");
+            viewProcessor->prepareToPlay(initialSampleRate, blockSize);
+            editorProcessor->prepareToPlay(initialSampleRate, blockSize);
+
+            juce::MidiBuffer midi;
+            viewProcessor->getPianoKeyAudition().noteOn(60);
+            float peak = 0.0f;
+            for (int block = 0; block < 20 && peak <= 0.1f; ++block)
+            {
+                juce::AudioBuffer<float> editorOut(1, blockSize);
+                editorOut.clear();
+                editorProcessor->processBlock(editorOut, midi);
+                peak = juce::jmax(peak, editorOut.getMagnitude(0, 0, blockSize));
+            }
+            expect(peak > 0.1f, "paused_piano_key_audition_not_mixed_by_editor_renderer");
+            expect(route.keyboardMixer.load(std::memory_order_acquire)
+                       == static_cast<juce::ARAEditorRenderer*>(editorProcessor->getEditorRenderer()),
+                   "editor_instance_did_not_claim_the_piano_mix");
+
+            // The view instance is a playback renderer too; it must not advance the
+            // shared piano source a second time.
+            juce::AudioBuffer<float> viewOut(1, blockSize);
+            viewOut.clear();
+            viewProcessor->processBlock(viewOut, midi);
+            expect(viewOut.getMagnitude(0, 0, blockSize) == 0.0f,
+                   "view_instance_mixed_the_shared_piano_source");
+        }
+        viewProcessor.reset();
+        expect(route.pianoKeyAudition.load(std::memory_order_acquire) == nullptr,
+               "view_teardown_kept_the_piano_source_published");
+        editorProcessor.reset();
+        expect(route.keyboardMixer.load(std::memory_order_acquire) == nullptr,
+               "piano_mixer_claim_survived_editor_instance_teardown");
+    }
+
+    // Unbound (non-ARA) routing: the local piano engine still mixes into processBlock.
+    {
+        auto processor = std::make_unique<OpenTune::OpenTuneAudioProcessor>();
+        processor->setRateAndBufferSizeDetails(initialSampleRate, 8192);
+        processor->prepareToPlay(initialSampleRate, 8192);
+        juce::MidiBuffer midi;
+        processor->getPianoKeyAudition().noteOn(60);
+        juce::AudioBuffer<float> output(1, 8192);
+        output.clear();
+        processor->processBlock(output, midi);
+        expect(output.getMagnitude(0, 0, 8192) > 0.1f,
+               "unbound_processor_did_not_mix_local_piano_audition");
+    }
+
+    // Keyboard audition output-rate ownership: before any mixer claim all
+    // prepared editor renderers must agree; a claimed mixer alone owns the rate.
+    {
+        auto& route = *controller->getAuditionRoute();
+        expect(route.keyboardMixer.load(std::memory_order_acquire) == nullptr,
+               "keyboard_mixer_claimed_before_any_audio");
+        firstEditor.releaseResources();
+        secondEditor.releaseResources();
+        expect(controller->getKeyboardAuditionSampleRate() == 0.0
+                   && firstProcessor->getKeyboardAuditionSampleRate() == 0.0
+                   && secondProcessor->getKeyboardAuditionSampleRate() == 0.0,
+               "keyboard_rate_without_prepared_editor_was_not_zero");
+
+        prepare(firstEditor, initialSampleRate);
+        expect(controller->getKeyboardAuditionSampleRate() == initialSampleRate
+                   && firstProcessor->getKeyboardAuditionSampleRate() == initialSampleRate
+                   && secondProcessor->getKeyboardAuditionSampleRate() == initialSampleRate,
+               "keyboard_rate_without_mixer_ignored_single_prepared_editor");
+
+        prepare(secondEditor, initialSampleRate);
+        expect(controller->getKeyboardAuditionSampleRate() == initialSampleRate
+                   && firstProcessor->getKeyboardAuditionSampleRate() == initialSampleRate,
+               "keyboard_rate_without_mixer_ignored_agreed_editors");
+
+        prepare(secondEditor, switchedSampleRate);
+        expect(controller->getKeyboardAuditionSampleRate() == 0.0
+                   && firstProcessor->getKeyboardAuditionSampleRate() == 0.0
+                   && secondProcessor->getKeyboardAuditionSampleRate() == 0.0,
+               "keyboard_rate_without_mixer_predicted_conflicting_rates");
+    }
+
     // A view-only instance borrows the keyboard audition route.
     {
         auto viewProcessor = std::make_unique<OpenTune::OpenTuneAudioProcessor>();
@@ -1587,6 +2491,34 @@ bool runPlaybackRendererLifecycleRegression(ARA::ARADocumentControllerRef docume
                    "view_only_instance_did_not_borrow_the_audition_route");
         expect(viewRoute->keyboardAudition.load(std::memory_order_acquire) != nullptr,
                "view_only_keyboard_source_not_published");
+        expect(viewProcessor->getSampleRate() == 0.0,
+               "view_only_processor_unexpectedly_prepared");
+        expect(viewProcessor->getKeyboardAuditionSampleRate() == 0.0,
+               "view_only_keyboard_rate_predicted_ambiguous_rate");
+
+        // Real audio-thread ownership claim: the second editor renderer claims
+        // keyboardMixer first while both renderers are prepared at different
+        // rates; only then does the view resolve the claimed mixer's rate.
+        {
+            juce::AudioBuffer<float> scratch(1, 64);
+            scratch.clear();
+            OpenTune::PluginProcessorARALifecycleTestAccess::mixDocumentAuditions(
+                *secondProcessor, scratch, switchedSampleRate);
+        }
+        expect(viewRoute->keyboardMixer.load(std::memory_order_acquire)
+                   == static_cast<juce::ARAEditorRenderer*>(&secondEditor),
+               "second_audio_mixer_did_not_claim_keyboard_mix");
+        expect(viewProcessor->getKeyboardAuditionSampleRate() == switchedSampleRate
+                   && controller->getKeyboardAuditionSampleRate() == switchedSampleRate,
+               "view_only_keyboard_rate_ignored_claimed_second_mixer");
+        secondEditor.releaseResources();
+        expect(viewProcessor->getKeyboardAuditionSampleRate() == 0.0
+                   && controller->getKeyboardAuditionSampleRate() == 0.0,
+               "keyboard_rate_fell_back_from_unprepared_mixer");
+        prepare(secondEditor, switchedSampleRate);
+        expect(viewProcessor->getKeyboardAuditionSampleRate() == switchedSampleRate
+                   && controller->getKeyboardAuditionSampleRate() == switchedSampleRate,
+               "keyboard_rate_not_restored_after_mixer_reprepare");
 
         // 渲染工作态订阅：每个信号都置 RenderWork 脏位（不依赖预听 sink），
         // 仅 Completed/Failed 按既有 (key, completed) 契约转发给预听。
@@ -1857,15 +2789,19 @@ bool runRenderWorkSignalRegression(OpenTune::OpenTuneDocumentController& control
             return OpenTune::RenderCache::globalCacheCurrentBytes().load(std::memory_order_relaxed);
         };
         publishClip(keptKey);
-        const auto keptBytes = cacheBytes();
         publishClip(settledKey);
 
-        // Freeze both views before removal: the surviving clip must not pin its neighbour.
+        // Freeze both views at 96k before removal: the surviving clip must not pin its neighbour.
         auto removed = std::make_shared<OpenTune::PlaybackReadSource>();
         auto kept = std::make_shared<OpenTune::PlaybackReadSource>();
-        const bool ready = documentService->getPlaybackReadSource(settledKey, *removed)
-            && documentService->getPlaybackReadSource(keptKey, *kept)
-            && removed->preparedDry.buffer && kept->preparedDry.buffer
+        constexpr double preparedRate = 96000.0;
+        bool ready = documentService->getPlaybackReadSourceForRate(keptKey, preparedRate, *kept)
+            && kept->preparedDry.buffer != nullptr
+            && kept->preparedDry.buffer != kept->nativeSource.buffer;
+        const auto keptBytes = cacheBytes();
+        ready = ready
+            && documentService->getPlaybackReadSourceForRate(settledKey, preparedRate, *removed)
+            && removed->preparedDry.buffer
             && removed->preparedDry.buffer != removed->nativeSource.buffer
             && removed->preparedDry.buffer != kept->preparedDry.buffer;
         const std::weak_ptr<const juce::AudioBuffer<float>> removedDry = removed->preparedDry.buffer;
@@ -1899,7 +2835,10 @@ bool runRenderWorkSignalRegression(OpenTune::OpenTuneDocumentController& control
            "settlement_did_not_run_one_shot_collection");
     pinned = {};
     const auto latest = CacheAccess::readPlayback(*documentCache);
-    expect(latest && latest->prepared && latest->prepared->sampleRate == 96000.0,
+    const auto latest96000 = latest->prepared.find(96000.0);
+    expect(latest && latest->prepared.size() == 3
+               && latest96000 != latest->prepared.end() && latest96000->second.ready
+               && latest96000->second.prepared->chunks.empty(),
            "fifth_generation_stale_after_retry");
 
     {
@@ -2043,7 +2982,8 @@ bool runRenderEntryRegression(OpenTune::OpenTuneDocumentController& controller,
 bool runNoteTopologyRegression(OpenTune::OpenTuneDocumentController& controller,
                                ARA::Host::DocumentController& host,
                                HostArchiving& archive,
-                               const std::vector<juce::ARAPlaybackRegion*>& regions)
+                               const std::vector<juce::ARAPlaybackRegion*>& regions,
+                               ARA::ARAAudioSourceRef source)
 {
     using OpenTune::AudioEditingScheme::Scheme;
     const auto projections = controller.getPlaybackRegionProjectionsFor(regions);
@@ -2075,6 +3015,15 @@ bool runNoteTopologyRegression(OpenTune::OpenTuneDocumentController& controller,
     passed = check(onSwitch->noteTopologyInitialized && !onSwitch->notes.empty(),
                    "scheme_change_did_not_initialize_ready_topology") && passed;
 
+    // The archive's Ready F0 stamp was recorded before a real PCM content update:
+    // the update advances the source content version, so restore clears the stale
+    // analysis and arms the pending continuation instead of adopting. User state
+    // survives: topology flags and archived notes stay untouched and no PCM
+    // materializes without sample access.
+    host.beginEditing();
+    host.updateAudioSourceContent(source, nullptr, ARA::ContentUpdateScopes::samplesAreAffected());
+    host.endEditing();
+
     host.beginEditing();
     const bool restored = host.restoreObjectsFromArchive(
         reinterpret_cast<ARA::ARAArchiveReaderHostRef>(&archive), nullptr);
@@ -2083,11 +3032,6 @@ bool runNoteTopologyRegression(OpenTune::OpenTuneDocumentController& controller,
     if (!check(restored && wasDeferred, "note_topology_archive_batch_not_deferred"))
         return false;
 
-    // The archive's Ready F0 carries no input stamp (the modifications were
-    // filled through the API without a birth), so the restore clears the
-    // stale analysis and arms the pending continuation instead of adopting.
-    // User state survives: topology flags and archived notes stay untouched
-    // and no PCM materializes without sample access.
     const auto onRestore = controller.readContentSnapshot(restoredKey);
     passed = check(onRestore->originalF0State == OpenTune::OriginalF0State::NotRequested
                        && onRestore->notes.empty()
@@ -2127,7 +3071,8 @@ bool runNoteTopologyRegression(OpenTune::OpenTuneDocumentController& controller,
 struct ContentArchiveRecord
 {
     juce::String archivedId;
-    juce::String xml;
+    juce::String xml;          // v3-v10 XML fixture records
+    juce::MemoryBlock payload; // v11 binary payload
 };
 
 // Independent golden of the archive magic: the fixture decoder must not be
@@ -2142,18 +3087,57 @@ bool parseContentArchiveStream(const juce::MemoryBlock& bytes,
     const int magic = input.readInt();
     version = input.readInt();
     const int count = input.readInt();
-    if (magic != kContentArchiveMagicGolden || count < 0 || count > 64)
+    if (magic != kContentArchiveMagicGolden
+        || version < 3 || version > OpenTune::AraContentArchive::kVersion
+        || count < 0 || input.getPosition() != 3 * static_cast<int64_t>(sizeof(int32_t)))
         return false;
 
     records.clear();
-    for (int index = 0; index < count; ++index)
+    if (version >= OpenTune::AraContentArchive::kVersion)
     {
-        ContentArchiveRecord record;
-        record.archivedId = input.readString();
-        record.xml = input.readString();
-        if (record.archivedId.isEmpty() || record.xml.isEmpty())
+        if (static_cast<int64_t>(count) > (input.getTotalLength() - input.getPosition())
+                / static_cast<int64_t>(2 * sizeof(int32_t)))
             return false;
-        records.push_back(std::move(record));
+        records.reserve(static_cast<size_t>(count));
+        for (int index = 0; index < count; ++index)
+        {
+            const auto recordStart = input.getPosition();
+            if (input.getTotalLength() - recordStart < static_cast<int64_t>(2 * sizeof(int32_t)))
+                return false;
+            const int idLength = input.readInt();
+            if (input.getPosition() != recordStart + static_cast<int64_t>(sizeof(int32_t))
+                || idLength <= 0
+                || static_cast<int64_t>(idLength) > input.getTotalLength() - input.getPosition())
+                return false;
+            juce::MemoryBlock idBytes(static_cast<size_t>(idLength));
+            if (input.read(idBytes.getData(), idLength) != idLength
+                || input.getTotalLength() - input.getPosition() < static_cast<int64_t>(sizeof(int32_t)))
+                return false;
+            const int payloadLength = input.readInt();
+            if (payloadLength < 0
+                || static_cast<int64_t>(payloadLength) > input.getTotalLength() - input.getPosition())
+                return false;
+            ContentArchiveRecord record;
+            record.archivedId = juce::String::fromUTF8(
+                static_cast<const char*>(idBytes.getData()), idLength);
+            record.payload.setSize(static_cast<size_t>(payloadLength));
+            if (input.read(record.payload.getData(), payloadLength) != payloadLength
+                || record.archivedId.isEmpty())
+                return false;
+            records.push_back(std::move(record));
+        }
+    }
+    else
+    {
+        for (int index = 0; index < count; ++index)
+        {
+            ContentArchiveRecord record;
+            record.archivedId = input.readString();
+            record.xml = input.readString();
+            if (record.archivedId.isEmpty() || record.xml.isEmpty())
+                return false;
+            records.push_back(std::move(record));
+        }
     }
     return input.getPosition() == input.getTotalLength();
 }
@@ -2269,6 +3253,7 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
     if (!expect(controller.requestReadAudioForPlaybackRegion(archiveRegionProjections[0]) == 1,
                 "restore_stamp_read_birth_failed"))
         return false;
+    OpenTune::OpenTuneDocumentControllerTestAccess::flushSourceReads(controller);
 
     // Ready F0 plus user edits: a manual correction segment and an erased range.
     auto curve = std::make_shared<OpenTune::PitchCurve>();
@@ -2524,6 +3509,7 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
     const bool sameSourceRestored = documentController.restoreObjectsFromArchive(
         reinterpret_cast<ARA::ARAArchiveReaderHostRef>(&archive), &sameSourceFilter);
     documentController.endEditing();
+    OpenTune::OpenTuneDocumentControllerTestAccess::flushSourceReads(controller);
 
     const auto sameSourceState = controller.readOriginalF0State(archiveKey);
     const auto sameSourceCurve = controller.readPitchCurve(archiveKey);
@@ -2559,6 +3545,7 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
     const bool crossSourceRestored = documentController.restoreObjectsFromArchive(
         reinterpret_cast<ARA::ARAArchiveReaderHostRef>(&archive), &crossSourceFilter);
     documentController.endEditing();
+    OpenTune::OpenTuneDocumentControllerTestAccess::flushSourceReads(controller);
 
     const auto pasteState = controller.readOriginalF0State(pasteKey);
     const auto pasteCurve = controller.readPitchCurve(pasteKey);
@@ -2770,7 +3757,8 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
 
         int reboundVersion = 0;
         std::vector<ContentArchiveRecord> reboundRecords;
-        if (!expect(parseContentArchiveStream(archive.bytes, reboundVersion, reboundRecords),
+        if (!expect(parseContentArchiveStream(archive.bytes, reboundVersion, reboundRecords)
+                        && reboundVersion == OpenTune::AraContentArchive::kVersion,
                     "rebind_archive_parse_failed"))
             return false;
 
@@ -2782,13 +3770,12 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
         if (!expect(record != reboundRecords.end(), "rebind_archive_missing_record"))
             return false;
 
-        const auto root = juce::XmlDocument::parse(record->xml);
-        const auto* windowXml = root != nullptr ? root->getChildByName("SourceWindow") : nullptr;
-        const auto* analysisXml = root != nullptr ? root->getChildByName("AnalysisState") : nullptr;
-        expect(windowXml != nullptr
-                   && windowXml->getStringAttribute("sourcePersistentId") == "restore-source-1-renamed"
-                   && analysisXml != nullptr
-                   && analysisXml->getStringAttribute("sourcePersistentId") == "restore-source-1-renamed",
+        const auto decoded =
+            OpenTune::AraContentArchive::restoreAudioModificationContentBinary(record->payload);
+        expect(decoded.has_value()
+                   && decoded->window.sourcePersistentId == "restore-source-1-renamed"
+                   && decoded->originalF0InputStamp.has_value()
+                   && decoded->originalF0InputStamp->sourcePersistentId == "restore-source-1-renamed",
                "rebind_archive_declared_stale_source_alias");
     }
 
@@ -2820,6 +3807,7 @@ bool runArchiveRestoreStampRegression(ARA::Host::DocumentController& documentCon
     const bool reopenRestored = documentController.restoreObjectsFromArchive(
         reinterpret_cast<ARA::ARAArchiveReaderHostRef>(&archive), &reopenFilter);
     documentController.endEditing();
+    OpenTune::OpenTuneDocumentControllerTestAccess::flushSourceReads(controller);
     if (!expect(reopenRestored, "rebind_reopen_restore_failed"))
         return false;
 
@@ -3062,6 +4050,402 @@ bool runPreUpstreamArchiveRegression(ARA::Host::DocumentController& host,
     return passed;
 }
 
+bool runContentVersionRegression(ARA::Host::DocumentController& documentController,
+                                 OpenTune::OpenTuneDocumentController& controller,
+                                 ARA::ARARegionSequenceRef regionSequence,
+                                 HostAudioAccess& audioAccess)
+{
+    using OpenTune::AudioModificationBirthState;
+    using OpenTune::OriginalF0State;
+    using OpenTuneDocumentControllerTestAccess = OpenTune::OpenTuneDocumentControllerTestAccess;
+    bool passed = true;
+    const auto expect = [&passed](bool condition, const char* name)
+    {
+        passed = check(condition, name) && passed;
+        return condition;
+    };
+    audioAccess.resetBlockingReads();
+    audioAccess.resetDestroyProbe();
+
+    ARA::ARAAudioSourceProperties sourceProperties {};
+    sourceProperties.structSize = sizeof(sourceProperties);
+    sourceProperties.name = "a4-source";
+    sourceProperties.persistentID = "a4-source-1";
+    sourceProperties.sampleCount = HostAudioAccess::pcmSampleCount;
+    sourceProperties.sampleRate = 48000.0;
+    sourceProperties.channelCount = 1;
+
+    ARA::ARAAudioModificationProperties modificationProperties {};
+    modificationProperties.structSize = sizeof(modificationProperties);
+    modificationProperties.persistentID = "a4-modification-1";
+    auto secondModificationProperties = modificationProperties;
+    secondModificationProperties.persistentID = "a4-modification-2";
+
+    ARA::ARAPlaybackRegionProperties regionProperties {};
+    regionProperties.structSize = sizeof(regionProperties);
+    regionProperties.regionSequenceRef = regionSequence;
+    regionProperties.startInModificationTime = 0.0;
+    regionProperties.durationInModificationTime = 1.0;
+    regionProperties.startInPlaybackTime = 0.0;
+    regionProperties.durationInPlaybackTime = 1.0;
+
+    documentController.beginEditing();
+    const auto source = documentController.createAudioSource(nullptr, &sourceProperties);
+    const auto modification = documentController.createAudioModification(source, nullptr, &modificationProperties);
+    const auto secondModification =
+        documentController.createAudioModification(source, nullptr, &secondModificationProperties);
+    const auto region = documentController.createPlaybackRegion(modification, nullptr, &regionProperties);
+    const auto secondRegion =
+        documentController.createPlaybackRegion(secondModification, nullptr, &regionProperties);
+    documentController.endEditing();
+    if (!expect(source != nullptr && modification != nullptr && secondModification != nullptr
+                    && region != nullptr && secondRegion != nullptr,
+                "a4_graph_creation_failed"))
+        return false;
+
+    const std::vector<juce::ARAPlaybackRegion*> regionProjections{
+        ARA::PlugIn::fromRef<juce::ARAPlaybackRegion>(region)};
+    const std::vector<juce::ARAPlaybackRegion*> secondRegionProjections{
+        ARA::PlugIn::fromRef<juce::ARAPlaybackRegion>(secondRegion)};
+    const auto contentKey = controller.getPlaybackRegionProjectionsFor(regionProjections)[0].contentKey;
+    const auto* sourceState = OpenTuneDocumentControllerTestAccess::findSource(
+        controller, ARA::PlugIn::fromRef<juce::ARAAudioSource>(source));
+    const auto* modificationState = OpenTuneDocumentControllerTestAccess::findModification(
+        controller, ARA::PlugIn::fromRef<juce::ARAAudioModification>(modification));
+    if (!expect(sourceState != nullptr && modificationState != nullptr
+                    && modificationState->content.has_value(),
+                "a4_state_lookup_failed"))
+        return false;
+
+    documentController.enableAudioSourceSamplesAccess(source, true);
+    const int initialMessageReads = audioAccess.messageThreadReads.load();
+    const int initialReads = audioAccess.readCalls.load();
+    if (!expect(controller.requestReadAudioForPlaybackRegion(regionProjections[0]) == 1
+                    && controller.requestReadAudioForPlaybackRegion(secondRegionProjections[0]) == 1,
+                "a4_initial_read_failed"))
+        return false;
+    OpenTuneDocumentControllerTestAccess::flushSourceReads(controller);
+    expect(audioAccess.readCalls.load() - initialReads == 2
+               && audioAccess.messageThreadReads.load() == initialMessageReads,
+           "a4_initial_read_not_single_off_thread_full_source");
+    if (!expect(sourceState->getContentVersion() == 0
+                    && modificationState->content->audioRevision == 0
+                    && modificationState->birthState == AudioModificationBirthState::Ready
+                    && modificationState->content->analysis.originalF0State == OriginalF0State::Extracting,
+                "a4_initial_birth_failed"))
+        return false;
+    const auto canonicalPcm = controller.readAudioBuffer(contentKey);
+    // Same fill and conversion parameters as the old synchronous birth: the
+    // asynchronous worker's canonical PCM must match value for value.
+    constexpr int sourceSamples = 48000;
+    const std::vector<float> sourceFill(static_cast<size_t>(sourceSamples), 0.25f);
+    OpenTune::ResamplingManager referenceResampler;
+    const auto expectedCanonical = referenceResampler.resampleRange(
+        sourceFill.data(), sourceFill.size(), 48000.0, OpenTune::TimeCoordinate::kRenderSampleRate,
+        0, 0, 44100);
+    bool canonicalMatches = canonicalPcm != nullptr
+        && canonicalPcm->getNumChannels() == 1
+        && canonicalPcm->getNumSamples() == 44100
+        && expectedCanonical.size() >= 44100;
+    if (canonicalMatches)
+    {
+        const float* samples = canonicalPcm->getReadPointer(0);
+        for (int index = 0; index < 44100; ++index)
+        {
+            if (samples[index] != expectedCanonical[static_cast<size_t>(index)])
+            {
+                canonicalMatches = false;
+                break;
+            }
+        }
+    }
+    expect(canonicalMatches, "a4_initial_canonical_pcm_not_equal_to_sync_result");
+    expect(canonicalPcm != nullptr
+               && modificationState->content->analysis.silentGaps
+                   == OpenTune::SilentGapDetector::detectAllGapsAdaptive(*canonicalPcm),
+           "a4_initial_silent_gaps_changed");
+
+    // Independent oracle: the pre-worker synchronous birth control flow kept
+    // in Tests. Compare every worker output field value for value.
+    juce::AudioBuffer<float> nativePcm(1, sourceSamples);
+    std::copy(sourceFill.begin(), sourceFill.end(), nativePcm.getWritePointer(0));
+    const auto nativeSourceBuffer =
+        std::make_shared<const juce::AudioBuffer<float>>(std::move(nativePcm));
+    const auto& sourceWindow = modificationState->content->sourceWindow;
+    const auto birthOracle = legacySynchronousBirthOracle(
+        nativeSourceBuffer, sourceState->getShape().sourceSampleRate, sourceWindow, true);
+
+    OpenTune::AraSourceReadJob workerJob;
+    workerJob.jobId = 1;
+    workerJob.shape = sourceState->getShape();
+    workerJob.contentVersion = sourceState->getContentVersion();
+    workerJob.nativePcm = nativeSourceBuffer;
+    workerJob.cancel = std::make_shared<std::atomic<bool>>(false);
+    OpenTune::AraSourceReadTask workerTask;
+    workerTask.contentKey = contentKey;
+    workerTask.wrapperGeneration = modificationState->wrapperGeneration;
+    workerTask.birthRevision = modificationState->birthRevision;
+    workerTask.window = sourceWindow;
+    workerTask.analysisRequested = true;
+    workerJob.tasks.push_back(workerTask);
+    const auto workerResult =
+        OpenTuneDocumentControllerTestAccess::executeSourceReadJobForTest(controller, std::move(workerJob));
+    if (!expect(workerResult.has_value() && workerResult->tasks.size() == 1
+                    && workerResult->tasks.front().failure.empty(),
+                "a4_worker_source_read_oracle_setup_failed"))
+        return false;
+    const auto& workerTaskResult = workerResult->tasks.front();
+    bool workerCanonicalMatches = workerTaskResult.canonicalBuffer != nullptr
+        && birthOracle.canonicalBuffer != nullptr
+        && workerTaskResult.canonicalBuffer->getNumChannels()
+            == birthOracle.canonicalBuffer->getNumChannels()
+        && workerTaskResult.canonicalBuffer->getNumSamples()
+            == birthOracle.canonicalBuffer->getNumSamples();
+    if (workerCanonicalMatches)
+    {
+        for (int ch = 0; ch < workerTaskResult.canonicalBuffer->getNumChannels(); ++ch)
+        {
+            const float* actual = workerTaskResult.canonicalBuffer->getReadPointer(ch);
+            const float* expected = birthOracle.canonicalBuffer->getReadPointer(ch);
+            const int samples = workerTaskResult.canonicalBuffer->getNumSamples();
+            if (!std::equal(actual, actual + samples, expected))
+            {
+                workerCanonicalMatches = false;
+                break;
+            }
+        }
+    }
+    expect(workerCanonicalMatches, "a4_worker_canonical_buffer_not_equal_to_sync_oracle");
+    expect(workerTaskResult.silentGaps.size() == birthOracle.silentGaps.size()
+               && std::equal(workerTaskResult.silentGaps.begin(), workerTaskResult.silentGaps.end(),
+                             birthOracle.silentGaps.begin(),
+                             [](const OpenTune::SilentGap& x, const OpenTune::SilentGap& y) {
+                                 return x == y;
+                             }),
+           "a4_worker_silent_gaps_not_equal_to_sync_oracle");
+    expect(workerTaskResult.pcm.channel0 == birthOracle.channel0,
+           "a4_worker_pcm_channel0_not_equal_to_sync_oracle");
+    expect(workerTaskResult.firstCanonicalSample == birthOracle.firstCanonicalSample
+               && modificationState->content->firstCanonicalSample
+                   == birthOracle.firstCanonicalSample,
+           "a4_worker_first_canonical_sample_not_equal_to_sync_oracle");
+    bool materializedCanonicalMatches = canonicalPcm != nullptr
+        && birthOracle.canonicalBuffer != nullptr
+        && canonicalPcm->getNumChannels() == birthOracle.canonicalBuffer->getNumChannels()
+        && canonicalPcm->getNumSamples() == birthOracle.canonicalBuffer->getNumSamples();
+    if (materializedCanonicalMatches)
+    {
+        for (int ch = 0; ch < canonicalPcm->getNumChannels(); ++ch)
+        {
+            const float* actual = canonicalPcm->getReadPointer(ch);
+            const float* expected = birthOracle.canonicalBuffer->getReadPointer(ch);
+            const int samples = canonicalPcm->getNumSamples();
+            if (!std::equal(actual, actual + samples, expected))
+            {
+                materializedCanonicalMatches = false;
+                break;
+            }
+        }
+    }
+    expect(materializedCanonicalMatches
+               && modificationState->content->analysis.silentGaps.size()
+                   == birthOracle.silentGaps.size()
+               && std::equal(modificationState->content->analysis.silentGaps.begin(),
+                             modificationState->content->analysis.silentGaps.end(),
+                             birthOracle.silentGaps.begin(),
+                             [](const OpenTune::SilentGap& x, const OpenTune::SilentGap& y) {
+                                 return x == y;
+                             }),
+           "a4_materialized_birth_not_equal_to_sync_oracle");
+
+    auto curve = std::make_shared<OpenTune::PitchCurve>();
+    curve->replaceOriginalAnalysis(std::vector<float>(64, 220.0f), {}, 160, 16000.0);
+    if (!expect(controller.applyOriginalF0ToModification(contentKey, std::move(curve))
+                    && modificationState->birthState == AudioModificationBirthState::Ready
+                    && modificationState->hasReadyOriginalF0(),
+                "a4_ready_f0_missing"))
+        return false;
+
+    const uint64_t readyVersion = sourceState->getContentVersion();
+    const uint64_t readyAudioRevision = modificationState->content->audioRevision;
+    const auto readyStamp = modificationState->originalF0InputStamp;
+
+    // Permission close/reopen only changes the reader lease; content identity stays put.
+    documentController.enableAudioSourceSamplesAccess(source, false);
+    documentController.enableAudioSourceSamplesAccess(source, true);
+    OpenTuneDocumentControllerTestAccess::flushSourceReads(controller);
+    expect(readyStamp.has_value()
+               && sourceState->getContentVersion() == readyVersion
+               && modificationState->content->audioRevision == readyAudioRevision
+               && modificationState->originalF0InputStamp == readyStamp
+               && controller.requestReadAudioForPlaybackRegion(regionProjections[0]) == 0,
+           "a4_samples_access_cycle_changed_content_or_rebirthed");
+
+    // Actual PCM content update advances the content version, clears analysis and forces a re-birth.
+    documentController.beginEditing();
+    documentController.updateAudioSourceContent(source, nullptr, ARA::ContentUpdateScopes::samplesAreAffected());
+    documentController.endEditing();
+    expect(sourceState->getContentVersion() == readyVersion + 1
+               && modificationState->content->audioRevision == readyAudioRevision
+               && modificationState->birthState == AudioModificationBirthState::WaitingForSource
+               && modificationState->content->analysis.originalF0State == OriginalF0State::NotRequested
+               && !modificationState->originalF0InputStamp.has_value(),
+           "a4_content_update_did_not_invalidate_content");
+    const int rebirthReads = audioAccess.readCalls.load();
+    if (!expect(controller.requestReadAudioForPlaybackRegion(regionProjections[0]) == 1,
+                "a4_content_update_read_failed"))
+        return false;
+    OpenTuneDocumentControllerTestAccess::flushSourceReads(controller);
+    if (!expect(modificationState->content->audioRevision == sourceState->getContentVersion()
+                    && modificationState->birthState == AudioModificationBirthState::Ready
+                    && modificationState->content->analysis.originalF0State == OriginalF0State::Extracting
+                    && audioAccess.readCalls.load() - rebirthReads == 2
+                    && audioAccess.messageThreadReads.load() == initialMessageReads,
+                "a4_content_update_read_did_not_rebirth"))
+        return false;
+
+    const uint64_t rebornVersion = sourceState->getContentVersion();
+    const uint64_t rebornAudioRevision = modificationState->content->audioRevision;
+    // Closing access while F0 is Extracting normalizes the state and keeps the continuation flag.
+    documentController.enableAudioSourceSamplesAccess(source, false);
+    expect(sourceState->getContentVersion() == rebornVersion
+               && modificationState->birthState == AudioModificationBirthState::Ready
+               && modificationState->content->analysis.originalF0State == OriginalF0State::NotRequested
+               && modificationState->analysisContinuationPending,
+           "a4_extracting_suspend_lost_continuation");
+    const int f0ResumeReads = audioAccess.readCalls.load();
+    documentController.enableAudioSourceSamplesAccess(source, true);
+    OpenTuneDocumentControllerTestAccess::flushSourceReads(controller);
+    expect(sourceState->getContentVersion() == rebornVersion
+               && modificationState->content->audioRevision == rebornAudioRevision
+               && modificationState->birthState == AudioModificationBirthState::Ready
+               && modificationState->content->analysis.originalF0State == OriginalF0State::Extracting
+               && modificationState->analysisContinuationPending
+               && audioAccess.readCalls.load() == f0ResumeReads,
+           "a4_reenable_dropped_continuation_or_bumped_version");
+
+    // A real PCM shape change while access is disabled invalidates content like a
+    // sample update: re-enabling must never resume F0 from the stale canonical buffer.
+    documentController.enableAudioSourceSamplesAccess(source, false);
+    expect(sourceState->getContentVersion() == rebornVersion
+               && modificationState->birthState == AudioModificationBirthState::Ready
+               && modificationState->analysisContinuationPending,
+           "a4_shape_setup_suspend_failed");
+
+    auto reshapedProperties = sourceProperties;
+    reshapedProperties.sampleRate = 44100.0;
+    documentController.beginEditing();
+    documentController.updateAudioSourceProperties(source, &reshapedProperties);
+    documentController.endEditing();
+    expect(sourceState->getContentVersion() == rebornVersion + 1
+               && modificationState->content->audioRevision == rebornAudioRevision
+               && modificationState->birthState == AudioModificationBirthState::WaitingForSource
+               && modificationState->content->analysis.originalF0State == OriginalF0State::NotRequested
+               && !modificationState->originalF0InputStamp.has_value()
+               && !modificationState->analysisContinuationPending,
+           "a4_shape_change_did_not_invalidate_content");
+
+    const int shapeReads = audioAccess.readCalls.load();
+    documentController.enableAudioSourceSamplesAccess(source, true);
+    OpenTuneDocumentControllerTestAccess::flushSourceReads(controller);
+    expect(audioAccess.readCalls.load() == shapeReads
+               && modificationState->birthState == AudioModificationBirthState::WaitingForSource,
+           "a4_shape_reenable_auto_reread_old_buffer");
+
+    // Consume the wake callback left in the message queue by earlier direct
+    // mailbox drains, so the next result must post its own wake.
+    pumpMessageQueue();
+    expect(!OpenTuneDocumentControllerTestAccess::sourceReadsPending(controller)
+               && !OpenTuneDocumentControllerTestAccess::sourceReadWakePosted(controller),
+           "a4_shape_setup_stale_wake_not_consumed");
+
+    if (!expect(controller.requestReadAudioForPlaybackRegion(regionProjections[0]) == 1,
+                "a4_shape_reread_failed"))
+        return false;
+    // Real wake path: the worker result reaches the mailbox and only the freshly
+    // posted message-thread callback drains and materializes the model.
+    OpenTuneDocumentControllerTestAccess::waitForSourceReadIdle(controller);
+    expect(OpenTuneDocumentControllerTestAccess::sourceReadWakePosted(controller),
+           "a4_shape_reread_did_not_post_fresh_wake");
+    pumpMessageQueue();
+    expect(!OpenTuneDocumentControllerTestAccess::sourceReadWakePosted(controller)
+               && !OpenTuneDocumentControllerTestAccess::sourceReadsPending(controller)
+               && modificationState->birthState == AudioModificationBirthState::Ready
+               && modificationState->content->audioBuffer != nullptr
+               && modificationState->content->audioRevision == sourceState->getContentVersion()
+               && modificationState->content->nativeSource.sampleRate == 44100.0
+               && audioAccess.readCalls.load() - shapeReads == 2
+               && audioAccess.messageThreadReads.load() == initialMessageReads,
+           "a4_shape_reread_not_materialized_from_new_shape");
+
+    auto reshapedCurve = std::make_shared<OpenTune::PitchCurve>();
+    reshapedCurve->replaceOriginalAnalysis(std::vector<float>(64, 220.0f), {}, 160, 16000.0);
+    expect(controller.applyOriginalF0ToModification(contentKey, std::move(reshapedCurve))
+               && modificationState->birthState == AudioModificationBirthState::Ready
+               && modificationState->hasReadyOriginalF0()
+               && !modificationState->analysisContinuationPending,
+           "a4_shape_ready_f0_did_not_clear_continuation");
+
+    const int settledReads = audioAccess.readCalls.load();
+    documentController.enableAudioSourceSamplesAccess(source, false);
+    documentController.enableAudioSourceSamplesAccess(source, true);
+    OpenTuneDocumentControllerTestAccess::flushSourceReads(controller);
+    expect(audioAccess.readCalls.load() == settledReads
+               && controller.requestReadAudioForPlaybackRegion(regionProjections[0]) == 0,
+           "a4_shape_settled_access_cycle_rebirthed_or_read");
+
+    // A real sample update followed by an in-flight host read: disabling access
+    // fences the worker before the reader lease is destroyed.
+    documentController.beginEditing();
+    documentController.updateAudioSourceContent(source, nullptr, ARA::ContentUpdateScopes::samplesAreAffected());
+    documentController.endEditing();
+    audioAccess.resetBlockingReads();
+    audioAccess.resetDestroyProbe();
+    audioAccess.blockReadsUntilReleased();
+    const int fenceReadsBefore = audioAccess.readCalls.load();
+    if (!expect(controller.requestReadAudioForPlaybackRegion(regionProjections[0]) == 1,
+                "a4_cancel_fence_read_failed"))
+        return false;
+    expect(audioAccess.waitForReadEntered(), "a4_cancel_fence_read_not_entered");
+    std::thread releaser([&audioAccess, &controller] {
+        while (!OpenTune::OpenTuneDocumentControllerTestAccess::sourceReadCancelRequested(controller))
+            std::this_thread::yield();
+        audioAccess.releaseBlockedRead();
+    });
+    documentController.enableAudioSourceSamplesAccess(source, false);
+    expect(audioAccess.insideRead.load(std::memory_order_acquire) == false,
+           "a4_cancel_fence_returned_before_read_exit");
+    releaser.join();
+    expect(audioAccess.destroyedWhileReading.load() == false
+               && audioAccess.destroyCalls.load() > 0,
+           "a4_cancel_fence_destroyed_reader_while_reading");
+    audioAccess.resetBlockingReads();
+    const int fenceReadsAfterCancel = audioAccess.readCalls.load();
+    expect(fenceReadsAfterCancel > fenceReadsBefore,
+           "a4_cancel_fence_read_not_in_flight");
+    documentController.enableAudioSourceSamplesAccess(source, true);
+    OpenTuneDocumentControllerTestAccess::flushSourceReads(controller);
+    expect(modificationState->birthState == AudioModificationBirthState::Ready
+               && modificationState->content->audioRevision == sourceState->getContentVersion()
+               && modificationState->content->audioBuffer != nullptr
+               && audioAccess.readCalls.load() > fenceReadsAfterCancel,
+           "a4_cancel_fence_resume_failed");
+
+    expect(audioAccess.messageThreadReads.load() == 0
+               && audioAccess.readThreadChanges.load() == 0,
+           "a4_host_reads_not_single_worker_thread");
+
+    documentController.enableAudioSourceSamplesAccess(source, false);
+    documentController.beginEditing();
+    documentController.destroyPlaybackRegion(region);
+    documentController.destroyPlaybackRegion(secondRegion);
+    documentController.destroyAudioModification(modification);
+    documentController.destroyAudioModification(secondModification);
+    documentController.destroyAudioSource(source);
+    documentController.endEditing();
+    return passed;
+}
+
 juce::MemoryBlock buildContentArchiveStream(int version,
                                             const std::vector<ContentArchiveRecord>& records)
 {
@@ -3071,10 +4455,157 @@ juce::MemoryBlock buildContentArchiveStream(int version,
     output.writeInt(static_cast<int>(records.size()));
     for (const auto& record : records)
     {
-        output.writeString(record.archivedId);
-        output.writeString(record.xml);
+        if (version >= OpenTune::AraContentArchive::kVersion)
+        {
+            const auto idLength = record.archivedId.getNumBytesAsUTF8();
+            output.writeInt(static_cast<int>(idLength));
+            output.write(record.archivedId.toRawUTF8(), idLength);
+            output.writeInt(static_cast<int>(record.payload.getSize()));
+            output.write(record.payload.getData(), record.payload.getSize());
+        }
+        else
+        {
+            output.writeString(record.archivedId);
+            output.writeString(record.xml);
+        }
     }
     return output.getMemoryBlock();
+}
+
+bool patchArchiveInt32(juce::MemoryBlock& bytes, size_t offset, int value)
+{
+    if (offset + sizeof(int32_t) > bytes.getSize())
+        return false;
+    auto* data = static_cast<juce::uint8*>(bytes.getData()) + offset;
+    const auto bits = static_cast<juce::uint32>(value);
+    data[0] = static_cast<juce::uint8>(bits);
+    data[1] = static_cast<juce::uint8>(bits >> 8);
+    data[2] = static_cast<juce::uint8>(bits >> 16);
+    data[3] = static_cast<juce::uint8>(bits >> 24);
+    return true;
+}
+
+bool archivedNotesEqual(const std::vector<OpenTune::Note>& lhs,
+                        const std::vector<OpenTune::Note>& rhs,
+                        bool compareEq)
+{
+    if (lhs.size() != rhs.size())
+        return false;
+    for (size_t index = 0; index < lhs.size(); ++index)
+    {
+        const auto& a = lhs[index];
+        const auto& b = rhs[index];
+        if (a.startTime != b.startTime || a.endTime != b.endTime
+            || a.pitch != b.pitch || a.originalPitch != b.originalPitch
+            || a.pitchOffset != b.pitchOffset || a.retuneSpeed != b.retuneSpeed
+            || a.pitchDriftScale != b.pitchDriftScale || a.vibratoDepth != b.vibratoDepth
+            || a.vibratoRate != b.vibratoRate || a.outputGainDb != b.outputGainDb
+            || a.isVoiced != b.isVoiced)
+            return false;
+        if (compareEq)
+        {
+            if (a.eq != b.eq)
+                return false;
+        }
+        else if (a.eq.has_value())
+            return false;
+    }
+    return true;
+}
+
+bool archivedCurveEqual(const std::shared_ptr<const OpenTune::PitchCurve>& lhs,
+                        const std::shared_ptr<const OpenTune::PitchCurve>& rhs)
+{
+    if (lhs == nullptr || rhs == nullptr)
+        return lhs == rhs;
+    const auto a = lhs->getSnapshot();
+    const auto b = rhs->getSnapshot();
+    if (a->getHopSize() != b->getHopSize() || a->getSampleRate() != b->getSampleRate()
+        || a->getOriginalF0() != b->getOriginalF0()
+        || a->getOriginalEnergy() != b->getOriginalEnergy())
+        return false;
+    const auto& aErased = a->getErasedRanges();
+    const auto& bErased = b->getErasedRanges();
+    if (aErased.size() != bErased.size())
+        return false;
+    for (size_t index = 0; index < aErased.size(); ++index)
+        if (aErased[index].startFrame != bErased[index].startFrame
+            || aErased[index].endFrameExclusive != bErased[index].endFrameExclusive)
+            return false;
+    const auto& aSegments = a->getCorrectionSegments();
+    const auto& bSegments = b->getCorrectionSegments();
+    if (aSegments.size() != bSegments.size())
+        return false;
+    for (size_t index = 0; index < aSegments.size(); ++index)
+    {
+        const auto& x = aSegments[index];
+        const auto& y = bSegments[index];
+        if (x.startFrame != y.startFrame || x.endFrame != y.endFrame
+            || x.source != y.source || x.f0Data != y.f0Data || x.baseF0Data != y.baseF0Data
+            || x.parameterSnapshot.retuneSpeed != y.parameterSnapshot.retuneSpeed
+            || x.parameterSnapshot.vibratoDepth != y.parameterSnapshot.vibratoDepth
+            || x.parameterSnapshot.vibratoRate != y.parameterSnapshot.vibratoRate
+            || x.parameterSnapshot.pitchDriftScale != y.parameterSnapshot.pitchDriftScale
+            || x.parameterSnapshot.parametersAuthored != y.parameterSnapshot.parametersAuthored)
+            return false;
+    }
+    return true;
+}
+
+bool archivedTimeGridEqual(const std::shared_ptr<const OpenTune::TimeGridSnapshot>& lhs,
+                           const std::shared_ptr<const OpenTune::TimeGridSnapshot>& rhs)
+{
+    if (lhs == nullptr || rhs == nullptr)
+        return lhs == rhs;
+    const auto& a = lhs->handles();
+    const auto& b = rhs->handles();
+    if (a.size() != b.size() || lhs->isIdentity() != rhs->isIdentity())
+        return false;
+    for (size_t index = 0; index < a.size(); ++index)
+        if (a[index].id != b[index].id
+            || a[index].source_seconds != b[index].source_seconds
+            || a[index].output_seconds != b[index].output_seconds
+            || a[index].kind != b[index].kind
+            || a[index].confidence != b[index].confidence)
+            return false;
+    return true;
+}
+
+bool archivedContentEqual(const OpenTune::ContentState& actual,
+                          const OpenTune::ContentState& expected,
+                          bool compareEq,
+                          bool compareReferenceFeatures = true)
+{
+    if (actual.sourceWindow.sourcePersistentId != expected.sourceWindow.sourcePersistentId
+        || actual.sourceWindow.sourceStartSeconds != expected.sourceWindow.sourceStartSeconds
+        || actual.sourceWindow.sourceEndSeconds != expected.sourceWindow.sourceEndSeconds
+        || actual.notesRevision != expected.notesRevision
+        || actual.pitchRevision != expected.pitchRevision
+        || actual.timeGridRevision != expected.timeGridRevision
+        || actual.noteTopologyInitialized != expected.noteTopologyInitialized
+        || !archivedNotesEqual(actual.notes, expected.notes, compareEq)
+        || !(actual.volumeEnvelope == expected.volumeEnvelope)
+        || !(actual.pitchShiftSettings == expected.pitchShiftSettings)
+        || !archivedTimeGridEqual(actual.timeGrid, expected.timeGrid)
+        || actual.analysis.analysisRevision != expected.analysis.analysisRevision
+        || actual.analysis.originalF0State != expected.analysis.originalF0State
+        || actual.analysis.detectedKey.root != expected.analysis.detectedKey.root
+        || actual.analysis.detectedKey.scale != expected.analysis.detectedKey.scale
+        || actual.analysis.detectedKey.confidence != expected.analysis.detectedKey.confidence
+        || actual.analysis.detectedKey.origin != expected.analysis.detectedKey.origin
+        || actual.analysis.silentGaps.size() != expected.analysis.silentGaps.size()
+        || !std::equal(actual.analysis.silentGaps.begin(), actual.analysis.silentGaps.end(),
+                       expected.analysis.silentGaps.begin(),
+                       [](const OpenTune::SilentGap& x, const OpenTune::SilentGap& y) { return x == y; })
+        || !archivedCurveEqual(actual.analysis.pitchCurve, expected.analysis.pitchCurve))
+        return false;
+    if (compareReferenceFeatures)
+        return actual.analysis.referenceFeatures.status == expected.analysis.referenceFeatures.status
+            && actual.analysis.referenceFeatures.inputFingerprint
+                == expected.analysis.referenceFeatures.inputFingerprint
+            && actual.analysis.referenceFeatures.onsetSeconds
+                == expected.analysis.referenceFeatures.onsetSeconds;
+    return true;
 }
 
 // Reshape a V10 record into the form a V<10 reader expects: no V9 explicit
@@ -3161,7 +4692,8 @@ bool downgradeContentArchiveRecordXml(juce::XmlElement& root, int version)
 bool runContentArchiveVersionRegression(ARA::Host::DocumentController& documentController,
                                         HostArchiving& archiving,
                                         OpenTune::OpenTuneDocumentController& controller,
-                                        ARA::ARARegionSequenceRef regionSequence)
+                                        ARA::ARARegionSequenceRef regionSequence,
+                                        HostAudioAccess& audioAccess)
 {
     bool passed = true;
     const auto expect = [&passed](bool condition, const char* name)
@@ -3220,10 +4752,16 @@ bool runContentArchiveVersionRegression(ARA::Host::DocumentController& documentC
     const auto pendingKey = controller.getPlaybackRegionProjectionsFor(pendingRegions)[0].contentKey;
     const auto readyKey = controller.getPlaybackRegionProjectionsFor(readyRegions)[0].contentKey;
 
+    const int fixtureMessageReads = audioAccess.messageThreadReads.load();
+    const int fixtureReads = audioAccess.readCalls.load();
     if (!expect(controller.requestReadAudioForPlaybackRegion(pendingRegions[0]) == 1
                     && controller.requestReadAudioForPlaybackRegion(readyRegions[0]) == 1,
                 "content_archive_fixture_birth_failed"))
         return false;
+    OpenTune::OpenTuneDocumentControllerTestAccess::flushSourceReads(controller);
+    expect(audioAccess.readCalls.load() - fixtureReads == 1
+               && audioAccess.messageThreadReads.load() == fixtureMessageReads,
+           "content_archive_fixture_source_read_not_single_off_thread");
 
     // Canonical five-band EQ. The values match the V5 legacy migration exactly
     // so a V5 record restores to the same five bands.
@@ -3269,17 +4807,23 @@ bool runContentArchiveVersionRegression(ARA::Host::DocumentController& documentC
     constexpr float kFixtureGainDb = -1.5f;
     const auto fixtureEnvelope = OpenTune::AutomationLane::fromSnapshot({{0.0, kFixtureGainDb}});
     const std::vector<float> fixtureF0(64, 220.0f);
+    std::vector<float> fixtureEnergy(64);
+    for (size_t index = 0; index < fixtureEnergy.size(); ++index)
+        fixtureEnergy[index] = 0.25f + static_cast<float>(index) * 0.0125f;
     const std::vector<float> fixtureSegmentF0{440.0f, 442.5f, 445.0f, 447.5f,
                                               450.0f, 452.5f, 455.0f, 457.5f};
+    const std::vector<float> fixtureSegmentBaseF0{220.0f, 221.5f, 223.0f, 224.5f,
+                                                  226.0f, 227.5f, 229.0f, 230.5f};
 
     OpenTune::PitchCorrectionSegment fixtureSegment;
     fixtureSegment.startFrame = 8;
     fixtureSegment.endFrame = 16;
     fixtureSegment.f0Data = fixtureSegmentF0;
+    fixtureSegment.baseF0Data = fixtureSegmentBaseF0;
     fixtureSegment.source = OpenTune::PitchCorrectionSegment::Source::HandDraw;
 
     auto fixtureCurve = std::make_shared<OpenTune::PitchCurve>();
-    fixtureCurve->replaceOriginalAnalysis(fixtureF0, {}, 160, 16000.0);
+    fixtureCurve->replaceOriginalAnalysis(fixtureF0, fixtureEnergy, 160, 16000.0);
     fixtureCurve->replaceCorrectionSegments({fixtureSegment});
     fixtureCurve->replaceErasedRangesInRange(0, 64, {{32, 40}});
 
@@ -3332,63 +4876,39 @@ bool runContentArchiveVersionRegression(ARA::Host::DocumentController& documentC
         return archiving.bytes;
     };
 
-    const juce::MemoryBlock v10Stream = storeFixtureStream();
+    const juce::MemoryBlock v11Stream = storeFixtureStream();
     int storedVersion = 0;
-    std::vector<ContentArchiveRecord> v10Records;
-    if (!expect(!v10Stream.isEmpty()
-                    && parseContentArchiveStream(v10Stream, storedVersion, v10Records)
+    std::vector<ContentArchiveRecord> v11Records;
+    if (!expect(!v11Stream.isEmpty()
+                    && parseContentArchiveStream(v11Stream, storedVersion, v11Records)
                     && storedVersion == OpenTune::AraContentArchive::kVersion
-                    && v10Records.size() == 2,
+                    && v11Records.size() == 2,
                 "content_archive_stream_invalid"))
         return false;
-    if (!expect(v10Records[0].archivedId == juce::String(pendingModificationId)
-                    && v10Records[1].archivedId == juce::String(readyModificationId),
+    if (!expect(v11Records[0].archivedId == juce::String(pendingModificationId)
+                    && v11Records[1].archivedId == juce::String(readyModificationId),
                 "content_archive_stream_record_ids_mismatch"))
         return false;
-    for (const auto& record : v10Records)
-    {
-        const auto root = juce::XmlDocument::parse(record.xml);
-        expect(root != nullptr && root->hasTagName("AudioModificationContent"),
-               "content_archive_stream_record_tag_mismatch");
-    }
 
-    // V10 shape: explicit source end, structured EQ, base F0, continuation flag
-    // and - for the ready record - the input stamp.
+    auto v11Pending =
+        OpenTune::AraContentArchive::restoreAudioModificationContentBinary(v11Records[0].payload);
+    auto v11Ready =
+        OpenTune::AraContentArchive::restoreAudioModificationContentBinary(v11Records[1].payload);
+    if (!expect(v11Pending.has_value() && v11Ready.has_value(),
+                "content_archive_v11_binary_decode_failed"))
+        return false;
+    const auto payloadWindow = [](const OpenTune::AraContentArchive::ArchivedSourceWindow& window)
     {
-        const auto root = juce::XmlDocument::parse(v10Records[0].xml);
-        const auto* sourceWindow = root != nullptr ? root->getChildByName("SourceWindow") : nullptr;
-        const auto* editable = root != nullptr ? root->getChildByName("EditableContent") : nullptr;
-        const auto* analysis = root != nullptr ? root->getChildByName("AnalysisState") : nullptr;
-        const auto* note = editable != nullptr ? editable->getChildByName("Note") : nullptr;
-        const auto* eq = note != nullptr ? note->getChildByName("EqSettings") : nullptr;
-        const auto* correctionSegment =
-            editable != nullptr ? editable->getChildByName("PitchCorrectionSegment") : nullptr;
-        expect(sourceWindow != nullptr && sourceWindow->hasAttribute("endSeconds")
-                   && !sourceWindow->hasAttribute("durationSeconds")
-                   && eq != nullptr && eq->hasAttribute("active") && eq->getNumChildElements() == 5
-                   && !eq->hasAttribute("lowCutFrequencyHz")
-                   && correctionSegment != nullptr
-                   && analysis != nullptr
-                   && analysis->getIntAttribute("originalF0State")
-                       == static_cast<int>(OpenTune::OriginalF0State::NotRequested)
-                   && analysis->getStringAttribute("analysisContinuationPending") == "1"
-                   && !analysis->hasAttribute("sourcePersistentId"),
-               "content_archive_v10_pending_shape_mismatch");
-    }
-    {
-        const auto root = juce::XmlDocument::parse(v10Records[1].xml);
-        const auto* analysis = root != nullptr ? root->getChildByName("AnalysisState") : nullptr;
-        expect(analysis != nullptr
-                   && analysis->getIntAttribute("originalF0State")
-                       == static_cast<int>(OpenTune::OriginalF0State::Ready)
-                   && analysis->getStringAttribute("analysisContinuationPending") == "0"
-                   && analysis->hasAttribute("sourcePersistentId")
-                   && analysis->hasAttribute("sourceSampleGeneration")
-                   && analysis->hasAttribute("sourceSampleRate")
-                   && analysis->hasAttribute("numSamples")
-                   && analysis->hasAttribute("numChannels"),
-               "content_archive_v10_ready_stamp_shape_mismatch");
-    }
+        return OpenTune::SourceWindow{0, window.sourcePersistentId,
+                                      window.startSeconds, window.endSeconds};
+    };
+    v11Pending->content.sourceWindow = payloadWindow(v11Pending->window);
+    v11Ready->content.sourceWindow = payloadWindow(v11Ready->window);
+    expect(v11Pending->window.sourcePersistentId == juce::String(sourceId)
+               && std::abs(v11Pending->window.startSeconds) < 1.0e-12
+               && std::abs(v11Pending->window.endSeconds - 0.2) < 1.0e-12
+               && v11Ready->window.sourcePersistentId == juce::String(sourceId),
+           "content_archive_v11_source_window_mismatch");
 
     const auto expectRestoredNotes = [&](const std::vector<OpenTune::Note>& notes, int version)
     {
@@ -3418,12 +4938,110 @@ bool runContentArchiveVersionRegression(ARA::Host::DocumentController& documentC
         return ok;
     };
 
-    // V3-V10 fixture restore through the archive module: every version gate
-    // resolves to the same user content.
-    for (int version = 3; version <= OpenTune::AraContentArchive::kVersion; ++version)
+    const auto expectPendingContent = [&](const OpenTune::ContentState& content,
+                                          bool continuationPending,
+                                          const std::optional<OpenTune::AraContentArchive::ArchivedF0InputStamp>& stamp,
+                                          int version)
     {
-        std::vector<ContentArchiveRecord> versionRecords = v10Records;
-        if (version < OpenTune::AraContentArchive::kVersion)
+        expect(expectRestoredNotes(content.notes, version),
+               "content_archive_restored_notes_mismatch");
+        expect(content.volumeEnvelope == fixtureEnvelope,
+               "content_archive_restored_envelope_mismatch");
+        expect(content.noteTopologyInitialized,
+               "content_archive_restored_topology_mismatch");
+        const auto curve = content.analysis.pitchCurve != nullptr
+            ? content.analysis.pitchCurve->getSnapshot()
+            : nullptr;
+        if (!expect(curve != nullptr, "content_archive_restored_curve_missing"))
+            return;
+        const auto& segments = curve->getCorrectionSegments();
+        const bool correctionOk = curve->getOriginalF0() == fixtureF0
+            && curve->getOriginalEnergy() == fixtureEnergy
+            && curve->getHopSize() == 160
+            && curve->getSampleRate() == 16000.0
+            && curve->getErasedRanges().size() == 1
+            && curve->getErasedRanges()[0].startFrame == 32
+            && curve->getErasedRanges()[0].endFrameExclusive == 40
+            && segments.size() == 1
+            && segments[0].startFrame == 8
+            && segments[0].endFrame == 16
+            && segments[0].source == OpenTune::PitchCorrectionSegment::Source::HandDraw
+            && segments[0].f0Data == fixtureSegmentF0
+            && segments[0].baseF0Data == fixtureSegmentBaseF0;
+        expect(correctionOk, "content_archive_restored_correction_layer_mismatch");
+        expect(continuationPending
+                   && content.analysis.originalF0State == OpenTune::OriginalF0State::NotRequested,
+               "content_archive_continuation_marker_mismatch");
+        expect(!stamp.has_value(), "content_archive_pending_stamp_unexpected");
+    };
+
+    const auto expectReadyContent = [&](const OpenTune::ContentState& content,
+                                        bool continuationPending,
+                                        const std::optional<OpenTune::AraContentArchive::ArchivedF0InputStamp>& stamp,
+                                        const OpenTune::AraContentArchive::ArchivedSourceWindow& window,
+                                        int version)
+    {
+        const auto curve = content.analysis.pitchCurve != nullptr
+            ? content.analysis.pitchCurve->getSnapshot()
+            : nullptr;
+        expect(content.notes.empty()
+                   && content.analysis.originalF0State == OpenTune::OriginalF0State::Ready
+                   && !continuationPending
+                   && curve != nullptr && curve->getOriginalF0() == fixtureF0
+                   && curve->getOriginalEnergy() == fixtureEnergy
+                   && curve->getHopSize() == 160
+                   && curve->getSampleRate() == 16000.0,
+               "content_archive_ready_content_mismatch");
+        if (version >= OpenTune::AraContentArchive::kVersionF0Continuation)
+        {
+            expect(stamp.has_value()
+                       && stamp->sourcePersistentId == juce::String(sourceId)
+                       && stamp->sourceContentVersion == 0
+                       && stamp->sourceSampleRate == 48000.0
+                       && stamp->numSamples == 9600
+                       && stamp->numChannels == 1
+                       && std::abs(stamp->sourceStartSeconds - window.startSeconds) < 1.0e-12
+                       && std::abs(stamp->sourceEndSeconds - window.endSeconds) < 1.0e-12,
+                   "content_archive_ready_stamp_mismatch");
+        }
+        else
+        {
+            expect(!stamp.has_value(), "content_archive_legacy_stamp_not_empty");
+        }
+    };
+
+    expectPendingContent(v11Pending->content, v11Pending->analysisContinuationPending,
+                         v11Pending->originalF0InputStamp,
+                         OpenTune::AraContentArchive::kVersion);
+    expectReadyContent(v11Ready->content, v11Ready->analysisContinuationPending,
+                       v11Ready->originalF0InputStamp, v11Ready->window,
+                       OpenTune::AraContentArchive::kVersion);
+
+    // Legacy V10 XML fixture generated test-only from the V11 payloads; the
+    // production archive module keeps only the XML read path.
+    std::vector<ContentArchiveRecord> v10XmlRecords(2);
+    {
+        const auto writeV10Xml = [&](const ContentArchiveRecord& sourceRecord,
+                                     const OpenTune::AraContentArchive::RestoredPayload& payload,
+                                     ContentArchiveRecord& target)
+        {
+            target.archivedId = sourceRecord.archivedId;
+            juce::XmlElement root("AudioModificationContent");
+            OpenTune::AraContentArchiveLegacyFixture::serializeAudioModificationContentXml(
+                payload.content, payload.analysisContinuationPending,
+                payload.originalF0InputStamp, root);
+            target.xml = root.toString();
+        };
+        writeV10Xml(v11Records[0], *v11Pending, v10XmlRecords[0]);
+        writeV10Xml(v11Records[1], *v11Ready, v10XmlRecords[1]);
+    }
+
+    // V3-V10 legacy XML fixture restore: every version gate resolves to the
+    // same user content as the V11 binary payload.
+    for (int version = 3; version <= OpenTune::AraContentArchive::kVersionF0Continuation; ++version)
+    {
+        std::vector<ContentArchiveRecord> versionRecords = v10XmlRecords;
+        if (version < OpenTune::AraContentArchive::kVersionF0Continuation)
         {
             bool downgradeOk = true;
             for (auto& record : versionRecords)
@@ -3444,14 +5062,14 @@ bool runContentArchiveVersionRegression(ARA::Host::DocumentController& documentC
             auto root = juce::XmlDocument::parse(versionRecords[0].xml);
             if (!expect(root != nullptr, "content_archive_pending_record_xml_invalid"))
                 return false;
-            const auto archivedWindow = OpenTune::AraContentArchive::readArchivedSourceWindow(*root, version);
+            const auto archivedWindow =
+                OpenTune::AraContentArchive::readArchivedSourceWindow(*root, version);
             if (!expect(archivedWindow.has_value()
                             && archivedWindow->sourcePersistentId == juce::String(sourceId)
                             && std::abs(archivedWindow->startSeconds) < 1.0e-12
                             && std::abs(archivedWindow->endSeconds - 0.2) < 1.0e-12,
                         "content_archive_source_window_mismatch"))
                 return false;
-
             auto restored = OpenTune::AraContentArchive::restoreAudioModificationContent(
                 *root,
                 OpenTune::SourceWindow{0, archivedWindow->sourcePersistentId,
@@ -3460,59 +5078,20 @@ bool runContentArchiveVersionRegression(ARA::Host::DocumentController& documentC
                 version);
             if (!expect(restored.has_value(), "content_archive_pending_restore_rejected"))
                 return false;
-
-            const auto& content = restored->content;
-            expect(expectRestoredNotes(content.notes, version),
-                   "content_archive_restored_notes_mismatch");
-            expect(content.volumeEnvelope == fixtureEnvelope,
-                   "content_archive_restored_envelope_mismatch");
-            expect(content.noteTopologyInitialized,
-                   "content_archive_restored_topology_mismatch");
-
-            const auto curve = content.analysis.pitchCurve != nullptr
-                ? content.analysis.pitchCurve->getSnapshot()
-                : nullptr;
-            if (!expect(curve != nullptr, "content_archive_restored_curve_missing"))
-                return false;
-            const auto& segments = curve->getCorrectionSegments();
-            bool correctionOk = curve->getOriginalF0() == fixtureF0
-                && curve->getHopSize() == 160
-                && curve->getSampleRate() == 16000.0
-                && curve->getErasedRanges().size() == 1
-                && curve->getErasedRanges()[0].startFrame == 32
-                && curve->getErasedRanges()[0].endFrameExclusive == 40
-                && segments.size() == 1
-                && segments[0].startFrame == 8
-                && segments[0].endFrame == 16
-                && segments[0].source == OpenTune::PitchCorrectionSegment::Source::HandDraw
-                && segments[0].f0Data == fixtureSegmentF0;
-            expect(correctionOk, "content_archive_restored_correction_layer_mismatch");
-
-            expect(restored->analysisContinuationPending
-                       && content.analysis.originalF0State == OpenTune::OriginalF0State::NotRequested,
-                   "content_archive_continuation_marker_mismatch");
-            expect(!restored->originalF0InputStamp.has_value(),
-                   "content_archive_pending_stamp_unexpected");
-
-            if (version == OpenTune::AraContentArchive::kVersion)
-            {
-                juce::XmlElement reserialized("AudioModificationContent");
-                OpenTune::AraContentArchive::serializeAudioModificationContent(
-                    content, restored->analysisContinuationPending,
-                    restored->originalF0InputStamp, restored->referenceHarmony, reserialized);
-                expect(reserialized.toString() == versionRecords[0].xml,
-                       "content_archive_v10_bytes_mismatch");
-            }
+            expect(archivedContentEqual(restored->content, v11Pending->content, version >= 5),
+                   "content_archive_legacy_pending_content_mismatch");
+            expectPendingContent(restored->content, restored->analysisContinuationPending,
+                                 restored->originalF0InputStamp, version);
         }
 
         {
             auto root = juce::XmlDocument::parse(versionRecords[1].xml);
             if (!expect(root != nullptr, "content_archive_ready_record_xml_invalid"))
                 return false;
-            const auto archivedWindow = OpenTune::AraContentArchive::readArchivedSourceWindow(*root, version);
+            const auto archivedWindow =
+                OpenTune::AraContentArchive::readArchivedSourceWindow(*root, version);
             if (!expect(archivedWindow.has_value(), "content_archive_source_window_missing"))
                 return false;
-
             auto restored = OpenTune::AraContentArchive::restoreAudioModificationContent(
                 *root,
                 OpenTune::SourceWindow{0, archivedWindow->sourcePersistentId,
@@ -3521,50 +5100,10 @@ bool runContentArchiveVersionRegression(ARA::Host::DocumentController& documentC
                 version);
             if (!expect(restored.has_value(), "content_archive_ready_restore_rejected"))
                 return false;
-
-            const auto curve = restored->content.analysis.pitchCurve != nullptr
-                ? restored->content.analysis.pitchCurve->getSnapshot()
-                : nullptr;
-            expect(restored->content.notes.empty()
-                       && restored->content.analysis.originalF0State == OpenTune::OriginalF0State::Ready
-                       && !restored->analysisContinuationPending
-                       && curve != nullptr && curve->getOriginalF0() == fixtureF0,
-                   "content_archive_ready_content_mismatch");
-            if (version >= OpenTune::AraContentArchive::kVersionF0Continuation)
-            {
-                expect(restored->originalF0InputStamp.has_value()
-                           && restored->originalF0InputStamp->sourcePersistentId == juce::String(sourceId)
-                           && restored->originalF0InputStamp->sourceSampleRate == 48000.0
-                           && restored->originalF0InputStamp->numSamples == 9600
-                           && restored->originalF0InputStamp->numChannels == 1
-                           && std::abs(restored->originalF0InputStamp->sourceStartSeconds
-                                       - archivedWindow->startSeconds) < 1.0e-12
-                           && std::abs(restored->originalF0InputStamp->sourceEndSeconds
-                                       - archivedWindow->endSeconds) < 1.0e-12,
-                       "content_archive_ready_stamp_mismatch");
-            }
-            else
-            {
-                expect(!restored->originalF0InputStamp.has_value(),
-                       "content_archive_legacy_stamp_not_empty");
-            }
-
-            if (version == OpenTune::AraContentArchive::kVersion)
-            {
-                const auto& grid = restored->content.timeGrid;
-                const bool anchorsRestored = grid && grid->handles().size() == 4
-                    && grid->handles()[1].kind == HandleKind::NoteBoundary
-                    && grid->handles()[2].kind == HandleKind::NoteBoundary
-                    && std::abs(grid->tauForward(0.04) - 0.045) < 1e-12;
-                if (expect(anchorsRestored, "content_archive_note_anchor_roundtrip_failed"))
-                    std::puts("ARA v10 archive: warped note anchors survive save/reopen.");
-                juce::XmlElement reserialized("AudioModificationContent");
-                OpenTune::AraContentArchive::serializeAudioModificationContent(
-                    restored->content, restored->analysisContinuationPending,
-                    restored->originalF0InputStamp, restored->referenceHarmony, reserialized);
-                expect(reserialized.toString() == versionRecords[1].xml,
-                       "content_archive_v10_bytes_mismatch");
-            }
+            expect(archivedContentEqual(restored->content, v11Ready->content, true),
+                   "content_archive_legacy_ready_content_mismatch");
+            expectReadyContent(restored->content, restored->analysisContinuationPending,
+                               restored->originalF0InputStamp, *archivedWindow, version);
         }
     }
 
@@ -3583,12 +5122,16 @@ bool runContentArchiveVersionRegression(ARA::Host::DocumentController& documentC
         filter.audioModificationIDsCount = modificationCount;
         filter.audioModificationArchiveIDs = modificationIds;
         archiving.bytes = bytes;
+        const int readsBefore = audioAccess.readCalls.load();
         documentController.beginEditing();
         const bool restored = documentController.restoreObjectsFromArchive(
             reinterpret_cast<ARA::ARAArchiveReaderHostRef>(&archiving), &filter);
         pendingStateDuringRestore = controller.readOriginalF0State(pendingKey);
         readyStateDuringRestore = controller.readOriginalF0State(readyKey);
         documentController.endEditing();
+        OpenTune::OpenTuneDocumentControllerTestAccess::flushSourceReads(controller);
+        expect(audioAccess.readCalls.load() == readsBefore,
+               "content_archive_restore_reread_source");
         return restored;
     };
 
@@ -3616,44 +5159,42 @@ bool runContentArchiveVersionRegression(ARA::Host::DocumentController& documentC
             && version == OpenTune::AraContentArchive::kVersion && records.size() == 2;
     };
 
-    // Host path at V10: the restored continuation stays NotRequested and the
+    // Host path at V11: the restored continuation stays NotRequested and the
     // ready record adopts its archived F0 through the matching stamp.
     OpenTune::OriginalF0State pendingStateDuringRestore = OpenTune::OriginalF0State::Failed;
     OpenTune::OriginalF0State readyStateDuringRestore = OpenTune::OriginalF0State::Failed;
     if (!perturbFixture())
         return false;
-    expect(applyRestore(v10Stream, 2, bothModificationIds,
+    expect(applyRestore(v11Stream, 2, bothModificationIds,
                         pendingStateDuringRestore, readyStateDuringRestore),
-           "content_archive_v10_host_restore_failed");
+           "content_archive_v11_host_restore_failed");
     expect(pendingStateDuringRestore == OpenTune::OriginalF0State::NotRequested
                && readyStateDuringRestore == OpenTune::OriginalF0State::Ready,
-           "content_archive_v10_host_restore_state_mismatch");
+           "content_archive_v11_host_restore_state_mismatch");
 
     std::vector<ContentArchiveRecord> oneShotRecords;
     if (!expect(storeFixtureRecords(oneShotRecords), "content_archive_oneshot_store_failed"))
         return false;
     {
-        const auto pendingRoot = juce::XmlDocument::parse(oneShotRecords[0].xml);
-        const auto readyRoot = juce::XmlDocument::parse(oneShotRecords[1].xml);
-        const auto* pendingAnalysis =
-            pendingRoot != nullptr ? pendingRoot->getChildByName("AnalysisState") : nullptr;
-        const auto* readyAnalysis =
-            readyRoot != nullptr ? readyRoot->getChildByName("AnalysisState") : nullptr;
-        expect(pendingAnalysis != nullptr
-                   && pendingAnalysis->getStringAttribute("analysisContinuationPending") == "1"
-                   && pendingAnalysis->getIntAttribute("originalF0State")
-                       == static_cast<int>(OpenTune::OriginalF0State::NotRequested),
-               "content_archive_v10_continuation_not_rearmed");
-        expect(readyAnalysis != nullptr
-                   && readyAnalysis->getStringAttribute("analysisContinuationPending") == "0"
-                   && readyAnalysis->hasAttribute("sourcePersistentId"),
-               "content_archive_v10_stamp_not_adopted");
+        const auto pendingPayload =
+            OpenTune::AraContentArchive::restoreAudioModificationContentBinary(oneShotRecords[0].payload);
+        const auto readyPayload =
+            OpenTune::AraContentArchive::restoreAudioModificationContentBinary(oneShotRecords[1].payload);
+        expect(pendingPayload.has_value()
+                   && pendingPayload->analysisContinuationPending
+                   && pendingPayload->content.analysis.originalF0State
+                       == OpenTune::OriginalF0State::NotRequested,
+               "content_archive_v11_continuation_not_rearmed");
+        expect(readyPayload.has_value()
+                   && !readyPayload->analysisContinuationPending
+                   && readyPayload->originalF0InputStamp.has_value(),
+               "content_archive_v11_stamp_not_adopted");
     }
 
     // Legacy host path at V3: the Extracting migration arms the pending
     // continuation, and the stampless Ready record counts as a mismatch in the
     // existing apply loop (analysis cleared, re-analysis armed).
-    std::vector<ContentArchiveRecord> legacyRecords = v10Records;
+    std::vector<ContentArchiveRecord> legacyRecords = v10XmlRecords;
     {
         bool downgradeOk = true;
         for (auto& record : legacyRecords)
@@ -3682,25 +5223,24 @@ bool runContentArchiveVersionRegression(ARA::Host::DocumentController& documentC
                 "content_archive_legacy_restore_store_failed"))
         return false;
     {
-        const auto pendingRoot = juce::XmlDocument::parse(legacyRestoredRecords[0].xml);
-        const auto readyRoot = juce::XmlDocument::parse(legacyRestoredRecords[1].xml);
-        const auto* pendingAnalysis =
-            pendingRoot != nullptr ? pendingRoot->getChildByName("AnalysisState") : nullptr;
-        const auto* readyAnalysis =
-            readyRoot != nullptr ? readyRoot->getChildByName("AnalysisState") : nullptr;
-        expect(pendingAnalysis != nullptr
-                   && pendingAnalysis->getStringAttribute("analysisContinuationPending") == "1"
-                   && pendingAnalysis->getIntAttribute("originalF0State")
-                       == static_cast<int>(OpenTune::OriginalF0State::NotRequested),
+        const auto pendingPayload =
+            OpenTune::AraContentArchive::restoreAudioModificationContentBinary(legacyRestoredRecords[0].payload);
+        const auto readyPayload =
+            OpenTune::AraContentArchive::restoreAudioModificationContentBinary(legacyRestoredRecords[1].payload);
+        expect(pendingPayload.has_value()
+                   && pendingPayload->analysisContinuationPending
+                   && pendingPayload->content.analysis.originalF0State
+                       == OpenTune::OriginalF0State::NotRequested,
                "content_archive_legacy_continuation_not_rearmed");
-        expect(readyAnalysis != nullptr
-                   && readyAnalysis->getStringAttribute("analysisContinuationPending") == "1"
-                   && !readyAnalysis->hasAttribute("sourcePersistentId"),
+        expect(readyPayload.has_value()
+                   && readyPayload->analysisContinuationPending
+                   && !readyPayload->originalF0InputStamp.has_value(),
                "content_archive_legacy_stamp_mismatch_not_applied");
     }
 
     // Modification-only restore scope: a filter listing one modification
-    // restores that record and leaves the other modification untouched.
+    // restores that record, skips the unmatched payload and leaves the other
+    // modification untouched.
     if (!perturbFixture())
         return false;
     std::vector<ContentArchiveRecord> pendingOnlyBaseline;
@@ -3708,9 +5248,14 @@ bool runContentArchiveVersionRegression(ARA::Host::DocumentController& documentC
                 "content_archive_pending_only_baseline_failed"))
         return false;
     const ARA::ARAPersistentID pendingOnlyIds[1]{pendingModificationId};
-    expect(applyRestore(v10Stream, 1, pendingOnlyIds,
+    archiving.bytesRead.store(0);
+    expect(applyRestore(v11Stream, 1, pendingOnlyIds,
                         pendingStateDuringRestore, readyStateDuringRestore),
            "content_archive_pending_only_restore_failed");
+    const auto pendingOnlyBytesRead = archiving.bytesRead.load();
+    expect(pendingOnlyBytesRead > 0
+               && pendingOnlyBytesRead < static_cast<uint64_t>(v11Stream.getSize()),
+           "content_archive_pending_only_read_whole_stream");
     {
         const auto pendingSnapshot = controller.readContentSnapshot(pendingKey);
         expect(pendingSnapshot != nullptr && pendingSnapshot->notes.size() == fixtureNotes.size(),
@@ -3720,14 +5265,14 @@ bool runContentArchiveVersionRegression(ARA::Host::DocumentController& documentC
                     "content_archive_pending_only_after_store_failed"))
             return false;
         expect(pendingOnlyAfter.size() == pendingOnlyBaseline.size()
-                   && pendingOnlyAfter[1].xml == pendingOnlyBaseline[1].xml,
+                   && pendingOnlyAfter[1].payload == pendingOnlyBaseline[1].payload,
                "content_archive_pending_only_restore_touched_ready");
     }
 
     // Split restore: the same archive restored in two passes (pending, then
     // ready) converges to the one-shot result.
     const ARA::ARAPersistentID readyOnlyIds[1]{readyModificationId};
-    expect(applyRestore(v10Stream, 1, readyOnlyIds,
+    expect(applyRestore(v11Stream, 1, readyOnlyIds,
                         pendingStateDuringRestore, readyStateDuringRestore),
            "content_archive_ready_only_restore_failed");
     expect(readyStateDuringRestore == OpenTune::OriginalF0State::Ready,
@@ -3735,41 +5280,137 @@ bool runContentArchiveVersionRegression(ARA::Host::DocumentController& documentC
     std::vector<ContentArchiveRecord> splitRecords;
     if (!expect(storeFixtureRecords(splitRecords), "content_archive_split_store_failed"))
         return false;
-    expect(splitRecords[0].xml == oneShotRecords[0].xml
-               && splitRecords[1].xml == oneShotRecords[1].xml,
+    expect(splitRecords[0].payload == oneShotRecords[0].payload
+               && splitRecords[1].payload == oneShotRecords[1].payload,
            "content_archive_split_restore_diverged");
 
-    // Corrupted record: one tampered record rejects the whole archive batch
-    // before any record lands.
+    // Corrupted records: a tampered V11 payload, trailing/truncated bytes or a
+    // mismatched record count rejects the whole batch before any record lands.
     if (!perturbFixture())
         return false;
     std::vector<ContentArchiveRecord> corruptedBaseline;
     if (!expect(storeFixtureRecords(corruptedBaseline),
                 "content_archive_corrupted_baseline_failed"))
         return false;
-    std::vector<ContentArchiveRecord> corruptedRecords = v10Records;
+
+    const auto expectRestoreRejected = [&](const juce::MemoryBlock& stream, const char* name)
     {
-        auto root = juce::XmlDocument::parse(corruptedRecords[1].xml);
+        return expect(!applyRestore(stream, 2, bothModificationIds,
+                                    pendingStateDuringRestore, readyStateDuringRestore),
+                      name);
+    };
+
+    std::vector<ContentArchiveRecord> truncatedPayloadRecords = v11Records;
+    truncatedPayloadRecords[1].payload.setSize(truncatedPayloadRecords[1].payload.getSize() - 1);
+    expectRestoreRejected(buildContentArchiveStream(OpenTune::AraContentArchive::kVersion,
+                                                    truncatedPayloadRecords),
+                          "content_archive_v11_truncated_payload_not_rejected");
+    {
+        auto trailing = v11Stream;
+        trailing.append("\0", 1);
+        expectRestoreRejected(trailing, "content_archive_v11_trailing_bytes_not_rejected");
+    }
+    {
+        auto truncatedStream = v11Stream;
+        truncatedStream.setSize(truncatedStream.getSize() - 5);
+        expectRestoreRejected(truncatedStream, "content_archive_v11_truncated_stream_not_rejected");
+    }
+    {
+        const auto secondRecordPayloadLengthOffset = [&](const juce::MemoryBlock& stream)
+        {
+            juce::MemoryInputStream input(stream, false);
+            input.readInt();
+            input.readInt();
+            input.readInt();
+            int64_t offset = -1;
+            for (int record = 0; record < 2; ++record)
+            {
+                const int idLength = input.readInt();
+                input.setPosition(input.getPosition() + idLength);
+                offset = input.getPosition();
+                const int payloadLength = input.readInt();
+                input.setPosition(input.getPosition() + payloadLength);
+            }
+            return offset;
+        };
+        auto lengthCorrupted = v11Stream;
+        const auto offset = secondRecordPayloadLengthOffset(lengthCorrupted);
+        if (!expect(offset >= 0
+                        && patchArchiveInt32(lengthCorrupted, static_cast<size_t>(offset),
+                                             (std::numeric_limits<int>::max)()),
+                    "content_archive_v11_length_corruption_setup_failed"))
+            return false;
+        expectRestoreRejected(lengthCorrupted,
+                              "content_archive_v11_payload_length_not_rejected");
+    }
+    {
+        auto countTooSmall = v11Stream;
+        if (!expect(patchArchiveInt32(countTooSmall, static_cast<size_t>(2 * sizeof(int32_t)), 1),
+                    "content_archive_v11_count_setup_failed"))
+            return false;
+        expectRestoreRejected(countTooSmall,
+                              "content_archive_v11_small_record_count_not_rejected");
+    }
+    {
+        auto countHuge = v11Stream;
+        if (!expect(patchArchiveInt32(countHuge, static_cast<size_t>(2 * sizeof(int32_t)),
+                                      (std::numeric_limits<int>::max)()),
+                    "content_archive_v11_count_setup_failed"))
+            return false;
+        expectRestoreRejected(countHuge,
+                              "content_archive_v11_huge_record_count_not_rejected");
+    }
+    // Legacy XML corruption: the v3-v10 reader still rejects malformed records.
+    {
+        auto legacyCorruptRecords = v10XmlRecords;
+        auto root = juce::XmlDocument::parse(legacyCorruptRecords[1].xml);
         auto* editable = root != nullptr ? root->getChildByName("EditableContent") : nullptr;
-        if (!expect(editable != nullptr, "content_archive_corruption_setup_failed"))
+        if (!expect(editable != nullptr, "content_archive_legacy_corruption_setup_failed"))
             return false;
         root->removeChildElement(editable, true);
-        corruptedRecords[1].xml = root->toString();
+        legacyCorruptRecords[1].xml = root->toString();
+        const auto legacyCorruptStream = buildContentArchiveStream(
+            OpenTune::AraContentArchive::kVersionF0Continuation, legacyCorruptRecords);
+        expectRestoreRejected(legacyCorruptStream,
+                              "content_archive_legacy_corrupted_record_not_rejected");
     }
-    const auto corruptedStream = buildContentArchiveStream(10, corruptedRecords);
-    expect(!applyRestore(corruptedStream, 2, bothModificationIds,
-                         pendingStateDuringRestore, readyStateDuringRestore),
-           "content_archive_corrupted_record_not_rejected");
     {
         std::vector<ContentArchiveRecord> corruptedAfter;
         if (!expect(storeFixtureRecords(corruptedAfter),
                     "content_archive_corrupted_after_store_failed"))
             return false;
         const bool sameShape = corruptedAfter.size() == corruptedBaseline.size();
-        expect(sameShape && corruptedAfter[0].xml == corruptedBaseline[0].xml,
+        expect(sameShape && corruptedAfter[0].payload == corruptedBaseline[0].payload,
                "content_archive_corrupted_record_landed_pending");
-        expect(sameShape && corruptedAfter[1].xml == corruptedBaseline[1].xml,
+        expect(sameShape && corruptedAfter[1].payload == corruptedBaseline[1].payload,
                "content_archive_corrupted_record_landed_ready");
+    }
+
+    // No 4096-record hard limit: a V11 stream with >4096 unmatched records
+    // restores successfully and skips every unmatched payload.
+    {
+        constexpr int syntheticCount = 5000;
+        std::vector<ContentArchiveRecord> syntheticRecords;
+        syntheticRecords.reserve(syntheticCount);
+        for (int index = 0; index < syntheticCount; ++index)
+        {
+            ContentArchiveRecord record;
+            record.archivedId = "synthetic-unmatched-" + juce::String(index);
+            record.payload.setSize(1);
+            syntheticRecords.push_back(std::move(record));
+        }
+        const auto syntheticStream =
+            buildContentArchiveStream(OpenTune::AraContentArchive::kVersion, syntheticRecords);
+        ARA::ARARestoreObjectsFilter filter {};
+        filter.structSize = sizeof(filter);
+        filter.documentData = ARA::kARAFalse;
+        archiving.bytes = syntheticStream;
+        archiving.bytesRead.store(0);
+        documentController.beginEditing();
+        const bool syntheticRestored = documentController.restoreObjectsFromArchive(
+            reinterpret_cast<ARA::ARAArchiveReaderHostRef>(&archiving), &filter);
+        documentController.endEditing();
+        expect(syntheticRestored, "content_archive_v11_record_count_limit_still_enforced");
     }
 
     documentController.enableAudioSourceSamplesAccess(source, false);
@@ -3781,20 +5422,23 @@ bool runContentArchiveVersionRegression(ARA::Host::DocumentController& documentC
     documentController.destroyAudioSource(source);
     documentController.endEditing();
 
-    // ReferenceFeatures contract:
-    // - archive version stays kVersion (10)
-    // - status/inputFingerprint/onsetSeconds round-trip
+    // Archive V11 binary payload contract:
+    // - kVersion stays 11
+    // - every archived field round-trips, including F0/energy/baseF0 arrays
+    // - ReferenceFeatures status/inputFingerprint/onsetSeconds round-trip
     // - status Extracting is transient and is not persisted
-    // - retired/unknown producer values discard the whole block without failing restore
-    //   and without inspecting or validating fields inside the skipped block
+    // - the binary producer is always StandardAuto; any other producer value rejects
+    //   the payload (the legacy XML reader keeps discarding unknown producers)
     {
-        expect(OpenTune::AraContentArchive::kVersion == 10,
-               "content_archive_version_must_stay_10");
+        expect(OpenTune::AraContentArchive::kVersion == 11,
+               "content_archive_version_must_stay_11");
 
         OpenTune::ContentState standardContent;
         standardContent.notesRevision = 1;
         standardContent.pitchRevision = 2;
         standardContent.timeGridRevision = 3;
+        standardContent.pitchShiftSettings.semitone = 2;
+        standardContent.pitchShiftSettings.cents = -15;
 
         OpenTune::Note editableNote;
         editableNote.startTime = 0.25;
@@ -3810,12 +5454,22 @@ bool runContentArchiveVersionRegression(ARA::Host::DocumentController& documentC
         pitchCurve->replaceOriginalAnalysis(
             {440.0f, 442.0f}, {0.5f, 0.6f}, 512, 16000.0);
         standardContent.analysis.pitchCurve = std::move(pitchCurve);
+        standardContent.analysis.detectedKey.root = OpenTune::Key::D;
+        standardContent.analysis.detectedKey.scale = OpenTune::Scale::Minor;
+        standardContent.analysis.detectedKey.confidence = 0.75f;
+        standardContent.analysis.detectedKey.origin = OpenTune::Origin::Automatic;
+        OpenTune::SilentGap standardGap;
+        standardGap.startSample = 100;
+        standardGap.endSampleExclusive = 200;
+        standardGap.minLevel_dB = -40.0f;
+        standardContent.analysis.silentGaps.push_back(standardGap);
 
         standardContent.analysis.referenceFeatures.status = OpenTune::ReferenceFeatureStatus::Ready;
         standardContent.analysis.referenceFeatures.inputFingerprint = 123456789;
         standardContent.analysis.referenceFeatures.onsetSeconds = {0.25, 1.15};
 
         const OpenTune::SourceWindow restoreWindow{0, juce::String(sourceId), 0.0, 2.5};
+        standardContent.sourceWindow = restoreWindow;
 
         // Archive restore requires an identity TimeGrid whose total duration matches the
         // source window within 1e-6 (see restoreAudioModificationContent).
@@ -3835,34 +5489,88 @@ bool runContentArchiveVersionRegression(ARA::Host::DocumentController& documentC
                     "reference_features_time_grid_setup_failed"))
             return false;
 
-        juce::XmlElement standardXml("AudioModificationContent");
-        OpenTune::AraContentArchive::serializeAudioModificationContent(
-            standardContent, false, std::nullopt, std::nullopt, standardXml);
-
-        const auto restoredStandard = OpenTune::AraContentArchive::restoreAudioModificationContent(
-            standardXml, restoreWindow, OpenTune::AraContentArchive::kVersion);
+        juce::MemoryBlock standardPayload;
+        if (!expect(OpenTune::AraContentArchive::serializeAudioModificationContentBinary(
+                        standardContent, false, std::nullopt, standardPayload),
+                    "reference_features_binary_serialize_failed"))
+            return false;
+        auto restoredStandard =
+            OpenTune::AraContentArchive::restoreAudioModificationContentBinary(standardPayload);
         if (!expect(restoredStandard.has_value(), "reference_features_standard_auto_restore_failed"))
             return false;
+        restoredStandard->content.sourceWindow = restoreWindow;
+        expect(restoredStandard->window.sourcePersistentId == restoreWindow.sourcePersistentId
+                   && restoredStandard->window.startSeconds == restoreWindow.sourceStartSeconds
+                   && restoredStandard->window.endSeconds == restoreWindow.sourceEndSeconds,
+               "reference_features_source_window_roundtrip_mismatch");
         expect(restoredStandard->content.analysis.referenceFeatures.status
                        == OpenTune::ReferenceFeatureStatus::Ready
                    && restoredStandard->content.analysis.referenceFeatures.inputFingerprint == 123456789
                    && restoredStandard->content.analysis.referenceFeatures.onsetSeconds
-                       == std::vector<double>({0.25, 1.15}),
+                       == std::vector<double>({0.25, 1.15})
+                   && !restoredStandard->analysisContinuationPending
+                   && !restoredStandard->originalF0InputStamp.has_value(),
                "reference_features_roundtrip_mismatch");
+        expect(archivedContentEqual(restoredStandard->content, standardContent, true),
+               "content_archive_v11_roundtrip_mismatch");
 
-        // Write side: the transient Extracting marker never reaches the archive.
+        // Binary payload rejection: truncated payload, out-of-bounds length and
+        // non-finite numeric arrays.
+        {
+            auto truncatedPayload = standardPayload;
+            truncatedPayload.setSize(truncatedPayload.getSize() - 1);
+            expect(!OpenTune::AraContentArchive::restoreAudioModificationContentBinary(
+                        truncatedPayload).has_value(),
+                   "content_archive_v11_truncated_payload_accepted");
+            auto overlongPayload = standardPayload;
+            if (!expect(patchArchiveInt32(overlongPayload, 0,
+                                          (std::numeric_limits<int>::max)()),
+                        "content_archive_v11_overlong_length_setup_failed"))
+                return false;
+            expect(!OpenTune::AraContentArchive::restoreAudioModificationContentBinary(
+                        overlongPayload).has_value(),
+                   "content_archive_v11_overlong_length_accepted");
+            OpenTune::ContentState nonFiniteContent(standardContent);
+            auto nonFiniteCurve = std::make_shared<OpenTune::PitchCurve>();
+            nonFiniteCurve->replaceOriginalAnalysis(
+                {440.0f, std::numeric_limits<float>::quiet_NaN()}, {0.5f, 0.6f}, 512, 16000.0);
+            nonFiniteContent.analysis.pitchCurve = std::move(nonFiniteCurve);
+            juce::MemoryBlock nonFinitePayload;
+            if (!expect(OpenTune::AraContentArchive::serializeAudioModificationContentBinary(
+                            nonFiniteContent, false, std::nullopt, nonFinitePayload),
+                        "content_archive_v11_nonfinite_serialize_failed"))
+                return false;
+            expect(!OpenTune::AraContentArchive::restoreAudioModificationContentBinary(
+                        nonFinitePayload).has_value(),
+                   "content_archive_v11_nonfinite_array_accepted");
+        }
+
+        // Write side: the transient Extracting marker never reaches the payload.
         {
             OpenTune::ContentState extractingContent(standardContent);
             extractingContent.analysis.referenceFeatures.status =
                 OpenTune::ReferenceFeatureStatus::Extracting;
-            juce::XmlElement extractingXml("AudioModificationContent");
-            OpenTune::AraContentArchive::serializeAudioModificationContent(
-                extractingContent, false, std::nullopt, std::nullopt, extractingXml);
-            auto* extractingAnalysis = extractingXml.getChildByName("AnalysisState");
-            expect(extractingAnalysis != nullptr
-                       && extractingAnalysis->getChildByName("ReferenceFeatures") == nullptr,
+            juce::MemoryBlock extractingPayload;
+            if (!expect(OpenTune::AraContentArchive::serializeAudioModificationContentBinary(
+                            extractingContent, false, std::nullopt, extractingPayload),
+                        "reference_features_extracting_serialize_failed"))
+                return false;
+            const auto restoredExtracting =
+                OpenTune::AraContentArchive::restoreAudioModificationContentBinary(extractingPayload);
+            if (!expect(restoredExtracting.has_value(),
+                        "reference_features_extracting_should_not_fail_restore"))
+                return false;
+            expect(restoredExtracting->content.analysis.referenceFeatures.status
+                       == OpenTune::ReferenceFeatureStatus::NotRequested
+                   && restoredExtracting->content.analysis.referenceFeatures.inputFingerprint == 0
+                   && restoredExtracting->content.analysis.referenceFeatures.onsetSeconds.empty(),
                    "reference_features_extracting_must_not_persist");
         }
+
+        // Legacy XML fixture from the test-only writer.
+        juce::XmlElement standardXml("AudioModificationContent");
+        OpenTune::AraContentArchiveLegacyFixture::serializeAudioModificationContentXml(
+            standardContent, false, std::nullopt, standardXml);
 
         // Read side: an older archive that stored the transient state restores as NotRequested.
         {
@@ -3876,7 +5584,7 @@ bool runContentArchiveVersionRegression(ARA::Host::DocumentController& documentC
                                        static_cast<int>(OpenTune::ReferenceFeatureStatus::Extracting));
 
             const auto restoredExtracting = OpenTune::AraContentArchive::restoreAudioModificationContent(
-                extractingXml, restoreWindow, OpenTune::AraContentArchive::kVersion);
+                extractingXml, restoreWindow, OpenTune::AraContentArchive::kVersionF0Continuation);
             if (!expect(restoredExtracting.has_value(),
                         "reference_features_extracting_should_not_fail_restore"))
                 return false;
@@ -3894,7 +5602,7 @@ bool runContentArchiveVersionRegression(ARA::Host::DocumentController& documentC
         retiredRf->setAttribute("analysisRevision", 9);
 
         const auto restoredRetired = OpenTune::AraContentArchive::restoreAudioModificationContent(
-            retiredProducerXml, restoreWindow, OpenTune::AraContentArchive::kVersion);
+            retiredProducerXml, restoreWindow, OpenTune::AraContentArchive::kVersionF0Continuation);
         if (!expect(restoredRetired.has_value(), "unknown_producer_2_should_not_fail_restore"))
             return false;
         const auto& discardedRetired = restoredRetired->content.analysis.referenceFeatures;
@@ -3912,7 +5620,7 @@ bool runContentArchiveVersionRegression(ARA::Host::DocumentController& documentC
         unknownRf->setAttribute("status", 99);
 
         const auto restoredUnknown = OpenTune::AraContentArchive::restoreAudioModificationContent(
-            unknownProducerInvalidStatusXml, restoreWindow, OpenTune::AraContentArchive::kVersion);
+            unknownProducerInvalidStatusXml, restoreWindow, OpenTune::AraContentArchive::kVersionF0Continuation);
         if (!expect(restoredUnknown.has_value(),
                     "unknown_producer_77_with_out_of_range_status_should_not_fail_restore"))
             return false;
@@ -3925,33 +5633,7 @@ bool runContentArchiveVersionRegression(ARA::Host::DocumentController& documentC
 
         const auto& stdContent = restoredStandard->content;
         const auto& unkContent = restoredUnknown->content;
-        const bool notesMatch = unkContent.notes.size() == stdContent.notes.size()
-            && !unkContent.notes.empty()
-            && unkContent.notes[0].startTime == stdContent.notes[0].startTime
-            && unkContent.notes[0].endTime == stdContent.notes[0].endTime
-            && unkContent.notes[0].pitch == stdContent.notes[0].pitch
-            && unkContent.notes[0].originalPitch == stdContent.notes[0].originalPitch
-            && unkContent.notes[0].pitchOffset == stdContent.notes[0].pitchOffset;
-        const bool timeGridMatches = unkContent.timeGrid != nullptr
-            && stdContent.timeGrid != nullptr
-            && unkContent.timeGrid->totalDurationSeconds() == stdContent.timeGrid->totalDurationSeconds()
-            && unkContent.timeGrid->isIdentity() == stdContent.timeGrid->isIdentity();
-        const bool pitchCurveMatches = unkContent.analysis.pitchCurve != nullptr
-            && stdContent.analysis.pitchCurve != nullptr
-            && unkContent.analysis.pitchCurve->getHopSize() == stdContent.analysis.pitchCurve->getHopSize()
-            && unkContent.analysis.pitchCurve->getSampleRate() == stdContent.analysis.pitchCurve->getSampleRate()
-            && unkContent.analysis.pitchCurve->getSnapshot()->getOriginalF0()
-                == stdContent.analysis.pitchCurve->getSnapshot()->getOriginalF0()
-            && unkContent.analysis.pitchCurve->getSnapshot()->getOriginalEnergy()
-                == stdContent.analysis.pitchCurve->getSnapshot()->getOriginalEnergy();
-        expect(unkContent.notesRevision == stdContent.notesRevision
-                   && unkContent.pitchRevision == stdContent.pitchRevision
-                   && unkContent.timeGridRevision == stdContent.timeGridRevision
-                   && unkContent.analysis.analysisRevision == stdContent.analysis.analysisRevision
-                   && unkContent.analysis.originalF0State == stdContent.analysis.originalF0State
-                   && notesMatch
-                   && timeGridMatches
-                   && pitchCurveMatches,
+        expect(archivedContentEqual(unkContent, stdContent, true, false),
                "unknown_producer_must_preserve_other_archive_fields");
 
     // Harmony verdict archive round-trip：判決無法從已存檔的 f0 curve 重算，
@@ -4000,6 +5682,53 @@ bool runContentArchiveVersionRegression(ARA::Host::DocumentController& documentC
 
     return passed;
 }
+
+bool runSourceReadMailboxRegression()
+{
+    bool passed = true;
+    const auto expect = [&passed](bool condition, const char* name)
+    {
+        passed = check(condition, name) && passed;
+        return condition;
+    };
+
+    auto mailbox = std::make_shared<OpenTune::AraSourceReadMailbox>();
+    const auto enqueue = [&mailbox](uint64_t jobId)
+    {
+        OpenTune::AraSourceReadJobResult result;
+        result.jobId = jobId;
+        OpenTune::OpenTuneDocumentControllerTestAccess::enqueueSourceReadResultForTest(
+            mailbox, std::move(result));
+    };
+
+    // The mailbox size and wake state are public; the callback is dispatched by
+    // the real message queue and counted through the pump.
+    pumpMessageQueue();
+    enqueue(1);
+    enqueue(2);
+    {
+        std::lock_guard<std::mutex> lock(mailbox->mutex);
+        expect(mailbox->results.size() == 2, "source_read_mailbox_results_missing");
+    }
+    expect(mailbox->wakePosted.load(std::memory_order_acquire),
+           "source_read_mailbox_second_enqueue_dropped_wake_state");
+    expect(pumpMessageQueueCount() == 1,
+           "source_read_mailbox_second_enqueue_posted_extra_wake");
+    expect(!mailbox->wakePosted.load(std::memory_order_acquire),
+           "source_read_mailbox_wake_not_consumed");
+    enqueue(3);
+    expect(mailbox->wakePosted.load(std::memory_order_acquire),
+           "source_read_mailbox_reenqueue_did_not_post_wake");
+    expect(pumpMessageQueueCount() == 1,
+           "source_read_mailbox_reenqueue_posted_wrong_wake_count");
+    expect(!mailbox->wakePosted.load(std::memory_order_acquire),
+           "source_read_mailbox_second_wake_not_consumed");
+    {
+        std::lock_guard<std::mutex> lock(mailbox->mutex);
+        expect(mailbox->results.size() == 3, "source_read_mailbox_results_lost");
+    }
+    return passed;
+}
 }
 
 bool runDocumentScenario()
@@ -4008,6 +5737,9 @@ bool runDocumentScenario()
         return false;
 
     juce::ScopedJuceInitialiser_GUI juceInitialiser;
+    if (!check(runSourceReadMailboxRegression(),
+               "source_read_mailbox_single_wake_contract_failed"))
+        return false;
     if (!check(OpenTune::OpenTuneDocumentControllerTestAccess::hostTransportRetriesRejectedPost(),
                "host_transport_rejected_post_must_allow_retry_then_coalesce"))
         return false;
@@ -4133,15 +5865,19 @@ bool runDocumentScenario()
         topologyProjections.push_back(ARA::PlugIn::fromRef<juce::ARAPlaybackRegion>(extraRegion));
     }
     documentController.endEditing();
-    const bool noteTopologyPassed = runNoteTopologyRegression(*controller, documentController, archiving, topologyProjections);
+    const bool noteTopologyPassed = runNoteTopologyRegression(
+        *controller, documentController, archiving, topologyProjections, source);
     const bool restoreStampPassed = runArchiveRestoreStampRegression(
         documentController, instance->documentControllerRef, archiving, *controller, regionSequence);
     const bool contentArchivePassed = runContentArchiveVersionRegression(
-        documentController, archiving, *controller, regionSequence);
+        documentController, archiving, *controller, regionSequence, audioAccess);
     const bool goldenArchivePassed = runPreUpstreamArchiveRegression(
         documentController, archiving, hostUpdates, *controller, regionSequence);
+    const bool contentVersionPassed = runContentVersionRegression(
+        documentController, *controller, regionSequence, audioAccess);
     const bool renderWorkSignalPassed = runRenderWorkSignalRegression(*controller);
     documentController.enableAudioSourceSamplesAccess(source, true);
+    OpenTune::OpenTuneDocumentControllerTestAccess::flushSourceReads(*controller);
     const bool renderEntryPassed =
         runRenderEntryRegression(*controller, instance->documentControllerRef, topologyProjections[0]);
     documentController.enableAudioSourceSamplesAccess(source, false);
@@ -4215,10 +5951,10 @@ bool runDocumentScenario()
 
     juce::Timer::callPendingTimersSynchronously();
     const bool passed = rendererLifecyclePassed && noteTopologyPassed && restoreStampPassed
-        && contentArchivePassed && goldenArchivePassed && renderWorkSignalPassed && renderEntryPassed
+        && contentArchivePassed && goldenArchivePassed && contentVersionPassed && renderWorkSignalPassed && renderEntryPassed
         && documentClosePassed;
     if (passed)
-        std::fprintf (stdout, "{\"event\":\"ara_lifecycle_contract\",\"result\":\"success\",\"completionGate\":\"pumped\",\"wrapperGeneration\":\"recreated\",\"noteTopology\":\"initialized_once\",\"restoreStamp\":\"adopted_or_reanalyzed\",\"contentArchive\":\"v3_to_v10\"}\n");
+        std::fprintf (stdout, "{\"event\":\"ara_lifecycle_contract\",\"result\":\"success\",\"completionGate\":\"pumped\",\"wrapperGeneration\":\"recreated\",\"noteTopology\":\"initialized_once\",\"restoreStamp\":\"adopted_or_reanalyzed\",\"contentArchive\":\"v3_to_v11\"}\n");
     return passed;
 }
 
@@ -4599,12 +6335,18 @@ int main(int argc, char** argv)
     if (OpenTuneTest::isLifecycleChildInvocation(argc, argv))
         return runChild(argc, argv);
 
+    int result = 0;
+    if (!OpenTuneTest::runExternalEditReturnServerTest())
+        result = 1;
+    if (!OpenTuneTest::runExternalEditReturnNotifyTest())
+        result = 1;
+    if (!OpenTuneTest::runExternalEditRetryOnRequestTest())
+        result = 1;
     const auto runScenario = [argv](std::string scenario)
     {
         char* childArgv[2] = { argv[0], scenario.data() };
         return OpenTuneTest::run(2, childArgv, "ARALifecycleContractTests", runChild);
     };
-    int result = 0;
     for (const char* scenario : {"document", "shutdown", "zero-role"})
     {
         const int code = runScenario(scenario);

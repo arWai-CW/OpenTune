@@ -10,6 +10,7 @@
 #include "Utils/AppPreferences.h"
 #include "Utils/ScaleUiMapping.h"
 
+#include <algorithm>
 #include <optional>
 #include <string>
 #include <utility>
@@ -318,6 +319,9 @@ Result<JsonValue> dismissDialogs(ControlOpContext& context, StandaloneUiControl&
     if (auto refused = checkClosable(windows, closable, confirm))
         return *refused;
     ControlWriteEnvelope envelope(context);
+    // A dialog that commits on closing can change a track's colour (the colour picker) or another track setting.
+    if (std::any_of(closable.begin(), closable.end(), [](const DialogInfo& dialog) { return dialog.closeCommits; }))
+        envelope.watchTrackState(controlTrackStateVersion(context));
     ClosedDialogs closed;
     if (auto failed = closeDialogs(context, bridge, closable, envelope, closed))
         return *failed;
@@ -398,8 +402,9 @@ Result<JsonValue> runDismiss(ControlOpContext& context, const DismissParams& par
 
 void registerUiOps(ControlMethodTable& table)
 {
-    table.add(controlReadMethod<ControlNoParams>("ui.getState", controlParseNoParams, runGetState));
-    table.add(controlWriteMethod<DismissParams>("ui.dismiss", parseDismiss, runDismiss));
+    table.add(controlReadMethod<ControlNoParams>("ui.getState", {"ui.bridge"}, controlParseNoParams, runGetState));
+    table.add(controlWriteMethod<DismissParams>("ui.dismiss", {"ui.bridge", "ui.onboardingClose"},
+                                               parseDismiss, runDismiss));
 }
 
 } // namespace OpenTune

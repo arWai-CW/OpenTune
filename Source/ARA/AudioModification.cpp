@@ -50,16 +50,27 @@ void AudioModification::attachSource(const AudioSource& source)
 void AudioModification::revokeAnalysisReception() noexcept
 {
     ++birthRevision;
-    analysisContinuationPending = false;
     // Extracting is stored as a continuation in the archive.
-    if (content && content->analysis.originalF0State == OriginalF0State::Extracting)
+    if (content && content->analysis.originalF0State == OriginalF0State::Extracting) {
         content->analysis.setOriginalF0State(OriginalF0State::NotRequested);
+        ++content->analysis.analysisRevision;
+    }
+}
+
+void AudioModification::suspendAnalysisReception() noexcept
+{
+    const bool owed = analysisContinuationPending
+        || (content && content->analysis.originalF0State == OriginalF0State::Extracting);
+    revokeAnalysisReception();
+    if (owed)
+        analysisContinuationPending = true;
 }
 
 void AudioModification::clearOriginalAnalysis()
 {
     auto& analysis = content->analysis;
-    analysis.clearOriginalAnalysis();
+    if (analysis.clearOriginalAnalysis())
+        ++content->keyRevision;
     ++analysis.analysisRevision;
     ++content->pitchRevision;
     ++content->contentRevision;
@@ -67,6 +78,12 @@ void AudioModification::clearOriginalAnalysis()
     referenceHarmony.reset();
     analysisContinuationPending = false;
     birthState = AudioModificationBirthState::WaitingForSource;
+}
+
+void AudioModification::adoptRestoredContent(ContentState restored)
+{
+    noteIndexCache_.reset();
+    content = std::move(restored);
 }
 
 void AudioModification::registerNoteTopologyInitialization(bool notesPrimary) noexcept
@@ -103,7 +120,9 @@ std::shared_ptr<const EditableContentSnapshot> AudioModification::snapshotConten
     if (!content.has_value())
         return nullptr;
 
-    return std::make_shared<EditableContentSnapshot>(makeContentSnapshot(*content));
+    auto snapshot = std::make_shared<EditableContentSnapshot>(makeContentSnapshot(*content));
+    snapshot->noteIndex = noteIndexCache_.indexFor(content->notesRevision, content->notes);
+    return snapshot;
 }
 
 void AudioModification::applyContent(std::optional<std::vector<Note>> notes,
@@ -178,6 +197,8 @@ bool AudioModification::applyPitchShiftState(const PitchShiftEditState& state)
     next->replaceCorrectionSegments(state.segments);
     content->notes = state.notes;
     content->analysis.pitchCurve = std::move(next);
+    if (content->pitchShiftSettings != state.settings)
+        ++content->pitchShiftRevision;
     content->pitchShiftSettings = state.settings;
     ++content->notesRevision;
     ++content->pitchRevision;
@@ -187,7 +208,10 @@ bool AudioModification::applyPitchShiftState(const PitchShiftEditState& state)
 
 void AudioModification::applyDetectedKey(const DetectedKey& key)
 {
+    if (sameDetectedKey(content->analysis.detectedKey, key))
+        return;
     content->analysis.detectedKey = key;
+    ++content->keyRevision;
 }
 
 void AudioModification::applyOriginalF0(std::shared_ptr<PitchCurve> curve)
@@ -197,6 +221,7 @@ void AudioModification::applyOriginalF0(std::shared_ptr<PitchCurve> curve)
     // 发布边界转交独立对象：提交后经调用方保留句柄改写不影响 owner 内容。
     content->analysis.pitchCurve = curve ? curve->deriveCopy() : nullptr;
     content->analysis.setOriginalF0State(OriginalF0State::Ready);
+    analysisContinuationPending = false;
     ++content->analysis.analysisRevision;
     ++content->pitchRevision;
     ++content->contentRevision;
@@ -204,6 +229,8 @@ void AudioModification::applyOriginalF0(std::shared_ptr<PitchCurve> curve)
 
 void AudioModification::submitSilentGaps(std::vector<SilentGap> gaps)
 {
+    if (content->analysis.silentGaps == gaps)
+        return;
     content->analysis.silentGaps = std::move(gaps);
     ++content->analysis.analysisRevision;
     ++content->contentRevision;
@@ -211,12 +238,23 @@ void AudioModification::submitSilentGaps(std::vector<SilentGap> gaps)
 
 void AudioModification::applyOriginalF0State(OriginalF0State state)
 {
-    content->analysis.setOriginalF0State(state);
+    if (!content.has_value())
+        return;
+    if (state == OriginalF0State::Failed)
+        analysisContinuationPending = false;
+    const bool reasonCleared = state != OriginalF0State::Failed
+        && !content->analysis.originalF0FailureReason.empty();
+    if (!content->analysis.setOriginalF0State(state) && !reasonCleared)
+        return;
+    ++content->analysis.analysisRevision;
 }
 
 void AudioModification::applyOriginalF0FailureReason(std::string reason)
 {
+    if (!content.has_value() || content->analysis.originalF0FailureReason == reason)
+        return;
     content->analysis.originalF0FailureReason = std::move(reason);
+    ++content->analysis.analysisRevision;
 }
 
 } // namespace OpenTune

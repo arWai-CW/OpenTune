@@ -7,7 +7,6 @@
 #include "../DSP/MelSpectrogram.h"
 #include "../DSP/NoteEqProcessor.h"
 #include "../Formant/ChunkRenderPolicy.h"
-#include "../Inference/VocoderDomain.h"
 #include "../Inference/VocoderPitchConditioning.h"
 #include "../Reference/VocoderTimbre.h"
 #include "../Render/RenderChunkPlanner.h"
@@ -150,7 +149,6 @@ bool freezeRenderBoundaries(int64_t audioNumSamples,
     out.hopSize = hopSize;
     return true;
 }
-
 
 void notifyChunkSettled(const ProcessRenderRuntime::CompletionContext& completion,
                         ContentKey key,
@@ -531,6 +529,20 @@ void applyPerNoteEq(const std::vector<Note>& notes,
 }
 
 } // namespace
+
+#if defined(OPENTUNE_RENDER_COMMIT_TEST_HOOKS)
+bool testPreparePublishedAudioFromSynthesis(int64_t publishSampleCount,
+                                            int64_t synthSampleCount,
+                                            std::vector<float>&& synthesizedAudio,
+                                            std::vector<float>& publishedAudio)
+{
+    FrozenRenderBoundaries boundaries;
+    boundaries.publishSampleCount = publishSampleCount;
+    boundaries.synthSampleCount = synthSampleCount;
+    return preparePublishedAudioFromSynthesis(
+        boundaries, std::move(synthesizedAudio), publishedAudio);
+}
+#endif
 
 ProcessRenderRuntime& ProcessRenderRuntime::getInstance()
 {
@@ -1028,7 +1040,7 @@ void ProcessRenderRuntime::finishShutdown(uint64_t generation)
     workerExitCv_.notify_all();
 }
 
-std::unique_ptr<VocoderDomain> ProcessRenderRuntime::createVocoderDomain(juce::String& errorMessage)
+std::unique_ptr<VocoderInferenceService> ProcessRenderRuntime::createVocoderDomain(juce::String& errorMessage)
 {
     // 该函数始终在 vocoderMutex_ 外执行。ORT Env 初始化、模型加载、Session
     // 创建和失败清理都可能耗时，不能阻塞 UI 的 detach/isVocoderReady。
@@ -1059,7 +1071,7 @@ std::unique_ptr<VocoderDomain> ProcessRenderRuntime::createVocoderDomain(juce::S
     vocoderOmitted_.store(false, std::memory_order_release);
 #endif
 
-    auto domain = std::make_unique<VocoderDomain>(env);
+    auto domain = std::make_unique<VocoderInferenceService>(env);
     const auto modelPath = juce::File(modelsDir)
         .getChildFile("hifigan.onnx")
         .getFullPathName()
@@ -1170,7 +1182,7 @@ void ProcessRenderRuntime::retireVocoderDomain()
     // 销毁发生在 control 线程。
     std::unique_lock<std::mutex> runLock(vocoderRunMutex_);
     {
-        std::unique_ptr<VocoderDomain> retired;
+        std::unique_ptr<VocoderInferenceService> retired;
         {
             std::lock_guard<std::mutex> lock(vocoderMutex_);
             retired = std::move(vocoderDomain_);
@@ -1758,7 +1770,6 @@ void ProcessRenderRuntime::processChunkRenderJob(std::shared_ptr<ContentRenderSe
             detectorFrames = AutoTunePeriodDetector::analyze(
                 shifterLookbehind, shifterLookbehindSamples,
                 chunkAudio, detectorNumSamples,
-                RenderCache::kSampleRate,
                 originalF0Full.data(), originalF0Size, f0FrameRate,
                 static_cast<double>(f0StartFrame) + firstSampleFramePhase);
 
@@ -2027,7 +2038,7 @@ void ProcessRenderRuntime::processChunkRenderJob(std::shared_ptr<ContentRenderSe
         std::vector<float> synthAudio;
         {
             std::unique_lock<std::mutex> runLock(vocoderRunMutex_);
-            VocoderDomain* domain = nullptr;
+            VocoderInferenceService* domain = nullptr;
             bool admitted = false;
             {
                 std::lock_guard<std::mutex> lock(vocoderMutex_);

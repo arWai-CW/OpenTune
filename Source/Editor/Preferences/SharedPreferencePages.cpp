@@ -11,6 +11,7 @@
 #include "Utils/LocalizationManager.h"
 #include "Utils/ModelPathResolver.h"
 #include "Utils/LeadModelLocation.h"
+#include "Utils/PreferenceApplyOperation.h"
 #include "Editor/ComponentListenerSubscription.h"
 
 #include <juce_gui_extra/juce_gui_extra.h>
@@ -210,7 +211,7 @@ public:
         renderingPrioritySelector_.onChange = [this] {
             ProcessingPreferencePatch patch;
             patch.renderingPriority = static_cast<RenderingPriority>(renderingPrioritySelector_.getSelectedId() - 1);
-            const auto result = applyProcessingPreferencePatch(
+            const auto result = PreferenceApplyOperation::apply(
                 appPreferences_, patch, runtimeOperations_, onPreferencesChanged_);
             if (!result.succeeded())
                 renderingPrioritySelector_.setSelectedId(
@@ -313,7 +314,7 @@ public:
             const auto type = static_cast<F0ModelType>(f0ModelSelector_.getSelectedId() - 1);
             ProcessingPreferencePatch patch;
             patch.f0ModelType = type;
-            const auto result = applyProcessingPreferencePatch(
+            const auto result = PreferenceApplyOperation::apply(
                 appPreferences_, patch, runtimeOperations_, onPreferencesChanged_);
             if (!result.succeeded()) {
                 if (onF0ModelChangeFailed_)
@@ -333,7 +334,7 @@ public:
             experimentalFeaturesToggle_.onClick = [this] {
                 ProcessingPreferencePatch patch;
                 patch.experimentalFeaturesEnabled = experimentalFeaturesToggle_.getToggleState();
-                applyProcessingPreferencePatch(appPreferences_, patch, runtimeOperations_, onPreferencesChanged_);
+                PreferenceApplyOperation::apply(appPreferences_, patch, runtimeOperations_, onPreferencesChanged_);
             };
             addAndMakeVisible(experimentalFeaturesToggle_);
 
@@ -351,7 +352,7 @@ public:
         lightPitchCorrectionToggle_.onClick = [this] {
             ProcessingPreferencePatch patch;
             patch.lightPitchCorrectionEnabled = lightPitchCorrectionToggle_.getToggleState();
-            applyProcessingPreferencePatch(appPreferences_, patch, runtimeOperations_, onPreferencesChanged_);
+            PreferenceApplyOperation::apply(appPreferences_, patch, runtimeOperations_, onPreferencesChanged_);
         };
         addAndMakeVisible(lightPitchCorrectionToggle_);
 
@@ -540,7 +541,7 @@ public:
             }
             auto patch = ProcessingPreferencePatch{};
             patch.audioEditingScheme = scheme;
-            applyProcessingPreferencePatch(appPreferences_, patch, {}, onPreferencesChanged_);
+            PreferenceApplyOperation::apply(appPreferences_, patch, {}, onPreferencesChanged_);
             wholeNoteMoveSnapSelector_.setEnabled(
                 *patch.audioEditingScheme == AudioEditingScheme::Scheme::CorrectedF0Primary);
         };
@@ -602,7 +603,7 @@ public:
         tuningSlider_.onCommit = [this] {
             ProcessingPreferencePatch patch;
             patch.tuningHz = static_cast<float>(tuningSlider_.getValue());
-            applyProcessingPreferencePatch(appPreferences_, patch, {}, onPreferencesChanged_);
+            PreferenceApplyOperation::apply(appPreferences_, patch, {}, onPreferencesChanged_);
         };
         initialiseSlider(tuningSlider_);
         addAndMakeVisible(tuningSlider_);
@@ -675,7 +676,7 @@ public:
         accessibilityModeToggle_.onClick = [this] {
             ProcessingPreferencePatch patch;
             patch.accessibilityModeEnabled = accessibilityModeToggle_.getToggleState();
-            applyProcessingPreferencePatch(appPreferences_, patch, {}, onPreferencesChanged_);
+            PreferenceApplyOperation::apply(appPreferences_, patch, {}, onPreferencesChanged_);
         };
         initialiseToggleButton(accessibilityModeToggle_);
         addAndMakeVisible(accessibilityModeToggle_);

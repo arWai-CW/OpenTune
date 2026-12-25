@@ -141,22 +141,27 @@ public:
     ~RenderCache();
 
     // ============================================================
-    // 准备方法：将 canonical chunk 重采样到目标播放采样率（使用自有 ResamplingManager）。
+    // prepared 视图按目标播放采样率保存；每种 rate 独立持有不可变输出。
     // 调用方（ContentRenderService::preparePlaybackSampleRate）在设备/导出切换时调用。
+    // 确保 targetSr 的视图存在且与当前 canonical/source 同步，不删除其他 rate 视图。
     // ============================================================
     bool prepareForPlaybackSampleRate(double targetSr);
+    // 只读查询 targetSr 的 prepared 视图是否存在且有效（无锁读取已发布快照）。
+    bool isPreparedRateReady(double targetSr) const noexcept;
     // Installs the immutable canonical/native source context used by prepared
-    // range SRC. Chunk start/end stay content-local; firstCanonicalSample maps
-    // them onto the global canonical grid. Called by the parent CRS before the
-    // playback source is published.
+    // range SRC, rebuilding every existing per-rate prepared view. Chunk
+    // start/end stay content-local; firstCanonicalSample maps them onto the
+    // global canonical grid. prepareOutput=false publishes empty target-rate
+    // prepared snapshots and keeps canonical PCM for Stage2.
     void setCanonicalSource(std::shared_ptr<const juce::AudioBuffer<float>> canonicalBuffer,
                             int64_t firstCanonicalSample,
-                            NativePcmSource nativeSource);
+                            NativePcmSource nativeSource,
+                            bool prepareOutput);
 
     // 音频线程直接 copy prepared overlay（无插值）。只能读取已 prepared 的目标率数据。
-    // 只复制 sourceRevision == expectedContentRevision 的 chunk：版本不匹配的
-    // prepared 数据不得覆盖当前 dry。targetSampleRate 与 prepared 率按 double
-    // 精确相等比较。
+    // 有效性只由 preparedChunkStillValid 判定：实际依赖键匹配，或未就绪视图按
+    // expectedContentRevision 读取冻结旧版本。
+    // targetSampleRate 与 prepared 率按 double 精确相等比较。
     void overlayPreparedAudio(juce::AudioBuffer<float>& destination,
                               int destStartSample,
                               int numSamples,
@@ -180,12 +185,22 @@ private:
         int64_t padLead{0};
         int64_t padTrail{0};
         std::shared_ptr<const std::vector<float>> audio;
-        uint64_t contentRevision{0}; // 当前 snapshot 可见版本
         uint64_t audioRevision{0};   // 该 chunk PCM 的稳定版本
     };
 
     struct PublishedRenderSnapshot {
+        uint64_t contentRevision{0}; // 整内容唯一版本真值
         std::vector<PublishedChunk> chunks;  // sorted by startSample ascending
+    };
+
+    // Canonical input identity for prepared SRC: cropped canonical PCM identity/origin
+    // and the native halo identity outside cropped canonical storage.
+    struct PreparedSourceKey {
+        std::shared_ptr<const juce::AudioBuffer<float>> canonicalBuffer;
+        int64_t firstCanonicalSample{0};
+        NativePcmSource nativeSource;
+
+        bool operator==(const PreparedSourceKey& other) const noexcept;
     };
 
     // One canonical edit chunk intersecting a prepared chunk's real SRC
@@ -198,15 +213,14 @@ private:
         int64_t padLead{0};
         int64_t padTrail{0};
         uint64_t audioRevision{0};
+
+        bool operator==(const PreparedEditDependency& other) const noexcept;
     };
 
-    // Everything a prepared chunk's PCM values depend on: the canonical input
-    // identity/origin, the native halo outside cropped canonical storage, and
-    // every intersecting edited chunk.
+    // Everything a prepared chunk's PCM values depend on: the canonical source
+    // key and every intersecting edited chunk.
     struct PreparedDependencies {
-        std::shared_ptr<const juce::AudioBuffer<float>> canonicalBuffer;
-        int64_t firstCanonicalSample{0};
-        NativePcmSource nativeSource;
+        PreparedSourceKey source;
         std::vector<PreparedEditDependency> edits;
 
         bool operator==(const PreparedDependencies& other) const noexcept;
@@ -218,28 +232,36 @@ private:
         int64_t padLead{0};
         int64_t padTrail{0};
         std::shared_ptr<const std::vector<float>> audio;
-        uint64_t sourceRevision{0};  // 当前 canonical chunk 可见的 contentRevision
         PreparedDependencies dependencies;
+        PlaybackSampleGeometry::SampleSpan support;  // 该 chunk 的 canonical 输入支撑范围
     };
 
     struct PublishedPreparedSnapshot {
-        double sampleRate{0.0};
         std::vector<PublishedPreparedChunk> chunks;  // sorted by startSample ascending
+        uint64_t frozenRevision{0};  // 该视图构建时冻结的整内容 contentRevision（视图级唯一真值）
     };
-
-    friend class ChunkCompletionTransaction;
-    friend class RenderCacheRegistry;
-    friend struct RenderCacheLifecycleTestAccess;
 
     using CanonicalOwner = std::shared_ptr<const PublishedRenderSnapshot>;
     using PreparedOwner = std::shared_ptr<const PublishedPreparedSnapshot>;
-    // One read lease pins both representations and the source for the next build.
+
+    struct PreparedRateView {
+        PreparedOwner prepared;
+        // 该 rate 视图是否已按当前 canonical/source/prepareOutput 重建成功。
+        // 失败时保留旧 prepared 供已冻结且持有旧 contentRevision 的计划按版本读取；
+        // 新计划必须依据 ready 决定是否可用（overlayPreparedAudio 以 version 过滤）。
+        bool ready{true};
+    };
     struct PlaybackSnapshot {
         CanonicalOwner canonical;
-        PreparedOwner prepared;
-        PreparedDependencies source;
+        std::map<double, PreparedRateView> prepared;
+        PreparedSourceKey source;
+        bool prepareOutput{true};
     };
     using SnapshotOwner = std::shared_ptr<const PlaybackSnapshot>;
+
+    friend class ChunkCompletionTransaction;
+    friend struct RenderCacheLifecycleTestAccess;
+
 
     mutable juce::SpinLock lock_;
     std::map<int64_t, Chunk> chunks_;
@@ -260,11 +282,22 @@ private:
     CanonicalOwner buildCanonicalSnapshotFor(const Chunk* projected) const;
     bool isCanonicalSettledLocked_(const Chunk* projected = nullptr) const;
     SnapshotOwner playbackOwner();
-    SnapshotOwner buildRateCandidate(const SnapshotOwner& base, double targetSr);
     PreparedOwner buildPrepared(const CanonicalOwner& canonicalSnapshot,
                                 const PreparedOwner& oldPrepared,
-                                const PreparedDependencies& source,
-                                double targetSr);
+                                const PreparedSourceKey& source,
+                                double targetSr,
+                                bool prepareOutput);
+    // 唯一依赖交集遍历：升序遍历 canonical 中与 support 相交且非空的 edit chunk。
+    template <typename Visitor>
+    void forEachPreparedEditDependency(const PublishedRenderSnapshot& canonicalSnapshot,
+                                       const PreparedSourceKey& source,
+                                       const PlaybackSampleGeometry::SampleSpan& support,
+                                       Visitor&& visitor) const;
+    // 音频线程只读校验唯一判据：依赖键流式匹配，或未就绪视图按旧版本读取冻结快照。
+    bool preparedChunkStillValid(const PlaybackSnapshot& playback,
+                                 const PreparedRateView& view,
+                                 const PublishedPreparedChunk& chunk,
+                                 uint64_t expectedContentRevision) const noexcept;
     bool appendCanonicalContextFromNative(std::vector<float>& context,
                                           const NativePcmSource& nativeSource,
                                           int64_t globalBegin,
@@ -273,7 +306,7 @@ private:
     // An empty result reports a failed prepared SRC build.
     std::vector<float> resampleCanonicalRange(
         const PublishedRenderSnapshot& canonicalSnapshot,
-        const PreparedDependencies& source,
+        const PreparedSourceKey& source,
         const PlaybackSampleGeometry::SampleSpan& support,
         int64_t targetBegin,
         int outputLength,

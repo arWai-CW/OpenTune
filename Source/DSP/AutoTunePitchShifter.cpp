@@ -271,13 +271,6 @@ std::vector<float> AutoTunePitchShifter::shiftChunkInternal(
     assert(detectorPeriods == nullptr || numDetectorSamples >= numSamples);
 
     const double samplesPerF0Frame = sampleRate_ / f0FrameRate;
-    const auto frameAt = [&](int sampleIndex) {
-        return std::clamp(
-            static_cast<int>(std::floor(
-                firstSampleFramePhase
-                + static_cast<double>(sampleIndex) / samplesPerF0Frame)),
-            0, numF0Frames - 1);
-    };
     const auto cyclePeriodAt = [&](int sampleIndex) {
         if (detectorPeriods != nullptr) {
             const auto& det = detectorPeriods[sampleIndex];
@@ -285,7 +278,8 @@ std::vector<float> AutoTunePitchShifter::shiftChunkInternal(
                 ? static_cast<double>(det.periodSamples)
                 : 0.0;
         }
-        const int f0Frame = frameAt(sampleIndex);
+        const int f0Frame = autoTuneFrameAt(
+            sampleIndex, firstSampleFramePhase, samplesPerF0Frame, numF0Frames);
         const double original = static_cast<double>(originalF0[f0Frame]);
         return original > 0.0 && correctedF0[f0Frame] > 0.0f
             ? sampleRate_ / original
@@ -294,8 +288,8 @@ std::vector<float> AutoTunePitchShifter::shiftChunkInternal(
     const auto targetRateAt = [&](int sampleIndex, double cyclePeriod) {
         if (!(cyclePeriod > 0.0))
             return 1.0;
-        const double corrected =
-            static_cast<double>(correctedF0[frameAt(sampleIndex)]);
+        const double corrected = static_cast<double>(correctedF0[autoTuneFrameAt(
+            sampleIndex, firstSampleFramePhase, samplesPerF0Frame, numF0Frames)]);
         return corrected > 0.0
             ? corrected * cyclePeriod / sampleRate_
             : 1.0;
@@ -381,12 +375,14 @@ std::vector<float> AutoTunePitchShifter::shiftChunkInternal(
         const bool updateResampleRate = detectorPeriods == nullptr
             ? true
             : detectorPeriods[i].trackingUpdated;
-        // snapModeFrames 按块内相对索引 frameAt(i) 读取；轨道为空表示不锁定
+        // snapModeFrames 按块内相对索引 autoTuneFrameAt(i) 读取；轨道为空表示不锁定
         // （全部走 EMA）。
+        const int frameIdx = autoTuneFrameAt(
+            i, firstSampleFramePhase, samplesPerF0Frame, numF0Frames);
         output[static_cast<size_t>(i)] = processSample(
             cyclePeriod, targetRate, updateResampleRate,
-            snapModeFrames != nullptr && snapModeFrames[frameAt(i)],
-            !(correctedF0[frameAt(i)] > 0.0f));
+            snapModeFrames != nullptr && snapModeFrames[frameIdx],
+            !(correctedF0[frameIdx] > 0.0f));
     }
 
     if (rateHoldExceeded_)
@@ -444,18 +440,13 @@ AutoTunePitchShifter::shiftChunkWithOctaveRepair(
     }
 
     const double samplesPerF0Frame = sampleRate_ / f0FrameRate;
-    const auto frameAt = [&](int sampleIndex) {
-        return std::clamp(
-            static_cast<int>(std::floor(
-                firstSampleFramePhase
-                + static_cast<double>(sampleIndex) / samplesPerF0Frame)),
-            0, numF0Frames - 1);
-    };
     const auto correctedAt = [&](int sampleIndex) {
-        return static_cast<double>(correctedF0[frameAt(sampleIndex)]);
+        return static_cast<double>(correctedF0[autoTuneFrameAt(
+            sampleIndex, firstSampleFramePhase, samplesPerF0Frame, numF0Frames)]);
     };
     for (int i = 0; i < numSamples; ++i) {
-        const int frame = frameAt(i);
+        const int frame = autoTuneFrameAt(
+            i, firstSampleFramePhase, samplesPerF0Frame, numF0Frames);
         if (correctedF0[frame] > 0.0f && originalF0[frame] > 0.0f) {
             const auto& det = detectorPeriods[i];
             if (!det.valid || !(det.periodSamples > 0.0f))

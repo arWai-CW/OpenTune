@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -71,8 +72,9 @@ bool testSnapSentinelLocksOnlyAuthoredNoteFrames()
     const auto ranges = ContentEditCommands::noteFrameRanges(*before.pitchCurve, before.notes, targets);
     auto calculationNotes = before.notes;
     calculationNotes[1].retuneSpeed = 1.0f;
+    const NoteIndex calculationNotesIndex = NoteIndex::build(calculationNotes);
     const auto plan = ContentEditCommands::planNoteCorrectionInRanges(
-        before, calculationNotes, ranges, {}, 1.0f, targets);
+        before, calculationNotes, calculationNotesIndex, ranges, {}, 1.0f, targets);
     if (!plan || plan->segments.size() != 2)
         return false;
     const auto& overlap = plan->segments.front();
@@ -181,6 +183,10 @@ bool testCommonFieldsRoundTrip()
     source.contentRevision = 7;
     source.audioRevision = 8;
 
+    source.analysis.analysisRevision = 5;
+    source.keyRevision = 6;
+    source.pitchShiftRevision = 9;
+
     // 默认/空 ContentState 必须携带非空 identity grid（identity 不用 nullptr 表达）。
     if (!source.timeGrid || !source.timeGrid->isIdentity())
         return false;
@@ -208,6 +214,12 @@ bool testCommonFieldsRoundTrip()
         && snapshot.timeGridRevision == 4
         && snapshot.contentRevision == 7
         && snapshot.audioRevision == 8
+        && snapshot.analysisRevision == 5
+        && snapshot.keyRevision == 6
+        && snapshot.pitchShiftRevision == 9
+        && restored.analysis.analysisRevision == 5
+        && restored.keyRevision == 6
+        && restored.pitchShiftRevision == 9
         && snapshot.timeGrid == source.timeGrid
         && restored.timeGrid == snapshot.timeGrid
         && restored.sourceWindow.sourceId == source.sourceWindow.sourceId
@@ -412,7 +424,6 @@ bool testIdentityTimeGridIsAlwaysPublishedAndNonIdentityMissIsSilent()
     source.preparedDry.buffer = audio;
     source.preparedDry.sampleRate = 44100.0;
     source.preparedDry.firstPreparedSample = 0;
-    source.preparedDry.nativeSource = native;
 
     juce::AudioBuffer<float> destination(1, 4);
     OpenTune::PlaybackReadRequest request(source, 0, 44100.0, 4, 0.0);
@@ -441,6 +452,7 @@ bool testTimeStretchCacheDualRevisionKey()
 {
     OpenTune::TimeStretchCache cache;
     const OpenTune::ContentKey key{OpenTune::DomainKind::StandaloneClip, 42, 0};
+    cache.prepareForPlaybackSampleRate(44100.0);
 
     const uint32_t buildGeneration = cache.beginBuild(key);
     cache.store(key, {0.25f, -0.5f, 0.75f, -1.0f}, 5, 7, 44100.0, buildGeneration);
@@ -757,6 +769,66 @@ bool testPlacementFadeUsesAbsoluteSeconds()
         && nearlyEqual(OpenTune::placementFadeGain(1.0, duration, fadeIn, fadeOut), 0.0);
 }
 
+// B7：旧 placementFadeGain 实现原样保留作参考实现，验证 placementHasFade 与早退
+// 不改变任何输入（含 NaN/inf）的返回值。
+float legacyPlacementFadeGain(double timeInPlacement, double placementDurationSeconds,
+                              double fadeInSeconds, double fadeOutSeconds)
+{
+    timeInPlacement = std::clamp(timeInPlacement, 0.0, placementDurationSeconds);
+    double gain = 1.0;
+    if (fadeInSeconds > 0.0 && timeInPlacement < fadeInSeconds)
+        gain *= timeInPlacement / fadeInSeconds;
+    if (fadeOutSeconds > 0.0
+        && timeInPlacement >= placementDurationSeconds - fadeOutSeconds)
+        gain *= (placementDurationSeconds - timeInPlacement) / fadeOutSeconds;
+    return static_cast<float>(gain);
+}
+
+bool testPlacementFadeInactiveReturnsUnity()
+{
+    const double fadeIns[] = {0.0, -1.0e-12, -1.0, 0.25,
+                              std::numeric_limits<double>::quiet_NaN(),
+                              std::numeric_limits<double>::infinity(),
+                              -std::numeric_limits<double>::infinity()};
+    const double fadeOuts[] = {0.0, -0.5, 0.25,
+                               std::numeric_limits<double>::quiet_NaN(),
+                               std::numeric_limits<double>::infinity(),
+                               -std::numeric_limits<double>::infinity()};
+    const double durations[] = {0.0, 1.0};
+    const double times[] = {-1.0, -1.0e-12, 0.0, 1.0e-9, 0.5, 1.0, 1.0000001, 1.0e9};
+    const double specialTimes[] = {
+        std::numeric_limits<double>::quiet_NaN(),
+        std::numeric_limits<double>::infinity(),
+        -std::numeric_limits<double>::infinity()};
+
+    for (double fadeIn : fadeIns) {
+        for (double fadeOut : fadeOuts) {
+            const bool hasFade = fadeIn > 0.0 || fadeOut > 0.0;
+            if (OpenTune::placementHasFade(fadeIn, fadeOut) != hasFade)
+                return false;
+            for (double duration : durations) {
+                for (double t : times) {
+                    if (OpenTune::placementFadeGain(t, duration, fadeIn, fadeOut)
+                        != legacyPlacementFadeGain(t, duration, fadeIn, fadeOut))
+                        return false;
+                    if (!hasFade
+                        && OpenTune::placementFadeGain(t, duration, fadeIn, fadeOut) != 1.0f)
+                        return false;
+                }
+                for (double t : specialTimes) {
+                    if (OpenTune::placementFadeGain(t, duration, fadeIn, fadeOut)
+                        != legacyPlacementFadeGain(t, duration, fadeIn, fadeOut))
+                        return false;
+                    if (!hasFade
+                        && OpenTune::placementFadeGain(t, duration, fadeIn, fadeOut) != 1.0f)
+                        return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
 // AutomationLane slice/merge 纯逻辑契约。容差 1e-3：fromSnapshot 归一化含 1e-4 简化阈值，
 // 逐点 evalAt 对比不要求位精确。
 bool laneEvalNear(const OpenTune::AutomationLane& lane, double t, float expected)
@@ -960,7 +1032,7 @@ bool testStandaloneSnapshotInvalidatedPerMutationEntry()
         ok = false;
 
     snap = expectInvalidated([&] {
-        clip.applySilentGaps({{10, 20, -60.0f}});
+        clip.applySilentGaps({{10, 20, -60.0f}}, true);
     });
     if (snap->silentGaps.size() != 1 || snap->silentGaps.front().startSample != 10)
         ok = false;
@@ -1151,9 +1223,11 @@ bool testSegmentParameterEditKeepsNoteDomain()
     auto published = std::make_shared<const OpenTune::EditableContentSnapshot>(presented);
     RecordingBakeCommands commands;
     commands.published = published;
+    const OpenTune::NoteIndex presentedNotesIndex =
+        OpenTune::NoteIndex::build(presented.notes);
     const auto result = OpenTune::ContentEditCommands::commitSegmentParameterEdit(
         &commands, OpenTune::ContentKey{OpenTune::DomainKind::StandaloneClip, 91, 0},
-        presented.pitchCurve, presented.notes, {{0, 3}},
+        presented.pitchCurve, presented.notes, presentedNotesIndex, {{0, 3}},
         OpenTune::AudioEditingScheme::ParameterId::VibratoDepth, 25.0f, 1.0f, "Edit segment");
 
     return result.status == OpenTune::ContentFrameParameterBakeResult::Status::Committed
@@ -1186,9 +1260,11 @@ bool testSegmentParameterEditWithoutCarrierDoesNotWrite()
     auto published = std::make_shared<const OpenTune::EditableContentSnapshot>(presented);
     RecordingBakeCommands commands;
     commands.published = published;
+    const OpenTune::NoteIndex presentedNotesIndex =
+        OpenTune::NoteIndex::build(presented.notes);
     const auto result = OpenTune::ContentEditCommands::commitSegmentParameterEdit(
         &commands, OpenTune::ContentKey{OpenTune::DomainKind::StandaloneClip, 91, 0},
-        presented.pitchCurve, presented.notes, {{0, 100}},
+        presented.pitchCurve, presented.notes, presentedNotesIndex, {{0, 100}},
         OpenTune::AudioEditingScheme::ParameterId::VibratoDepth, 50.0f, 1.0f, "Edit segment");
 
     return result.status == OpenTune::ContentFrameParameterBakeResult::Status::NoCorrection
@@ -1254,6 +1330,7 @@ bool testSegmentParameterEditWritesWholeSegment()
 
     OpenTune::EditableContentSnapshot presented;
     presented.pitchCurve = curve->getSnapshot();
+    const OpenTune::NoteIndex presentedNotesIndex = OpenTune::NoteIndex::build(presented.notes);
     const OpenTune::ContentKey key{OpenTune::DomainKind::StandaloneClip, 91, 0};
     using Parameter = OpenTune::AudioEditingScheme::ParameterId;
     using Status = OpenTune::ContentFrameParameterBakeResult::Status;
@@ -1265,7 +1342,7 @@ bool testSegmentParameterEditWritesWholeSegment()
     for (const auto& [parameter, value] : noChanges) {
         RecordingBakeCommands ignored;
         const auto edit = OpenTune::ContentEditCommands::commitSegmentParameterEdit(
-            &ignored, key, presented.pitchCurve, presented.notes, {{2, 3}},
+            &ignored, key, presented.pitchCurve, presented.notes, presentedNotesIndex, {{2, 3}},
             parameter, value, 1.0f, "Edit manual segment");
         if (edit.status != Status::NoChange || !ignored.writesSeen.empty() || !ignored.segmentsSeen.empty()
             || presented.pitchCurve->getCorrectionSegments().front().parameterSnapshot.parametersAuthored)
@@ -1275,7 +1352,7 @@ bool testSegmentParameterEditWritesWholeSegment()
     RecordingBakeCommands commands;
     commands.published = std::make_shared<const OpenTune::EditableContentSnapshot>(presented);
     const auto result = OpenTune::ContentEditCommands::commitSegmentParameterEdit(
-        &commands, key, presented.pitchCurve, presented.notes, {{2, 3}},
+        &commands, key, presented.pitchCurve, presented.notes, presentedNotesIndex, {{2, 3}},
         Parameter::VibratoDepth, 25.0f, 1.0f, "Edit segment");
 
     if (!(result.status == Status::Committed
@@ -1296,7 +1373,7 @@ bool testSegmentParameterEditWritesWholeSegment()
     for (const auto& [parameter, value] : noChanges) {
         RecordingBakeCommands ignored;
         const auto edit = OpenTune::ContentEditCommands::commitSegmentParameterEdit(
-            &ignored, key, presented.pitchCurve, presented.notes, {{2, 3}},
+            &ignored, key, presented.pitchCurve, presented.notes, presentedNotesIndex, {{2, 3}},
             parameter, value, 1.0f, "Edit legacy manual segment");
         if (edit.status != Status::NoChange || !ignored.writesSeen.empty() || !ignored.segmentsSeen.empty())
             return false;
@@ -1305,7 +1382,7 @@ bool testSegmentParameterEditWritesWholeSegment()
     RecordingBakeCommands legacyCommands;
     legacyCommands.published = std::make_shared<const OpenTune::EditableContentSnapshot>(presented);
     const auto legacyEdit = OpenTune::ContentEditCommands::commitSegmentParameterEdit(
-        &legacyCommands, key, presented.pitchCurve, presented.notes, {{2, 3}},
+        &legacyCommands, key, presented.pitchCurve, presented.notes, presentedNotesIndex, {{2, 3}},
         Parameter::VibratoDepth, 25.0f, 1.0f, "Edit legacy manual segment");
     if (legacyEdit.status != Status::Committed
         || legacyCommands.segmentsSeen.size() != 1
@@ -1319,7 +1396,7 @@ bool testSegmentParameterEditWritesWholeSegment()
     presented.pitchCurve = curve->getSnapshot();
     RecordingBakeCommands noneCommands;
     const auto noneEdit = OpenTune::ContentEditCommands::commitSegmentParameterEdit(
-        &noneCommands, key, presented.pitchCurve, presented.notes, {{2, 3}},
+        &noneCommands, key, presented.pitchCurve, presented.notes, presentedNotesIndex, {{2, 3}},
         Parameter::VibratoDepth, 25.0f, 1.0f, "Edit none segment");
     return noneEdit.status == Status::NoChange
         && noneCommands.writesSeen.empty()
@@ -1339,6 +1416,7 @@ bool testNoteBasedSegmentParameterEditsCompose()
     note.vibratoDepth = 0.0f;
     note.vibratoRate = 5.0f;
     const std::vector<OpenTune::Note> notes{note};
+    const OpenTune::NoteIndex notesIndex = OpenTune::NoteIndex::build(notes);
 
     auto makeCurve = []() {
         auto curve = std::make_shared<OpenTune::PitchCurve>();
@@ -1362,7 +1440,7 @@ bool testNoteBasedSegmentParameterEditsCompose()
     RecordingBakeCommands commands1;
     commands1.published = std::make_shared<const OpenTune::EditableContentSnapshot>();
     const auto first = OpenTune::ContentEditCommands::commitSegmentParameterEdit(
-        &commands1, key, displayedCurve->getSnapshot(), notes, {{20, 100}},
+        &commands1, key, displayedCurve->getSnapshot(), notes, notesIndex, {{20, 100}},
         OpenTune::AudioEditingScheme::ParameterId::VibratoDepth, 50.0f, 1.0f, "Edit depth");
     if (!(first.status == OpenTune::ContentFrameParameterBakeResult::Status::Committed
           && commands1.segmentsSeen.size() == 1
@@ -1380,7 +1458,7 @@ bool testNoteBasedSegmentParameterEditsCompose()
 
     RecordingBakeCommands split;
     const auto ignored = OpenTune::ContentEditCommands::commitSegmentParameterEdit(
-        &split, key, unauthored, notes, {{20, 100}}, Parameter::NoteSplit, 50.0f, 1.0f, "Set note split");
+        &split, key, unauthored, notes, notesIndex, {{20, 100}}, Parameter::NoteSplit, 50.0f, 1.0f, "Set note split");
     if (ignored.status != Status::NoCorrection || !split.writesSeen.empty() || !split.segmentsSeen.empty()
         || unauthored->getCorrectionSegments().front().parameterSnapshot.parametersAuthored)
         return false;
@@ -1396,7 +1474,7 @@ bool testNoteBasedSegmentParameterEditsCompose()
         RecordingBakeCommands sameValue;
         sameValue.published = commands1.published;
         const auto grant = OpenTune::ContentEditCommands::commitSegmentParameterEdit(
-            &sameValue, key, unauthored, notes, {{20, 100}}, parameter, value, 1.0f, "Set parameter");
+            &sameValue, key, unauthored, notes, notesIndex, {{20, 100}}, parameter, value, 1.0f, "Set parameter");
         if (grant.status != Status::Committed || sameValue.segmentsSeen.size() != 1)
             return false;
         const auto& granted = sameValue.segmentsSeen.front().parameterSnapshot;
@@ -1407,7 +1485,7 @@ bool testNoteBasedSegmentParameterEditsCompose()
         unchangedValueCurve->replaceCorrectionSegments(sameValue.segmentsSeen);
         RecordingBakeCommands repeated;
         const auto repeat = OpenTune::ContentEditCommands::commitSegmentParameterEdit(
-            &repeated, key, unchangedValueCurve->getSnapshot(), notes, {{20, 100}},
+            &repeated, key, unchangedValueCurve->getSnapshot(), notes, notesIndex, {{20, 100}},
             parameter, value, 1.0f, "Set parameter");
         if (repeat.status != Status::NoChange || !repeated.writesSeen.empty())
             return false;
@@ -1420,7 +1498,7 @@ bool testNoteBasedSegmentParameterEditsCompose()
     RecordingBakeCommands commands2;
     commands2.published = std::make_shared<const OpenTune::EditableContentSnapshot>();
     const auto second = OpenTune::ContentEditCommands::commitSegmentParameterEdit(
-        &commands2, key, curveAfterFirst->getSnapshot(), notes, {{20, 100}},
+        &commands2, key, curveAfterFirst->getSnapshot(), notes, notesIndex, {{20, 100}},
         OpenTune::AudioEditingScheme::ParameterId::VibratoRate, 6.0f, 1.0f, "Edit rate");
     if (!(second.status == OpenTune::ContentFrameParameterBakeResult::Status::Committed
           && commands2.segmentsSeen.size() == 1
@@ -1459,6 +1537,7 @@ bool testCrossNoteSegmentRateEditPreservesPerNoteDepth()
     noteB.vibratoDepth = 70.0f;
     noteB.vibratoRate = 5.0f;
     const std::vector<OpenTune::Note> notes{noteA, noteB};
+    const OpenTune::NoteIndex notesIndex = OpenTune::NoteIndex::build(notes);
 
     // 展示曲线 = 一次 NoteBased 重算的产物：按归属切出的每片单音符段。
     auto curve = std::make_shared<OpenTune::PitchCurve>();
@@ -1467,7 +1546,7 @@ bool testCrossNoteSegmentRateEditPreservesPerNoteDepth()
     curve->setOriginalF0(std::vector<float>(200, 220.0f));
     OpenTune::NoteCorrectionParams planParams;
     planParams.followGlobalRetuneSpeed = 0.15f;
-    curve->applyCorrectionToRange(notes, 20, 100, planParams);
+    curve->applyCorrectionToRange(notes, {0, 1}, 20, 100, planParams);
     const auto displayed = curve->getSnapshot();
     const auto displayedA = std::find_if(
         displayed->getCorrectionSegments().begin(), displayed->getCorrectionSegments().end(),
@@ -1487,7 +1566,7 @@ bool testCrossNoteSegmentRateEditPreservesPerNoteDepth()
     RecordingBakeCommands commands;
     commands.published = std::make_shared<const OpenTune::EditableContentSnapshot>();
     const auto result = OpenTune::ContentEditCommands::commitSegmentParameterEdit(
-        &commands, key, displayed, notes, {{20, 100}},
+        &commands, key, displayed, notes, notesIndex, {{20, 100}},
         OpenTune::AudioEditingScheme::ParameterId::VibratoRate, 6.0f, 1.0f, "Edit rate");
     if (result.status != OpenTune::ContentFrameParameterBakeResult::Status::Committed
         || commands.segmentsSeen.size() != 2)
@@ -1556,11 +1635,12 @@ bool testSegmentParameterEditExcludesUnchangedNoteBasedSegment()
     unchanged.parameterSnapshot.parametersAuthored = true;
     unchanged.parameterSnapshot.vibratoDepth = 70.0f;
     const auto presented = makeMixedSegmentSelection(unchanged);
+    const OpenTune::NoteIndex presentedNotesIndex = OpenTune::NoteIndex::build(presented.notes);
     RecordingBakeCommands commands;
     commands.published = std::make_shared<const EditableContentSnapshot>(presented);
     const auto result = ContentEditCommands::commitSegmentParameterEdit(
         &commands, ContentKey{DomainKind::StandaloneClip, 91, 0},
-        presented.pitchCurve, presented.notes, {{20, 60}},
+        presented.pitchCurve, presented.notes, presentedNotesIndex, {{20, 60}},
         AudioEditingScheme::ParameterId::VibratoDepth, 70.0f, 1.0f, "Edit depth");
 
     return result.status == ContentFrameParameterBakeResult::Status::Committed
@@ -1581,11 +1661,12 @@ bool testRetuneSpeedEditExcludesManualSegment()
     PitchCorrectionSegment manual(
         80, 90, std::vector<float>(10, 300.0f), PitchCorrectionSegment::Source::HandDraw);
     const auto presented = makeMixedSegmentSelection(manual);
+    const NoteIndex presentedNotesIndex = NoteIndex::build(presented.notes);
     RecordingBakeCommands commands;
     commands.published = std::make_shared<const EditableContentSnapshot>(presented);
     const auto result = ContentEditCommands::commitSegmentParameterEdit(
         &commands, ContentKey{DomainKind::StandaloneClip, 91, 0},
-        presented.pitchCurve, presented.notes, {{25, 90}},
+        presented.pitchCurve, presented.notes, presentedNotesIndex, {{25, 90}},
         AudioEditingScheme::ParameterId::RetuneSpeed, 0.75f, 1.0f, "Edit retune speed");
 
     return result.status == ContentFrameParameterBakeResult::Status::Committed
@@ -1606,9 +1687,10 @@ OpenTune::ContentFrameParameterBakeResult editVibratoDepth(
 {
     using namespace OpenTune;
     commands.published = std::make_shared<const EditableContentSnapshot>(presented);
+    const NoteIndex notesIndex = NoteIndex::build(presented.notes);
     return ContentEditCommands::commitSegmentParameterEdit(
         &commands, ContentKey{DomainKind::StandaloneClip, 91, 0},
-        presented.pitchCurve, presented.notes, {selection},
+        presented.pitchCurve, presented.notes, notesIndex, {selection},
         AudioEditingScheme::ParameterId::VibratoDepth, 70.0f, 1.0f, "Edit depth");
 }
 
@@ -1646,7 +1728,7 @@ OpenTune::EditableContentSnapshot makeNoteWithCorrectionContext()
     note.pitch = note.originalPitch = 220.0f;
     EditableContentSnapshot presented;
     presented.notes = {note};
-    curve.applyCorrectionToRange(presented.notes, 20, 60, NoteCorrectionParams{});
+    curve.applyCorrectionToRange(presented.notes, {0}, 20, 60, NoteCorrectionParams{});
     presented.pitchCurve = curve.getSnapshot();
     return presented;
 }
@@ -1770,10 +1852,675 @@ bool testAutoTuneWithScaleQuantizesIntoScalePitchClasses()
         && !plan->segments.empty();
 }
 
+OpenTune::PitchCorrectionSegment makeGeometrySegment(
+    int startFrame, int endFrame, float value)
+{
+    std::vector<float> data(static_cast<std::size_t>(endFrame - startFrame));
+    for (std::size_t i = 0; i < data.size(); ++i)
+        data[i] = value + static_cast<float>(i);
+    OpenTune::PitchCorrectionSegment segment(
+        startFrame, endFrame, data, OpenTune::PitchCorrectionSegment::Source::NoteBased);
+    segment.baseF0Data = data;
+    segment.parameterSnapshot.vibratoDepth = 25.0f;
+    return segment;
+}
+
+bool sameGeometrySegment(const OpenTune::PitchCorrectionSegment& left,
+                         const OpenTune::PitchCorrectionSegment& right)
+{
+    return left.startFrame == right.startFrame
+        && left.endFrame == right.endFrame
+        && left.source == right.source
+        && left.f0Data == right.f0Data
+        && left.baseF0Data == right.baseF0Data
+        && left.parameterSnapshot.retuneSpeed == right.parameterSnapshot.retuneSpeed
+        && left.parameterSnapshot.vibratoDepth == right.parameterSnapshot.vibratoDepth
+        && left.parameterSnapshot.vibratoRate == right.parameterSnapshot.vibratoRate
+        && left.parameterSnapshot.pitchDriftScale == right.parameterSnapshot.pitchDriftScale
+        && left.parameterSnapshot.parametersAuthored == right.parameterSnapshot.parametersAuthored;
+}
+
+// 旧逐写区算法的参照实现（测试 oracle）：对每个写区独立裁剪新段、替换并排序整层。
+std::vector<OpenTune::PitchCorrectionSegment> legacyReplaceSegmentsInFrameRange(
+    const std::vector<OpenTune::PitchCorrectionSegment>& existing,
+    const std::vector<OpenTune::PitchCorrectionSegment>& newSegments,
+    const OpenTune::F0FrameRange& write)
+{
+    using namespace OpenTune;
+    std::vector<PitchCorrectionSegment> merged;
+    for (const auto& segment : existing) {
+        if (segment.endFrame <= write.startFrame
+            || segment.startFrame >= write.endFrameExclusive) {
+            merged.push_back(segment);
+            continue;
+        }
+        if (segment.startFrame < write.startFrame)
+            merged.push_back(sliceCorrectionSegment(segment, segment.startFrame, write.startFrame));
+        if (segment.endFrame > write.endFrameExclusive)
+            merged.push_back(sliceCorrectionSegment(segment, write.endFrameExclusive, segment.endFrame));
+    }
+    merged.insert(merged.end(), newSegments.begin(), newSegments.end());
+    std::sort(merged.begin(), merged.end(),
+              [](const PitchCorrectionSegment& a, const PitchCorrectionSegment& b) {
+                  return a.startFrame < b.startFrame;
+              });
+    return merged;
+}
+
+std::vector<OpenTune::PitchCorrectionSegment> legacyReplaceAcrossWrites(
+    const std::vector<OpenTune::PitchCorrectionSegment>& existing,
+    const std::vector<OpenTune::PitchCorrectionSegment>& incoming,
+    const std::vector<OpenTune::F0FrameRange>& writes)
+{
+    using namespace OpenTune;
+    auto merged = existing;
+    for (const auto& write : writes) {
+        merged = legacyReplaceSegmentsInFrameRange(
+            merged,
+            clipSegmentsToFrameRange(incoming, write.startFrame, write.endFrameExclusive),
+            write);
+    }
+    return merged;
+}
+
+bool testReplaceSegmentsInFrameRangesMatchesPerWriteSequence()
+{
+    using namespace OpenTune;
+    const std::vector<PitchCorrectionSegment> existing{
+        makeGeometrySegment(0, 20, 100.0f),
+        makeGeometrySegment(25, 45, 200.0f),
+        makeGeometrySegment(60, 90, 300.0f),
+    };
+    const std::vector<PitchCorrectionSegment> incoming{
+        makeGeometrySegment(5, 15, 400.0f),
+        makeGeometrySegment(27, 40, 500.0f),
+        makeGeometrySegment(65, 85, 600.0f),
+        makeGeometrySegment(95, 100, 700.0f),
+    };
+    const std::vector<F0FrameRange> writes{{10, 30}, {35, 70}};
+
+    const auto expected = legacyReplaceAcrossWrites(existing, incoming, writes);
+    const auto actual = replaceSegmentsInFrameRanges(existing, incoming, writes);
+    if (actual.size() != expected.size())
+        return false;
+    for (std::size_t i = 0; i < actual.size(); ++i)
+        if (!sameGeometrySegment(actual[i], expected[i]))
+            return false;
+
+    // 每个写区只落新段一次，写区内不残留旧段。
+    for (const auto& write : writes) {
+        const auto clipped = clipSegmentsToFrameRange(
+            actual, write.startFrame, write.endFrameExclusive);
+        const auto expectedCount = clipSegmentsToFrameRange(
+            incoming, write.startFrame, write.endFrameExclusive).size();
+        if (clipped.size() != expectedCount)
+            return false;
+    }
+    return true;
+}
+
+bool testPlanNoteCorrectionMergesWritesOnce()
+{
+    using namespace OpenTune;
+    auto curve = std::make_shared<PitchCurve>();
+    curve->setHopSize(10);
+    curve->setSampleRate(1000.0);
+    curve->setOriginalF0(std::vector<float>(120, 220.0f));
+    curve->replaceCorrectionSegments({
+        makeGeometrySegment(0, 50, 220.0f),
+        makeGeometrySegment(55, 100, 230.0f),
+    });
+
+    const auto baseSnapshot = curve->getSnapshot();
+    const F0Timeline timeline = F0Timeline::forCurve(*baseSnapshot);
+    Note noteA;
+    noteA.startTime = timeline.timeAtFrame(20);
+    noteA.endTime = timeline.timeAtFrame(30);
+    noteA.pitch = noteA.originalPitch = 220.0f;
+    noteA.retuneSpeed = 0.15f;
+    noteA.vibratoDepth = 0.0f;
+    Note noteB = noteA;
+    noteB.startTime = timeline.timeAtFrame(60);
+    noteB.endTime = timeline.timeAtFrame(70);
+
+    EditableContentSnapshot before;
+    before.pitchCurve = baseSnapshot;
+    const std::vector<Note> notes{noteA, noteB};
+    const NoteIndex notesIndex = NoteIndex::build(notes);
+    const std::vector<F0FrameRange> ranges{{20, 30}, {60, 70}};
+    const auto plan = ContentEditCommands::planNoteCorrectionInRanges(
+        before, notes, notesIndex, ranges,
+        {{noteA.startTime, noteA.endTime}, {noteB.startTime, noteB.endTime}},
+        0.15f);
+    if (!plan || plan->writes.size() != 2)
+        return false;
+
+    // 规划发布曲线 = 对同一份 plan.segments / plan.writes 的一次归并，
+    // 与旧逐写区顺序替换结果逐值相等。
+    const auto expected = legacyReplaceAcrossWrites(
+        baseSnapshot->getCorrectionSegments(), plan->segments, plan->writes);
+    const auto& actual = plan->curve->getCorrectionSegments();
+    if (actual.size() != expected.size())
+        return false;
+    for (std::size_t i = 0; i < actual.size(); ++i)
+        if (!sameGeometrySegment(actual[i], expected[i]))
+            return false;
+    return true;
+}
+
+// 候选 helper 与旧逐音符帧界判据（含 frameAtOrBefore/exclusiveFrameAt 的尾端 clamp）一致。
+bool testCandidateNoteStorageIndicesMatchFramePredicate()
+{
+    using namespace OpenTune;
+    constexpr int frameCount = 100;
+    const F0Timeline timeline(10, 1000.0, frameCount);
+    auto curve = std::make_shared<PitchCurve>();
+    curve->setHopSize(10);
+    curve->setSampleRate(1000.0);
+    curve->setOriginalF0(std::vector<float>(frameCount, 220.0f));
+    const auto curveSnapshot = curve->getSnapshot();
+
+    auto makeNote = [](double startTime, double endTime) {
+        Note value;
+        value.startTime = startTime;
+        value.endTime = endTime;
+        value.pitch = value.originalPitch = 220.0f;
+        value.retuneSpeed = 0.25f;
+        return value;
+    };
+    const double at20 = timeline.timeAtFrame(20);
+    const double at30 = timeline.timeAtFrame(30);
+    const double at50 = timeline.timeAtFrame(50);
+    const double at60 = timeline.timeAtFrame(60);
+    const double at100 = timeline.timeAtFrame(100);
+    // 故意无序存储，混合相等起点重叠、长范围重叠、零时长、边界 ±1ULP 与帧轴末端之外。
+    const std::vector<Note> notes{
+        makeNote(at30, timeline.timeAtFrame(50)),                                  // 0
+        makeNote(timeline.timeAtFrame(5), timeline.timeAtFrame(95)),               // 1
+        makeNote(at30, timeline.timeAtFrame(35)),                                  // 2
+        makeNote(timeline.timeAtFrame(40), timeline.timeAtFrame(40)),              // 3
+        makeNote(at20, at60),                                                      // 4
+        makeNote(at50, std::nextafter(at60, -1.0)),                                // 5
+        makeNote(std::nextafter(at50, 1.0e300), std::nextafter(at60, 1.0e300)),    // 6
+        makeNote(std::nextafter(at20, -1.0), timeline.timeAtFrame(25)),            // 7
+        makeNote(at100 + 0.5, at100 + 0.5),                                        // 8
+        makeNote(at100 + 0.25, at100 + 0.5),                                       // 9
+        makeNote(at100, at100 + 0.25),                                             // 10
+        makeNote(timeline.timeAtFrame(0), timeline.timeAtFrame(1)),                // 11
+    };
+    const NoteIndex notesIndex = NoteIndex::build(notes);
+
+    const std::vector<F0FrameRange> ranges{
+        {0, frameCount}, {0, 44}, {20, 30}, {43, 44}, {76, 77}, {95, frameCount},
+    };
+    for (const auto& range : ranges) {
+        const auto calc = PitchCurve::correctionCalculationRange(
+            range.startFrame, range.endFrameExclusive, frameCount);
+        std::vector<std::size_t> expected;
+        if (!calc.isEmpty()) {
+            for (std::size_t i = 0; i < notes.size(); ++i) {
+                const int noteStartFrame = timeline.frameAtOrBefore(notes[i].startTime);
+                const int noteEndFrame = timeline.exclusiveFrameAt(notes[i].endTime);
+                if (noteEndFrame > calc.startFrame && noteStartFrame < calc.endFrameExclusive)
+                    expected.push_back(i);
+            }
+        }
+        std::vector<std::size_t> actual =
+            ContentEditCommands::candidateNoteStorageIndicesForCorrection(
+                notesIndex, *curveSnapshot, range.startFrame, range.endFrameExclusive);
+        std::sort(actual.begin(), actual.end());
+        if (actual != expected)
+            return false;
+    }
+
+    // 写区 end == frameCount 时，帧轴末端之外的零/有帧体音符仍被候选包含（旧 clamp 语义）。
+    std::vector<std::size_t> tailCandidates =
+        ContentEditCommands::candidateNoteStorageIndicesForCorrection(
+            notesIndex, *curveSnapshot, 95, frameCount);
+    std::sort(tailCandidates.begin(), tailCandidates.end());
+    for (const std::size_t tailIndex : {std::size_t{8}, std::size_t{9}, std::size_t{10}})
+        if (!std::binary_search(tailCandidates.begin(), tailCandidates.end(), tailIndex))
+            return false;
+    return true;
+}
+
+// 候选路径与全量存储索引路径在同一曲线/参数/写区上逐值与逐段一致；
+// 覆盖 drift scale 混排与已有手工段保留。
+bool testCandidateCorrectionMatchesFullStorage()
+{
+    using namespace OpenTune;
+    constexpr int frameCount = 200;
+    auto curve = std::make_shared<PitchCurve>();
+    curve->setHopSize(10);
+    curve->setSampleRate(1000.0);
+    std::vector<float> originalF0(frameCount);
+    for (int f = 0; f < frameCount; ++f)
+        originalF0[static_cast<std::size_t>(f)] =
+            PitchUtils::midiToFreq(69.0f + 0.6f * std::sin(static_cast<float>(f) * 0.11f));
+    curve->setOriginalF0(originalF0);
+    const F0Timeline timeline = F0Timeline::forCurve(*curve->getSnapshot());
+
+    auto makeNote = [&](int startFrame, int endFrame, float pitch,
+                        float pitchDriftScale, float retuneSpeed) {
+        Note note;
+        note.startTime = timeline.timeAtFrame(startFrame);
+        note.endTime = timeline.timeAtFrame(endFrame);
+        note.pitch = note.originalPitch = pitch;
+        note.retuneSpeed = retuneSpeed;
+        note.vibratoDepth = 35.0f;
+        note.vibratoRate = 5.5f;
+        note.pitchDriftScale = pitchDriftScale;
+        return note;
+    };
+    // 无序存储：drift scale != 1 与 == 1 混排，-1 retune 走 followGlobalRetuneSpeed 哨兵。
+    const std::vector<Note> notes{
+        makeNote(120, 140, 233.0f, 1.0f, 0.35f),
+        makeNote(20, 150, 220.0f, 1.75f, -1.0f),
+        makeNote(50, 60, 246.0f, 1.0f, 0.2f),
+    };
+    const NoteIndex notesIndex = NoteIndex::build(notes);
+
+    curve->setManualCorrectionRange(
+        40, 80, std::vector<float>(40, 330.0f), PitchCorrectionSegment::Source::HandDraw);
+    const auto baseSnapshot = curve->getSnapshot();
+    if (std::none_of(baseSnapshot->getCorrectionSegments().begin(),
+                     baseSnapshot->getCorrectionSegments().end(),
+                     [](const PitchCorrectionSegment& segment) {
+                         return segment.source == PitchCorrectionSegment::Source::HandDraw
+                             && segment.startFrame == 40 && segment.endFrame == 80;
+                     }))
+        return false;
+
+    NoteCorrectionParams params;
+    params.followGlobalRetuneSpeed = 0.15f;
+    std::vector<std::size_t> allIndices;
+    for (std::size_t i = 0; i < notes.size(); ++i)
+        allIndices.push_back(i);
+    const std::vector<F0FrameRange> ranges{
+        {0, frameCount}, {20, 50}, {45, 75}, {55, 65}, {120, 130}, {140, frameCount},
+    };
+    for (const auto& range : ranges) {
+        auto full = PitchCurve::fromSnapshot(baseSnapshot);
+        const auto fullSnapshot = full->applyCorrectionToRange(
+            notes, allIndices, range.startFrame, range.endFrameExclusive, params);
+        const auto candidates = ContentEditCommands::candidateNoteStorageIndicesForCorrection(
+            notesIndex, *baseSnapshot, range.startFrame, range.endFrameExclusive);
+        auto candidate = PitchCurve::fromSnapshot(baseSnapshot);
+        const auto candidateSnapshot = candidate->applyCorrectionToRange(
+            notes, candidates, range.startFrame, range.endFrameExclusive, params);
+
+        const auto& expected = fullSnapshot->getCorrectionSegments();
+        const auto& actual = candidateSnapshot->getCorrectionSegments();
+        if (actual.size() != expected.size())
+            return false;
+        for (std::size_t i = 0; i < expected.size(); ++i)
+            if (!sameGeometrySegment(actual[i], expected[i]))
+                return false;
+    }
+
+    // drift scale != 1 的路径确实参与：与全部 scale == 1 的输出逐值不同，
+    // 且候选路径在该全范围写区与全量路径逐值一致（上面循环已覆盖）。
+    std::vector<Note> flatNotes = notes;
+    for (auto& note : flatNotes)
+        note.pitchDriftScale = 1.0f;
+    auto mixed = PitchCurve::fromSnapshot(baseSnapshot);
+    const auto mixedSnapshot =
+        mixed->applyCorrectionToRange(notes, allIndices, 0, frameCount, params);
+    auto flat = PitchCurve::fromSnapshot(baseSnapshot);
+    const auto flatSnapshot =
+        flat->applyCorrectionToRange(flatNotes, allIndices, 0, frameCount, params);
+    const auto& mixedSegments = mixedSnapshot->getCorrectionSegments();
+    const auto& flatSegments = flatSnapshot->getCorrectionSegments();
+    if (mixedSegments.size() != flatSegments.size())
+        return false;
+    bool driftChangedOutput = false;
+    for (std::size_t i = 0; i < mixedSegments.size(); ++i)
+        if (!sameGeometrySegment(mixedSegments[i], flatSegments[i]))
+            driftChangedOutput = true;
+    if (!driftChangedOutput)
+        return false;
+
+    const auto mixedCandidates = ContentEditCommands::candidateNoteStorageIndicesForCorrection(
+        notesIndex, *baseSnapshot, 0, frameCount);
+    auto mixedViaCandidates = PitchCurve::fromSnapshot(baseSnapshot);
+    const auto mixedCandidateSnapshot = mixedViaCandidates->applyCorrectionToRange(
+        notes, mixedCandidates, 0, frameCount, params);
+    const auto& mixedCandidateSegments = mixedCandidateSnapshot->getCorrectionSegments();
+    if (mixedCandidateSegments.size() != mixedSegments.size())
+        return false;
+    for (std::size_t i = 0; i < mixedSegments.size(); ++i)
+        if (!sameGeometrySegment(mixedCandidateSegments[i], mixedSegments[i]))
+            return false;
+    return true;
+}
+
 } // namespace
+
+bool testRevisionProjectionRoundTrip()
+{
+    OpenTune::ContentState source;
+    source.analysis.analysisRevision = 11;
+    source.keyRevision = 12;
+    source.pitchShiftRevision = 13;
+    source.analysis.originalF0State = OpenTune::OriginalF0State::Failed;
+    source.analysis.originalF0FailureReason = "failed";
+
+    const auto snapshot = OpenTune::makeContentSnapshot(source);
+    if (snapshot.analysisRevision != 11 || snapshot.keyRevision != 12 || snapshot.pitchShiftRevision != 13
+        || snapshot.originalF0State != OpenTune::OriginalF0State::Failed
+        || snapshot.originalF0FailureReason != "failed")
+        return false;
+
+    const auto restored = OpenTune::contentStateFromSnapshot(snapshot);
+    return restored.analysis.analysisRevision == 11
+        && restored.keyRevision == 12
+        && restored.pitchShiftRevision == 13
+        && restored.analysis.originalF0State == OpenTune::OriginalF0State::Failed
+        && restored.analysis.originalF0FailureReason == "failed";
+}
+
+bool testStandaloneClipContentRevisionOwnership()
+{
+    OpenTune::StandaloneClipContent clip(61);
+    clip.initializeContent(makePopulatedState());
+    auto expectBumps = [&](auto&& mutate, uint64_t analysis, uint64_t key, uint64_t pitchShift)
+    {
+        const auto before = clip.content();
+        mutate();
+        const auto& after = clip.content();
+        return after.analysis.analysisRevision == before.analysis.analysisRevision + analysis
+            && after.keyRevision == before.keyRevision + key
+            && after.pitchShiftRevision == before.pitchShiftRevision + pitchShift;
+    };
+
+    // Key: changed value bumps once, equal value (incl. confidence within tolerance) does not.
+    OpenTune::DetectedKey key;
+    key.root = OpenTune::Key::A;
+    key.scale = OpenTune::Scale::Minor;
+    key.confidence = 0.5f;
+    key.origin = OpenTune::Origin::Automatic;
+    if (!expectBumps([&] { clip.applyDetectedKey(key); }, 0, 1, 0))
+        return false;
+    if (!expectBumps([&] { clip.applyDetectedKey(key); }, 0, 0, 0))
+        return false;
+
+    // Original F0 state/failure reason: only actual changes bump analysisRevision.
+    if (!expectBumps([&] { clip.applyOriginalF0State(OpenTune::OriginalF0State::Extracting); }, 1, 0, 0))
+        return false;
+    if (!expectBumps([&] { clip.applyOriginalF0State(OpenTune::OriginalF0State::Extracting); }, 0, 0, 0))
+        return false;
+    if (!expectBumps([&] { clip.applyOriginalF0FailureReason("reason"); }, 1, 0, 0))
+        return false;
+    if (!expectBumps([&] { clip.applyOriginalF0FailureReason("reason"); }, 0, 0, 0))
+        return false;
+
+    // Silent gaps: equal vector and analyzed flag do not bump.
+    if (!expectBumps([&] { clip.applySilentGaps({{1, 2, -30.0f}}, true); }, 1, 0, 0))
+        return false;
+    if (!expectBumps([&] { clip.applySilentGaps({{1, 2, -30.0f}}, true); }, 0, 0, 0))
+        return false;
+
+    // Pitch shift settings: equal value does not bump.
+    if (!expectBumps([&] { clip.applyPitchShiftSettings(OpenTune::PitchShiftSettings{3, 10}); }, 0, 0, 1))
+        return false;
+    if (!expectBumps([&] { clip.applyPitchShiftSettings(OpenTune::PitchShiftSettings{3, 10}); }, 0, 0, 0))
+        return false;
+
+    // Pitch shift state: settings change bumps pitchShiftRevision; same settings does not.
+    OpenTune::PitchShiftEditState edit;
+    edit.settings = OpenTune::PitchShiftSettings{4, -20};
+    edit.notes = clip.content().notes;
+    if (!clip.applyPitchShiftState(edit))
+        return false;
+    if (!expectBumps([&] { clip.applyPitchShiftState(edit); }, 0, 0, 0))
+        return false;
+
+    // Retire/revive retain the content's revisions; initializeContent resets the identity to payload revisions.
+    const auto beforeRetire = clip.content();
+    clip.retireContent(clip.contentKey());
+    clip.reviveContent(clip.contentKey());
+    const auto& afterRevive = clip.content();
+    if (afterRevive.analysis.analysisRevision != beforeRetire.analysis.analysisRevision
+        || afterRevive.keyRevision != beforeRetire.keyRevision
+        || afterRevive.pitchShiftRevision != beforeRetire.pitchShiftRevision)
+        return false;
+
+    OpenTune::ContentState payload;
+    payload.notesRevision = 2;
+    payload.keyRevision = 7;
+    payload.pitchShiftRevision = 8;
+    payload.analysis.analysisRevision = 9;
+    clip.initializeContent(payload);
+    return clip.content().keyRevision == 7
+        && clip.content().pitchShiftRevision == 8
+        && clip.content().analysis.analysisRevision == 9;
+}
+
+bool testStandaloneNoteIndexAndSegmentCache()
+{
+    OpenTune::StandaloneClipContent clip(62);
+    clip.initializeContent(makePopulatedState());
+
+    // Published index is shared across identical snapshots and rebuilt after a notes change.
+    const auto snapA = clip.snapshotContent();
+    const auto snapB = clip.snapshotContent();
+    if (snapA->noteIndex == nullptr || snapA->noteIndex.get() != snapB->noteIndex.get())
+        return false;
+    if (snapA->noteIndex->size() != 1 || snapA->noteIndex->storageAt(0) != 0)
+        return false;
+
+    // Segment cache: same pitch revision + threshold returns the same object.
+    const auto first = clip.segmentNotes(100.0f);
+    const auto second = clip.segmentNotes(100.0f);
+    if (first == nullptr || first.get() != second.get())
+        return false;
+    // Changing the threshold changes the key.
+    const auto other = clip.segmentNotes(200.0f);
+    if (other == nullptr || other.get() == first.get())
+        return false;
+    // Pitch revision change invalidates the segment cache and the snapshotted note index.
+    clip.applyPitchCurve(makeUsableOriginalF0Curve());
+    const auto snapC = clip.snapshotContent();
+    if (snapC->noteIndex == nullptr)
+        return false;
+    const auto third = clip.segmentNotes(100.0f);
+    if (third == nullptr || third.get() == first.get())
+        return false;
+
+    // No usable F0: empty segment result is still cached, and lifecycle reset clears caches.
+    OpenTune::StandaloneClipContent bare(63);
+    OpenTune::ContentState emptyState;
+    bare.initializeContent(emptyState);
+    const auto emptyA = bare.segmentNotes(50.0f);
+    const auto emptyB = bare.segmentNotes(50.0f);
+    if (emptyA == nullptr || !emptyA->empty() || emptyA.get() != emptyB.get())
+        return false;
+
+    const auto indexBeforeRetire = bare.snapshotContent()->noteIndex;
+    bare.retireContent(bare.contentKey());
+    bare.reviveContent(bare.contentKey());
+    const auto indexAfterRevive = bare.snapshotContent()->noteIndex;
+    if (indexBeforeRetire == nullptr || indexAfterRevive == nullptr || indexAfterRevive->size() != 0)
+        return false;
+    // Revive keeps the content's notesRevision, so the cleared cache rebuilds a fresh index object.
+    return indexAfterRevive.get() != indexBeforeRetire.get();
+}
+
+bool testEffectiveF0SampleMatchesArrayTraversal()
+{
+    using namespace OpenTune;
+    EditableContentSnapshot snapshot;
+    auto curve = std::make_shared<PitchCurve>();
+    curve->setHopSize(160);
+    curve->setSampleRate(16000.0);
+    curve->setOriginalF0({440.0f, 441.0f, 0.0f, 442.0f, 443.0f, 444.0f, 445.0f, 446.0f, 447.0f, 448.0f});
+    // Short segment (one frame of data) plus a longer one; loaded curves are normalized on construction.
+    PitchCorrectionSegment shortSegment(5, 8, {600.0f});
+    PitchCorrectionSegment full(1, 4, {500.0f, 501.0f, 502.0f});
+    curve->replaceCorrectionSegments({full, shortSegment});
+    snapshot.pitchCurve = curve->getSnapshot();
+    if (!snapshot.hasUsableOriginalF0())
+        return false;
+    snapshot.pitchShiftSettings = PitchShiftSettings{2, -50};  // gap gain != 1
+
+    const auto& original = snapshot.pitchCurve->getOriginalF0();
+    const int frameCount = static_cast<int>(original.size());
+
+    // Reference: the old full-span array algorithm (zero-initialized frames overwritten by spans).
+    auto checkCase = [&](int startFrame, int step, int count)
+    {
+        const int spanEnd = startFrame + (count - 1) * step + 1;
+        std::vector<float> effective(static_cast<std::size_t>(spanEnd - startFrame), 0.0f);
+        snapshot.forEachEffectiveF0Span(startFrame, spanEnd,
+                                       [&](int spanStart, const float* values, int length, float gain)
+                                       {
+                                           for (int i = 0; i < length; ++i) {
+                                               const auto at = static_cast<std::size_t>(spanStart - startFrame + i);
+                                               if (at < effective.size())
+                                                   effective[at] = values[i] * gain;
+                                           }
+                                       });
+        std::vector<float> got(static_cast<std::size_t>(count), -123.0f);
+        int emitted = 0;
+        bool ordered = true;
+        snapshot.forEachEffectiveF0Sample(startFrame, step, count,
+                                          [&](int sample, int frame, float value)
+                                          {
+                                              if (sample != emitted || frame != startFrame + sample * step)
+                                                  ordered = false;
+                                              if (sample >= 0 && sample < count)
+                                                  got[static_cast<std::size_t>(sample)] = value;
+                                              ++emitted;
+                                          });
+        if (!ordered || emitted != count)
+            return false;
+        for (int i = 0; i < count; ++i) {
+            const float expected =
+                effective[static_cast<std::size_t>(i * step)];
+            if (!nearlyEqual(got[static_cast<std::size_t>(i)], expected))
+                return false;
+        }
+        return true;
+    };
+
+    if (!checkCase(0, 1, frameCount))                    // full curve, step 1
+        return false;
+    if (!checkCase(2, 1, 4))                             // sub-page inside correction/gap
+        return false;
+    if (!checkCase(0, 2, 5))                             // step 2 across spans
+        return false;
+    if (!checkCase(1, 3, 3))                             // step 3 crossing short segment
+        return false;
+    if (!checkCase(5, 1, 1))                             // single point inside short segment
+        return false;
+    if (!checkCase(frameCount - 1, 2, 3))                // page runs past curve end
+        return false;
+
+    // No curve: every sample point is emitted as 0 in ascending order.
+    EditableContentSnapshot noCurve;
+    int emitted = 0;
+    bool allZero = true;
+    noCurve.forEachEffectiveF0Sample(0, 2, 3,
+                                     [&](int sample, int frame, float value)
+                                     {
+                                         if (sample != emitted || frame != sample * 2 || value != 0.0f)
+                                             allZero = false;
+                                         ++emitted;
+                                     });
+    return allZero && emitted == 3;
+}
+
+bool testCaptureSegmentRevisionAndIndexPublication()
+{
+    OpenTune::CaptureSegmentContent segment(71);
+    segment.applyContentState(makePopulatedState());
+    const auto initial = segment.content();
+    if (initial.keyRevision != 0 || initial.pitchShiftRevision != 0 || initial.analysis.analysisRevision != 1)
+        return false;
+
+    const auto snapshotA = segment.snapshotContent();
+    const auto snapshotB = segment.snapshotContent();
+    if (snapshotA->noteIndex == nullptr || snapshotA->noteIndex.get() != snapshotB->noteIndex.get())
+        return false;
+    if (snapshotA->noteIndex->size() != 1)
+        return false;
+
+    OpenTune::DetectedKey key;
+    key.root = OpenTune::Key::D;
+    key.scale = OpenTune::Scale::Major;
+    key.confidence = 0.4f;
+    key.origin = OpenTune::Origin::Automatic;
+    segment.applyDetectedKey(key);
+    if (segment.content().keyRevision != 1 || segment.content().analysis.analysisRevision != 1)
+        return false;
+    segment.applyDetectedKey(key);
+    if (segment.content().keyRevision != 1)
+        return false;
+
+    segment.applySilentGaps({{5, 6, -40.0f}});
+    if (segment.content().analysis.analysisRevision != 2)
+        return false;
+    segment.applySilentGaps({{5, 6, -40.0f}});
+    if (segment.content().analysis.analysisRevision != 2)
+        return false;
+
+    OpenTune::PitchShiftEditState edit;
+    edit.settings = OpenTune::PitchShiftSettings{1, 5};
+    edit.notes = segment.content().notes;
+    if (!segment.applyPitchShiftState(edit) || segment.content().pitchShiftRevision != 1)
+        return false;
+    if (!segment.applyPitchShiftState(edit) || segment.content().pitchShiftRevision != 1)
+        return false;
+
+    segment.applyOriginalF0State(OpenTune::OriginalF0State::Extracting);
+    if (segment.content().analysis.analysisRevision != 3)
+        return false;
+    segment.applyOriginalF0State(OpenTune::OriginalF0State::Extracting);
+    if (segment.content().analysis.analysisRevision != 3)
+        return false;
+
+    // Replacing the content state resets the cache and identity revisions.
+    segment.applyContentState(makePopulatedState());
+    if (segment.content().keyRevision != 0 || segment.content().pitchShiftRevision != 0
+        || segment.content().analysis.analysisRevision != 1)
+        return false;
+    const auto snapshotC = segment.snapshotContent();
+    if (snapshotC->noteIndex == nullptr || snapshotC->noteIndex->size() != 1)
+        return false;
+    return true;
+}
 
 int main()
 {
+    if (!testRevisionProjectionRoundTrip())
+    {
+        std::fputs("FAIL: revision fields projection round-trip\n", stderr);
+        return 1;
+    }
+
+    if (!testStandaloneClipContentRevisionOwnership())
+    {
+        std::fputs("FAIL: StandaloneClipContent revision ownership\n", stderr);
+        return 1;
+    }
+
+    if (!testStandaloneNoteIndexAndSegmentCache())
+    {
+        std::fputs("FAIL: StandaloneClipContent NoteIndex/segment cache publication\n", stderr);
+        return 1;
+    }
+
+    if (!testEffectiveF0SampleMatchesArrayTraversal())
+    {
+        std::fputs("FAIL: forEachEffectiveF0Sample matches full-span array traversal\n", stderr);
+        return 1;
+    }
+
+    if (!testCaptureSegmentRevisionAndIndexPublication())
+    {
+        std::fputs("FAIL: CaptureSegmentContent revision/index publication\n", stderr);
+        return 1;
+    }
     if (!testStandaloneCommitDoesNotRetainCallerHandle())
     {
         std::fputs("FAIL: caller-retained curve handle does not fork owner snapshot\n", stderr);
@@ -1930,6 +2677,12 @@ int main()
         return 1;
     }
 
+    if (!testPlacementFadeInactiveReturnsUnity())
+    {
+        std::fputs("FAIL: placement fade inactive-unity contract\n", stderr);
+        return 1;
+    }
+
     if (!testAutomationLaneSliceToLocalRange())
     {
         std::fputs("FAIL: AutomationLane sliceToLocalRange contract\n", stderr);
@@ -2065,6 +2818,30 @@ int main()
     if (!testAutoTuneWithScaleQuantizesIntoScalePitchClasses())
     {
         std::fputs("FAIL: AUTO with scale does not snap pitch into the active scale pitch classes\n", stderr);
+        return 1;
+    }
+
+    if (!testReplaceSegmentsInFrameRangesMatchesPerWriteSequence())
+    {
+        std::fputs("FAIL: multi-write segment merge differs from per-write sequence\n", stderr);
+        return 1;
+    }
+
+    if (!testPlanNoteCorrectionMergesWritesOnce())
+    {
+        std::fputs("FAIL: plan correction curve differs from per-write replacement\n", stderr);
+        return 1;
+    }
+
+    if (!testCandidateNoteStorageIndicesMatchFramePredicate())
+    {
+        std::fputs("FAIL: candidate note storage indices differ from frame predicate\n", stderr);
+        return 1;
+    }
+
+    if (!testCandidateCorrectionMatchesFullStorage())
+    {
+        std::fputs("FAIL: candidate-path correction differs from full-storage correction\n", stderr);
         return 1;
     }
 

@@ -1,6 +1,7 @@
 #pragma once
 #include "DomainContentOwner.h"
 #include "ContentState.h"
+#include "NoteIndex.h"
 #include <memory>
 #include <optional>
 #include <vector>
@@ -45,6 +46,7 @@ public:
 private:
     uint64_t id_;
     ContentState content_;
+    mutable NoteIndexCache noteIndexCache_;
 };
 
 } // namespace OpenTune
